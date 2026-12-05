@@ -120,7 +120,7 @@ The log's `[launcher] vkd3d-proton=` line says which build a run used: `patched`
 | `DUALSENSE_RUMBLE` (`LARP_DUALSENSE_RUMBLE`) | `1` | Set `0` to disable HID motor rumble (pure 4-ch USB haptics) |
 | `RUMBLE_GAIN` (`LARP_RUMBLE_GAIN`) | `1` | Sony pad motor strength multiplier, `0.5` to `8` (VIctory-xmem defaults to `2`) |
 | `HAPTICS_GAIN_DB` (`LARP_HAPTICS_GAIN_DB`) | `8.0` | DualSense 4-ch USB audio haptics gain in dB |
-| `SPEAKER` (`LARP_SPEAKER`) | `1` | Controller-speaker sounds (phone, GPS, cop radio, some mini-games) play on the DualSense speaker over USB instead of the TV; set `0` to keep them on the TV |
+| `SPEAKER` (`LARP_SPEAKER`) | DualSense on USB | Controller-speaker sounds (phone, GPS, cop radio, some mini-games) play on the DualSense speaker over USB instead of the TV; set `0` to keep them on the TV, or `1` to force the route before a pad is seen |
 | `SPEAKER_GAIN_DB` (`LARP_SPEAKER_GAIN_DB`) | `settings.ini` (`10`) | DualSense speaker gain in dB on top of the title's mix (also "Controller speaker volume" in the F10 menu, `speaker_gain` in `settings.ini`, changed while the game runs; the variable wins over both) |
 | `SPEAKER_SCANNER` (`LARP_SPEAKER_SCANNER`) | `0` | Set `1` to also play the cop scanner on the DualSense speaker (the TV keeps it) |
 | `DUALSENSE_ICONS_PATH` (`LARP_DUALSENSE_ICONS_PATH`) | `data/dualsense-icons` | Folder containing `platform.ttpf` and `platform_ps5.input_icons.gfx` |

@@ -37,7 +37,8 @@ Optional environment variables:
   DUALSENSE_RUMBLE=0                   Disable motor rumble (pure 4-ch USB audio haptics)
   RUMBLE_GAIN=1                        Sony pad motor strength multiplier, 0.5-8 (default: 1)
   HAPTICS_GAIN_DB=8.0                  USB actuator audio haptics gain in dB (default: 8.0)
-  SPEAKER=0                            Keep controller-speaker sounds (phone, GPS, radio) on the TV
+  SPEAKER=0|1                          Keep controller-speaker sounds on the TV, or force them
+                                       to a DualSense before one is seen (default: auto on USB)
   SPEAKER_GAIN_DB=10.0                 DualSense speaker gain in dB (default: 10.0)
   SPEAKER_SCANNER=1                    Also play the cop scanner on the DualSense speaker
   DUALSENSE_ICONS=0                    Keep Xbox prompts even if data/dualsense-icons/ exists

@@ -238,6 +238,16 @@ pub fn active_kind() -> Option<PadKind> {
     }
 }
 
+/// Whether a DualSense is attached over USB. Only a USB DualSense exposes the
+/// 4-channel audio endpoint the controller-speaker path plays on; Bluetooth
+/// carries no audio.
+pub fn dualsense_usb_present() -> bool {
+    enabled()
+        && find_sony_pads()
+            .iter()
+            .any(|dev| dev.kind == PadKind::DualSense && !dev.bluetooth)
+}
+
 pub fn set_haptics_active(active: bool) {
     HAPTICS_ACTIVE.store(active, Ordering::Relaxed);
 }

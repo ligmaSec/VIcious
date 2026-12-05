@@ -33,9 +33,13 @@
 //! step: the TV keeps the scanner and the speaker gets a copy.
 //!
 //! DualSense-only (automatically pauses when a DualShock 4 is the active
-//! controller). Environment switches (`LARP_*`, falling back to `VICTORY_*`):
+//! controller). Without a DualSense on USB the route-6 patch is not installed,
+//! so the speaker sounds stay on the TV instead of going to a pad that is not
+//! there. Environment switches (`LARP_*`, falling back to `VICTORY_*`):
 //! - `LARP_HAPTICS_GAIN_DB`: haptics gain in dB (default `8.0`).
-//! - `LARP_SPEAKER=0`: leave the speaker sounds on the TV (default on).
+//! - `LARP_SPEAKER=0`: leave the speaker sounds on the TV (default on when a
+//!   DualSense is on USB); `LARP_SPEAKER=1` forces the route before a pad is
+//!   seen.
 //! - `LARP_SPEAKER_GAIN_DB`: speaker gain in dB on top of the title's mix
 //!   (default `10.0`).
 //! - `LARP_SPEAKER_SCANNER=1`: also play the cop scanner on the speaker.
@@ -497,8 +501,20 @@ pub unsafe fn install(hash_known: bool, base: usize, size: usize) {
         VirtualProtect(at as *const _, patch.len(), old, &mut old);
         FlushInstructionCache(GetCurrentProcess(), at as *const _, patch.len());
 
-        // The speaker path rides on the output-step hook just placed.
-        let speaker = sony_pad::env_var("SPEAKER").is_none_or(|v| v.trim() != "0") && install_speaker(base, size);
+        // The speaker path rides on the output-step hook just placed. Only a
+        // DualSense on USB can play it: with no pad (or a DualShock 4, or a
+        // Bluetooth pad) leaving route 6 on `Pad` would take the phone, GPS
+        // and radio sounds off the TV with nowhere to go.
+        let setting = sony_pad::env_var("SPEAKER");
+        let requested = setting.as_deref().is_none_or(|v| v.trim() != "0");
+        let forced = setting.as_deref().is_some_and(|v| v.trim() == "1");
+        let possible = forced || sony_pad::dualsense_usb_present();
+        if requested && !possible {
+            tracing::info!(
+                "haptics: no DualSense on USB; controller-speaker sounds stay on the TV"
+            );
+        }
+        let speaker = requested && possible && install_speaker(base, size);
         if speaker {
             SCANNER_ON.store(
                 sony_pad::env_var("SPEAKER_SCANNER").is_some_and(|v| v.trim() == "1"),
