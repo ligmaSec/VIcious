@@ -76,6 +76,18 @@ pub(crate) fn render_target_wanted(resource: crate::object::This) -> bool {
     crate::resource::linear_render_target_kind(resource) == Some(PHOTO)
 }
 
+/// Whether `runs` wrote the phone camera's photo target. Such a submission
+/// is run and waited for (`crate::queue`), not sent ahead: the title's CPU
+/// reads the target's memory as soon as its submission returns, so the copy
+/// into it must have landed by then.
+pub(crate) fn photo_written(runs: &[&HostList]) -> bool {
+    runs.iter().any(|run| {
+        run.wrote()
+            .into_iter()
+            .any(|(resource, _)| render_target_wanted(resource as crate::object::This))
+    })
+}
+
 /// A copy into a texture's readback buffer recorded behind a submission,
 /// sent in that frame: counted once the submission has run ([`ran`]).
 /// Phone-photo copies carry their own dedicated readback block so overlapping
@@ -180,6 +192,9 @@ pub(crate) fn mapped(
         return None;
     }
     add(MAP_READ, 1);
+    if render_target_wanted(resource) {
+        tracing::info!(resource = resource as usize, "phone photo target: read Map");
+    }
     // The read range's start (`D3D12_RANGE::Begin`): the offset the title
     // adds to the answer.
     let mut begin = [0u8; 8];

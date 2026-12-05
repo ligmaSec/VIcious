@@ -469,12 +469,14 @@ pub(crate) fn note_phone_photo(this: crate::object::This, copy: &Arc<HostTexture
     add(ASKED + Case::PhonePhoto as usize, 1);
     add(MADE_BY + Case::PhonePhoto as usize, 1);
     add(MADE_BYTES_BY + Case::PhonePhoto as usize, total);
-    tracing::debug!(
+    tracing::info!(
         resource,
         ?desc,
+        title = format_args!("{title_ptr:p}"),
         bytes = total,
         row_pitch = footprint.Footprint.RowPitch,
-        "readback buffers: registered phone-camera photo target for title-memory copy-back"
+        rows,
+        "phone photo target: copy-back into title memory enabled"
     );
 }
 
@@ -776,6 +778,7 @@ pub(super) fn not_recorded(work: Vec<CopyItem>) {
 pub(super) fn ran(k: &Kept, frame: u64, slot: Option<Block>) {
     k.in_air.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
     if let Some(land) = &k.land {
+        let mut landed = false;
         if let Some(src_data) = slot.as_ref().map(|b| b.data).or((k.data != 0).then_some(k.data)) {
             let _guard = land.writing.lock().unwrap_or_else(|e| e.into_inner());
             if land.alive.load(Ordering::Acquire) {
@@ -790,7 +793,19 @@ pub(super) fn ran(k: &Kept, frame: u64, slot: Option<Block>) {
                         }
                     }
                 });
+                landed = true;
             }
+        }
+        static LANDED: AtomicU64 = AtomicU64::new(0);
+        let n = LANDED.fetch_add(1, Relaxed) + 1;
+        if landed && (n <= 8 || n.is_power_of_two()) {
+            tracing::info!(
+                n,
+                frame,
+                title = format_args!("{:#x}", land.memory),
+                bytes = land.len,
+                "phone photo target: copy landed in title memory"
+            );
         }
         if let Some(block) = slot {
             land.return_slot(block);
@@ -823,9 +838,13 @@ pub fn card_written(resource: usize) -> bool {
         return false;
     };
     const DEPTH: u32 = 0x2;
+    // The phone camera's photo target is drawn, not filled by the title,
+    // even where its bind flags do not name render-target use: it is read
+    // by the CPU through an item's block, which must copy the host texture.
+    let photo = crate::copyback::render_target_wanted(this);
     desc.flags() & DEPTH == 0
         && desc.samples() <= 1
-        && (!crate::resource::title_fills(this) || crate::resource::host_wrote(this))
+        && (photo || !crate::resource::title_fills(this) || crate::resource::host_wrote(this))
         && crate::resource::host_copy(this).is_some()
 }
 
@@ -835,6 +854,16 @@ pub fn card_written(resource: usize) -> bool {
 /// `Err` says why there is none.
 pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32) -> Result<usize, &'static str> {
     let this = resource as crate::object::This;
+    if crate::copyback::render_target_wanted(this) {
+        tracing::info!(
+            resource,
+            level,
+            slice,
+            pitch,
+            size,
+            "phone photo target: readback item reads its host texture"
+        );
+    }
     let copy = crate::resource::host_copy(this).ok_or("no host copy of the texture")?;
     let host = crate::host::host().ok_or("no host")?;
     // SAFETY: a live texture.
