@@ -1,0 +1,37 @@
+; Copy to options.ini. Empty entries leave defaults. Values are literal.
+[launcher]
+game_dir=
+proton=
+console=series-x
+; Leave empty to use the in-game frame-rate setting.
+frame_rate=
+stream_budget=default
+intro=0
+gamemode=0
+mangohud=0
+
+[mesa]
+; Select a different installed Mesa ICD without replacing system Mesa:
+; mesa_icd=/absolute/path/to/radeon_icd.x86_64.json
+; RADV_PERFTEST=cswave32,sam
+; MESA_SHADER_CACHE_MAX_SIZE=32G
+; ACO_DEBUG=
+
+[vkd3d]
+vkd3d_dir=vkd3d-proton
+; Use vkd3d_dir=proton for the runner's stock DLLs.
+VKD3D_FORCE_WAVE32=1
+VKD3D_CONFIG=dxr11,no_descriptor_heap
+; VKD3D_SWAPCHAIN_LATENCY_FRAMES=3
+
+[fsr]
+fsr_path=bin/fsr
+; FSR4_MODEL=int8_lite
+; FSR4_UPGRADE=1
+; MLFG_UPGRADE=1
+
+[environment]
+; LOW_LATENCY_LAYER=1
+; LOW_LATENCY_LAYER_REFLEX=0
+; MANGOHUD_CONFIG=toggle_hud=Shift_R+F12
+; SDL_JOYSTICK_DISABLE_UDEV=1
