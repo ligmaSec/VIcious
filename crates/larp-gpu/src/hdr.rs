@@ -10,7 +10,7 @@
 //!
 //! Here every present is drawn by one pass (`hdr/composite.hlsl`): each
 //! plane decoded by its colour space, the picture scaled to paper white (and,
-//! with PsychoV, tonemapped to the peak), the planes over it blended in SDR
+//! with PsychoV, already tonemapped in the scene composite), the planes over it blended in SDR
 //! gamma relative to the interface's white, and the result written as PQ.
 //! The same pass writes SDR where the swap chain refuses HDR10, the
 //! picture's highlights rolled off into SDR's range, so a title told HDR is
@@ -22,12 +22,9 @@
 //! - `hdr` (`LARP_HDR`): `auto` (default; HDR where an output of the host
 //!   reports the HDR10 colour space: on Wine, its Wayland driver with the
 //!   compositor's HDR on), `on`, `off`. Taken at the title's asking, once.
-//! - `hdr_tonemapper` (`LARP_HDR_TONEMAP`): `title` (default; the title
-//!   tonemaps for the peak) or `psychov` (experimental and unfinished:
-//!   RenoDX's PsychoV maps to the peak a picture the title already
-//!   tonemapped for it, which leaves highlights at about half the peak; not
-//!   RenoDX's full retrofit, which takes the title's picture before its own
-//!   tonemapper).
+//! - `hdr_tonemapper` (`LARP_HDR_TONEMAP`): `title` (default) or
+//!   `psychov` (experimental scene replacement in final composite
+//!   7c649c422f6208e4, bypassing its final tone/output LUT).
 //! - `hdr_peak` (`LARP_HDR_PEAK`): the display's peak in nits, 1000.
 //! - `hdr_paper_white` (`LARP_HDR_PAPER_WHITE`): nits of SDR white, 203
 //!   (BT.2408).
@@ -60,6 +57,18 @@ const SDR_GAMMA: f32 = 2.2;
 pub const DEFAULT_PEAK: f32 = 1000.0;
 pub const DEFAULT_PAPER_WHITE: f32 = REFERENCE;
 
+/// Live controls in the final composite replacement's unused user words.
+pub(crate) const USER_SCENE_HDR: u32 = 0x10a;
+
+pub(crate) fn scene_word(word: u32) -> u32 {
+    let c = look();
+    match word {
+        0 => u32::from(active() && c.tonemapper == Tonemapper::PsychoV),
+        1 => (c.peak / c.paper_white).to_bits(),
+        _ => 0,
+    }
+}
+
 const VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hdr_vs.dxil"));
 const PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hdr_ps.dxil"));
 
@@ -67,8 +76,7 @@ const PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hdr_ps.dxil"));
 pub enum Tonemapper {
     /// The title's own, told the peak.
     Title,
-    /// RenoDX's PsychoV (test 17), over a picture the title tonemapped for
-    /// the peak too (experimental; see the module's comment).
+    /// RenoDX's PsychoV (test 17) in the final scene composite (experimental).
     PsychoV,
 }
 
@@ -130,14 +138,12 @@ fn changed() {
     }
 }
 
-/// Says once, where PsychoV is in use, that it is unfinished: it runs over
-/// the title's own tonemapping, which with the default peak and paper white
-/// leaves a 1000-nit highlight at about 540 nits.
+/// Explain the scope of the experimental scene replacement once.
 fn psychov_said() {
     static ONCE: AtomicBool = AtomicBool::new(false);
     if look().tonemapper == Tonemapper::PsychoV && !ONCE.swap(true, Ordering::Relaxed) {
         tracing::warn!(
-            "HDR: the PsychoV tonemapper is experimental and unfinished: it runs over the title's own tonemapping, so highlights reach about half the peak and colours shift; hdr_tonemapper=title is the finished path (said once)"
+            "HDR: PsychoV scene replacement is experimental: the main composite uses title-anchored LMS grading; other variants retain the title curve (said once)"
         );
     }
 }
@@ -249,7 +255,7 @@ pub fn status() -> String {
             match l.tonemapper {
                 Tonemapper::Title => format!("{shown}; peak {:.0}, paper white {:.0} nits", l.peak, l.paper_white),
                 Tonemapper::PsychoV => {
-                    format!("{shown}; PsychoV (EXPERIMENTAL); peak {:.0}, paper white {:.0}", l.peak, l.paper_white)
+                    format!("{shown}; PsychoV scene (EXPERIMENTAL); peak {:.0}, paper white {:.0}", l.peak, l.paper_white)
                 }
             }
         }
@@ -258,8 +264,7 @@ pub fn status() -> String {
 
 /// The peak the title is to tonemap for, in nits: the pass scales an HDR
 /// picture by paper white / [`REFERENCE`], so the peak divided by that. The
-/// same with PsychoV: told 10,000 nits, the title's own curve pushes its
-/// highlights far up, which PsychoV then crowds at the peak (blown out).
+/// same luminance is retained for scene variants using the title's curve.
 pub fn title_peak() -> f32 {
     let l = look();
     (l.peak * REFERENCE / l.paper_white).min(10000.0)
@@ -717,7 +722,9 @@ pub(crate) fn record(
         // In SDR the interface's white is the picture's: SDR has one white.
         ui_white: if hdr10 { c.ui_white } else { c.paper_white },
         peak: c.peak,
-        tonemap: u32::from(c.tonemapper == Tonemapper::PsychoV),
+        // PsychoV runs in the scene composite, before the title's final LUT.
+        // Other scene shader variants keep the title's curve for now.
+        tonemap: 0,
         output: u32::from(!hdr10),
         reference: REFERENCE,
         sdr_gamma: SDR_GAMMA,

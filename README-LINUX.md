@@ -133,7 +133,7 @@ The log's `[launcher] vkd3d-proton=` line says which build a run used: `patched`
 | `HDR_PEAK` (`LARP_HDR_PEAK`) | `1000` | Display peak brightness in nits (swap chain metadata and the tonemapper's target) |
 | `HDR_PAPER_WHITE` (`LARP_HDR_PAPER_WHITE`) | `203` | Game brightness: nits of SDR white / BT.2408 reference white |
 | `HDR_UI_WHITE` (`LARP_HDR_UI_WHITE`) | paper white | Brightness of SDR interface planes and the layer's own panels |
-| `HDR_TONEMAP` (`LARP_HDR_TONEMAP`) | `title` | `title`: the title tonemaps for the peak; `psychov`: the title is told the peak too and RenoDX's PsychoV (test 17) maps its picture to it (experimental, see below) |
+| `HDR_TONEMAP` (`LARP_HDR_TONEMAP`) | `title` | `title`: the title tonemaps for the peak; `psychov`: RenoDX's PsychoV (test 17) replaces the final tone/output LUT in the main scene composite (experimental, see below) |
 | `LARP_NO_NETNS` | `0` | Set `1` to disable `unshare -rn` network isolation |
 | `SDL_JOYSTICK_DISABLE_UDEV` | `1` (in netns) | Watch `/dev/input` so hotplugged/woken pads reach Wine inside `unshare -rn` |
 
@@ -152,7 +152,7 @@ The title has native HDR (`XDisplayTryEnableHdrMode`); the layer used to answer
 - The swap chain is made `R10G10B10A2` with `SetColorSpace1(G2084_P2020)` and HDR10
   metadata. Every present goes through one pass (`hdr/composite.hlsl`, compiled
   with dxc at build time). The pass decodes each plane by its colour space and
-  scales the picture to paper white, or runs PsychoV with `HDR_TONEMAP=psychov`.
+  scales the picture to paper white. `HDR_TONEMAP=psychov` runs in the scene composite.
   It blends SDR planes over the picture in gamma 2.2 at UI white, then encodes PQ.
   Frame generation's presents use the same pass. The layer's own panels are
   written as PQ.
@@ -182,12 +182,24 @@ Wine's X11 driver off and sets `DXVK_HDR=1` (unless `HDR=off`), which `HDR=auto`
 find the display: seen on proton-cachyos 11, where DXVK reports no HDR output without it. PsychoV is vendored unchanged from RenoDX
 (MIT, `crates/larp-gpu/src/hdr/renodx/LICENSE`).
 
-> **PsychoV is experimental.** This is not a full RenoDX-style retrofit. RenoDX
-> replaces a game's own tonemapper so that PsychoV gets the untonemapped scene.
-> Here PsychoV runs after the title has already tonemapped its picture for the
-> peak, so it acts as a second curve over the title's. Highlights end up much
-> dimmer: with the default peak and paper white a 1,000-nit highlight is shown
-> at about 540 nits and white at about 184. Colours shift too. Telling the
-> title 10,000 nits instead blew highlights out. The full retrofit (replacing the title's
-> tonemap shader through the layer's shader replacement) is not done yet.
-> Until then, `title` is the recommended tonemapper.
+> **PsychoV scene replacement is experimental.** The main final composite
+> (`7c649c422f6208e4.pixel.hlsl`, observed in the HDR run) retains the preceding
+> grading LUTs, decodes their quasi-log output (including the black offset), and applies PsychoV in place of
+> the final LUT at table B +0x3e0. It returns linear ACES AP1 in nits;
+> the title's later `PS_BlitHDRACES` pass handles output encoding.
+> Following [mqhaji's RDR2 Vulkan integration](https://github.com/mqhaji/renodx/blob/main/src/games/rdr2vk/tonemap/tonemap.glsl),
+> the title's curve supplies the brightness and contrast reference. Three
+> neutral samples of the final LUT measure its output at scene midgray
+> (0.18) and its logarithmic slope over the surrounding stop. PsychoV's
+> input/output anchors use those values. The contrast is applied per LMS
+> channel using RDR2's anchored tonal grading stage, including its flare,
+> 1.2 shadow contrast and 0.98 highlight contrast. PsychoV17's separate
+> luminance contrast stays neutral to avoid grading twice. This ports the
+> tonal grading stage; the response and gamut mapping remain PsychoV17,
+> rather than RDR2's customized PsychoV31.
+> The presentation pass applies paper white once and does not apply another curve.
+> Other composite variants and the analytic branch retain the title's curve.
+> Exposure normalization and alternate output LUT modes still need visual validation.
+> Compare `title` and `psychov` in the F10 Picture page; peak and paper white
+> apply live (defaults 1000 and 203 nits). An `HDR_TONEMAP` environment override
+> locks that menu choice, so leave it unset for switching during a run.

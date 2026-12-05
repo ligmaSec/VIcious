@@ -602,7 +602,7 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let file = file(hash, stage)?;
-    let with = match with_views(host, &file.views) {
+    let mut with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
@@ -615,6 +615,22 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             return None;
         }
     };
+    // This replacement reserves two otherwise unused user words for the
+    // live scene tonemapper controls. Never overwrite a title binding.
+    if hash == "7c649c422f6208e4" && stage == "pixel" {
+        if with.user_data.iter().any(|u| u.index < 2) {
+            tracing::warn!(hash, "scene HDR replacement refused: reserved user words are occupied");
+            return None;
+        }
+        for index in 0..2 {
+            with.user_data.push(UserData {
+                index,
+                slot: 0,
+                root: RootType::Other(crate::hdr::USER_SCENE_HDR),
+                dword: index,
+            });
+        }
+    }
     let undeclared = file.bindings.iter().find_map(|b| {
         let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
         (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)

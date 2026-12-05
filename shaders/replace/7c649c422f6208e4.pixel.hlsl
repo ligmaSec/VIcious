@@ -114,7 +114,60 @@
 //
 // Names are the decompile's; what the title calls the values is not known.
 
+#include "../../crates/larp-gpu/src/hdr/renodx/src/shaders/tonemap/psychov/test17.hlsl"
+#include "../hdr/anchored_tonal.hlsli"
+
+// ud[0].xy: host scene HDR enable and peak/paper-white, otherwise unused.
 cbuffer UserData : register(b0, space0) { uint4 ud[3]; };   // ud[2].x table A (dword 8), .y table B (dword 9)
+
+// Experimental scene retrofit: retain the grading LUTs, decode their
+// quasi-log output, and replace the final B+0x3e0 tone/output LUT with
+// PsychoV. The tonemap-only LUT returns linear ACES AP1 in nits, NOT PQ:
+// PS_BlitHDRACES later converts AP1 and encodes the output. Supplying PQ
+// here makes that blit treat sub-unit code values as sub-nit luminance.
+// The presentation pass scales 203 nits to paper white.
+float3 ScenePsychoV(float3 graded, Texture3D<float4> title_curve,
+                   SamplerState curve_sampler, float lut_scale, float lut_bias) {
+    // Match the title's inverse quasi-log shaper, including its black
+    // offset (native tonemap-only LUT: 0xbb4b7c74). Without subtraction,
+    // zero scene light becomes ~0.003105, lifting black to ~0.5 nits.
+    float3 scene = max(mad(0.18f, exp2(14.f * (graded - 0.4183773100376129f)),
+                          -0.0031049521639943123f), 0.f);
+    // Follow mqhaji/renodx's RDR2 approach: use the game's curve as the
+    // brightness and contrast reference rather than PsychoV's defaults.
+    // Here the reference is a LUT, so estimate its log slope over one stop
+    // around scene midgray. Texel-centre scale/bias match the title's lookup.
+    // Reference: src/games/rdr2vk/tonemap/tonemap.glsl, ApplyFinalToneMap.
+    const float midgray_in = 0.18f;
+    const float shaper_offset = 0.0031049521639943123f;
+    float3 reference_scene = midgray_in * float3(exp2(-0.5f), 1.f, exp2(0.5f));
+    float3 reference_uv = mad(lut_scale,
+        log2(reference_scene + shaper_offset) / 14.f + 0.5950866937637329f, lut_bias);
+    const float3 ap1_y = float3(0.2722287168f, 0.6740817658f, 0.0536895174f);
+    float low_y = dot(title_curve.SampleLevel(curve_sampler, reference_uv.xxx, 0.f).rgb, ap1_y) / 203.f;
+    float mid_y = dot(title_curve.SampleLevel(curve_sampler, reference_uv.yyy, 0.f).rgb, ap1_y) / 203.f;
+    float high_y = dot(title_curve.SampleLevel(curve_sampler, reference_uv.zzz, 0.f).rgb, ap1_y) / 203.f;
+    float peak = asfloat(ud[0].y);
+    float contrast = log2(max(high_y, 1e-8f) / max(low_y, 1e-8f));
+    // A non-increasing/empty LUT or an anchor outside the target range is
+    // not a usable reference; keep the title's sample for that output mode.
+    if (!(low_y > 0.f && mid_y > 0.f && mid_y < peak && contrast > 0.f)
+        || !all(isfinite(float3(low_y, mid_y, contrast)))) {
+        float3 uv = mad(lut_scale,
+            log2(max(scene + shaper_offset, 1e-8f)) / 14.f + 0.5950866937637329f, lut_bias);
+        return title_curve.SampleLevel(curve_sampler, uv, 0.f).rgb;
+    }
+    // Apply the reference's grading per cone, including its toe and
+    // softened highlight contrast. Do not grade the luminance again in
+    // PsychoV17: the measured log slope was already applied in LMS.
+    float3 tonal_scene = SceneAnchoredTonal(scene, contrast);
+    float3 mapped = renodx::tonemap::psychov::psychotm_test17(
+        tonal_scene, peak,
+        1.f, 1.f, 1.f, 1.f, // exposure, highlights, shadows, contrast
+        1.f, 1.f, 100.f, 1.f, 1.f, 0, 1.f,
+        midgray_in.xxx, mid_y.xxx); // input adaptation anchor, output anchor
+    return renodx::color::ap1::from::BT709(mapped) * 203.f;
+}
 
 ByteAddressBuffer _9 : register(t252, space1);    // the tables' lists of view slots
 ByteAddressBuffer _10 : register(t253, space1);   // per slot, the raw view's shift
@@ -1046,7 +1099,14 @@ void frag_main()
         float _3374 = ((_235 == 0.0f) || _3372) ? 0.0f : _236;
         precise float _237 = 0.5f * _231;
         float _3376 = _3372 ? 0.0f : _237;
-        float4 _3404 = heap_tex3d(min(_9.Load(((_499 + 992u) >> 5u) << 2u), 999999u)).SampleLevel(_13, float3(mad(_3374, mad(0.071428574621677398681640625f, log2(mad(0.180000007152557373046875f, exp2(_232), 1.0000000116860974230803549289703e-07f)), 0.59508669376373291015625f), _3376), mad(_3374, mad(0.071428574621677398681640625f, log2(mad(0.180000007152557373046875f, exp2(_233), 1.0000000116860974230803549289703e-07f)), 0.59508669376373291015625f), _3376), mad(_3374, mad(0.071428574621677398681640625f, log2(mad(0.180000007152557373046875f, exp2(_234), 1.0000000116860974230803549289703e-07f)), 0.59508669376373291015625f), _3376)), 0.0f);
+        float4 _3404;
+        [branch] if (ud[0].x != 0u) {
+            _3404 = float4(ScenePsychoV(float3(asfloat(_3358), asfloat(_3359), asfloat(_3360)),
+                heap_tex3d(min(_9.Load(((_499 + 992u) >> 5u) << 2u), 999999u)),
+                _13, _3374, _3376), 1.f);
+        } else {
+            _3404 = heap_tex3d(min(_9.Load(((_499 + 992u) >> 5u) << 2u), 999999u)).SampleLevel(_13, float3(mad(_3374, mad(0.071428574621677398681640625f, log2(mad(0.180000007152557373046875f, exp2(_232), 1.0000000116860974230803549289703e-07f)), 0.59508669376373291015625f), _3376), mad(_3374, mad(0.071428574621677398681640625f, log2(mad(0.180000007152557373046875f, exp2(_233), 1.0000000116860974230803549289703e-07f)), 0.59508669376373291015625f), _3376), mad(_3374, mad(0.071428574621677398681640625f, log2(mad(0.180000007152557373046875f, exp2(_234), 1.0000000116860974230803549289703e-07f)), 0.59508669376373291015625f), _3376)), 0.0f);
+        }
         _3412 = asuint(_3404.x);
         _3413 = asuint(_3404.y);
         _3414 = asuint(_3404.z);

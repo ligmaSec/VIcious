@@ -46,6 +46,14 @@ reads each binding.
 
 ## Bindings
 
+The final composite `7c649c422f6208e4.pixel.hlsl` also receives live HDR
+controls in unused user-data dwords 0 and 1: scene PsychoV enabled (u32),
+and peak / paper white (f32 bits). `shader_replace::apply` declares these
+as host words (`hdr::USER_SCENE_HDR`) and refuses the replacement if the
+translation occupies either word. They add no resource bindings. The
+experimental path replaces the final B +0x3e0 LUT after the grading LUTs;
+other variants retain the title's tone mapping.
+
 ### User data: `b0, space0`
 
 ```hlsl

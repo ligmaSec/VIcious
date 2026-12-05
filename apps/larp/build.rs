@@ -119,12 +119,14 @@ fn modified(path: &Path) -> Option<SystemTime> {
 }
 
 /// The newest include under `dir`, by modification time.
-fn newest_include(dir: &Path, newest: &mut Option<SystemTime>) {
+fn newest_include(dir: &Path, newest: &mut Option<SystemTime>, hlsl: bool) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
         if path.is_dir() {
-            newest_include(&path, newest);
-        } else if matches!(path.extension().and_then(|e| e.to_str()), Some("hlsli" | "h")) {
+            newest_include(&path, newest, hlsl);
+        } else if matches!(path.extension().and_then(|e| e.to_str()), Some("hlsli" | "h"))
+            || (hlsl && path.extension().and_then(|e| e.to_str()) == Some("hlsl"))
+        {
             *newest = (*newest).max(modified(&path));
         }
     }
@@ -156,7 +158,13 @@ fn dxc() -> PathBuf {
 /// never sees half a file, and on failure the old output stays.
 fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
-    let run = Command::new(dxc)
+    let mut command = Command::new(dxc);
+    // RenoDX declares half/uint16 helpers for SM 6.2+, even though this
+    // replacement calls only its float32 path.
+    if from.file_name().and_then(|s| s.to_str()) == Some("7c649c422f6208e4.pixel.hlsl") {
+        command.arg("-enable-16bit-types");
+    }
+    let run = command
         .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
         .arg(from)
         .arg("-Fo")
@@ -184,7 +192,11 @@ fn replacements() {
     files.sort();
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut include = None;
-    newest_include(&shaders, &mut include);
+    newest_include(&shaders, &mut include, false);
+    // The final composite includes the vendored RenoDX shaders here.
+    let renodx = repo.join("crates/larp-gpu/src/hdr/renodx");
+    println!("cargo:rerun-if-changed={}", renodx.display());
+    newest_include(&renodx, &mut include, true);
     let mut compiler: Option<PathBuf> = None;
     let mut failed: Vec<String> = Vec::new();
     for path in &files {

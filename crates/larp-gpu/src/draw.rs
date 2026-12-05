@@ -2604,6 +2604,9 @@ impl State {
         use larp_shader::emit::{
             USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
         };
+        if kind == crate::hdr::USER_SCENE_HDR {
+            return crate::hdr::scene_word(dword);
+        }
         // Set between the parts of a large dispatch (`group_base`).
         if kind == USER_GROUP_BASE {
             return 0;
