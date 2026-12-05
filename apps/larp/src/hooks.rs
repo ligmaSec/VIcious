@@ -283,10 +283,11 @@ extern "system" fn slot_ensuring(owner: u64, size: u64, slot: u64) -> u64 {
 }
 
 /// Detours the title's `slot_ensure` in the image at `base` to run under
-/// its range allocator's lock, if it is a build we have the offsets for
-/// (`larp_game::hooks::RangeAllocator`). Without it two workers can link
-/// one node twice, and the title hangs minutes to hours into play at a
-/// busy place and ends at its watchdog. Call before the title runs.
+/// its range allocator's lock, and has `is_free_node` refuse 0xFFFF, if it
+/// is a build we have the offsets for (`larp_game::hooks::RangeAllocator`).
+/// Without the first two workers can link one node twice, and the title
+/// hangs minutes to hours into play at a busy place and ends at its
+/// watchdog. Call before the title runs.
 pub fn range_allocator(blake3_hex: &str, base: usize) {
     let Some(r) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.range_allocator) else {
         tracing::warn!("hook: none for this build (range allocator): its race can hang the title");
@@ -303,6 +304,22 @@ pub fn range_allocator(blake3_hex: &str, base: usize) {
     } {
         Ok(()) => tracing::debug!("hook: range allocator's slot_ensure at title+{:#x} runs under its lock", f.rva),
         Err(e) => tracing::warn!("hook: range allocator's slot_ensure at title+{:#x} not placed: {e}; its race can hang the title", f.rva),
+    }
+
+    // `cmp [rip+disp32], cx; je +0Ah` becomes `jbe +0Ah`.
+    let at = r.is_free_node_head;
+    let Ok(disp) = i32::try_from(r.head as i64 - (at + 7) as i64) else {
+        tracing::warn!("hook: range allocator's is_free_node at title+{at:#x} not patched: its head is out of reach");
+        return;
+    };
+    let mut old = [0x66, 0x39, 0x0D, 0, 0, 0, 0, 0x74, 0x0A];
+    old[3..7].copy_from_slice(&disp.to_le_bytes());
+    let mut new = old;
+    new[7] = 0x76;
+    // SAFETY: as above; the patch compares all nine bytes first.
+    match unsafe { larp_loader::patch(base + at, &old, &new) } {
+        Ok(()) => tracing::debug!("hook: range allocator's is_free_node at title+{at:#x} refuses indices from its head up"),
+        Err(e) => tracing::warn!("hook: range allocator's is_free_node at title+{at:#x} not patched: {e}"),
     }
 }
 
