@@ -47,7 +47,8 @@ Optional environment variables:
   PHONE_PHOTO_BACK=0                   Disable 960x536 phone-camera GPU->CPU copy-back
   RT_COPY_SRV=1                        Experimental workaround for wrong ray tracing on AMD RDNA2
                                        (RX 6000) with RADV: read copies of positions through an SRV
-                                       (default: 0)
+                                       (default: 0; unset on such a card, the launcher names it
+                                       in a note; 0 hides the note)
   DSP_PASS=4|0                         Phone-call audio DSP fix mode (default: 4; 0 disables)
   DSP_PASS_GAIN=5.0                    Phone-call audio DSP gain multiplier (default: 5.0)
   DSP_PASS_MAX_IR=65536                Max impulse-response length in floats for DSP_PASS=4
@@ -296,6 +297,38 @@ has_amd_gpu() {
     [ "$(cat "$dev/vendor" 2>/dev/null)" = "0x1002" ] || continue
     case "$(cat "$dev/class" 2>/dev/null)" in
       0x03*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# Whether PCI device ID $1 (as sysfs gives it, 0x73bf) is an AMD RDNA2 card: Navi 21 to
+# Navi 24, the RX 6000 and Radeon PRO W6000 series. 0x73f0 is left out of Navi 23's range:
+# it is a Navi 33 (RDNA3).
+is_rdna2_device() {
+  case "$1" in
+    0x73a?|0x73bf|0x73c?|0x73d?|0x73e?|0x73ff|0x742[0-4]|0x743f) return 0 ;;
+  esac
+  return 1
+}
+
+# Whether the game plays on an AMD RDNA2 card. $1 is MESA_VK_DEVICE_SELECT in lower case:
+# where it names a card (vendor:device) that card alone is asked, else any display-class
+# AMD device of the machine counts.
+has_rdna2_gpu() {
+  local select="${1:-}" dev
+  if [[ "$select" =~ ^0*([0-9a-f]{1,4}):0*([0-9a-f]{1,4}) ]]; then
+    [ "${BASH_REMATCH[1]}" = "1002" ] && is_rdna2_device "0x${BASH_REMATCH[2]}"
+    return
+  fi
+  for dev in /sys/bus/pci/devices/*; do
+    [ "$(cat "$dev/vendor" 2>/dev/null)" = "0x1002" ] || continue
+    case "$(cat "$dev/class" 2>/dev/null)" in
+      0x03*)
+        if is_rdna2_device "$(cat "$dev/device" 2>/dev/null)"; then
+          return 0
+        fi
+        ;;
     esac
   done
   return 1
@@ -1039,6 +1072,11 @@ if [ -n "$USER_SPEAKER_SCANNER" ]; then export LARP_SPEAKER_SCANNER="$USER_SPEAK
 if [ -n "$USER_PAD_EFFECTS_LOG" ]; then export LARP_PAD_EFFECTS_LOG="$USER_PAD_EFFECTS_LOG"; fi
 if [ -n "$USER_PHONE_PHOTO_BACK" ]; then export LARP_PHONE_PHOTO_BACK="$USER_PHONE_PHOTO_BACK"; fi
 if [ -n "$USER_RT_COPY_SRV" ]; then export LARP_RT_COPY_SRV="$USER_RT_COPY_SRV"; fi
+# On an RDNA2 card with RT_COPY_SRV neither chosen nor declined: say that the workaround
+# exists. It is not turned on: whether it is needed is known from testers' reports alone.
+if [ -z "$USER_RT_COPY_SRV" ] && [ "$NVIDIA_ON" -eq 0 ] && has_rdna2_gpu "$MESA_SELECT"; then
+  echo "note: this is an AMD RDNA2 card (RX 6000 series). If ray tracing looks wrong or major graphical issues are encountered, start with RT_COPY_SRV=1, an experimental workaround for these cards under RADV (see README-LINUX.md). RT_COPY_SRV=0 hides this note." | tee -a "$LOG" >&2
+fi
 if [ -n "$USER_DSP_PASS" ]; then export LARP_DSP_PASS="$USER_DSP_PASS"; fi
 if [ -n "$USER_DSP_PASS_GAIN" ]; then export LARP_DSP_PASS_GAIN="$USER_DSP_PASS_GAIN"; fi
 if [ -n "$USER_DSP_PASS_MAX_IR" ]; then export LARP_DSP_PASS_MAX_IR="$USER_DSP_PASS_MAX_IR"; fi
