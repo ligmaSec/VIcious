@@ -385,6 +385,20 @@ pub struct RangeAllocator {
     pub lock: usize,
     pub lock_fn: usize,
     pub unlock_fn: usize,
+    /// Offset in the image of the head sentinel's index (a u16;
+    /// `0x14908F030`): the node count less two, with the tail sentinel's
+    /// right after it (the count less one). No node lies above the tail.
+    pub head: usize,
+    /// In `is_free_node(index)` (`0x140AD52D0`), `cmp [head], cx; je` (`66
+    /// 39 0D disp32 74 0A`, the displacement aimed at `head`): an index is
+    /// free if it is not below the first free slot and is neither
+    /// sentinel, so 0xFFFF, the link of a node off the lists, counts as
+    /// free, and a free that meets one merges with node 0xFFFF, past the
+    /// array. `jbe` in place of `je` refuses every index from the head up.
+    /// Hardening for a list that is already broken, not a repair: such a
+    /// free then faults where it reads the 0xFFFF link, in place of
+    /// writing past the array and going on.
+    pub is_free_node_head: usize,
 }
 
 /// The title's pick of its upscaler (`LARP_UPSCALER`, `larp_gpu::dlss`).
@@ -1606,6 +1620,8 @@ const HOOKS: &[Hooks] = &[Hooks {
         lock: 0x76B_8E70,
         lock_fn: 0x4B40,
         unlock_fn: 0x4D9_DAB0,
+        head: 0x908_F030,
+        is_free_node_head: 0xAD_52DB,
     }),
     upscaler_mode: Some(UpscalerMode {
         pick: Function {
