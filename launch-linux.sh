@@ -41,7 +41,8 @@ Optional environment variables:
   SPEAKER=0                            Keep controller-speaker sounds (phone, GPS, radio) on the TV
   SPEAKER_GAIN_DB=10.0                 DualSense speaker gain in dB (default: 10.0)
   SPEAKER_SCANNER=1                    Also play the cop scanner on the DualSense speaker
-  DUALSENSE_ICONS=0                    Keep Xbox prompts even if data/dualsense-icons/ exists
+  DUALSENSE_ICONS=auto|1|0             PlayStation prompts: auto = only with a DualSense/DS4
+                                       connected at start (default), 1 = always, 0 = never
   DUALSENSE_ICONS_PATH=/path/to/icons  Custom folder with platform.ttpf + platform_ps5.input_icons.gfx
   PHONE_PHOTO_BACK=0                   Disable 960x536 phone-camera GPU->CPU copy-back
   DSP_PASS=4|0                         Phone-call audio DSP fix mode (default: 4; 0 disables)
@@ -1051,7 +1052,9 @@ case "${USER_HDR,,}" in
   off|0|false) ;;
   *) if [ "$WAYLAND_MODE" = "wayland" ]; then export DXVK_HDR="${DXVK_HDR:-1}"; fi ;;
 esac
-if [ "${DUALSENSE_ICONS:-1}" != "0" ]; then
+USER_DUALSENSE_ICONS="${DUALSENSE_ICONS:-${LARP_DUALSENSE_ICONS:-auto}}"
+export LARP_DUALSENSE_ICONS="$USER_DUALSENSE_ICONS"
+if [ "$USER_DUALSENSE_ICONS" != "0" ]; then
   if [ -n "$USER_DUALSENSE_ICONS_PATH" ]; then
     if [ -d "$USER_DUALSENSE_ICONS_PATH" ]; then
       ICONS_DIR="$(cd "$USER_DUALSENSE_ICONS_PATH" && pwd)"
@@ -1094,7 +1097,7 @@ else
 fi
 
 cd "$HERE"
-echo "Launching larp.exe (console=$CONSOLE, frame_rate=${OPT_FRAME_RATE:-settings.ini}, stream_budget=$OPT_STREAM_BUDGET, proton=$(basename "$PROTON"), wave32=$WAVE32_SHOWN, netns=$NETNS_MODE, display=$WAYLAND_MODE, hdr=${USER_HDR:-auto})" | tee -a "$LOG"
+echo "Launching larp.exe (console=$CONSOLE, frame_rate=${OPT_FRAME_RATE:-settings.ini}, stream_budget=$OPT_STREAM_BUDGET, proton=$(basename "$PROTON"), wave32=$WAVE32_SHOWN, netns=$NETNS_MODE, display=$WAYLAND_MODE, hdr=${USER_HDR:-auto}, ps_icons=$USER_DUALSENSE_ICONS)" | tee -a "$LOG"
 echo "Log: $LOG (symlink: $HERE/logs/play.log)"
 {
   echo "[launcher] larp.exe=$EXE_PATH build=$EXE_BUILD"

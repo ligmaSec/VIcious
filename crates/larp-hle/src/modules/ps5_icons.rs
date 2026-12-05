@@ -11,6 +11,12 @@
 //!
 //! Both files are optional and validated before use; if unset, missing, or
 //! invalid, the title keeps its stock Xbox assets.
+//!
+//! `LARP_DUALSENSE_ICONS` (falling back to `VICTORY_DUALSENSE_ICONS`) decides
+//! whether they are used: `1` always, `0` never, and `auto` (the default)
+//! only when a DualSense or DualShock 4 is connected the first time the title
+//! loads one of these assets. The title loads them once, so a controller
+//! plugged in later takes effect at the next start.
 
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -43,6 +49,30 @@ fn icons_dir_from_env() -> Option<PathBuf> {
         return None;
     }
     Some(PathBuf::from(trimmed))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Off,
+    On,
+    Auto,
+}
+
+/// `0` is off, `1` is on, and anything else (including unset) is `auto`.
+fn parse_mode(raw: Option<&str>) -> Mode {
+    match raw.map(str::trim) {
+        Some("0") => Mode::Off,
+        Some("1") => Mode::On,
+        _ => Mode::Auto,
+    }
+}
+
+fn mode_from_env() -> Mode {
+    let raw = std::env::var("LARP_DUALSENSE_ICONS")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::env::var("VICTORY_DUALSENSE_ICONS").ok());
+    parse_mode(raw.as_deref())
 }
 
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
@@ -145,11 +175,31 @@ fn load_icons_from_dir(dir: &Path) -> Icons {
 }
 
 fn load_icons() -> Icons {
-    match icons_dir_from_env() {
-        Some(dir) => load_icons_from_dir(&dir),
-        None => Icons {
-            ttpf_wide: None,
-            gfx: None,
+    let stock = Icons {
+        ttpf_wide: None,
+        gfx: None,
+    };
+    let Some(dir) = icons_dir_from_env() else {
+        return stock;
+    };
+    match mode_from_env() {
+        Mode::On => load_icons_from_dir(&dir),
+        Mode::Off => {
+            tracing::info!("ps5 icons: off (LARP_DUALSENSE_ICONS=0); keeping Xbox icons");
+            stock
+        }
+        Mode::Auto => match larp_loader::sony_pad::connected_kind() {
+            Some(kind) => {
+                tracing::info!(kind = kind.name(), "ps5 icons: Sony controller connected");
+                load_icons_from_dir(&dir)
+            }
+            None => {
+                tracing::info!(
+                    "ps5 icons: no DualSense or DualShock 4 connected; keeping Xbox icons \
+                     (LARP_DUALSENSE_ICONS=1 forces PlayStation icons)"
+                );
+                stock
+            }
         },
     }
 }
@@ -229,6 +279,15 @@ mod tests {
             r"G:\data\ttdb\ui\other.ttpf"
         )));
         assert!(!is_platform_ttpf_wide(&to_u16("platform.ttpf")));
+    }
+
+    #[test]
+    fn mode_defaults_to_auto() {
+        assert_eq!(parse_mode(None), Mode::Auto);
+        assert_eq!(parse_mode(Some("")), Mode::Auto);
+        assert_eq!(parse_mode(Some("auto")), Mode::Auto);
+        assert_eq!(parse_mode(Some(" 1 ")), Mode::On);
+        assert_eq!(parse_mode(Some("0")), Mode::Off);
     }
 
     #[test]

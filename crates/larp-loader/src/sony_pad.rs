@@ -297,6 +297,14 @@ pub fn read_state() -> Option<HidPadState> {
     }
 }
 
+/// The kind of Sony controller connected now, if any: the one the reader has
+/// open, else the first one listed under Wine's `Z:\sys\class\hidraw`. It
+/// reads only `uevent` files, so it needs no hidraw permissions and works with
+/// `LARP_SONY_PAD=0`. Always `None` on native Windows.
+pub fn connected_kind() -> Option<PadKind> {
+    active_kind().or_else(|| find_sony_pads().first().map(|dev| dev.kind))
+}
+
 /// The state of the DualSense slot 0 is read from, or `None` when slot 0 is
 /// served by anything else. This is [`read_state`]'s test (a report within
 /// the last 3 seconds), the one `gameinput`'s Sony source routes slot 0 by:
