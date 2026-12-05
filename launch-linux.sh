@@ -45,6 +45,9 @@ Optional environment variables:
                                        connected at start (default), 1 = always, 0 = never
   DUALSENSE_ICONS_PATH=/path/to/icons  Custom folder with platform.ttpf + platform_ps5.input_icons.gfx
   PHONE_PHOTO_BACK=0                   Disable 960x536 phone-camera GPU->CPU copy-back
+  RT_COPY_SRV=1                        Experimental workaround for wrong ray tracing on AMD RDNA2
+                                       (RX 6000) with RADV: read copies of positions through an SRV
+                                       (default: 0)
   DSP_PASS=4|0                         Phone-call audio DSP fix mode (default: 4; 0 disables)
   DSP_PASS_GAIN=5.0                    Phone-call audio DSP gain multiplier (default: 5.0)
   DSP_PASS_MAX_IR=65536                Max impulse-response length in floats for DSP_PASS=4
@@ -1010,6 +1013,7 @@ USER_SPEAKER_SCANNER="${SPEAKER_SCANNER:-${LARP_SPEAKER_SCANNER:-}}"
 USER_PAD_EFFECTS_LOG="${PAD_EFFECTS_LOG:-${LARP_PAD_EFFECTS_LOG:-}}"
 USER_DUALSENSE_ICONS_PATH="${DUALSENSE_ICONS_PATH:-${LARP_DUALSENSE_ICONS_PATH:-}}"
 USER_PHONE_PHOTO_BACK="${PHONE_PHOTO_BACK:-${LARP_PHONE_PHOTO_BACK:-}}"
+USER_RT_COPY_SRV="${RT_COPY_SRV:-${LARP_RT_COPY_SRV:-}}"
 USER_DSP_PASS="${DSP_PASS:-${LARP_DSP_PASS:-}}"
 USER_DSP_PASS_GAIN="${DSP_PASS_GAIN:-${LARP_DSP_PASS_GAIN:-}}"
 USER_DSP_PASS_MAX_IR="${DSP_PASS_MAX_IR:-${LARP_DSP_PASS_MAX_IR:-}}"
@@ -1034,6 +1038,7 @@ if [ -n "$USER_SPEAKER_GAIN_DB" ]; then export LARP_SPEAKER_GAIN_DB="$USER_SPEAK
 if [ -n "$USER_SPEAKER_SCANNER" ]; then export LARP_SPEAKER_SCANNER="$USER_SPEAKER_SCANNER"; fi
 if [ -n "$USER_PAD_EFFECTS_LOG" ]; then export LARP_PAD_EFFECTS_LOG="$USER_PAD_EFFECTS_LOG"; fi
 if [ -n "$USER_PHONE_PHOTO_BACK" ]; then export LARP_PHONE_PHOTO_BACK="$USER_PHONE_PHOTO_BACK"; fi
+if [ -n "$USER_RT_COPY_SRV" ]; then export LARP_RT_COPY_SRV="$USER_RT_COPY_SRV"; fi
 if [ -n "$USER_DSP_PASS" ]; then export LARP_DSP_PASS="$USER_DSP_PASS"; fi
 if [ -n "$USER_DSP_PASS_GAIN" ]; then export LARP_DSP_PASS_GAIN="$USER_DSP_PASS_GAIN"; fi
 if [ -n "$USER_DSP_PASS_MAX_IR" ]; then export LARP_DSP_PASS_MAX_IR="$USER_DSP_PASS_MAX_IR"; fi

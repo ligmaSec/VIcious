@@ -151,6 +151,7 @@ Without NVIDIA's kernel driver none of this runs. On a machine that has the driv
 | `DUALSENSE_ICONS` (`LARP_DUALSENSE_ICONS`) | `auto` | PlayStation button prompts and controller picture: `auto` only when a DualSense or DualShock 4 is connected at start, `1` always, `0` never |
 | `DUALSENSE_ICONS_PATH` (`LARP_DUALSENSE_ICONS_PATH`) | `data/dualsense-icons` | Folder containing `platform.ttpf` and `platform_ps5.input_icons.gfx` |
 | `PHONE_PHOTO_BACK` (`LARP_PHONE_PHOTO_BACK`) | `1` | Set `0` to disable 960x536 phone-camera GPU->CPU readback |
+| `RT_COPY_SRV` (`LARP_RT_COPY_SRV`) | `0` | Experimental: set `1` if ray tracing looks wrong on an AMD RDNA2 (RX 6000) card under RADV. The pass that copies triangle positions within the ray-tracing pool then reads them through a read-only view instead of the writable one. Not for other drivers: it binds one buffer as both views, which D3D12 does not allow |
 | `DSP_PASS` (`LARP_DSP_PASS`) | `4` | Phone-call DSP fix (`4` = short-IR phone streams, `0` = disabled) |
 | `DSP_PASS_GAIN` (`LARP_DSP_PASS_GAIN`) | `5.0` | Phone-call DSP gain multiplier |
 | `DSP_PHONE` (`LARP_DSP_PHONE`) | `300,3400` | Telephone band-pass `low,high` Hz (`0` = dry voice) |

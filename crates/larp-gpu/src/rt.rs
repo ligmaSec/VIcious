@@ -121,6 +121,17 @@ fn pool_bytes() -> u64 {
     mb << 20
 }
 
+/// `LARP_RT_COPY_SRV=1`: the pass that copies a range of the pool reads it through a root SRV of
+/// the pool ([`COPY_SRV`]) rather than through the UAV it writes ([`COPY`]). Reported to fix ray
+/// tracing on RDNA2 cards under RADV, where the copies come out wrong; why the read through the
+/// UAV fails there is not known. Off by default: a buffer has one state and the pool stays in the
+/// unordered-access state, so reading it through an SRV in the same dispatch that writes it
+/// through a UAV is outside D3D12's resource-state rules, and no transition can make it valid
+/// (vkd3d-proton does not track buffer states).
+fn copy_srv() -> bool {
+    std::env::var("LARP_RT_COPY_SRV").is_ok_and(|v| v.trim() == "1")
+}
+
 /// [`pool_bytes`] by default. Not measured: the triangles alive (a copy is 36 bytes a
 /// triangle). Host structures were 144.1 MB in one run and 229.4 MB in another.
 const POOL_MB: u64 = 512;
@@ -178,8 +189,11 @@ struct Copies {
     gpu: u64,
     /// Our pass that writes a bottom level's copy ([`TRIANGLES`]).
     triangles: Pass,
-    /// Our pass that copies a range of the pool to another ([`COPY`]).
+    /// Our pass that copies a range of the pool to another ([`COPY`], or [`COPY_SRV`] with
+    /// `copy_srv`).
     copy: Pass,
+    /// [`copy_srv`] when the passes were made: `copy` takes the pool as an SRV too.
+    copy_srv: bool,
     /// [`INSTANCES`], which also writes the instance array.
     instances: Pass,
 }
@@ -248,6 +262,9 @@ fn make_ready() -> Option<Ready> {
         return None;
     };
     tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
+    if copies.copy_srv {
+        tracing::info!("host ray tracing: copies within the pool read it through an SRV (LARP_RT_COPY_SRV=1)");
+    }
     let dwords = COUNTS_DWORDS;
     let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
     crate::host::name(&counts, || "host ray tracing counts".into());
@@ -274,7 +291,12 @@ fn make_ready() -> Option<Ready> {
 /// made whole.
 fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     let triangles = pass(device, "triangle positions", TRIANGLES, &TRIANGLES_ROOT)?;
-    let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
+    let copy_srv = copy_srv();
+    let copy = if copy_srv {
+        pass(device, "copies of positions", COPY_SRV, &COPY_SRV_ROOT)?
+    } else {
+        pass(device, "copies of positions", COPY, &COPY_ROOT)?
+    };
     let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
     const WHAT: &str = "ray tracing positions' pool";
     let sparse = Sparse::new(size, POOL_CHUNK, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Class::Positions);
@@ -292,7 +314,7 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     // SAFETY: a live buffer.
     let gpu = unsafe { pool.GetGPUVirtualAddress() };
     *ranges() = Some(Pool::new(size, sparse));
-    Some(Copies { _pool: pool, gpu, triangles, copy, instances })
+    Some(Copies { _pool: pool, gpu, triangles, copy, copy_srv, instances })
 }
 
 /// The first dwords of the counts buffer: the sites' counters, the instance misses, then the
@@ -2262,7 +2284,12 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             unsafe {
                 let constants = [f.at as u32, r.at as u32, quads, groups * 64];
                 l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-                l.list.SetComputeRootUnorderedAccessView(1, copies.gpu);
+                if copies.copy_srv {
+                    l.list.SetComputeRootShaderResourceView(1, copies.gpu);
+                    l.list.SetComputeRootUnorderedAccessView(2, copies.gpu);
+                } else {
+                    l.list.SetComputeRootUnorderedAccessView(1, copies.gpu);
+                }
                 l.list.Dispatch(groups, 1, 1);
             }
             l.hold(Box::new([f.clone(), r.clone()]));
@@ -3625,6 +3652,7 @@ const DECODE_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
 const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 3 };
 const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
 const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
+const COPY_SRV_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
 
 /// One of our passes, `source` compiled for a root signature of `shape`.
 fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> Option<Pass> {
@@ -3922,6 +3950,19 @@ RWByteAddressBuffer pool : register(u0);
 void main(uint3 id : SV_DispatchThreadID) {
     for (uint q = id.x; q < quads; q += threads) {
         pool.Store4(dest + 16u * q, pool.Load4(source + 16u * q));
+    }
+}
+";
+
+/// [`COPY`] reading the pool through t0, an SRV of the same buffer ([`copy_srv`]).
+const COPY_SRV: &str = r"
+cbuffer C : register(b0) { uint source; uint dest; uint quads; uint threads; };
+ByteAddressBuffer src : register(t0);
+RWByteAddressBuffer pool : register(u0);
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    for (uint q = id.x; q < quads; q += threads) {
+        pool.Store4(dest + 16u * q, src.Load4(source + 16u * q));
     }
 }
 ";
