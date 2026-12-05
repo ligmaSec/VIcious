@@ -222,6 +222,14 @@ struct WaitForPresents {
     header: Header,
 }
 
+/// `ffxOverrideVersion`: the provider to make, by an id the versions
+/// query gave.
+#[repr(C)]
+struct OverrideVersion {
+    header: Header,
+    id: u64,
+}
+
 /// `FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION` (4.0.0).
 const SWAP_CHAIN_VERSION: u32 = 4 << 22;
 
@@ -260,12 +268,31 @@ pub(crate) fn wrap(
     // One reference of ours goes in; on success the runtime gives back its
     // swap chain in its place, with one reference of ours.
     let mut raw = four.into_raw();
+    // The swap chains the runtime offers, newest first as it lists them:
+    // the one named by `LARP_FSR_SWAPCHAIN_VERSION` (a part of its name),
+    // else the newest of FSR 4's, else the runtime's own pick.
+    let offered = ffx::versions(ffx::CREATE_FGSWAPCHAIN_WRAP_DX12);
+    let wanted = std::env::var("LARP_FSR_SWAPCHAIN_VERSION").ok().filter(|v| !v.trim().is_empty());
+    let pick = match &wanted {
+        Some(w) => offered.iter().find(|(_, name)| name.contains(w.trim())),
+        None => offered.iter().find(|(_, name)| name.starts_with('4')),
+    };
+    tracing::info!(
+        offered = ?offered.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>(),
+        picked = pick.map_or("the runtime's", |(_, name)| name.as_str()),
+        "FSR frame generation: AMD's swap chain versions"
+    );
     let mut version = SwapChainVersion {
         header: Header::new(ffx::CREATE_FGSWAPCHAIN_VERSION_DX12),
         version: SWAP_CHAIN_VERSION,
     };
+    let mut override_version = OverrideVersion {
+        header: Header { kind: ffx::OVERRIDE_VERSION, next: &mut version.header },
+        id: pick.map_or(0, |(id, _)| *id),
+    };
+    let chained: *mut Header = if pick.is_some() { &mut override_version.header } else { &mut version.header };
     let mut desc = WrapDx12 {
-        header: Header { kind: ffx::CREATE_FGSWAPCHAIN_WRAP_DX12, next: &mut version.header },
+        header: Header { kind: ffx::CREATE_FGSWAPCHAIN_WRAP_DX12, next: chained },
         swap_chain: &mut raw,
         queue: queue.as_raw(),
     };

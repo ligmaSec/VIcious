@@ -45,6 +45,9 @@ pub const CREATE_FRAMEGENERATION_VERSION: u64 = 0x0002_000E;
 /// The frame generation swap chain (`ffx_api_framegeneration_dx12.h`):
 /// wrapping a swap chain, its version, and waiting for its presents.
 pub const CREATE_FGSWAPCHAIN_WRAP_DX12: u64 = 0x0003_0001;
+/// `FFX_API_DESC_TYPE_OVERRIDE_VERSION`: chained at creation to pick a
+/// provider by an id from [`versions`].
+pub const OVERRIDE_VERSION: u64 = 5;
 pub const DISPATCH_FGSWAPCHAIN_WAIT_FOR_PRESENTS_DX12: u64 = 0x0003_0007;
 pub const CREATE_FGSWAPCHAIN_VERSION_DX12: u64 = 0x0003_000B;
 
