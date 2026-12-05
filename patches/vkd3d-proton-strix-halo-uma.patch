@@ -1,0 +1,84 @@
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -4297,9 +4297,53 @@
+     return S_OK;
+ }
+ 
++/* Opt-in for Strix Halo's split RADV heaps. GPU-only aliases do not
++ * imply discrete memory when every heap also exposes a coherent CPU mapping. */
++static bool d3d12_device_has_strix_halo_uma(struct d3d12_device *device)
++{
++    const VkPhysicalDeviceProperties *properties = &device->device_info.properties2.properties;
++    const VkPhysicalDeviceMemoryProperties *memory = &device->memory_properties;
++    char enabled[16];
++    uint32_t heap, type;
++    bool found;
++
++    if (!vkd3d_get_env_var("VKD3D_STRIX_HALO_UMA", enabled, sizeof(enabled)) || strcmp(enabled, "1"))
++        return false;
++    if (properties->vendorID != VKD3D_VENDOR_ID_AMD || properties->deviceID != 0x1586 ||
++            properties->deviceType != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU || !memory->memoryHeapCount)
++        return false;
++
++    for (heap = 0; heap < memory->memoryHeapCount; ++heap)
++    {
++        VkMemoryPropertyFlags required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++        if (memory->memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
++            required |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
++        found = false;
++        for (type = 0; type < memory->memoryTypeCount; ++type)
++        {
++            if (memory->memoryTypes[type].heapIndex == heap &&
++                    (memory->memoryTypes[type].propertyFlags & required) == required)
++            {
++                found = true;
++                break;
++            }
++        }
++        if (!found)
++            return false;
++    }
++    return true;
++}
++
+ bool d3d12_device_is_uma(struct d3d12_device *device, bool *coherent)
+ {
+     unsigned int i;
++
++    if (d3d12_device_has_strix_halo_uma(device))
++    {
++        if (coherent)
++            *coherent = true;
++        return true;
++    }
+ 
+     if (coherent)
+         *coherent = true;
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -10859,6 +10859,7 @@
+     uint32_t host_only_heap_count;
+     bool exists_device_only_type;
+     bool exists_host_only_type;
++    bool integrated_uma;
+ };
+ 
+ static void vkd3d_memory_info_get_topology(struct vkd3d_memory_topology *topology,
+@@ -10870,6 +10871,8 @@
+     unsigned int i;
+ 
+     memset(topology, 0, sizeof(*topology));
++    topology->integrated_uma = device->device_info.properties2.properties.deviceType ==
++            VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU && d3d12_device_is_uma(device, NULL);
+ 
+     for (i = 0; i < device->memory_properties.memoryHeapCount; i++)
+     {
+@@ -10920,7 +10923,7 @@
+ 
+ static bool vkd3d_memory_topology_is_uma_like(const struct vkd3d_memory_topology *topology)
+ {
+-    if (topology->device_local_heap_count == 0 || topology->host_only_heap_count == 0)
++    if (topology->integrated_uma || topology->device_local_heap_count == 0 || topology->host_only_heap_count == 0)
+         return true;
+     else if (!topology->exists_device_only_type || !topology->exists_host_only_type)
+         return true;

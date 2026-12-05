@@ -84,3 +84,9 @@ The existing controller/DSP aliases are also accepted: `sony_pad`,
 Personal `options.ini` is ignored by Git. Keep changes to the launcher/parser
 in a separate commit when rebasing upstream. Do not copy a Linux launch script
 without its adjacent `launcher-options.sh` helper.
+
+When GameMode and network isolation are both enabled, `gamemode-session.sh`
+keeps GameMode's registered client outside `unshare -rn` for the child's lifetime.
+The helper removes only libgamemodeauto from the child's LD_PRELOAD, preserving
+other preload libraries. MangoHud and Wine run inside the isolated namespace.
+Keep gamemode-session.sh beside launch-linux.sh when copying the launcher.

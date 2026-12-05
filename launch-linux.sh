@@ -1152,6 +1152,13 @@ else
   NETNS_MODE="host (unshare unavailable)"
 fi
 
+# Keep GameMode's D-Bus client on the host side of unshare -rn. Its
+# preload must not propagate into Wine's isolated child processes.
+if [ "${GAMEMODE:-0}" = 1 ] && [ "$NETNS_MODE" = isolated ]; then
+  RUNTIME_WRAPPERS=("${RUNTIME_WRAPPERS[@]:1}")
+  LAUNCH_CMD=(gamemoderun bash "$HERE/gamemode-session.sh" "${LAUNCH_CMD[@]}")
+fi
+
 cd "$HERE"
 echo "Launching larp.exe (console=$CONSOLE, frame_rate=${OPT_FRAME_RATE:-settings.ini}, stream_budget=$OPT_STREAM_BUDGET, owned_durables=$OPT_OWNED_DURABLES, proton=$(basename "$PROTON"), wave32=$WAVE32_SHOWN, netns=$NETNS_MODE, display=$WAYLAND_MODE, hdr=${USER_HDR:-auto}, ps_icons=$USER_DUALSENSE_ICONS)" | tee -a "$LOG"
 echo "Log: $LOG (symlink: $HERE/logs/play.log)"
@@ -1159,6 +1166,7 @@ echo "Log: $LOG (symlink: $HERE/logs/play.log)"
   echo "[launcher] larp.exe=$EXE_PATH build=$EXE_BUILD"
   echo "[launcher] options_file=$OPTIONS_INI"
   echo "[launcher] wrappers=${RUNTIME_WRAPPERS[*]:-none}"
+  echo "[launcher] gamemode=${GAMEMODE:-0} (host session when netns=isolated)"
   echo "[launcher] mesa_icd=${VK_DRIVER_FILES:-system default}"
   echo "[launcher] vkd3d_source=$VKD3D_DIR"
   echo "[launcher] proton=$PROTON"
