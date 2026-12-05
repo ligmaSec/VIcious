@@ -68,6 +68,14 @@ pub(crate) fn writes(state: u32) -> bool {
     state & WRITE_STATES != 0
 }
 
+/// The phone camera draws its photo into a single-sample, one-level, linear
+/// 960x536 RGBA8 render target before the title's CPU encodes it from title
+/// memory. A draw into, or a clear of, that target is a write the CPU reads.
+pub(crate) fn render_target_wanted(resource: crate::object::This) -> bool {
+    const PHOTO: (u64, u32, u32) = (960, 536, 28);
+    crate::resource::linear_render_target_kind(resource) == Some(PHOTO)
+}
+
 /// A copy into a texture's readback buffer recorded behind a submission,
 /// sent in that frame: counted once the submission has run ([`ran`]).
 /// Phone-photo copies carry their own dedicated readback block so overlapping

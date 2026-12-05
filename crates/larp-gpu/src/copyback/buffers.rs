@@ -127,33 +127,22 @@ fn phone_photo_enabled() -> bool {
 }
 
 /// Whether a live title `Resource` is the phone-camera photo render target:
-/// 960x536, 1 mip, 1 slice, single-sample, ALLOW_RENDER_TARGET, linear RGBA8
-/// texture backed by title memory that the CPU reads to encode gallery JPEGs.
+/// 960x536, 1 mip, 1 slice, single-sample, linear RGBA8 texture backed by
+/// title memory that the CPU reads to encode gallery JPEGs. The shape alone
+/// identifies it, as on the console: the title may create the target with
+/// bind flags that do not name render-target use.
 fn phone_photo_desc(this: crate::object::This) -> Option<(*const u8, crate::resource::ResourceDesc)> {
-    const TEXTURE_2D: u32 = 3;
-    const RENDER_TARGET: u32 = 0x1;
-    const DEPTH: u32 = 0x2;
     if !phone_photo_enabled() || !crate::resource::is_resource(this) {
         return None;
     }
     let (ptr, desc) = crate::resource::texture_memory(this)?;
     if ptr.is_null()
-        || desc.dimension() != TEXTURE_2D
-        || desc.width() != PHONE_PHOTO_WIDTH
-        || desc.height() != PHONE_PHOTO_HEIGHT
-        || desc.format() != PHONE_PHOTO_FORMAT
-        || desc.mip_levels() != 1
-        || desc.depth_or_array() != 1
-        || desc.samples() > 1
-        || desc.flags() & RENDER_TARGET == 0
-        || desc.flags() & DEPTH != 0
+        || crate::resource::linear_render_target_kind(this)
+            != Some((PHONE_PHOTO_WIDTH, PHONE_PHOTO_HEIGHT, PHONE_PHOTO_FORMAT))
     {
         return None;
     }
-    let linear = crate::resource::texture_layout(&desc)
-        .and_then(|t| t.planes.first().map(|p| p.layout.desc.swizzle.0 == 0))
-        .unwrap_or(false);
-    linear.then_some((ptr, desc))
+    Some((ptr, desc))
 }
 
 const MAX_PHOTO_POOL: usize = 4;

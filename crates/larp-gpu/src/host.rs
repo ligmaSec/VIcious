@@ -9523,6 +9523,23 @@ impl HostList {
         }
     }
 
+    /// A draw into or a clear of title render target `resource` writes it:
+    /// if it is the phone camera's photo target, the list schedules its
+    /// copy back into title memory when it closes ([`crate::copyback`]).
+    /// Unlike a shader's write through unordered access, this does not
+    /// depend on the texture's bind flags naming render-target use: the
+    /// shape alone identifies the target, as on the console.
+    pub(crate) fn render_target_written(&self, resource: crate::object::This) {
+        if !crate::copyback::render_target_wanted(resource) {
+            return;
+        }
+        let Some((copy, _)) = crate::resource::host_side(resource) else {
+            return;
+        };
+        crate::copyback::buffers::note_phone_photo(resource, &copy);
+        self.deferred().wrote.entry(resource as usize).or_insert(copy);
+    }
+
     /// A command of the title's about to be recorded uses title texture
     /// `resource`, host copy `copy`, in a way that needs legacy state
     /// `wanted` (a target, a depth target read or written, a shader's read
@@ -9544,9 +9561,17 @@ impl HostList {
         if copy.rest().is_some() {
             self.own_use(copy, wanted);
         }
-        if crate::copyback::writes(legal) {
-            self.deferred().wrote.entry(resource as usize).or_insert_with(|| copy.clone());
+        // A draw into the phone-camera photo target writes it even where
+        // the texture's bind flags do not name render-target use: its shape
+        // identifies it, as on the console.
+        const RENDER_TARGET: u32 = 0x4;
+        let phone_photo =
+            wanted & RENDER_TARGET != 0 && crate::copyback::render_target_wanted(resource);
+        if phone_photo {
             crate::copyback::buffers::note_phone_photo(resource, copy);
+        }
+        if crate::copyback::writes(legal) || phone_photo {
+            self.deferred().wrote.entry(resource as usize).or_insert_with(|| copy.clone());
             // Diagnostics: a GPU writer of a texture whose lock writes go
             // into its host copy (`crate::texevents` `lock_written`).
             #[cfg(feature = "diagnostics")]
