@@ -1191,9 +1191,9 @@ USER_PROMPTS="${PROMPTS:-${LARP_PROMPTS:-}}"
 USER_BINDINGS="${BINDINGS:-${LARP_BINDINGS:-}}"
 USER_BINDINGS_ONLY="${BINDINGS_ONLY:-${LARP_BINDINGS_ONLY:-}}"
 USER_SDL_PATH="${SDL_PATH:-${LARP_SDL_PATH:-}}"
-USER_FSR_PATH="${LARP_FSR_PATH:-}"
-USER_DLSS_PATH="${LARP_DLSS_PATH:-}"
-USER_STREAMLINE_DIR="${LARP_STREAMLINE_DIR:-}"
+USER_FSR_PATH="${FSR_PATH:-${LARP_FSR_PATH:-}}"
+USER_DLSS_PATH="${DLSS_PATH:-${LARP_DLSS_PATH:-}}"
+USER_STREAMLINE_DIR="${STREAMLINE_DIR:-${LARP_STREAMLINE_DIR:-}}"
 
 # Clear only what the launcher sets below (paths it converts to Windows form, values it
 # decides, and the internal relaunch handle), so a stale one cannot win. Every other

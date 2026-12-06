@@ -83,13 +83,15 @@ normalize_owned_durables() {
 declare -gA LARP_INI_VALUES=()
 # In safe mode (LARP_SAFE_MODE_ON=1): the options options.ini set that were not read.
 declare -gA LARP_INI_SKIPPED=()
+# Short-name options that launch-linux.sh hands to the title as LARP_<name>.
+LARP_FORWARDED_OPTIONS=(SHADER_OPT MESH_EDGE_FLAGS SONY_PAD DUALSENSE_RUMBLE HAPTICS_GAIN_DB HAPTICS_LOG PAD_EFFECTS_LOG DUALSENSE_ICONS DUALSENSE_ICONS_PATH PHONE_PHOTO_BACK DSP_PASS DSP_PASS_GAIN DSP_PASS_MAX_IR DSP_PHONE DSP_LOG)
 larp_option_error() { printf 'error: %s\n' "$*" >&2; return 1; }
 larp_trim() {
   REPLY="${1#"${1%%[![:space:]]*}"}"
   REPLY="${REPLY%"${REPLY##*[![:space:]]}"}"
 }
 larp_option_target() {
-  local key=${1^^}
+  local key=${1^^} IFS=' '
   case "$key" in
     LARP_FRAME_RATE) REPLY=FRAME_RATE ;;
     OWNED_DURABLES|LARP_OWNED_DURABLES|LARP_OWNED) REPLY=OWNED_DURABLES ;;
@@ -106,9 +108,9 @@ larp_option_target() {
     FSR_PATH|LARP_FSR_PATH) REPLY=LARP_FSR_PATH ;;
     DLSS_PATH|LARP_DLSS_PATH) REPLY=LARP_DLSS_PATH ;;
     STREAMLINE_DIR|LARP_STREAMLINE_DIR) REPLY=LARP_STREAMLINE_DIR ;;
-    SHADER_OPT|MESH_EDGE_FLAGS|SONY_PAD|DUALSENSE_RUMBLE|HAPTICS_GAIN_DB|HAPTICS_LOG|PAD_EFFECTS_LOG|DUALSENSE_ICONS|DUALSENSE_ICONS_PATH|PHONE_PHOTO_BACK|DSP_PASS|DSP_PASS_GAIN|DSP_PASS_MAX_IR|DSP_PHONE|DSP_LOG) REPLY=$key ;;
     *)
-      if [[ $key =~ ^(MESA|RADV|ACO|VKD3D|DXVK|DXIL_SPIRV|FSR4|PROTON_FSR4|LOW_LATENCY_LAYER|SDL)_[A-Z0-9_]+$ ]]; then REPLY=$key
+      if [[ " ${LARP_FORWARDED_OPTIONS[*]} " == *" $key "* ]]; then REPLY=$key
+      elif [[ $key =~ ^(MESA|RADV|ACO|VKD3D|DXVK|DXIL_SPIRV|FSR4|PROTON_FSR4|LOW_LATENCY_LAYER|SDL)_[A-Z0-9_]+$ ]]; then REPLY=$key
       else larp_option_error "unknown option '$1'"; return 1; fi ;;
   esac
 }
@@ -141,6 +143,14 @@ larp_read_options() {
     if [[ -v LARP_OWNED_DURABLES ]]; then export OWNED_DURABLES="$LARP_OWNED_DURABLES"
     elif [[ -v LARP_OWNED ]]; then export OWNED_DURABLES="$LARP_OWNED"; fi
   fi
+  # Options launch-linux.sh passes to the title as LARP_<name>: an inherited LARP_<name> is
+  # the environment setting the option, so options.ini cannot override it. The short name in
+  # the environment still wins over it, as in launch-linux.sh.
+  local name larp_name
+  for name in "${LARP_FORWARDED_OPTIONS[@]}"; do
+    larp_name=LARP_$name
+    if [[ ! -v $name && -v $larp_name ]]; then export "$name=${!larp_name}"; fi
+  done
   [[ -f $file ]] || return 0
   while IFS= read -r line || [[ -n $line ]]; do
     number=$((number+1)); line=${line%$'\r'}
@@ -234,7 +244,7 @@ larp_validate_options() {
   # from options.ini is relative to the launcher's folder; one from the command line or the
   # environment is relative to the folder the launcher was started in, as a shell reads it.
   local base
-  for variable in GAME_DIR PROTON D3DCOMPILER_47 LARP_EXE SDL_PATH LARP_SDL_PATH LARP_FSR_PATH LARP_DLSS_PATH LARP_STREAMLINE_DIR DUALSENSE_ICONS_PATH; do
+  for variable in GAME_DIR PROTON D3DCOMPILER_47 LARP_EXE SDL_PATH LARP_SDL_PATH FSR_PATH LARP_FSR_PATH DLSS_PATH LARP_DLSS_PATH STREAMLINE_DIR LARP_STREAMLINE_DIR DUALSENSE_ICONS_PATH; do
     value=${!variable-}; [[ -n $value ]] || continue
     if [[ -v LARP_INI_VALUES[$variable] ]]; then base=$HERE; else base=$PWD; fi
     if [[ $value == \~/* ]]; then value=$HOME/${value:2};
