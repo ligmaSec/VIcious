@@ -67,6 +67,29 @@ class OptionsTests(unittest.TestCase):
                 r,_=self.run_options('dualsense_icons=0\n',{'DUALSENSE_ICONS':given});self.assertEqual(r.returncode,0,r.stderr);self.assertIn(f'DUALSENSE_ICONS={shown}\n',r.stdout)
         r,_=self.run_options('dualsense_icons=sometimes\n');self.assertNotEqual(r.returncode,0);self.assertIn('auto, 0 or 1',r.stderr)
 
+    def test_paths_are_checked_without_reading_options(self):
+        script='source "$1/launcher-options.sh"; HERE="$1"; GAME_DIR=rel/game; larp_validate_options; printf "%s\n" "$GAME_DIR"'
+        with tempfile.TemporaryDirectory(dir=ROOT/'cache/build-work') as folder:
+            r=subprocess.run(['bash','-euo','pipefail','-c',script,'test',str(ROOT)],env={'PATH':os.environ['PATH'],'HOME':os.environ['HOME']},cwd=folder,capture_output=True,text=True)
+            self.assertEqual(r.returncode,0,r.stderr);self.assertEqual(r.stdout,f'{folder}/rel/game\n')
+    def test_relative_paths_follow_their_source(self):
+        # From options.ini: relative to the launcher's folder. From the command line or the
+        # environment: relative to the folder the launcher was started in.
+        clean={'PATH':os.environ['PATH'],'HOME':os.environ['HOME']}
+        with tempfile.TemporaryDirectory(dir=ROOT/'cache/build-work') as folder:
+            cfg=Path(folder)/'options.ini';cfg.write_text('game_dir=ini-game\nlarp_exe=bin/other.exe\nvkd3d_dir=ini-vkd3d\n')
+            launch=['bash',str(ROOT/'launch-linux.sh'),'--options',str(cfg),'--check-config']
+            r=subprocess.run(launch,env=clean,cwd=folder,capture_output=True,text=True)
+            self.assertEqual(r.returncode,0,r.stderr)
+            for expected in [f'GAME_DIR={ROOT}/ini-game\n',f'LARP_EXE={ROOT}/bin/other.exe\n',f'VKD3D_DIR={ROOT}/ini-vkd3d\n']:self.assertIn(expected,r.stdout)
+            r=subprocess.run(launch+['--game-dir','./cli-game'],env=clean,cwd=folder,capture_output=True,text=True)
+            self.assertEqual(r.returncode,0,r.stderr);self.assertIn(f'GAME_DIR={folder}/./cli-game\n',r.stdout)
+            r=subprocess.run(launch,env={**clean,'GAME_DIR':'env-game','LARP_EXE':'env.exe','VKD3D_DIR':'env-vkd3d'},cwd=folder,capture_output=True,text=True)
+            self.assertEqual(r.returncode,0,r.stderr)
+            for expected in [f'GAME_DIR={folder}/env-game\n',f'LARP_EXE={folder}/env.exe\n',f'VKD3D_DIR={folder}/env-vkd3d\n']:self.assertIn(expected,r.stdout)
+            r=subprocess.run(launch,env={**clean,'GAME_DIR':'/abs/game','PROTON':'~/proton'},cwd=folder,capture_output=True,text=True)
+            self.assertEqual(r.returncode,0,r.stderr);self.assertIn('GAME_DIR=/abs/game\n',r.stdout);self.assertIn(f'PROTON={os.environ["HOME"]}/proton\n',r.stdout)
+
     def test_explicit_missing_options_is_an_error(self):
         r=subprocess.run(['bash',str(ROOT/'launch-linux.sh'),'--options','/nonexistent-larp-test/options.ini','--check-config'],env={'PATH':os.environ['PATH'],'HOME':os.environ['HOME']},capture_output=True,text=True)
         self.assertNotEqual(r.returncode,0)

@@ -28,7 +28,9 @@ Values may be unquoted or surrounded by single/double quotes. Full-line comments
 start with `#` or `;`; inline comments start after whitespace outside quotes.
 Quotes have no shell meaning: `$HOME`, `$(...)`, backticks and escape sequences
 are not executed/expanded. Use absolute Linux paths, `~/...`, or project-relative
-paths for launcher files/directories. Quote a value that contains a comment marker.
+paths for launcher files/directories. A relative path given on the command line or
+in the environment is relative to the working directory instead. Quote a value that
+contains a comment marker.
 
 ## Launcher keys
 

@@ -34,6 +34,8 @@ normalize_owned_durables() {
 
 #!/usr/bin/env bash
 # options.ini parsing for launch-linux.sh. Values are data, never shell code.
+# The options whose value came from options.ini (larp_read_options fills it).
+declare -gA LARP_INI_VALUES=()
 larp_option_error() { printf 'error: %s\n' "$*" >&2; return 1; }
 larp_trim() {
   REPLY="${1#"${1%%[![:space:]]*}"}"
@@ -81,7 +83,7 @@ larp_option_value() {
 }
 larp_read_options() {
   local file=$1 line key value target section=launcher number=0
-  declare -gA LARP_CONFIG_KEYS=()
+  declare -gA LARP_CONFIG_KEYS=() LARP_INI_VALUES=()
   if [[ ! -v FRAME_RATE && -v LARP_FRAME_RATE ]]; then export FRAME_RATE="$LARP_FRAME_RATE"; fi
   [[ -f $file ]] || return 0
   while IFS= read -r line || [[ -n $line ]]; do
@@ -104,7 +106,7 @@ larp_read_options() {
     larp_option_value "${line#*=}" || { larp_option_error "$file:$number: invalid value for '$key'"; return 1; }; value=$REPLY
     # Empty entries leave the default. External environment values take priority.
     [[ -n $value ]] || continue
-    if [[ ! -v $target ]]; then export "$target=$value"; fi
+    if [[ ! -v $target ]]; then export "$target=$value"; LARP_INI_VALUES[$target]=1; fi
   done < "$file"
 }
 larp_validate_options() {
@@ -135,15 +137,20 @@ larp_validate_options() {
   # shellcheck disable=SC2034 # Consumed by the sourcing launcher.
   if OPT_OWNED_DURABLES="$(normalize_owned_durables "$raw_owned")"; then :
   else larp_option_error 'owned_durables must be none or alphanumeric Store IDs'; return 1; fi
-  # Expand paths only as data. $HOME, $() and backticks are never evaluated.
-  for variable in GAME_DIR PROTON D3DCOMPILER_47 LARP_EXE LARP_SDL_PATH LARP_FSR_PATH LARP_DLSS_PATH DUALSENSE_ICONS_PATH; do
+  # Expand paths only as data. $HOME, $() and backticks are never evaluated. A relative path
+  # from options.ini is relative to the launcher's folder; one from the command line or the
+  # environment is relative to the folder the launcher was started in, as a shell reads it.
+  local base
+  for variable in GAME_DIR PROTON D3DCOMPILER_47 LARP_EXE SDL_PATH LARP_SDL_PATH LARP_FSR_PATH LARP_DLSS_PATH DUALSENSE_ICONS_PATH; do
     value=${!variable-}; [[ -n $value ]] || continue
+    if [[ -v LARP_INI_VALUES[$variable] ]]; then base=$HERE; else base=$PWD; fi
     if [[ $value == \~/* ]]; then value=$HOME/${value:2};
-    elif [[ $value != /* && ! $value =~ ^[A-Za-z]: ]]; then value=$HERE/$value; fi
+    elif [[ $value != /* && ! $value =~ ^[A-Za-z]: ]]; then value=$base/$value; fi
     printf -v "$variable" '%s' "$value"; export "${variable?}"
   done
   if [[ -n ${VKD3D_DIR:-} && $VKD3D_DIR != proton && $VKD3D_DIR != /* ]]; then
-    if [[ $VKD3D_DIR == \~/* ]]; then VKD3D_DIR=$HOME/${VKD3D_DIR:2}; else VKD3D_DIR=$HERE/$VKD3D_DIR; fi
+    if [[ -v LARP_INI_VALUES[VKD3D_DIR] ]]; then base=$HERE; else base=$PWD; fi
+    if [[ $VKD3D_DIR == \~/* ]]; then VKD3D_DIR=$HOME/${VKD3D_DIR:2}; else VKD3D_DIR=$base/$VKD3D_DIR; fi
   fi
   # shellcheck disable=SC2034 # The sourcing launcher consumes these globals.
   OPT_FRAME_RATE=${FRAME_RATE:-}
