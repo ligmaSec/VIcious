@@ -1059,11 +1059,13 @@ USER_SDL_PATH="${SDL_PATH:-${LARP_SDL_PATH:-}}"
 USER_FSR_PATH="${LARP_FSR_PATH:-}"
 USER_DLSS_PATH="${LARP_DLSS_PATH:-}"
 USER_PERF_OVERLAY="${LARP_PERF_OVERLAY:-}"
+USER_TRANSFER_STATS="${LARP_TRANSFER_STATS:-}"
 
 for k in $(env | grep -o '^LARP_[A-Z0-9_]*' || true); do unset "$k"; done
 LARP_CACHE_DIR="$(win_path "$HERE/cache")"; export LARP_CACHE_DIR
 LARP_DATA_DIR="$(win_path "$HERE/data")"; export LARP_DATA_DIR
 if [ -n "$USER_PERF_OVERLAY" ]; then export LARP_PERF_OVERLAY="$USER_PERF_OVERLAY"; fi
+if [ -n "$USER_TRANSFER_STATS" ]; then export LARP_TRANSFER_STATS="$USER_TRANSFER_STATS"; fi
 if [ -n "$USER_DLSS_PATH" ]; then LARP_DLSS_PATH="$(win_path "$USER_DLSS_PATH")"; export LARP_DLSS_PATH;
 elif [ -d "$BIN/dlss" ]; then LARP_DLSS_PATH="$(win_path "$BIN/dlss")"; export LARP_DLSS_PATH; fi
 if [ -n "$USER_FSR_PATH" ]; then LARP_FSR_PATH="$(win_path "$USER_FSR_PATH")"; export LARP_FSR_PATH;

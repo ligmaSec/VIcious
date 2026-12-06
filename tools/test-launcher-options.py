@@ -75,6 +75,21 @@ class OptionsTests(unittest.TestCase):
         script='source "$1/launcher-options.sh"; GAMEMODE=1; MANGOHUD=0; larp_runtime_wrappers'
         r=subprocess.run(['/bin/bash','-euo','pipefail','-c',script,'test',str(ROOT)],env={'PATH':'/nonexistent','HOME':os.environ['HOME']},capture_output=True,text=True)
         self.assertNotEqual(r.returncode,0);self.assertIn('requires gamemoderun',r.stderr)
+    def test_transfer_stats_survives_launcher_environment_cleanup(self):
+        source = (ROOT / 'launch-linux.sh').read_text()
+        start = source.index('# Save supported user overrides before cleaning inherited LARP_* variables')
+        end = source.index('if [ -n "$USER_DLSS_PATH" ]', start)
+        cleanup = source[start:end]
+        script = 'win_path() { printf "%s" "$1"; }; HERE=/example; ' + cleanup + '\nprintf "TRANSFER=<%s> OTHER=<%s>\n" "${LARP_TRANSFER_STATS-unset}" "${LARP_OTHER-unset}"'
+        for value in ('1', '0', None):
+            with self.subTest(value=value):
+                env = {'PATH': os.environ['PATH'], 'LARP_OTHER': 'remove'}
+                if value is not None:
+                    env['LARP_TRANSFER_STATS'] = value
+                result = subprocess.run(['bash', '-euo', 'pipefail', '-c', script], env=env, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), f'TRANSFER=<{value if value is not None else "unset"}> OTHER=<unset>')
+
     def test_disabled_wrappers_need_no_helpers(self):
         script='source "$1/launcher-options.sh"; GAMEMODE=0; MANGOHUD=0; larp_runtime_wrappers; printf "%s" "${#RUNTIME_WRAPPERS[@]}"'
         r=subprocess.run(['/bin/bash','-euo','pipefail','-c',script,'test',str(ROOT)],env={'PATH':'/nonexistent','HOME':os.environ['HOME']},capture_output=True,text=True)
