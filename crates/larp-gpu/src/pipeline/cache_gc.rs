@@ -449,7 +449,7 @@ fn collect_at(
                 continue;
             }
             if let Some(stem) = name.strip_suffix(".tmp") {
-                if is_name(stem) && is_older_than(&path, now, STALE_TMP) {
+                if is_hex(stem, NAME_LEN - 2) && is_older_than(&path, now, STALE_TMP) {
                     let _ = std::fs::remove_file(&path);
                 }
                 continue;
@@ -669,7 +669,7 @@ mod tests {
         let entries = root.join("blobs");
         let short = entries.join("ef");
         fs::create_dir_all(&short).unwrap();
-        let path = short.join("cccccccccccccccccccccccccccccccc.tmp");
+        let path = short.join(format!("{}.tmp", "c".repeat(30)));
         fs::write(&path, b"half").unwrap();
         let start = SystemTime::now();
         let (deleted, _) = collect_at(&entries, &HashSet::new(), start, &|_| false).unwrap();
