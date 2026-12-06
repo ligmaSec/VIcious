@@ -106,7 +106,7 @@ impl Target {
             Target::VehicleAutoCentre => Some("auto"),
             Target::Prompts => Some("auto"),
             // `default` follows the launcher's `licenses`/`owned_durables`.
-            Target::DlcUltimateEdition | Target::DlcViceCityPack => Some("the launcher's list"),
+            Target::DlcUltimateEdition | Target::DlcViceCityPack => Some("launcher"),
         }
     }
 
@@ -605,7 +605,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "ultimate_edition",
         page: Page::Dlc,
         label: "Ultimate Edition Upgrade",
-        about: "Offline allowlist for the Ultimate Edition Upgrade (Xbox Store ID 9PN4LLBR8RCH). The title asks for durable licences once, when its content starts, so a change takes effect at the next start; it is not a real entitlement check.",
+        about: "Offline allowlist entry for Store ID 9PN4LLBR8RCH, not a real entitlement check. The title asks once, at content start, so a change applies at the next start. `default` follows the launcher.",
         target: Target::DlcUltimateEdition,
         choices: SWITCH,
         when: When::Start("the title asks for durable licences once, when its content starts"),
@@ -615,7 +615,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "vice_city_pack",
         page: Page::Dlc,
         label: "Vice City Pack",
-        about: "Offline allowlist for the Vintage Vice City Pack (Xbox Store ID 9PLVSSH8849X). The title asks for durable licences once, when its content starts, so a change takes effect at the next start; it is not a real entitlement check.",
+        about: "Offline allowlist entry for Store ID 9PLVSSH8849X, not a real entitlement check. The title asks once, at content start, so a change applies at the next start. `default` follows the launcher.",
         target: Target::DlcViceCityPack,
         choices: SWITCH,
         when: When::Start("the title asks for durable licences once, when its content starts"),

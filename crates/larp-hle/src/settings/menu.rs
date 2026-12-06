@@ -653,8 +653,11 @@ mod tests {
             .iter()
             .map(|def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
             .collect();
+        // A file where the folder should be: the save cannot succeed.
+        let blocker = std::env::temp_dir().join(format!("larp-dlc-save-test-{}", std::process::id()));
+        std::fs::write(&blocker, b"").unwrap();
         let mut s = State {
-            path: std::env::temp_dir().join("larp-no-such-folder-0b6d1c").join("settings.ini"),
+            path: blocker.join("settings.ini"),
             file: super::super::file::File::parse(""),
             opts,
             menu: Menu::default(),
@@ -666,7 +669,20 @@ mod tests {
         change(&mut s, o, Some(1));
         assert_eq!(s.opts[o].wanted, None);
         assert!(!s.file.text().contains("ultimate_edition"));
-        assert!(s.menu.note.as_deref().is_some_and(|n| n.starts_with("Not saved")), "{:?}", s.menu.note);
+        let note = s.menu.note.clone();
+        let _ = std::fs::remove_file(&blocker);
+        assert!(note.as_deref().is_some_and(|n| n.starts_with("Not saved")), "{note:?}");
+    }
+
+    #[test]
+    fn dlc_entries_fit_their_rows() {
+        for def in larp_game::settings::SETTINGS.iter().filter(|d| d.page == Page::Dlc) {
+            let lines = wrap(def.about, usize::from(COLUMNS - 2));
+            assert!(lines.len() <= ABOUT_ROWS, "{}: about takes {} lines", def.key, lines.len());
+            let opt = super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None };
+            let editing = format!("< {} >", opt.text(None));
+            assert!(VALUE_AT as usize + editing.len() < WHEN_AT as usize, "{}: {editing:?} runs into the timing", def.key);
+        }
     }
 
     #[test]

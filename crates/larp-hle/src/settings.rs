@@ -435,21 +435,9 @@ pub fn load(path: PathBuf) {
         }
     }
     for o in &mut opts {
-        // A named DLC entry starts on when the launcher's allowlist
-        // (`options.ini` `licenses`/`owned_durables`) has it, unless the
-        // settings file says otherwise.
-        if o.wanted.is_none() {
-            let dlc = match o.def.target {
-                Target::DlcUltimateEdition => Some(crate::modules::xstore::Dlc::UltimateEdition),
-                Target::DlcViceCityPack => Some(crate::modules::xstore::Dlc::ViceCityPack),
-                _ => None,
-            };
-            if let Some(dlc) = dlc
-                && crate::modules::xstore::env_owns(dlc)
-            {
-                o.wanted = o.def.choices.iter().position(|c| c.value != 0.0);
-            }
-        }
+        // A DLC entry at `default` stays `None` here, so xstore follows the
+        // launcher's allowlist (`options.ini` `licenses`/`owned_durables`)
+        // and an `on` chosen from the menu is still written to the file.
         o.running = o.wanted;
         ours(o.def.target, o.written());
     }

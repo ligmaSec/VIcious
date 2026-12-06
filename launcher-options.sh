@@ -182,7 +182,8 @@ larp_validate_options() {
     case "$value" in fp8|int8|int8_lite|int8_rdna2) printf -v "$variable" '%s' "$value"; export "${variable?}";; *) larp_option_error "$variable must be fp8, int8, int8_lite or int8_rdna2"; return 1;; esac
   done
   local raw_owned="${OWNED_DURABLES:-${LARP_OWNED_DURABLES:-${LARP_OWNED:-none}}}"
-  local raw_licenses="${LICENSES:-${LARP_LICENSES:-none}}"
+  # larp_read_options has copied LARP_LICENSES into LICENSES when only it was set.
+  local raw_licenses="${LICENSES:-none}"
   local license_ids
   if license_ids="$(normalize_licenses "$raw_licenses")"; then :
   else
