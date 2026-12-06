@@ -10,6 +10,9 @@ Usage:
   GAME_DIR="/path/to/GTA6-Xbox-v1.0.2.1" ./launch-linux.sh
   ./launch-linux.sh --game-dir "/path/to/GTA6-Xbox-v1.0.2.1"
   ./launch-linux.sh --rebuild          Build larp.exe from the source first (build.sh), then run that build
+  ./launch-linux.sh --fsr4-fg          Enable FSR 4 frame generation (also FSR4_FG=1; needs amdxcffx64.dll
+                                       in fsr4/ or bin/fsr/). Sets FSR4_UPGRADE=1 and
+                                       DXIL_SPIRV_CONFIG=wmma_rdna3_workaround (FP8 emulated on RDNA3)
 
 Or write the game directory path into game-dir.txt next to this script.
 
@@ -78,6 +81,7 @@ EOF
 }
 
 REBUILD=0
+FSR4_FG="${FSR4_FG:-0}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --game-dir)
@@ -87,6 +91,10 @@ while [ $# -gt 0 ]; do
       ;;
     --rebuild)
       REBUILD=1
+      shift
+      ;;
+    --fsr4-fg)
+      FSR4_FG=1
       shift
       ;;
     -h|--help)
@@ -953,12 +961,37 @@ else
 fi
 
 # Optional: if user placed 64-bit amdxcffx64.dll for FSR 4 in fsr4/ or bin/fsr/, install it into system32
+FSR4_DLL_FOUND=0
 for fsr4_cand in "$HERE/fsr4/amdxcffx64.dll" "$HERE/bin/fsr/amdxcffx64.dll"; do
   if is_pe64 "$fsr4_cand"; then
     install_if_changed "$fsr4_cand" "$SYS32/amdxcffx64.dll"
+    FSR4_DLL_FOUND=1
     break
   fi
 done
+
+# FSR 4 frame generation (--fsr4-fg, FSR4_FG=1). Proton's amdxc64.dll hands every FidelityFX
+# request to amdxcffx64.dll only with FSR4_UPGRADE=1 (without it, frame generation stays on
+# 3.1). DXIL_SPIRV_CONFIG=wmma_rdna3_workaround has it report FP8 matrix work on RDNA3 and
+# vkd3d-proton emulate it in FP16 (the bundled build has extended emulation); larp hides it
+# again while the upscaler is made, which keeps FSR 4's upscaler on its INT8 model.
+case "$FSR4_FG" in
+  1|on|yes|true)
+    if [ "$FSR4_DLL_FOUND" != 1 ]; then
+      echo "error: --fsr4-fg needs a 64-bit amdxcffx64.dll in $HERE/fsr4/ or $HERE/bin/fsr/ (the FSR 4 driver DLL; Proton's upscaler manifest lists it as fsr_40_drv)" >&2
+      exit 1
+    fi
+    export FSR4_UPGRADE=1
+    if [ -n "${DXIL_SPIRV_CONFIG:-}" ] && [ "$DXIL_SPIRV_CONFIG" != "wmma_rdna3_workaround" ]; then
+      echo "warning: --fsr4-fg replaces DXIL_SPIRV_CONFIG=$DXIL_SPIRV_CONFIG with wmma_rdna3_workaround" >&2
+    fi
+    export DXIL_SPIRV_CONFIG=wmma_rdna3_workaround
+    FSR4_FG_SHOWN=on
+    ;;
+  *)
+    FSR4_FG_SHOWN=off
+    ;;
+esac
 
 # NVIDIA: the driver's NGX core and Proton's dxvk-nvapi, where larp.exe loads them by name.
 # The launcher lists its own copies with their checksums. One that still is what it put
@@ -1247,7 +1280,7 @@ else
 fi
 
 cd "$HERE"
-echo "Launching larp.exe (console=$CONSOLE, frame_rate=${OPT_FRAME_RATE:-settings.ini}, stream_budget=$OPT_STREAM_BUDGET, owned_durables=$OPT_OWNED_DURABLES, proton=$(basename "$PROTON"), wave32=$WAVE32_SHOWN, netns=$NETNS_MODE, display=$WAYLAND_MODE, hdr=${USER_HDR:-auto}, ps_icons=$USER_DUALSENSE_ICONS)" | tee -a "$LOG"
+echo "Launching larp.exe (console=$CONSOLE, frame_rate=${OPT_FRAME_RATE:-settings.ini}, stream_budget=$OPT_STREAM_BUDGET, owned_durables=$OPT_OWNED_DURABLES, proton=$(basename "$PROTON"), wave32=$WAVE32_SHOWN, netns=$NETNS_MODE, display=$WAYLAND_MODE, hdr=${USER_HDR:-auto}, ps_icons=$USER_DUALSENSE_ICONS, fsr4_fg=$FSR4_FG_SHOWN)" | tee -a "$LOG"
 echo "Log: $LOG (symlink: $HERE/logs/play.log)"
 {
   echo "[launcher] larp.exe=$EXE_PATH build=$EXE_BUILD"
