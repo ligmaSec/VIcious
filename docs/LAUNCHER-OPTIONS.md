@@ -90,3 +90,14 @@ keeps GameMode's registered client outside `unshare -rn` for the child's lifetim
 The helper removes only libgamemodeauto from the child's LD_PRELOAD, preserving
 other preload libraries. MangoHud and Wine run inside the isolated namespace.
 Keep gamemode-session.sh beside launch-linux.sh when copying the launcher.
+
+`LARP_PERF_OVERLAY` (alias `perf_overlay`) accepts a boolean and shows the
+layer performance panel at startup. F9 toggles it while playing. The value
+is preserved through the launcher environment cleanup.
+
+Steam's inherited gameoverlayrenderer preload entries are removed at the
+start of start.sh and launch-linux.sh. This disables Steam Overlay injection
+for this launch to avoid mixed-architecture errors in Wine helper processes;
+unrelated preload entries are preserved. Keep launcher-preload.sh beside the
+scripts when copying them. An already-started parent process can have printed
+its own loader warning before any shell code gets a chance to run.
