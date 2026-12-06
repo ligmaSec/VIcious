@@ -42,9 +42,17 @@ Optional environment variables:
                                        to a DualSense before one is seen (default: auto on USB)
   SPEAKER_GAIN_DB=10.0                 DualSense speaker gain in dB (default: 10.0)
   SPEAKER_SCANNER=1                    Also play the cop scanner on the DualSense speaker
-  DUALSENSE_ICONS=auto|1|0             PlayStation prompts: auto = only with a DualSense/DS4
-                                       connected at start (default), 1 = always, 0 = never
+  DUALSENSE_ICONS=auto|1|0             PlayStation prompts: auto = dynamic live swap (default),
+                                       1 = always PlayStation, 0 = disable PlayStation prompts
   DUALSENSE_ICONS_PATH=/path/to/icons  Custom folder with platform.ttpf + platform_ps5.input_icons.gfx
+  PROMPTS=auto|xbox|playstation|keys   Live button prompt mode (default: auto)
+  NATIVE_MOUSE=1|0                     Native 1:1 mouse camera look (default: 1)
+  MOUSE_SENS=<rad/count>               Native mouse sensitivity (default: 0.0015)
+  MOUSE_INVERT_Y=0|1                   Invert native mouse Y axis (default: 0)
+  WHEEL_SENS=<step/count>              Weapon/equipment wheel mouse sensitivity (default: 0.008)
+  VEHICLE_AUTO_CENTRE=auto|off|on      Vehicle camera auto-centre policy (default: auto)
+  BINDINGS=/path/to/bindings.ini       Custom keyboard/mouse bindings file
+  BINDINGS_ONLY=1|0                    Disable legacy hardcoded fallback keys (default: 0)
   PHONE_PHOTO_BACK=0                   Disable 960x536 phone-camera GPU->CPU copy-back
   RT_COPY_SRV=1                        Experimental workaround for wrong ray tracing on AMD RDNA2
                                        (RX 6000) with RADV: read copies of positions through an SRV
@@ -1045,6 +1053,7 @@ USER_SPEAKER="${SPEAKER:-${LARP_SPEAKER:-}}"
 USER_SPEAKER_GAIN_DB="${SPEAKER_GAIN_DB:-${LARP_SPEAKER_GAIN_DB:-}}"
 USER_SPEAKER_SCANNER="${SPEAKER_SCANNER:-${LARP_SPEAKER_SCANNER:-}}"
 USER_PAD_EFFECTS_LOG="${PAD_EFFECTS_LOG:-${LARP_PAD_EFFECTS_LOG:-}}"
+USER_DUALSENSE_ICONS="${DUALSENSE_ICONS:-${LARP_DUALSENSE_ICONS:-auto}}"
 USER_DUALSENSE_ICONS_PATH="${DUALSENSE_ICONS_PATH:-${LARP_DUALSENSE_ICONS_PATH:-}}"
 USER_PHONE_PHOTO_BACK="${PHONE_PHOTO_BACK:-${LARP_PHONE_PHOTO_BACK:-}}"
 USER_RT_COPY_SRV="${RT_COPY_SRV:-${LARP_RT_COPY_SRV:-}}"
@@ -1053,12 +1062,31 @@ USER_DSP_PASS_GAIN="${DSP_PASS_GAIN:-${LARP_DSP_PASS_GAIN:-}}"
 USER_DSP_PASS_MAX_IR="${DSP_PASS_MAX_IR:-${LARP_DSP_PASS_MAX_IR:-}}"
 USER_DSP_PHONE="${DSP_PHONE:-${LARP_DSP_PHONE:-}}"
 USER_DSP_LOG="${DSP_LOG:-${LARP_DSP_LOG:-}}"
+USER_NATIVE_MOUSE="${NATIVE_MOUSE:-${LARP_NATIVE_MOUSE:-}}"
+USER_MENU_MOUSE="${MENU_MOUSE:-${LARP_MENU_MOUSE:-}}"
+USER_MOUSE_SENS="${MOUSE_SENS:-${LARP_MOUSE_SENS:-}}"
+USER_MOUSE_INVERT_Y="${MOUSE_INVERT_Y:-${LARP_MOUSE_INVERT_Y:-}}"
+USER_WHEEL_SENS="${WHEEL_SENS:-${LARP_WHEEL_SENS:-}}"
+USER_VEHICLE_AUTO_CENTRE="${VEHICLE_AUTO_CENTRE:-${LARP_VEHICLE_AUTO_CENTRE:-}}"
+USER_PROMPTS="${PROMPTS:-${LARP_PROMPTS:-}}"
+USER_BINDINGS="${BINDINGS:-${LARP_BINDINGS:-}}"
+USER_BINDINGS_ONLY="${BINDINGS_ONLY:-${LARP_BINDINGS_ONLY:-}}"
+USER_SDL_PATH="${SDL_PATH:-${LARP_SDL_PATH:-}}"
 
 for k in $(env | grep -o '^LARP_[A-Z0-9_]*' || true); do unset "$k"; done
 export LARP_CACHE_DIR="$(win_path "$HERE/cache")"
 export LARP_DATA_DIR="$(win_path "$HERE/data")"
 if [ -d "$BIN/dlss" ]; then export LARP_DLSS_PATH="$(win_path "$BIN/dlss")"; fi
 if [ -d "$BIN/fsr" ]; then export LARP_FSR_PATH="$(win_path "$BIN/fsr")"; fi
+if [ -n "$USER_SDL_PATH" ]; then
+  if [[ "$USER_SDL_PATH" =~ ^[A-Za-z]:\\ ]]; then
+    export LARP_SDL_PATH="$USER_SDL_PATH"
+  else
+    export LARP_SDL_PATH="$(win_path "$(realpath -m "$USER_SDL_PATH")")"
+  fi
+elif [ -f "$BIN/SDL3.dll" ]; then
+  export LARP_SDL_PATH="$(win_path "$BIN")"
+fi
 if [ -n "$OPT_FRAME_RATE" ]; then export LARP_FRAME_RATE="$OPT_FRAME_RATE"; fi
 if [ -n "${SHADER_OPT:-}" ]; then export LARP_SHADER_OPT="$SHADER_OPT"; fi
 if [ -n "${MESH_EDGE_FLAGS:-}" ]; then export LARP_MESH_EDGE_FLAGS="$MESH_EDGE_FLAGS"; fi
@@ -1083,6 +1111,22 @@ if [ -n "$USER_DSP_PASS_GAIN" ]; then export LARP_DSP_PASS_GAIN="$USER_DSP_PASS_
 if [ -n "$USER_DSP_PASS_MAX_IR" ]; then export LARP_DSP_PASS_MAX_IR="$USER_DSP_PASS_MAX_IR"; fi
 if [ -n "$USER_DSP_PHONE" ]; then export LARP_DSP_PHONE="$USER_DSP_PHONE"; fi
 if [ -n "$USER_DSP_LOG" ]; then export LARP_DSP_LOG="$USER_DSP_LOG"; fi
+if [ -n "$USER_NATIVE_MOUSE" ]; then export LARP_NATIVE_MOUSE="$USER_NATIVE_MOUSE"; fi
+if [ -n "$USER_MENU_MOUSE" ]; then export LARP_MENU_MOUSE="$USER_MENU_MOUSE"; fi
+if [ -n "$USER_MOUSE_SENS" ]; then export LARP_MOUSE_SENS="$USER_MOUSE_SENS"; fi
+if [ -n "$USER_MOUSE_INVERT_Y" ]; then export LARP_MOUSE_INVERT_Y="$USER_MOUSE_INVERT_Y"; fi
+if [ -n "$USER_WHEEL_SENS" ]; then export LARP_WHEEL_SENS="$USER_WHEEL_SENS"; fi
+if [ -n "$USER_VEHICLE_AUTO_CENTRE" ]; then export LARP_VEHICLE_AUTO_CENTRE="$USER_VEHICLE_AUTO_CENTRE"; fi
+if [ -n "$USER_PROMPTS" ]; then export LARP_PROMPTS="$USER_PROMPTS"; fi
+if [ -n "$USER_BINDINGS" ]; then
+  if [[ "$USER_BINDINGS" =~ ^[A-Za-z]:\\ ]]; then
+    export LARP_BINDINGS="$USER_BINDINGS"
+  else
+    BINDINGS_ABS="$(realpath -m "$USER_BINDINGS")"
+    export LARP_BINDINGS="$(win_path "$BINDINGS_ABS")"
+  fi
+fi
+if [ -n "$USER_BINDINGS_ONLY" ]; then export LARP_BINDINGS_ONLY="$USER_BINDINGS_ONLY"; fi
 if [ -n "$USER_HDR" ]; then export LARP_HDR="$USER_HDR"; fi
 if [ -n "$USER_HDR_PEAK" ]; then export LARP_HDR_PEAK="$USER_HDR_PEAK"; fi
 if [ -n "$USER_HDR_PAPER_WHITE" ]; then export LARP_HDR_PAPER_WHITE="$USER_HDR_PAPER_WHITE"; fi
@@ -1096,7 +1140,6 @@ case "${USER_HDR,,}" in
   off|0|false) ;;
   *) if [ "$WAYLAND_MODE" = "wayland" ]; then export DXVK_HDR="${DXVK_HDR:-1}"; fi ;;
 esac
-USER_DUALSENSE_ICONS="${DUALSENSE_ICONS:-${LARP_DUALSENSE_ICONS:-auto}}"
 export LARP_DUALSENSE_ICONS="$USER_DUALSENSE_ICONS"
 if [ "$USER_DUALSENSE_ICONS" != "0" ]; then
   if [ -n "$USER_DUALSENSE_ICONS_PATH" ]; then

@@ -36,6 +36,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 mod hotplug;
 
+use super::arbiter::PadFamily;
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
     RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
@@ -58,6 +59,9 @@ const RUMBLE_RESEND: Duration = Duration::from_secs(1);
 const TRIGGER_DOWN: i16 = 16384;
 
 const SDL_INIT_GAMEPAD: u32 = 0x2000;
+const SDL_GAMEPAD_TYPE_PS3: c_int = 4;
+const SDL_GAMEPAD_TYPE_PS4: c_int = 5;
+const SDL_GAMEPAD_TYPE_PS5: c_int = 6;
 
 /// `SDL_GamepadButton` by position (south: Xbox A, PlayStation cross), and
 /// our bit for it. Not given to the title: guide, touchpad, paddles, misc.
@@ -134,6 +138,7 @@ api! {
     close_gamepad: c"SDL_CloseGamepad" => unsafe extern "C" fn(Gamepad),
     gamepad_connected: c"SDL_GamepadConnected" => unsafe extern "C" fn(Gamepad) -> bool,
     get_gamepad_name: c"SDL_GetGamepadName" => unsafe extern "C" fn(Gamepad) -> *const c_char,
+    get_gamepad_type: c"SDL_GetGamepadType" => unsafe extern "C" fn(Gamepad) -> c_int,
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
@@ -210,6 +215,7 @@ unsafe fn text(s: *const c_char) -> String {
 #[derive(Clone, Copy)]
 struct Snapshot {
     state: PadState,
+    family: PadFamily,
     /// What is down, in [`Packets`]' layout.
     down: u32,
     /// The changes of the slot's state the thread has seen.
@@ -231,13 +237,13 @@ pub(super) struct Sdl {
 }
 
 impl Source for Sdl {
-    fn pad(&mut self, slot: usize) -> Option<PadState> {
+    fn pad(&mut self, slot: usize) -> Option<(PadState, PadFamily)> {
         let Some(pad) = lock(&self.shared.pads)[slot] else {
             self.packets.gone(slot);
             return None;
         };
         self.packets.read(slot, pad.changes, pad.down, &pad.state);
-        Some(pad.state)
+        Some((pad.state, pad.family))
     }
 
     fn keys(&mut self) -> Vec<KeyState> {
@@ -322,9 +328,29 @@ struct Pad {
     id: u32,
     gamepad: Gamepad,
     name: String,
+    family: PadFamily,
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
+}
+
+fn classify_family(gamepad_type: c_int, name: &str) -> PadFamily {
+    if matches!(
+        gamepad_type,
+        SDL_GAMEPAD_TYPE_PS3 | SDL_GAMEPAD_TYPE_PS4 | SDL_GAMEPAD_TYPE_PS5
+    ) {
+        return PadFamily::PlayStation;
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("dualsense")
+        || lower.contains("dualshock")
+        || lower.contains("playstation")
+        || lower.contains("ps4")
+        || lower.contains("ps5")
+    {
+        return PadFamily::PlayStation;
+    }
+    PadFamily::Xbox
 }
 
 /// A pad's state as SDL gives it: our button bits, the axes.
@@ -475,18 +501,23 @@ impl Thread<'_> {
             }
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
-            tracing::info!(slot, "host pads: connected: {name}");
+            // SAFETY: an open gamepad.
+            let gamepad_type = unsafe { (self.api.get_gamepad_type)(gamepad) };
+            let family = classify_family(gamepad_type, &name);
+            tracing::info!(slot, ?family, "host pads: connected: {name}");
             let raw = Raw::read(&self.api, gamepad);
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
                 name,
+                family,
                 raw,
                 rumble: None,
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
                 state: raw.state(),
+                family,
                 down: raw.down(),
                 changes: self.changes[slot],
             });
@@ -506,6 +537,7 @@ impl Thread<'_> {
                 self.changes[slot] = self.changes[slot].wrapping_add(1);
                 changed[slot] = Some(Snapshot {
                     state: raw.state(),
+                    family: pad.family,
                     down: raw.down(),
                     changes: self.changes[slot],
                 });

@@ -24,6 +24,12 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+pub mod arbiter;
+pub(crate) mod bindings;
+pub mod menuhook;
+pub(crate) mod menumouse;
+pub mod mouse;
+pub mod radial;
 mod script;
 mod sdl;
 mod sony_hid;
@@ -161,7 +167,7 @@ impl Packets {
         }
         if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
             HOST_PAD_USED.store(true, Ordering::Relaxed);
-            tracing::debug!(slot, "input: a host pad is in use, the keyboard no longer presses the pads");
+            tracing::debug!(slot, "input: a host pad is in use (keyboard/mouse remains active)");
         }
     }
 
@@ -185,8 +191,9 @@ const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28
 
 /// The host's input.
 trait Source: Send {
-    /// The pad in host slot `slot`, `None` when the slot is empty.
-    fn pad(&mut self, slot: usize) -> Option<PadState>;
+    /// The pad and its physical controller family in host slot `slot`, read
+    /// atomically from the same snapshot; `None` when the slot is empty.
+    fn pad(&mut self, slot: usize) -> Option<(PadState, arbiter::PadFamily)>;
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
     /// What sets a pad's motor speeds on the host (slot; low frequency,
@@ -198,25 +205,27 @@ trait Source: Send {
 type Rumbler = Box<dyn FnMut(usize, u16, u16) + Send>;
 
 fn fallback(keys: &[KeyState]) -> PadState {
-    let on = |vk: u8| {
-        if keys.iter().any(|k| k.virtual_key == vk) {
-            1.0
-        } else {
-            0.0
+    bindings::pad(keys, |rebound| {
+        let on = |vk: u8| {
+            if !rebound.contains(&vk) && keys.iter().any(|k| bindings::pad_key(k) == vk) {
+                1.0
+            } else {
+                0.0
+            }
+        };
+        PadState {
+            buttons: FALLBACK_BUTTONS
+                .iter()
+                .filter(|(vk, _)| on(*vk) != 0.0)
+                .fold(0, |all, (_, bit)| all | bit),
+            left_trigger: on(b'Z'),
+            right_trigger: on(b'C'),
+            left_x: on(b'D') - on(b'A'),
+            left_y: on(b'W') - on(b'S'),
+            right_x: on(b'L') - on(b'J'),
+            right_y: on(b'I') - on(b'K'),
         }
-    };
-    PadState {
-        buttons: FALLBACK_BUTTONS
-            .iter()
-            .filter(|(vk, _)| on(*vk) != 0.0)
-            .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: on(b'Z'),
-        right_trigger: on(b'C'),
-        left_x: on(b'D') - on(b'A'),
-        left_y: on(b'W') - on(b'S'),
-        right_x: on(b'L') - on(b'J'),
-        right_y: on(b'I') - on(b'K'),
-    }
+    })
 }
 
 /// A pad with the keyboard's stand-in state on top: its buttons added, and
@@ -275,8 +284,12 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 
 /// The settings menu's share of a poll (`crate::settings`): the actions
 /// held on the host's pads and keyboard. While the menu takes the input
-/// the title gets pads at rest and no keys.
-fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<PadState>; PADS], Vec<KeyState>) {
+/// (or swallows held buttons right after closing) `suppressed` is true and
+/// the title gets pads at rest and no keys or mouse actions.
+fn menu_input(
+    pads: [Option<PadState>; PADS],
+    keys: Vec<KeyState>,
+) -> ([Option<PadState>; PADS], Vec<KeyState>, bool) {
     use crate::settings as menu;
     // Virtual keys: F10, the arrows, Enter, Escape, Tab, Page Up, Page Down.
     const KEYS: [(u8, u32); 10] = [
@@ -314,11 +327,21 @@ fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<P
             }
         }
     }
-    let anything = !keys.is_empty() || pads.iter().flatten().any(PadState::pressed);
-    if menu::input(held, anything) {
-        (pads.map(|p| p.map(|_| PadState::default())), Vec::new())
+    let mut raw: Vec<u8> = keys.iter().map(bindings::pad_key).collect();
+    let mouse_vks = if crate::settings::menu_open() {
+        mouse::pressed_vks_for_menu()
     } else {
-        (pads, keys)
+        Vec::new()
+    };
+    raw.extend_from_slice(&mouse_vks);
+    let anything = !keys.is_empty()
+        || !mouse_vks.is_empty()
+        || mouse::any_button_down()
+        || pads.iter().flatten().any(PadState::pressed);
+    if menu::input(held, anything, &raw) {
+        (pads.map(|p| p.map(|_| PadState::default())), Vec::new(), true)
+    } else {
+        (pads, keys, false)
     }
 }
 
@@ -326,11 +349,13 @@ fn menu_input(pads: [Option<PadState>; PADS], keys: Vec<KeyState>) -> ([Option<P
 /// rest and no keys (`larp_gpu::pipeline::holding_input`): it stands at
 /// its menu, and its world starts with a press made after the last
 /// pipeline. The layer's own menu and keys are served before this.
-fn held_at_menu((pads, keys): ([Option<PadState>; PADS], Vec<KeyState>)) -> ([Option<PadState>; PADS], Vec<KeyState>) {
-    if larp_gpu::pipeline::holding_input() {
-        (pads.map(|p| p.map(|_| PadState::default())), Vec::new())
+fn held_at_menu(
+    (pads, keys, suppressed): ([Option<PadState>; PADS], Vec<KeyState>, bool),
+) -> ([Option<PadState>; PADS], Vec<KeyState>, bool) {
+    if suppressed || larp_gpu::pipeline::holding_input() {
+        (pads.map(|p| p.map(|_| PadState::default())), Vec::new(), true)
     } else {
-        (pads, keys)
+        (pads, keys, false)
     }
 }
 
@@ -629,20 +654,41 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         stats::poll_begins();
-        let (pads, keys) = {
+        let (pads, families, keys) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
-            let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            let mut pads = [None; PADS];
+            let mut families = [arbiter::PadFamily::Xbox; PADS];
+            for slot in 0..PADS {
+                if let Some((pad, family)) = source.pad(slot) {
+                    pads[slot] = Some(pad);
+                    families[slot] = family;
+                }
+            }
             let typed = Instant::now();
             let keys = source.keys();
             stats::poll_host(wait, typed.elapsed());
-            (pads, keys)
+            (pads, families, keys)
         };
+        let mut has_xbox = false;
+        let mut has_ps = false;
+        for (slot, pad) in pads.iter().enumerate() {
+            if pad.is_some() {
+                match families[slot] {
+                    arbiter::PadFamily::Xbox => has_xbox = true,
+                    arbiter::PadFamily::PlayStation => has_ps = true,
+                }
+            }
+        }
+        arbiter::update_connected_pads(has_xbox, has_ps);
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
-        let (pads, keys) = held_at_menu(menu_input(pads, perf_key(keys)));
-        let events = self.state().poll(&self.devices, pads, keys);
+        let (pads, keys, suppressed) = held_at_menu(menu_input(pads, perf_key(keys)));
+        mouse::sync_capture(crate::settings::menu_open(), radial::menu_or_paused());
+        let events = self
+            .state()
+            .poll(&self.devices, pads, families, keys, suppressed);
         stats::polled();
         self.deliver(events);
     }
@@ -687,20 +733,26 @@ impl State {
         &mut self,
         devices: &[Device; DEVICES],
         pads: [Option<PadState>; PADS],
+        families: [arbiter::PadFamily; PADS],
         keys: Vec<KeyState>,
+        suppressed: bool,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         let any_pad = pads.iter().any(Option::is_some);
-        // Until a host pad has pressed something: with a pad in the user's
-        // hands the keyboard is a keyboard.
-        let typed = if HOST_PAD_USED.load(Ordering::Relaxed) { PadState::default() } else { fallback(&keys) };
+        // Skip arbiter updates and mouse/keyboard gameplay bindings while the
+        // F10 overlay or pipeline gate is suppressing title input.
+        let typed = if suppressed {
+            PadState::default()
+        } else {
+            for (slot, pad) in pads.iter().enumerate() {
+                if let Some(pad) = pad {
+                    arbiter::note_pad(families[slot], pad);
+                }
+            }
+            fallback(&keys)
+        };
         for (slot, pad) in pads.into_iter().enumerate() {
-            // The keyboard also presses every connected pad: hosts list
-            // pads that press nothing (a keyboard's analog-joystick
-            // interface, a virtual copy of a pad), and with one listed the
-            // stand-in is gone, so a title waiting on "its" pad (at its
-            // start screen) never heard the keyboard.
             let pad = pad.map(|p| with_keys(p, &typed));
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
@@ -1435,7 +1487,7 @@ mod host {
     }
 
     impl Source for Host {
-        fn pad(&mut self, slot: usize) -> Option<PadState> {
+        fn pad(&mut self, slot: usize) -> Option<(PadState, arbiter::PadFamily)> {
             // The slots are asked about once here, so that the first poll
             // sees the pads there are, then by a thread of their own.
             static EMPTY: std::sync::Once = std::sync::Once::new();
@@ -1467,7 +1519,7 @@ mod host {
                 | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
             let pad = convert(&state.Gamepad);
             self.packets.read(slot, state.dwPacketNumber, down, &pad);
-            Some(pad)
+            Some((pad, arbiter::PadFamily::Xbox))
         }
 
         fn keys(&mut self) -> Vec<KeyState> {

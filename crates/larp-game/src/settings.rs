@@ -61,6 +61,16 @@ pub enum Target {
     HdrPeak,
     /// The brightness of SDR white (paper white) under HDR output, in nits.
     HdrPaperWhite,
+    /// Native mouse camera look, radians per mouse count.
+    MouseSensitivity,
+    /// Native mouse camera look, vertical axis inverted.
+    MouseInvertY,
+    /// The quick-select wheel's mouse cursor sensitivity.
+    WheelSensitivity,
+    /// Vehicle camera auto-centre: auto (off while using mouse), off, or on.
+    VehicleAutoCentre,
+    /// In-game button prompt style: auto (live per active input), xbox, playstation, or keys.
+    Prompts,
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
@@ -86,6 +96,11 @@ impl Target {
             Target::HdrTonemapper => Some("title"),
             Target::HdrPeak => Some("1000"),
             Target::HdrPaperWhite => Some("203"),
+            Target::MouseSensitivity => Some("0.0015"),
+            Target::MouseInvertY => Some("off"),
+            Target::WheelSensitivity => Some("0.008"),
+            Target::VehicleAutoCentre => Some("auto"),
+            Target::Prompts => Some("auto"),
         }
     }
 
@@ -105,7 +120,12 @@ impl Target {
             | Target::HdrMode
             | Target::HdrTonemapper
             | Target::HdrPeak
-            | Target::HdrPaperWhite => false,
+            | Target::HdrPaperWhite
+            | Target::MouseSensitivity
+            | Target::MouseInvertY
+            | Target::WheelSensitivity
+            | Target::VehicleAutoCentre
+            | Target::Prompts => false,
         }
     }
 }
@@ -153,6 +173,10 @@ pub enum Page {
     /// Fields whose effect was read in the title's code, and the layer's
     /// own option.
     Picture,
+    /// The layer's own input options: mouse look, wheel, auto-centre and prompts.
+    Controls,
+    /// The keyboard/mouse bindings, edited in the menu.
+    Bindings,
     /// Fields the title reads whose effect on this host is not known.
     Untested,
 }
@@ -500,6 +524,72 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LARP_SPEAKER_GAIN_DB"),
+    },
+    Setting {
+        key: "mouse_sensitivity",
+        page: Page::Controls,
+        label: "Mouse sensitivity",
+        about: "Native 1:1 mouse camera look: radians per mouse count. The in-game controller sensitivity does not apply.",
+        target: Target::MouseSensitivity,
+        choices: &[
+            c("0.0005", 0.0005),
+            c("0.001", 0.001),
+            c("0.0015", 0.0015),
+            c("0.002", 0.002),
+            c("0.003", 0.003),
+            c("0.005", 0.005),
+            c("0.008", 0.008),
+        ],
+        when: When::Now,
+        env: Some("LARP_MOUSE_SENS"),
+    },
+    Setting {
+        key: "mouse_invert_y",
+        page: Page::Controls,
+        label: "Invert mouse Y",
+        about: "Native 1:1 mouse camera look: invert the vertical axis.",
+        target: Target::MouseInvertY,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_MOUSE_INVERT_Y"),
+    },
+    Setting {
+        key: "wheel_sensitivity",
+        page: Page::Controls,
+        label: "Wheel sensitivity",
+        about: "Weapon/equipment quick-select wheel: mouse counts per cursor step.",
+        target: Target::WheelSensitivity,
+        choices: &[
+            c("0.004", 0.004),
+            c("0.006", 0.006),
+            c("0.008", 0.008),
+            c("0.010", 0.010),
+            c("0.012", 0.012),
+            c("0.016", 0.016),
+            c("0.024", 0.024),
+        ],
+        when: When::Now,
+        env: Some("LARP_WHEEL_SENS"),
+    },
+    Setting {
+        key: "vehicle_auto_centre",
+        page: Page::Controls,
+        label: "Vehicle auto-centre",
+        about: "Whether the vehicle camera snaps back behind the car: auto bypasses it while mouse-looking and keeps it for controller driving.",
+        target: Target::VehicleAutoCentre,
+        choices: &[c("auto", 0.0), c("off", 1.0), c("on", 2.0)],
+        when: When::Now,
+        env: Some("LARP_VEHICLE_AUTO_CENTRE"),
+    },
+    Setting {
+        key: "prompts",
+        page: Page::Controls,
+        label: "Icon prompts",
+        about: "In-game button prompts: auto switches live between keyboard/mouse, Xbox and PlayStation (keeping controller icons during stick+mouse use); xbox, playstation or keys fixes them live.",
+        target: Target::Prompts,
+        choices: &[c("auto", 0.0), c("xbox", 1.0), c("playstation", 2.0), c("keys", 3.0)],
+        when: When::Now,
+        env: Some("LARP_PROMPTS"),
     },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),

@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use larp_game::settings::{Page, When};
 use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
+use crate::modules::gameinput::bindings;
+
 use super::{Pick, QUEUED, State, file, save, state};
 
 /// The menu's actions, as bits of what is held.
@@ -35,7 +37,7 @@ const LABEL_AT: u16 = 2;
 const VALUE_AT: u16 = 34;
 const WHEN_AT: u16 = 60;
 /// Rows of the selected option's description.
-const ABOUT_ROWS: usize = 2;
+const ABOUT_ROWS: usize = 3;
 /// Rows of when its change takes effect.
 const EFFECT_ROWS: usize = 2;
 
@@ -44,8 +46,14 @@ pub(super) struct Menu {
     open: bool,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
-    cursor: [usize; 2],
-    top: [usize; 2],
+    cursor: [usize; 4],
+    top: [usize; 4],
+    /// On the bindings page: the row and the control waiting for a key.
+    bind_cursor: usize,
+    bind_capture: Option<usize>,
+    bind_last: Vec<u8>,
+    /// The reset row asked for a second Enter.
+    bind_reset_armed: bool,
     /// While a value is being chosen: its index in the option's picks
     /// (0 the default).
     edit: Option<usize>,
@@ -59,7 +67,9 @@ pub(super) struct Menu {
     note: Option<String>,
 }
 
-const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
+const PAGES: [Page; 4] = [Page::Picture, Page::Controls, Page::Bindings, Page::Untested];
+const PAGE_NAMES: [&str; 4] = ["Picture", "Controls", "Keys", "Untested"];
+const TAB_START_COLUMN: u16 = 32;
 
 /// The options of page `page`, by index into the state's.
 fn on_page(s: &State, page: usize) -> Vec<usize> {
@@ -78,9 +88,10 @@ fn pick(index: usize) -> Pick {
 }
 
 /// The menu's share of a poll of the input: `held`, the actions held now,
-/// and whether anything at all is pressed. True if the title is to get no
+/// whether anything at all is pressed, and the physical keys/mouse buttons
+/// currently down (for key rebinding capture). True if the title is to get no
 /// input from this poll.
-pub fn input(held: u32, anything: bool) -> bool {
+pub fn input(held: u32, anything: bool, raw: &[u8]) -> bool {
     let mut guard = state();
     let Some(s) = guard.as_mut() else {
         return false;
@@ -92,6 +103,8 @@ pub fn input(held: u32, anything: bool) -> bool {
             close(s);
         } else {
             s.menu.open = true;
+            super::MENU_OPEN.store(true, std::sync::atomic::Ordering::Relaxed);
+            super::MENU_SUPPRESSED.store(true, std::sync::atomic::Ordering::Relaxed);
             s.menu.swallow = false;
             show(s);
         }
@@ -102,7 +115,35 @@ pub fn input(held: u32, anything: bool) -> bool {
             return true;
         }
         s.menu.swallow = false;
+        super::MENU_SUPPRESSED.store(false, std::sync::atomic::Ordering::Relaxed);
         return false;
+    }
+    if PAGES[s.menu.page] == Page::Bindings {
+        if let Some(at) = s.menu.bind_capture {
+            if pressed & BACK != 0 {
+                s.menu.bind_capture = None;
+                s.menu.note = Some("Binding cancelled.".to_owned());
+                show(s);
+            } else if let Some(&vk) = raw
+                .iter()
+                .find(|&&vk| vk != 0x1B && vk != 0x79 && !s.menu.bind_last.contains(&vk))
+            {
+                let controls = bindings::menu_controls();
+                let label = controls.get(at).map_or("control", |c| c.label);
+                s.menu.bind_capture = None;
+                s.menu.note = Some(match controls.get(at).map(|c| c.name) {
+                    Some(name) => match bindings::set_key(name, vk) {
+                        Ok(()) => format!("{label} bound."),
+                        Err(e) => format!("{label} not bound: {e}"),
+                    },
+                    None => "No control to bind.".to_owned(),
+                });
+                show(s);
+            }
+            s.menu.bind_last = raw.to_vec();
+            return true;
+        }
+        s.menu.bind_last = raw.to_vec();
     }
     let now = Instant::now();
     let mut act = pressed;
@@ -119,7 +160,12 @@ pub fn input(held: u32, anything: bool) -> bool {
         _ => {}
     }
     if act != 0 {
+        let was_capture = s.menu.bind_capture;
         act_on(s, act);
+        if s.menu.open && was_capture.is_none() && s.menu.bind_capture.is_some() {
+            // The Enter/A that started capture must not immediately bind.
+            s.menu.bind_last = raw.to_vec();
+        }
         if s.menu.open {
             show(s);
         }
@@ -129,15 +175,66 @@ pub fn input(held: u32, anything: bool) -> bool {
 
 fn close(s: &mut State) {
     s.menu.open = false;
+    super::MENU_OPEN.store(false, std::sync::atomic::Ordering::Relaxed);
+    crate::modules::gameinput::mouse::clear_wheel();
     s.menu.edit = None;
     s.menu.repeat = None;
     s.menu.note = None;
+    s.menu.bind_capture = None;
+    s.menu.bind_last.clear();
+    s.menu.bind_reset_armed = false;
     s.menu.swallow = true;
     overlay::hide();
 }
 
 fn act_on(s: &mut State, act: u32) {
     let page = s.menu.page;
+    if PAGES[page] == Page::Bindings {
+        let list = bindings::menu_controls();
+        if list.is_empty() {
+            return;
+        }
+        let reset = list.len();
+        let at = s.menu.bind_cursor.min(reset);
+        s.menu.note = None;
+        if act & UP != 0 {
+            s.menu.bind_cursor = (at + reset) % (reset + 1);
+            s.menu.bind_reset_armed = false;
+        } else if act & DOWN != 0 {
+            s.menu.bind_cursor = (at + 1) % (reset + 1);
+            s.menu.bind_reset_armed = false;
+        } else if act & (LEFT | PREV_PAGE) != 0 {
+            s.menu.page = (page + PAGES.len() - 1) % PAGES.len();
+            s.menu.bind_reset_armed = false;
+        } else if act & (RIGHT | NEXT_PAGE) != 0 {
+            s.menu.page = (page + 1) % PAGES.len();
+            s.menu.bind_reset_armed = false;
+        } else if act & CONFIRM != 0 {
+            if at == reset {
+                if s.menu.bind_reset_armed {
+                    s.menu.bind_reset_armed = false;
+                    s.menu.note = Some(match bindings::reset_to_defaults() {
+                        Ok(()) => "Bindings reset to their defaults.".to_owned(),
+                        Err(e) => format!("Bindings not reset: {e}"),
+                    });
+                } else {
+                    s.menu.bind_reset_armed = true;
+                    s.menu.note = Some(
+                        "Press Enter again to reset all bindings to their defaults.".to_owned(),
+                    );
+                }
+            } else {
+                s.menu.bind_reset_armed = false;
+                s.menu.bind_capture = Some(at);
+                s.menu.note = Some(format!("Press a key or mouse button for {}.", list[at].label));
+            }
+        } else if act & BACK != 0 {
+            close(s);
+            return;
+        }
+        sync_scroll_for_active_page(&mut s.menu);
+        return;
+    }
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let Some(&o) = list.get(at) else { return };
@@ -177,10 +274,21 @@ fn act_on(s: &mut State, act: u32) {
         close(s);
         return;
     }
-    // The cursor's row stays in view.
-    let page = s.menu.page;
-    let at = s.menu.cursor[page];
-    let top = &mut s.menu.top[page];
+    sync_scroll_for_active_page(&mut s.menu);
+}
+
+fn sync_scroll_for_active_page(menu: &mut Menu) {
+    let page = menu.page;
+    let at = if PAGES[page] == Page::Bindings {
+        menu.bind_cursor
+    } else {
+        menu.cursor[page]
+    };
+    keep_row_in_view(menu, page, at);
+}
+
+fn keep_row_in_view(menu: &mut Menu, page: usize, at: usize) {
+    let top = &mut menu.top[page];
     if at < *top {
         *top = at;
     } else if at >= *top + VISIBLE {
@@ -267,29 +375,120 @@ fn when_text(when: When) -> (&'static str, Tone) {
     }
 }
 
-/// The panel for the menu as it stands, shown from the next present.
-fn show(s: &State) {
-    let page = s.menu.page;
-    let list = on_page(s, page);
-    let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
-    let top = s.menu.top[page];
-    let mut rows = Vec::new();
+fn title_row(page: usize) -> Row {
     let mut title = vec![span(1, "Settings", Tone::Heading)];
-    let mut column = 46;
-    for (i, name) in ["Picture", "Untested"].iter().enumerate() {
+    let mut column = TAB_START_COLUMN;
+    for (i, name) in PAGE_NAMES.iter().enumerate() {
         let tone = if i == page { Tone::Value } else { Tone::Dim };
         let text = if i == page {
             format!("[{name}]")
         } else {
             format!(" {name} ")
         };
-        let width = text.len() as u16 + 2;
+        let width = text.len() as u16 + 1;
         title.push(span(column, text, tone));
         column += width;
     }
-    rows.push(row(Band::Title, title));
+    row(Band::Title, title)
+}
+
+fn show_bindings(s: &State) {
+    let page = s.menu.page;
+    let list = bindings::menu_controls();
+    let reset = list.len();
+    let rows_len = reset + 1;
+    let at = s.menu.bind_cursor.min(rows_len - 1);
+    let top = s.menu.top[page];
+    let mut rows = Vec::new();
+    rows.push(title_row(page));
+    rows.push(row(
+        Band::Plain,
+        vec![
+            span(
+                1,
+                "Select a control, then press its new key or mouse button.",
+                Tone::Dim,
+            ),
+            span(WHEN_AT + 6, format!("{}/{}", at + 1, rows_len), Tone::Dim),
+        ],
+    ));
+    rows.push(rule());
+    for slot in 0..VISIBLE {
+        let Some(index) = (top + slot < rows_len).then_some(top + slot) else {
+            rows.push(row(Band::Plain, Vec::new()));
+            continue;
+        };
+        let selected = index == at;
+        if let Some(control) = list.get(index) {
+            let label_tone = if selected { Tone::Heading } else { Tone::Text };
+            rows.push(row(
+                if selected { Band::Selected } else { Band::Plain },
+                vec![
+                    span(LABEL_AT, control.label, label_tone),
+                    span(VALUE_AT, control.keys.clone(), Tone::Value),
+                    span(WHEN_AT, "Enter", Tone::Dim),
+                ],
+            ));
+        } else {
+            let label_tone = if selected { Tone::Heading } else { Tone::Text };
+            rows.push(row(
+                if selected { Band::Selected } else { Band::Plain },
+                vec![
+                    span(LABEL_AT, "Reset all to defaults", label_tone),
+                    span(
+                        VALUE_AT,
+                        if s.menu.bind_reset_armed {
+                            "Enter again"
+                        } else {
+                            "Enter"
+                        },
+                        Tone::Value,
+                    ),
+                ],
+            ));
+        }
+    }
+    rows.push(rule());
+    let note = match s.menu.bind_capture {
+        Some(i) => list
+            .get(i)
+            .map(|control| format!("Press a key or mouse button for {} (B/Esc cancels).", control.label))
+            .unwrap_or_else(|| "Press a key or mouse button.".to_owned()),
+        None => s.menu.note.clone().unwrap_or_else(|| {
+            "Changes save to bindings.ini and apply at once; key-cap icons refresh on reload.".to_owned()
+        }),
+    };
+    rows.push(row(Band::Plain, vec![span(1, note, Tone::Later)]));
+    let hints = if s.menu.bind_capture.is_some() {
+        "Press a key or mouse button   B/Esc cancel   F10 hide"
+    } else if at == reset {
+        "Up/Down move   Left/Right page   A/Enter reset   B/Esc close   F10 hide"
+    } else {
+        "Up/Down move   Left/Right page   A/Enter rebind   B/Esc close   F10 hide"
+    };
+    rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
+    overlay::show(Panel {
+        columns: COLUMNS,
+        rows,
+    });
+}
+
+/// The panel for the menu as it stands, shown from the next present.
+fn show(s: &State) {
+    let page = s.menu.page;
+    if PAGES[page] == Page::Bindings {
+        show_bindings(s);
+        return;
+    }
+    let list = on_page(s, page);
+    let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
+    let top = s.menu.top[page];
+    let mut rows = Vec::new();
+    rows.push(title_row(page));
     let about_page = match PAGES[page] {
         Page::Picture => "Read in the title's code.",
+        Page::Controls => "Native mouse, wheel, auto-centre, and live button prompts.",
+        Page::Bindings => "Select a control, then press its new key or mouse button.",
         Page::Untested => "Read by the title; their effect on this host is not known.",
     };
     rows.push(row(
@@ -399,4 +598,41 @@ fn show(s: &State) {
         columns: COLUMNS,
         rows,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn title_tabs_fit_within_panel_columns() {
+        for page in 0..PAGES.len() {
+            let row = title_row(page);
+            for span in &row.spans {
+                let end = span.column + span.text.len() as u16;
+                assert!(
+                    end <= COLUMNS,
+                    "tab {:?} on page {page} overflows COLUMNS ({end} > {COLUMNS})",
+                    span.text
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn switching_from_bindings_does_not_corrupt_destination_scroll() {
+        let mut menu = Menu {
+            page: 2, // Bindings
+            bind_cursor: 20,
+            cursor: [0, 0, 0, 0],
+            top: [0, 0, 7, 0],
+            ..Default::default()
+        };
+        menu.page = 3; // Untested
+        sync_scroll_for_active_page(&mut menu);
+        assert_eq!(menu.top[3], 0);
+        menu.page = 2; // Back to Bindings
+        sync_scroll_for_active_page(&mut menu);
+        assert_eq!(menu.top[2], 7);
+    }
 }

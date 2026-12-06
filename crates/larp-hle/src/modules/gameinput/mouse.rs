@@ -1,0 +1,842 @@
+//! Native 1:1 mouse camera input, cursor capture, and mouse button/wheel state.
+//!
+//! Raw Input (`WM_INPUT`) deltas are accumulated here and consumed by the
+//! look-input hook in `apps/larp` (`mousehook.rs`), adding them directly to the
+//! title's `LookInputBlock` in radians.
+//!
+//! Capture management follows Darner's poll-driven design:
+//! - Cursor hiding uses `WM_SETCURSOR` (no `ShowCursor` counter loops).
+//! - Capture automatically releases on focus loss, title pause/frontend/modal
+//!   screens, or while the F10 overlay is open, and refreshes `ClipCursor`
+//!   every captured poll (staying accurate across `Alt+Enter` resizes).
+//! - Motion flushing ([`clear_motion`]) is strictly separated from focus-loss
+//!   button/wheel reset ([`clear_all`]) so paused frames and open F10 menus
+//!   never wipe held buttons or wheel pulses.
+//! - `LARP_NATIVE_MOUSE=0` disables only the 1:1 camera look hook; mouse
+//!   buttons and wheel bindings continue working normally.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
+
+const MB_LEFT: u32 = 1 << 0;
+const MB_RIGHT: u32 = 1 << 1;
+const MB_MIDDLE: u32 = 1 << 2;
+const MB_X1: u32 = 1 << 3;
+const MB_X2: u32 = 1 << 4;
+
+/// Mouse wheel pseudo virtual keys (unassigned VK 0x0E / 0x0F).
+pub(super) const WHEEL_UP: u8 = 0x0E;
+pub(super) const WHEEL_DOWN: u8 = 0x0F;
+const WHEEL_DELTA: i32 = 120;
+const WHEEL_PULSE_MS: u64 = 70;
+const WHEEL_GAP_MS: u64 = 40;
+const WHEEL_QUEUE_MAX: usize = 16;
+
+#[derive(Default)]
+struct Wheel {
+    rest: i32,
+    queue: VecDeque<u8>,
+    now: Option<(u8, u64)>,
+    free_at: u64,
+}
+
+impl Wheel {
+    fn scroll(&mut self, delta: i32) {
+        if delta != 0 && self.rest != 0 && (delta < 0) != (self.rest < 0) {
+            self.rest = 0;
+        }
+        self.rest = self.rest.saturating_add(delta);
+        let key = if self.rest > 0 { WHEEL_UP } else { WHEEL_DOWN };
+        let n = (self.rest / WHEEL_DELTA).unsigned_abs() as usize;
+        self.rest %= WHEEL_DELTA;
+        for _ in 0..n {
+            if self.queue.len() < WHEEL_QUEUE_MAX {
+                self.queue.push_back(key);
+            }
+        }
+    }
+
+    fn poll(&mut self, ms: u64) -> Option<u8> {
+        if let Some((key, until)) = self.now {
+            if ms < until {
+                return Some(key);
+            }
+            self.now = None;
+            self.free_at = until + WHEEL_GAP_MS;
+        }
+        if ms >= self.free_at
+            && let Some(key) = self.queue.pop_front()
+        {
+            self.now = Some((key, ms + WHEEL_PULSE_MS));
+            return Some(key);
+        }
+        None
+    }
+}
+
+static WHEEL: LazyLock<Mutex<Wheel>> = LazyLock::new(|| Mutex::new(Wheel::default()));
+static WHEEL_START: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+fn wheel() -> MutexGuard<'static, Wheel> {
+    WHEEL.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn wheel_scroll(delta: i32) {
+    let menu_open = crate::settings::menu_open();
+    if !menu_open && crate::settings::menu_suppressed() {
+        // Ignore wheel events during post-close swallow so they don't queue
+        // a stray pulse for gameplay.
+        return;
+    }
+    if !enabled() || captured() || menu_open || super::radial::menu_or_paused() {
+        wheel().scroll(delta);
+    }
+}
+
+/// The wheel pseudo-key active for this poll, if any.
+pub(super) fn wheel_key() -> Option<u8> {
+    let ms = WHEEL_START.elapsed().as_millis() as u64;
+    wheel().poll(ms)
+}
+
+static RAW_DX: AtomicI32 = AtomicI32::new(0);
+static RAW_DY: AtomicI32 = AtomicI32::new(0);
+static BUTTONS: AtomicU32 = AtomicU32::new(0);
+static CAPTURED: AtomicBool = AtomicBool::new(false);
+static RAW_WINDOW: AtomicUsize = AtomicUsize::new(0);
+static UI_WAS_ON: AtomicBool = AtomicBool::new(false);
+/// Mouse buttons held across a menu/map -> world transition, swallowed until released.
+static UI_SWALLOWED: AtomicU32 = AtomicU32::new(0);
+
+static ENABLED: LazyLock<bool> =
+    LazyLock::new(|| env_flag("LARP_NATIVE_MOUSE", "DARNER_NATIVE_MOUSE", true));
+static SENS_BITS: LazyLock<AtomicU32> = LazyLock::new(|| {
+    let value = env_f32("LARP_MOUSE_SENS", "DARNER_MOUSE_SENS", 0.0015)
+        .filter(|v| v.is_finite() && *v > 0.0001)
+        .unwrap_or(0.0015)
+        .clamp(0.0001, 0.05);
+    AtomicU32::new(value.to_bits())
+});
+static INVERT_Y: LazyLock<AtomicBool> = LazyLock::new(|| {
+    AtomicBool::new(env_flag("LARP_MOUSE_INVERT_Y", "DARNER_MOUSE_INVERT_Y", false))
+});
+
+/// Vehicle camera auto-centre policy: `0 = auto` (bypass while mouse looking),
+/// `1 = off` (always bypass), `2 = on` (never bypass).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AutoCentre {
+    Auto = 0,
+    Off = 1,
+    On = 2,
+}
+
+static AUTO_CENTRE: AtomicU8 = AtomicU8::new(AutoCentre::Auto as u8);
+
+pub fn auto_centre() -> AutoCentre {
+    match AUTO_CENTRE.load(Ordering::Relaxed) {
+        1 => AutoCentre::Off,
+        2 => AutoCentre::On,
+        _ => AutoCentre::Auto,
+    }
+}
+
+pub fn set_auto_centre(mode: AutoCentre) {
+    AUTO_CENTRE.store(mode as u8, Ordering::Relaxed);
+}
+
+/// Whether `camFollowAutoCenter::Update` should be bypassed right now.
+pub fn auto_centre_bypassed() -> bool {
+    match auto_centre() {
+        AutoCentre::Off => true,
+        AutoCentre::On => false,
+        AutoCentre::Auto => captured() && super::arbiter::mouse_look_recent(),
+    }
+}
+
+/// Counts older than this when the look hook runs again are dropped so
+/// returning from a pause screen, map, or cutscene never jumps the camera.
+const STALE_US: u64 = 100_000;
+/// Window within which a second blended camera block receives the same frame's counts.
+const BLEND_WINDOW_US: u64 = 1_500;
+
+fn now_us() -> u64 {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    START.elapsed().as_micros() as u64 + 1
+}
+
+static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
+/// `(last_block, last_us, last_dx, last_dy)` for blended cameras.
+static LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
+
+/// Serializes cursor capture/release transitions and caches the active clip rect
+/// so Wayland `ClipCursor` is only updated on transitions or window resizes.
+#[cfg(windows)]
+static CAPTURE_LOCK: Mutex<Option<(usize, (i32, i32, i32, i32))>> = Mutex::new(None);
+
+fn env_flag(primary: &str, fallback: &str, default: bool) -> bool {
+    std::env::var(primary)
+        .or_else(|_| std::env::var(fallback))
+        .ok()
+        .map_or(default, |v| {
+            let v = v.trim();
+            !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"))
+        })
+}
+
+fn env_f32(primary: &str, fallback: &str, default: f32) -> Option<f32> {
+    std::env::var(primary)
+        .or_else(|_| std::env::var(fallback))
+        .ok()
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .or(Some(default))
+}
+
+/// Whether the native 1:1 mouse camera look detour is enabled.
+pub fn enabled() -> bool {
+    *ENABLED
+}
+
+/// Whether the title window currently owns the pointer for gameplay look.
+pub fn captured() -> bool {
+    CAPTURED.load(Ordering::Relaxed)
+}
+
+pub fn sensitivity() -> f32 {
+    f32::from_bits(SENS_BITS.load(Ordering::Relaxed))
+}
+
+pub fn set_sensitivity(value: f32) {
+    if value.is_finite() {
+        SENS_BITS.store(value.clamp(0.0001, 0.05).to_bits(), Ordering::Relaxed);
+    }
+}
+
+pub fn invert_y() -> bool {
+    INVERT_Y.load(Ordering::Relaxed)
+}
+
+pub fn set_invert_y(value: bool) {
+    INVERT_Y.store(value, Ordering::Relaxed);
+}
+
+fn zoom_scale(value: f32) -> f32 {
+    if value.is_finite() && (0.02..=2.0).contains(&value) {
+        value
+    } else {
+        1.0
+    }
+}
+
+/// Camera radians for a raw mouse delta.
+pub fn camera_delta(
+    dx: i32,
+    dy: i32,
+    sens: f32,
+    zoom_x: f32,
+    zoom_y: f32,
+    invert_y: bool,
+) -> (f32, f32) {
+    let dh = -(dx as f32) * sens * zoom_scale(zoom_x);
+    let dp = if invert_y { dy as f32 } else { -(dy as f32) } * sens * zoom_scale(zoom_y);
+    (dh, dp)
+}
+
+/// Raw movement accumulated since the last read, for the quick-select wheel.
+pub(super) fn take_raw_delta() -> (i32, i32) {
+    let dx = RAW_DX.swap(0, Ordering::AcqRel);
+    let dy = RAW_DY.swap(0, Ordering::AcqRel);
+    if dx != 0 || dy != 0 {
+        super::arbiter::note_mouse_motion(dx, dy);
+    }
+    (dx, dy)
+}
+
+/// Raw delta for one camera look pull, using monotonic microsecond timing
+/// (matching parent `larp` / Darner):
+/// - Drops stale deltas after [`STALE_US`] (cutscenes, maps, pauses).
+/// - Shares the delta with a *different* blended camera block within [`BLEND_WINDOW_US`].
+/// - Always drains fresh raw counts when the same camera block runs again.
+pub fn take_frame_delta(block: usize) -> (i32, i32) {
+    take_frame_delta_at(now_us(), block)
+}
+
+fn take_frame_delta_at(now: u64, block: usize) -> (i32, i32) {
+    let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
+    if !captured() || (last != 0 && now.saturating_sub(last) > STALE_US) {
+        RAW_DX.store(0, Ordering::Relaxed);
+        RAW_DY.store(0, Ordering::Relaxed);
+        *LATCH.lock().unwrap_or_else(PoisonError::into_inner) = (0, 0, 0, 0);
+        return (0, 0);
+    }
+    let mut latch = LATCH.lock().unwrap_or_else(PoisonError::into_inner);
+    let (last_block, last_us, last_dx, last_dy) = *latch;
+    if last_block != 0 && block != last_block && now.saturating_sub(last_us) < BLEND_WINDOW_US {
+        return (last_dx, last_dy);
+    }
+    let dx = RAW_DX.swap(0, Ordering::AcqRel);
+    let dy = RAW_DY.swap(0, Ordering::AcqRel);
+    if dx != 0 || dy != 0 {
+        super::arbiter::note_mouse_motion(dx, dy);
+    }
+    *latch = (block, now, dx, dy);
+    (dx, dy)
+}
+
+/// Clears only accumulated mouse motion and the frame latch (never wipes buttons/wheel).
+pub fn clear_motion() {
+    RAW_DX.store(0, Ordering::Relaxed);
+    RAW_DY.store(0, Ordering::Relaxed);
+    *LATCH.lock().unwrap_or_else(PoisonError::into_inner) = (0, 0, 0, 0);
+}
+
+/// Clears queued scroll wheel pulses (used when closing the F10 overlay).
+pub(crate) fn clear_wheel() {
+    *wheel() = Wheel::default();
+}
+
+/// Whether any mouse button is currently held down (for F10 close-swallow gate).
+/// Cross-checks `GetAsyncKeyState` on Windows so a button released outside the
+/// window can never stay stuck in `BUTTONS` and wedge input suppression.
+pub(super) fn any_button_down() -> bool {
+    let bits = BUTTONS.load(Ordering::Relaxed);
+    if bits == 0 {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        let mut live = 0u32;
+        for (bit, vk) in [
+            (MB_LEFT, 1i32),
+            (MB_RIGHT, 2),
+            (MB_MIDDLE, 4),
+            (MB_X1, 5),
+            (MB_X2, 6),
+        ] {
+            if bits & bit != 0 {
+                // SAFETY: plain key-state query for VK 1..=6.
+                if unsafe { GetAsyncKeyState(vk) } < 0 {
+                    live |= bit;
+                } else {
+                    BUTTONS.fetch_and(!bit, Ordering::Relaxed);
+                }
+            }
+        }
+        return live != 0;
+    }
+    #[cfg(not(windows))]
+    {
+        bits != 0
+    }
+}
+
+/// Clears motion, buttons, and wheel queue (only on focus loss).
+pub fn clear_all() {
+    clear_motion();
+    BUTTONS.store(0, Ordering::Relaxed);
+    *wheel() = Wheel::default();
+}
+
+/// Bitmask of physically held mouse buttons (`1 << vk` for VK 1, 2, 4, 5, 6).
+#[cfg(windows)]
+fn physical_buttons() -> u32 {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    [1u8, 2, 4, 5, 6]
+        .into_iter()
+        .filter(|vk| {
+            // SAFETY: plain key-state query for VK 1..=6.
+            unsafe { GetAsyncKeyState(i32::from(*vk)) < 0 }
+        })
+        .fold(0u32, |v, vk| v | (1 << vk))
+}
+
+#[cfg(not(windows))]
+fn physical_buttons() -> u32 {
+    0
+}
+
+/// Synchronizes menu/map UI mode transitions and returns the synthetic pad
+/// generated by menu/map mouse actions, plus whether gameplay mouse bindings
+/// should be suppressed because a title menu or map currently owns the mouse.
+pub(super) fn poll_ui() -> (super::menumouse::UiMode, super::PadState) {
+    use super::menumouse::UiMode;
+    let ui = super::menuhook::ui_mode();
+    let physical = physical_buttons();
+    let was_ui = UI_WAS_ON.swap(ui != UiMode::None, Ordering::Relaxed);
+    if ui != UiMode::None && !was_ui {
+        BUTTONS.store(0, Ordering::Relaxed);
+        *wheel() = Wheel::default();
+    } else if ui == UiMode::None && was_ui {
+        UI_SWALLOWED.store(physical, Ordering::Relaxed);
+        BUTTONS.store(0, Ordering::Relaxed);
+    }
+    UI_SWALLOWED.fetch_and(physical, Ordering::Relaxed);
+    let pad = super::menumouse::pad(ui, physical);
+    (ui, pad)
+}
+
+/// Whether a mouse button (`Mouse1`–`Mouse5`) is currently pressed for gameplay bindings.
+pub(super) fn button(vk: u8) -> bool {
+    if UI_SWALLOWED.load(Ordering::Relaxed) & (1 << vk) != 0 {
+        return false;
+    }
+    let bit = match vk {
+        1 => MB_LEFT,
+        2 => MB_RIGHT,
+        4 => MB_MIDDLE,
+        5 => MB_X1,
+        6 => MB_X2,
+        _ => return false,
+    };
+    if enabled() && !captured() && !super::radial::menu_or_paused() && !super::menuhook::map_active() {
+        return false;
+    }
+    if BUTTONS.load(Ordering::Relaxed) & bit != 0 {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        if captured() {
+            // SAFETY: plain key-state query for VK 1..=6.
+            return unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
+        }
+    }
+    false
+}
+
+/// The mouse buttons and wheel pseudo-keys down now, queried ONLY while the F10
+/// menu is actively open (so gameplay polls never race with `wheel_key()`).
+pub(super) fn pressed_vks_for_menu() -> Vec<u8> {
+    let b = BUTTONS.load(Ordering::Relaxed);
+    let mut out = Vec::with_capacity(6);
+    for (bit, vk) in [
+        (MB_LEFT, 1),
+        (MB_RIGHT, 2),
+        (MB_MIDDLE, 4),
+        (MB_X1, 5),
+        (MB_X2, 6),
+    ] {
+        if b & bit != 0 {
+            out.push(vk);
+        }
+    }
+    if let Some(key) = wheel_key() {
+        out.push(key);
+    }
+    out
+}
+
+/// Called from the input poll loop to keep mouse capture synchronized with
+/// window focus, F10 overlay state, and title pause/menu/map/modal screens.
+#[cfg(windows)]
+pub(super) fn sync_capture(menu_open: bool, title_paused: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+    // SAFETY: plain foreground window & process ID queries.
+    let hwnd = unsafe { wm::GetForegroundWindow() };
+    let mut pid = 0u32;
+    if !hwnd.is_null() {
+        unsafe { wm::GetWindowThreadProcessId(hwnd, &mut pid) };
+    }
+    let ours = !hwnd.is_null() && pid == std::process::id();
+    if !ours
+        || menu_open
+        || larp_gpu::pipeline::holding_input()
+        || !enabled()
+        || title_paused
+        || super::menuhook::map_active()
+    {
+        release_capture(if ours { hwnd } else { std::ptr::null_mut() });
+        return;
+    }
+    hold_capture(hwnd);
+}
+
+#[cfg(not(windows))]
+pub(super) fn sync_capture(_menu_open: bool, _title_paused: bool) {}
+
+#[cfg(windows)]
+fn client_rect(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<windows_sys::Win32::Foundation::RECT> {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+    let mut rect = RECT::default();
+    // SAFETY: plain window coordinate queries.
+    unsafe {
+        if wm::GetClientRect(hwnd, &mut rect) == 0 || rect.right <= 4 || rect.bottom <= 4 {
+            return None;
+        }
+        let mut tl = POINT { x: 0, y: 0 };
+        let mut br = POINT { x: rect.right, y: rect.bottom };
+        if ClientToScreen(hwnd, &mut tl) == 0 || ClientToScreen(hwnd, &mut br) == 0 {
+            return None;
+        }
+        if br.x - tl.x <= 4 || br.y - tl.y <= 4 {
+            return None;
+        }
+        Some(RECT {
+            left: tl.x + 1,
+            top: tl.y + 1,
+            right: br.x - 1,
+            bottom: br.y - 1,
+        })
+    }
+}
+
+#[cfg(windows)]
+fn hold_capture(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+    let mut last_clip = CAPTURE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    // Re-verify foreground and eligibility under CAPTURE_LOCK so focus loss on
+    // the window thread can never interleave with ClipCursor.
+    if hwnd.is_null()
+        || !enabled()
+        || crate::settings::menu_open()
+        || super::radial::menu_or_paused()
+        || super::menuhook::map_active()
+        || larp_gpu::pipeline::holding_input()
+        // SAFETY: plain foreground window query.
+        || unsafe { wm::GetForegroundWindow() } != hwnd
+    {
+        return;
+    }
+    let Some(rect) = client_rect(hwnd) else {
+        return;
+    };
+    let key = (hwnd as usize, (rect.left, rect.top, rect.right, rect.bottom));
+    let was_captured = CAPTURED.load(Ordering::Acquire);
+    // Only call ClipCursor when entering capture or when the window rect changed,
+    // and NEVER call SetCursorPos during raw WM_INPUT look (avoids Wayland stutter).
+    if !was_captured || *last_clip != Some(key) {
+        // SAFETY: clip cursor within the active title window's client area.
+        if unsafe { wm::ClipCursor(&rect) } == 0 {
+            return;
+        }
+        *last_clip = Some(key);
+    }
+    if !CAPTURED.swap(true, Ordering::AcqRel) {
+        clear_motion();
+        // SAFETY: asks the window's thread to hide the cursor via WM_SETCURSOR.
+        unsafe {
+            wm::PostMessageW(
+                hwnd,
+                wm::WM_SETCURSOR,
+                hwnd as usize,
+                (wm::HTCLIENT as isize) | ((wm::WM_MOUSEMOVE as isize) << 16),
+            );
+        }
+        tracing::debug!("mouse: captured for native camera look");
+    }
+}
+
+#[cfg(windows)]
+fn release_capture(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+    let mut last_clip = CAPTURE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    *last_clip = None;
+    if CAPTURED.swap(false, Ordering::AcqRel) {
+        clear_motion();
+        // SAFETY: unclips cursor and asks window thread to restore cursor via WM_SETCURSOR.
+        unsafe {
+            wm::ClipCursor(std::ptr::null());
+            if !hwnd.is_null() {
+                wm::PostMessageW(
+                    hwnd,
+                    wm::WM_SETCURSOR,
+                    hwnd as usize,
+                    (wm::HTCLIENT as isize) | ((wm::WM_MOUSEMOVE as isize) << 16),
+                );
+            }
+        }
+        tracing::debug!("mouse: released");
+    }
+}
+
+#[cfg(windows)]
+pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
+
+    if hwnd.is_null() {
+        return;
+    }
+    let this = hwnd as usize;
+    if RAW_WINDOW.load(Ordering::Acquire) == this {
+        return;
+    }
+    let rid = RAWINPUTDEVICE {
+        usUsagePage: 0x01,
+        usUsage: 0x02,
+        dwFlags: 0,
+        hwndTarget: hwnd,
+    };
+    // SAFETY: one valid RAWINPUTDEVICE naming a window of this process, on its thread.
+    let ok = unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) };
+    if ok == 0 {
+        tracing::warn!(
+            error = %std::io::Error::last_os_error(),
+            "mouse: RegisterRawInputDevices failed"
+        );
+    } else {
+        RAW_WINDOW.store(this, Ordering::Release);
+        tracing::info!(
+            native_look = enabled(),
+            sensitivity = sensitivity(),
+            invert_y = invert_y(),
+            "mouse: Raw Input registered"
+        );
+    }
+}
+
+#[cfg(windows)]
+pub fn handle_window_message(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> Option<isize> {
+    use super::menumouse::UiMode;
+    use windows_sys::Win32::UI::Input::{
+        GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTHEADER, RID_INPUT,
+        RIM_TYPEMOUSE,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+    if hwnd.is_null() {
+        return None;
+    }
+    let this = hwnd as usize;
+    if message == wm::WM_NCDESTROY {
+        if RAW_WINDOW
+            .compare_exchange(this, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            clear_all();
+            super::menumouse::reset();
+            release_capture(hwnd);
+        }
+        return None;
+    }
+
+    // Lazily register raw mouse input on whichever process window currently holds focus.
+    // SAFETY: plain foreground window query on the window thread.
+    if unsafe { wm::GetForegroundWindow() } == hwnd && RAW_WINDOW.load(Ordering::Acquire) != this {
+        register_raw_mouse(hwnd);
+    }
+
+    // Always consume WM_INPUT when captured before routing UI messages.
+    if message == wm::WM_INPUT {
+        if !CAPTURED.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut raw = [0u64; 8];
+        let mut size = size_of_val(&raw) as u32;
+        // SAFETY: 64-byte aligned stack buffer for x64 RAWINPUT (48 bytes).
+        let got = unsafe {
+            GetRawInputData(
+                lparam as HRAWINPUT,
+                RID_INPUT,
+                raw.as_mut_ptr().cast(),
+                &mut size,
+                size_of::<RAWINPUTHEADER>() as u32,
+            )
+        };
+        if got != u32::MAX
+            && (got as usize) >= size_of::<RAWINPUTHEADER>()
+            // SAFETY: aligned buffer holding at least RAWINPUTHEADER.
+            && unsafe { (*(raw.as_ptr() as *const RAWINPUT)).header.dwType } == RIM_TYPEMOUSE
+        {
+            // SAFETY: `dwType` is `RIM_TYPEMOUSE`.
+            let mouse = unsafe { (*(raw.as_ptr() as *const RAWINPUT)).data.mouse };
+            if (mouse.usFlags & MOUSE_MOVE_ABSOLUTE as u16) == 0 {
+                RAW_DX.fetch_add(mouse.lLastX, Ordering::Relaxed);
+                RAW_DY.fetch_add(mouse.lLastY, Ordering::Relaxed);
+            }
+        }
+        return None;
+    }
+
+    // On the title's menus and map: show the system cursor and let `menumouse` drive it.
+    let ui = super::menuhook::ui_mode();
+    if ui != UiMode::None {
+        match message {
+            wm::WM_SETCURSOR if (lparam & 0xFFFF) as u32 == wm::HTCLIENT => {
+                // SAFETY: system arrow cursor on the window thread.
+                unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
+                return Some(1);
+            }
+            wm::WM_KILLFOCUS => {
+                clear_all();
+                super::menumouse::reset();
+                release_capture(hwnd);
+            }
+            wm::WM_ACTIVATEAPP if wparam == 0 => {
+                clear_all();
+                super::menumouse::reset();
+                release_capture(hwnd);
+            }
+            wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN if wparam == 0x79 => {
+                release_capture(hwnd);
+            }
+            _ => {
+                super::menumouse::window_message(ui, hwnd, message, wparam, lparam);
+            }
+        }
+        return None;
+    }
+
+    match message {
+        wm::WM_KILLFOCUS => {
+            clear_all();
+            super::menumouse::reset();
+            release_capture(hwnd);
+            None
+        }
+        wm::WM_ACTIVATEAPP if wparam == 0 => {
+            clear_all();
+            super::menumouse::reset();
+            release_capture(hwnd);
+            None
+        }
+        wm::WM_ACTIVATE if (wparam & 0xFFFF) == 0 => {
+            clear_all();
+            super::menumouse::reset();
+            release_capture(hwnd);
+            None
+        }
+        wm::WM_SETCURSOR
+            if CAPTURED.load(Ordering::Acquire) && (lparam & 0xFFFF) as u32 == wm::HTCLIENT =>
+        {
+            // SAFETY: called on the window's own thread.
+            unsafe { wm::SetCursor(std::ptr::null_mut()) };
+            Some(1)
+        }
+        wm::WM_LBUTTONDOWN | wm::WM_LBUTTONDBLCLK => {
+            if !crate::settings::menu_suppressed() {
+                super::arbiter::note_mouse_action();
+            }
+            BUTTONS.fetch_or(MB_LEFT, Ordering::Relaxed);
+            None
+        }
+        wm::WM_LBUTTONUP => {
+            BUTTONS.fetch_and(!MB_LEFT, Ordering::Relaxed);
+            None
+        }
+        wm::WM_RBUTTONDOWN | wm::WM_RBUTTONDBLCLK => {
+            if !crate::settings::menu_suppressed() {
+                super::arbiter::note_mouse_action();
+            }
+            BUTTONS.fetch_or(MB_RIGHT, Ordering::Relaxed);
+            None
+        }
+        wm::WM_RBUTTONUP => {
+            BUTTONS.fetch_and(!MB_RIGHT, Ordering::Relaxed);
+            None
+        }
+        wm::WM_MBUTTONDOWN | wm::WM_MBUTTONDBLCLK => {
+            if !crate::settings::menu_suppressed() {
+                super::arbiter::note_mouse_action();
+            }
+            BUTTONS.fetch_or(MB_MIDDLE, Ordering::Relaxed);
+            None
+        }
+        wm::WM_MBUTTONUP => {
+            BUTTONS.fetch_and(!MB_MIDDLE, Ordering::Relaxed);
+            None
+        }
+        wm::WM_XBUTTONDOWN | wm::WM_XBUTTONUP => {
+            let up = message == wm::WM_XBUTTONUP;
+            let button = match (wparam >> 16) as u16 {
+                1 => MB_X1,
+                2 => MB_X2,
+                _ => return None,
+            };
+            if up {
+                BUTTONS.fetch_and(!button, Ordering::Relaxed);
+            } else {
+                if !crate::settings::menu_suppressed() {
+                    super::arbiter::note_mouse_action();
+                }
+                BUTTONS.fetch_or(button, Ordering::Relaxed);
+            }
+            None
+        }
+        wm::WM_MOUSEWHEEL => {
+            let delta = ((wparam >> 16) as u16) as i16;
+            if delta != 0 && !crate::settings::menu_suppressed() {
+                super::arbiter::note_mouse_action();
+            }
+            wheel_scroll(i32::from(delta));
+            None
+        }
+        wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN if wparam == 0x79 => {
+            release_capture(hwnd);
+            None
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn camera_delta_is_linear_in_mouse_counts() {
+        let (h1, p1) = camera_delta(10, -4, 0.0015, 1.0, 1.0, false);
+        let (h2, p2) = camera_delta(20, -8, 0.0015, 1.0, 1.0, false);
+        assert!((h2 - 2.0 * h1).abs() < 1e-6);
+        assert!((p2 - 2.0 * p1).abs() < 1e-6);
+        assert!(h1 < 0.0);
+        assert!(p1 > 0.0);
+    }
+
+    #[test]
+    fn clear_motion_preserves_buttons_and_wheel() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        clear_all();
+        BUTTONS.store(MB_LEFT, Ordering::Relaxed);
+        wheel().scroll(120);
+        RAW_DX.store(25, Ordering::Relaxed);
+        clear_motion();
+        assert_eq!(RAW_DX.load(Ordering::Relaxed), 0);
+        assert_eq!(BUTTONS.load(Ordering::Relaxed), MB_LEFT);
+        assert!(wheel_key().is_some());
+        clear_all();
+        assert_eq!(BUTTONS.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn frame_delta_shares_across_blended_blocks_and_drops_stale_counts() {
+        let _arbiter_guard = super::super::arbiter::TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        CAPTURED.store(true, Ordering::Relaxed);
+        LAST_LOOK_US.store(0, Ordering::Relaxed);
+        clear_all();
+        RAW_DX.store(12, Ordering::Relaxed);
+        RAW_DY.store(-7, Ordering::Relaxed);
+        // First camera block consumes the delta.
+        assert_eq!(take_frame_delta_at(10_000, 0x1000), (12, -7));
+        // A second distinct blended block within 1.5 ms shares the same delta.
+        assert_eq!(take_frame_delta_at(10_500, 0x2000), (12, -7));
+        // The same block called again drains only newly arrived counts (never double-applies old ones).
+        RAW_DX.store(3, Ordering::Relaxed);
+        assert_eq!(take_frame_delta_at(11_000, 0x1000), (3, 0));
+        // Counts older than STALE_US (returning from map/cutscene) are dropped.
+        RAW_DX.store(99, Ordering::Relaxed);
+        assert_eq!(take_frame_delta_at(11_000 + STALE_US + 50, 0x1000), (0, 0));
+        CAPTURED.store(false, Ordering::Relaxed);
+        LAST_LOOK_US.store(0, Ordering::Relaxed);
+        clear_all();
+    }
+}

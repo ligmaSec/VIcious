@@ -80,7 +80,7 @@ pub extern "system" fn CreateWindowExW(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
         )
     };
-    hook(hwnd);
+    hook(hwnd, parent.is_null());
     hwnd
 }
 
@@ -106,7 +106,7 @@ pub extern "system" fn CreateWindowExA(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
         )
     };
-    hook(hwnd);
+    hook(hwnd, parent.is_null());
     hwnd
 }
 
@@ -149,7 +149,7 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
 }
 
 /// Puts our procedure in front of the title's.
-fn hook(hwnd: HWND) {
+fn hook(hwnd: HWND, top_level: bool) {
     if hwnd.is_null() {
         return;
     }
@@ -159,6 +159,9 @@ fn hook(hwnd: HWND) {
         let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
+    }
+    if top_level && unsafe { wm::IsWindowVisible(hwnd) } != 0 {
+        super::gameinput::mouse::register_raw_mouse(hwnd);
     }
 }
 
@@ -188,6 +191,11 @@ extern "system" fn window_proc(
     // monitor, or goes back.
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
+    }
+    if let Some(result) =
+        super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam)
+    {
+        return result;
     }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {

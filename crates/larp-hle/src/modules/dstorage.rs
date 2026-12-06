@@ -1023,7 +1023,7 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
             .map(|()| out.len())
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
         None => inflate(source, out)
-            .map(|n| super::ps5_icons::maybe_replace_gfx(out, n))
+            .map(|n| super::prompts::on_dstorage_inflate(out, n))
             .map_err(|hr| fail(request, hr, "zlib")),
     }
 }

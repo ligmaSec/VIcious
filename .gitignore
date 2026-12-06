@@ -12,3 +12,6 @@ deps/
 shader-replace/
 *.log
 .DS_Store
+
+# The user's keyboard/mouse bindings (F10 edits this file).
+/bindings.ini

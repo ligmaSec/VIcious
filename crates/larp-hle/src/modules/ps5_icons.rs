@@ -13,10 +13,9 @@
 //! invalid, the title keeps its stock Xbox assets.
 //!
 //! `LARP_DUALSENSE_ICONS` (falling back to `VICTORY_DUALSENSE_ICONS`) decides
-//! whether they are used: `1` always, `0` never, and `auto` (the default)
-//! only when a DualSense or DualShock 4 is connected the first time the title
-//! loads one of these assets. The title loads them once, so a controller
-//! plugged in later takes effect at the next start.
+//! whether they are used: `1` always forces PlayStation prompts, `0` disables
+//! them, and `auto` (the default) preloads the PS5 assets so the live prompt
+//! arbiter can switch dynamically between PlayStation, Xbox, and Keyboard/Mouse.
 
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -52,7 +51,7 @@ fn icons_dir_from_env() -> Option<PathBuf> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Mode {
+pub(crate) enum Mode {
     Off,
     On,
     Auto,
@@ -67,16 +66,23 @@ fn parse_mode(raw: Option<&str>) -> Mode {
     }
 }
 
-fn mode_from_env() -> Mode {
-    let raw = std::env::var("LARP_DUALSENSE_ICONS")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| std::env::var("VICTORY_DUALSENSE_ICONS").ok());
-    parse_mode(raw.as_deref())
+pub(crate) fn env_mode() -> Mode {
+    static MODE: LazyLock<Mode> = LazyLock::new(|| {
+        let raw = std::env::var("LARP_DUALSENSE_ICONS")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| std::env::var("VICTORY_DUALSENSE_ICONS").ok());
+        parse_mode(raw.as_deref())
+    });
+    *MODE
 }
 
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+pub(crate) fn is_icon_movie(data: &[u8]) -> bool {
+    is_xbox_icon_movie(data)
 }
 
 fn is_xbox_icon_movie(data: &[u8]) -> bool {
@@ -182,32 +188,35 @@ fn load_icons() -> Icons {
     let Some(dir) = icons_dir_from_env() else {
         return stock;
     };
-    match mode_from_env() {
-        Mode::On => load_icons_from_dir(&dir),
+    match env_mode() {
         Mode::Off => {
             tracing::info!("ps5 icons: off (LARP_DUALSENSE_ICONS=0); keeping Xbox icons");
             stock
         }
-        Mode::Auto => match larp_loader::sony_pad::connected_kind() {
-            Some(kind) => {
-                tracing::info!(kind = kind.name(), "ps5 icons: Sony controller connected");
-                load_icons_from_dir(&dir)
-            }
-            None => {
-                tracing::info!(
-                    "ps5 icons: no DualSense or DualShock 4 connected; keeping Xbox icons \
-                     (LARP_DUALSENSE_ICONS=1 forces PlayStation icons)"
-                );
-                stock
-            }
-        },
+        // Always preload custom PS5 assets when configured and not explicitly
+        // disabled so dynamic hot-swapping to DualSense/DS4 mid-session uses
+        // the real PlayStation icons immediately.
+        Mode::On | Mode::Auto => load_icons_from_dir(&dir),
     }
 }
 
-/// If `path` targets `\data\ttdb\ui\platform.ttpf` and a PS5 override exists,
-/// returns the NUL-terminated host wide path to open instead.
+/// The loaded custom PS5 `input_icons.gfx` bytes, if configured and enabled.
+pub(crate) fn custom_gfx() -> Option<&'static [u8]> {
+    if env_mode() == Mode::Off {
+        return None;
+    }
+    ICONS.gfx.as_deref()
+}
+
+/// If `path` targets `\data\ttdb\ui\platform.ttpf` and a PS5 override should be
+/// active, returns the NUL-terminated host wide path to open instead.
+/// The decision is latched on the first open so repeated queries stay consistent.
 pub(crate) fn ttpf_override(path: &[u16]) -> Option<Vec<u16>> {
     if !is_platform_ttpf_wide(path) {
+        return None;
+    }
+    static USE_PS5_TTPF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*USE_PS5_TTPF.get_or_init(super::prompts::should_use_ps5_ttpf) {
         return None;
     }
     let wide = ICONS.ttpf_wide.as_ref()?;
@@ -217,21 +226,7 @@ pub(crate) fn ttpf_override(path: &[u16]) -> Option<Vec<u16>> {
     Some(wide.clone())
 }
 
-/// Inspects a freshly zlib-inflated `dstorage` buffer; if it is the Xbox
-/// Scaleform input-icon movie and a converted PS5 movie is loaded, replaces
-/// `out` in place (zero-filling any trailing slack) and returns `out.len()`.
-pub(crate) fn maybe_replace_gfx(out: &mut [u8], written: usize) -> usize {
-    let check_len = written.min(out.len());
-    if !is_xbox_icon_movie(&out[..check_len]) {
-        return written;
-    }
-    let Some(gfx) = ICONS.gfx.as_deref() else {
-        return written;
-    };
-    replace_gfx_slice(out, written, gfx)
-}
-
-fn replace_gfx_slice(out: &mut [u8], written: usize, gfx: &[u8]) -> usize {
+pub(crate) fn replace_gfx_slice(out: &mut [u8], written: usize, gfx: &[u8]) -> usize {
     if out.len() < gfx.len() {
         if !TOO_BIG_LOGGED.swap(true, Ordering::Relaxed) {
             tracing::warn!(

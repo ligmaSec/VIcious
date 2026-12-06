@@ -243,13 +243,14 @@ impl Scripted {
 }
 
 impl Source for Scripted {
-    fn pad(&mut self, slot: usize) -> Option<PadState> {
+    fn pad(&mut self, slot: usize) -> Option<(PadState, super::arbiter::PadFamily)> {
         let host = self.host.pad(slot);
         if slot != 0 {
             return host;
         }
         self.advance();
-        Some(self.over(host.unwrap_or_default()))
+        let (pad, family) = host.unwrap_or((PadState::default(), super::arbiter::PadFamily::Xbox));
+        Some((self.over(pad), family))
     }
     fn keys(&mut self) -> Vec<super::KeyState> {
         self.host.keys()

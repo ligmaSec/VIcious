@@ -1146,6 +1146,71 @@ pub struct Speech {
     pub prepare_with_dsp: Function,
 }
 
+/// The HUD's quick-select wheel, pause/modal flags, and vehicle seat ECS globals.
+///
+/// Sampled strictly on the title's camera/UI thread and published as atomics for
+/// the input polling thread (never walked cross-thread).
+#[derive(Debug, Clone, Copy)]
+pub struct HudWheel {
+    /// Offset of the HUD manager pointer.
+    pub ui_hud_mgr: usize,
+    /// Offset of the HUD component's standard-state vtable function.
+    pub std_state_vfn: usize,
+    /// `joaat("hud_quick_select")`, `joaat("pause_menu")`, `joaat("shop_menu")`.
+    pub quick_select: u32,
+    pub pause_menu: u32,
+    pub shop_menu: u32,
+    /// Offsets of the one-byte frontend/pause flags.
+    pub ui_frontend_active: usize,
+    pub user_pause: usize,
+    pub menu_pause: usize,
+    pub sys_pause: usize,
+    /// Four-byte extra pause flag.
+    pub extra_pause: usize,
+    /// Modal UI manager (`+0x14` u32 count of active modals).
+    pub ui_modal_manager: usize,
+    /// Offset of the local-player pointer.
+    pub local_player: usize,
+    /// Ped/vehicle ECS globals for detecting driver seat (`W`/`S` -> `RT`/`LT`).
+    pub ped_component_stride: usize,
+    pub ped_component_map: usize,
+    pub ped_component_pools: usize,
+    pub ped_pool: usize,
+    pub entity_pool_ped: usize,
+    pub component_registry: usize,
+}
+
+/// Native mouse camera look and vehicle camera auto-centre bypass.
+#[derive(Debug, Clone, Copy)]
+pub struct NativeMouse {
+    /// `look_pull(block, arg)`: `rcx` is the `LookInputBlock`; both orbit and
+    /// first-person cameras call it.
+    pub look_pull: Function,
+    /// Call site of `camFollowAutoCenter::Update(this, flag)` in the vehicle camera.
+    pub auto_centre_call: CallSite,
+    /// Offset in the image of the engine millisecond clock (`u32`).
+    pub engine_time_ms: usize,
+    /// HUD/pause/modal/vehicle-seat anchors.
+    pub hud_wheel: HudWheel,
+}
+
+/// Scaleform UI hooks for live dynamic button prompts.
+#[derive(Debug, Clone, Copy)]
+pub struct PromptMovies {
+    /// `.rdata` vtable slot of `URLBuilder::BuildURL` (`movie_address_builder`).
+    pub movie_address_builder: usize,
+    /// Expected original target RVA stored in `movie_address_builder`.
+    pub movie_address_builder_target: usize,
+    /// UI runtime string assignment (`AssignString(out, c_str)`).
+    pub string_assign: usize,
+    /// `scaleform.gfx.Extensions::getEdgeAAMode` AS3 thunk: called with `null`
+    /// from our patched `mx.core:SpriteAsset` to query the live prompt style index.
+    pub get_edge_aa_mode: Function,
+    /// AS3::Value release helpers used if the return slot holds a refcounted value.
+    pub as3_release_1: usize,
+    pub as3_release_2: usize,
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1228,6 +1293,10 @@ pub struct Hooks {
     pub heap_events: Option<HeapEvents>,
     pub rain_height_range: Option<RainHeightRange>,
     pub speech: Option<Speech>,
+    /// Native 1:1 mouse camera look and title HUD/pause/seat readers.
+    pub native_mouse: Option<NativeMouse>,
+    /// Live dynamic Scaleform prompt hooks (`URLBuilder::BuildURL` + `Extensions::getEdgeAAMode`).
+    pub prompt_movies: Option<PromptMovies>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1915,6 +1984,53 @@ const HOOKS: &[Hooks] = &[Hooks {
         line_play: Function { rva: 0x1AA_9BB0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
         prepare_sound: Function { rva: 0x2A9_B810, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54], rip_relative: &[] },
         prepare_with_dsp: Function { rva: 0x2A9_C100, entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53], rip_relative: &[] },
+    }),
+    native_mouse: Some(NativeMouse {
+        // push r15, r14, rsi, rdi, rbp, rbx. Called by both orbit/aim and first-person cameras.
+        look_pull: Function {
+            rva: 0x0E4_E3D0,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53],
+            rip_relative: &[],
+        },
+        // 0x1407c5ee1 -> camFollowAutoCenter::Update (0x140b69900).
+        auto_centre_call: CallSite {
+            rva: 0x07C_5EE1,
+            bytes: [0xE8, 0x1A, 0x3A, 0x3A, 0x00],
+        },
+        engine_time_ms: 0x0ABB_EF40,
+        hud_wheel: HudWheel {
+            ui_hud_mgr: 0x0999_ABD8,
+            std_state_vfn: 0x04DF_8430,
+            quick_select: 0x2C79_0E9C,
+            pause_menu: 0x01C4_6AD2,
+            shop_menu: 0x4CE0_2008,
+            ui_frontend_active: 0x0984_8C01,
+            user_pause: 0x0ABB_E2E0,
+            menu_pause: 0x0ABB_E2E1,
+            sys_pause: 0x0744_6278,
+            extra_pause: 0x0745_3ED0,
+            ui_modal_manager: 0x09E2_4DF8,
+            local_player: 0x0AB5_6E38,
+            ped_component_stride: 0x0ABB_EECC,
+            ped_component_map: 0x0ABB_EED8,
+            ped_component_pools: 0x0ABB_EEE8,
+            ped_pool: 0x0ABB_6918,
+            entity_pool_ped: 0x0ABB_E7D8,
+            component_registry: 0x0ABB_F3B0,
+        },
+    }),
+    prompt_movies: Some(PromptMovies {
+        movie_address_builder: 0x62F_3388,
+        movie_address_builder_target: 0x1A3_0040,
+        string_assign: 0xEB_BA60,
+        // push rsi; push rdi; sub rsp, 0x48
+        get_edge_aa_mode: Function {
+            rva: 0x4D4_7700,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x48],
+            rip_relative: &[],
+        },
+        as3_release_1: 0x528_2AF0,
+        as3_release_2: 0x1A1_BBD0,
     }),
 }];
 
