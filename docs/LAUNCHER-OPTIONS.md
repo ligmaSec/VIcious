@@ -46,10 +46,10 @@ contains a comment marker.
 | `mangohud` | `0` by default; `1` wraps Wine in `mangohud`. |
 | `mesa_icd` | Alias for `VK_DRIVER_FILES`; selects an installed Vulkan ICD. |
 | `vkd3d_dir` | Folder with x64 `d3d12.dll` and `d3d12core.dll`; default project `vkd3d-proton/`. `proton` explicitly selects the runner's stock DLLs. |
-| `fsr_path` | Alias for `LARP_FSR_PATH`; default `bin/fsr/` when present. |
+| `fsr_path` | Alias for `LARP_FSR_PATH`; folder of `amd_fidelityfx_loader_dx12.dll`, `amd_fidelityfx_upscaler_dx12.dll` and `amd_fidelityfx_framegeneration_dx12.dll`; default `bin/fsr/` when present. A bare `./build.sh` offers to fetch these. |
 | `fsr4_fg` | `1` turns on FSR 4 frame generation, like `--fsr4-fg` or `FSR4_FG=1`. |
-| `dlss_path` | Alias for `LARP_DLSS_PATH`; default `bin/dlss/` when present. |
-| `streamline_dir` | Alias for `LARP_STREAMLINE_DIR`: the folder with NVIDIA Streamline's files, which DLSS frame generation needs; default `bin/streamline/` when present, else `streamline/` beside larp.exe. |
+| `dlss_path` | Alias for `LARP_DLSS_PATH`; folder of the DLSS model `nvngx_dlss.dll`; default `bin/dlss/` when present. A bare `./build.sh` offers to fetch it. |
+| `streamline_dir` | Alias for `LARP_STREAMLINE_DIR`: the folder with NVIDIA Streamline's files, which DLSS frame generation needs; default `bin/streamline/` when present, else `streamline/` beside larp.exe. A bare `./build.sh` offers to fetch these. |
 | `sdl_path` | Alias for `LARP_SDL_PATH`; otherwise SDL is loaded beside larp.exe. |
 | `d3dcompiler_47` | Path to the native x64 shader compiler DLL. |
 | `larp_exe` | Alternate executable, useful for diagnostic probes. |
@@ -60,6 +60,16 @@ MangoHud with its helper absent fails before prefix setup. The wrapper order is
 `gamemoderun mangohud wine` when both are on. A successful wrapper launch does
 not demonstrate a performance improvement. 32-bit Wine helper processes may
 also need the distribution's 32-bit GameMode/MangoHud libraries.
+
+`./build.sh` asks before downloading the optional F10-menu files: AMD's
+FidelityFX SDK into `bin/fsr/`, NVIDIA's DLSS model into `bin/dlss/`, and
+NVIDIA Streamline into `bin/streamline/`. Each prompt names the licence that
+the download accepts. A declined licence is remembered in `deps/.licenses`;
+later builds skip that file with a note. `--reinstall` installs the files
+again, `--prompt-licenses` asks again after a decline, and the
+`FSR_ACCEPT_LICENSE`, `DLSS_ACCEPT_LICENSE` and `STREAMLINE_ACCEPT_LICENSE`
+environment variables answer without a prompt. `build.sh --deploy` copies the
+three folders beside `larp.exe`.
 
 ## Driver and runtime variables
 

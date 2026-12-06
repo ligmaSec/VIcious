@@ -6,14 +6,22 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 usage() {
   cat <<'EOF' >&2
 Usage:
-  ./build.sh [--diag] [--deploy /path/to/larp/bin]
+  ./build.sh [--diag] [--deploy /path/to/larp/bin] [--reinstall] [--prompt-licenses]
 
 Cross-compiles larp.exe for x86_64-pc-windows-msvc from Linux using
 clang-cl, lld-link, llvm-lib, and a Windows/MSVC SDK sysroot.
 
+  --reinstall                          Install the FSR, DLSS and Streamline files again
+  --prompt-licenses                    Ask about the licences again, even if an earlier run declined
+
+On a bare run, build.sh asks before downloading anything that needs a licence
+and remembers each answer in deps/.licenses. Later runs skip a declined file
+with a note; --prompt-licenses asks again.
+
 Environment variables:
   MSVC_SDK=/path/to/msvc               Path to MSVC + Windows SDK sysroot
   XWIN_ACCEPT_LICENSE=1                Accept the Microsoft licence and download the SDK when none is found
+  XWIN_ACCEPT_LICENSE=0                Never download the SDK (same as MSVC_SDK_FETCH=0)
   MSVC_SDK_FETCH=0                     Never download the SDK (default: 1)
   XWIN=/path/to/xwin                   Use an existing xwin binary
   XWIN_VERSION=0.10.0                  xwin release to download
@@ -23,11 +31,24 @@ Environment variables:
   DXC_FETCH=0                          Disable automatic DXC download (default: 1)
   DXC_DIR=/path/to/dxc                 Directory for downloaded DXC (default: ./deps/dxc)
   D3DCOMPILER_ACCEPT_LICENSE=1         Accept the Windows SDK licence and download a native d3dcompiler_47.dll
+  D3DCOMPILER_ACCEPT_LICENSE=0         Do not download it (build.sh then stops unless D3DCOMPILER_FETCH=0)
   D3DCOMPILER_FETCH=0                  Build without d3dcompiler_47.dll when none is found, instead of stopping
   D3DCOMPILER_DIR=/path/to/dir         Directory for d3dcompiler_47.dll (default: ./deps)
   D3DCOMPILER_47=/path/to/dll          Use this native d3dcompiler_47.dll (the launcher's variable)
   D3DCOMPILER_VERSION=10.0.26100.7705  Microsoft.Windows.SDK.CPP NuGet version to extract; a
                                        different one needs its D3DCOMPILER_SHA256 too
+  FSR_ACCEPT_LICENSE=1                 Accept AMD's FidelityFX SDK licence and download the FSR DLLs
+  FSR_ACCEPT_LICENSE=0                 Never download them
+  DLSS_ACCEPT_LICENSE=1                Accept NVIDIA's DLSS SDK licence and download nvngx_dlss.dll
+  DLSS_ACCEPT_LICENSE=0                Never download it
+  STREAMLINE_ACCEPT_LICENSE=1          Accept NVIDIA's Streamline SDK licence and download its DLLs
+  STREAMLINE_ACCEPT_LICENSE=0          Never download them
+  FSR_DIR=/path/to/dir                 Where the FSR DLLs go (default: ./bin/fsr)
+  DLSS_DIR=/path/to/dir                Where nvngx_dlss.dll goes (default: ./bin/dlss)
+  STREAMLINE_DIR=/path/to/dir          Where Streamline's DLLs go (default: ./bin/streamline)
+  FSR_VERSION=2.4.0                    AMD FidelityFX SDK release to fetch
+  DLSS_VERSION=310.9.16                NVIDIA DLSS release to fetch
+  STREAMLINE_VERSION=2.14.16           NVIDIA Streamline release to fetch
   PROFILE=release|diag                 Build profile (default: release)
 EOF
 }
@@ -43,7 +64,32 @@ D3DCOMPILER_VERSION="${D3DCOMPILER_VERSION:-10.0.26100.7705}"
 D3DCOMPILER_DIR="${D3DCOMPILER_DIR:-$HERE/deps}"
 D3DCOMPILER_SHA256="${D3DCOMPILER_SHA256:-ff455660bee071a744715a9665666fa29c07681579d3d815959a9eec5a556424}"
 D3DCOMPILER_URL="${D3DCOMPILER_URL:-https://api.nuget.org/v3-flatcontainer/microsoft.windows.sdk.cpp/$D3DCOMPILER_VERSION/microsoft.windows.sdk.cpp.$D3DCOMPILER_VERSION.nupkg}"
+# The optional run-time pieces the F10 menu offers. larp.exe loads them from
+# bin/fsr, bin/dlss and bin/streamline at run time (LARP_FSR_PATH and
+# LARP_DLSS_PATH, which launch-linux.sh sets when the folders are there, and
+# the default <exe>/streamline).
+FSR_VERSION="${FSR_VERSION:-2.4.0}"
+FSR_BASE_URL="${FSR_BASE_URL:-https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/v$FSR_VERSION/Kits/FidelityFX/signedbin}"
+FSR_LOADER_SHA256="${FSR_LOADER_SHA256:-e2191d3c0828be45eb8affd4e3ec0378f2293adc345b772a7170edcf3b021ecb}"
+FSR_UPSCALER_SHA256="${FSR_UPSCALER_SHA256:-aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace}"
+FSR_FRAMEGEN_SHA256="${FSR_FRAMEGEN_SHA256:-e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6}"
+FSR_DIR="${FSR_DIR:-$HERE/bin/fsr}"
+DLSS_VERSION="${DLSS_VERSION:-310.9.16}"
+DLSS_ASSET="${DLSS_ASSET:-ngx_dlss_demo_windows.zip}"
+DLSS_URL="${DLSS_URL:-https://github.com/NVIDIA/DLSS/releases/download/v$DLSS_VERSION/$DLSS_ASSET}"
+DLSS_SHA256="${DLSS_SHA256:-ae025a276ed03d35fab05157acc528c23dac17be7d7ded81bfd26d6e0de0e092}"
+DLSS_MEMBER="${DLSS_MEMBER:-DLSS_Sample_App/bin/ngx_dlss_demo/nvngx_dlss.dll}"
+DLSS_DLL_SHA256="${DLSS_DLL_SHA256:-d00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e}"
+DLSS_DIR="${DLSS_DIR:-$HERE/bin/dlss}"
+STREAMLINE_VERSION="${STREAMLINE_VERSION:-2.14.16}"
+STREAMLINE_ASSET="${STREAMLINE_ASSET:-streamline-sdk-v$STREAMLINE_VERSION.zip}"
+STREAMLINE_URL="${STREAMLINE_URL:-https://github.com/NVIDIA-RTX/Streamline/releases/download/v$STREAMLINE_VERSION/$STREAMLINE_ASSET}"
+STREAMLINE_SHA256="${STREAMLINE_SHA256:-32041e51db0cab709a271b72a352281b690c2abbd669a827809401a5dd23956b}"
+STREAMLINE_DIR="${STREAMLINE_DIR:-$HERE/bin/streamline}"
+LICENSE_STATE="${LICENSE_STATE:-$HERE/deps/.licenses}"
 DEPLOY_DIR=""
+REINSTALL=0
+PROMPT_LICENSES=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -55,6 +101,14 @@ while [ $# -gt 0 ]; do
       [ $# -ge 2 ] || { echo "error: --deploy requires a directory path" >&2; exit 1; }
       DEPLOY_DIR="$2"
       shift 2
+      ;;
+    --reinstall)
+      REINSTALL=1
+      shift
+      ;;
+    --prompt-licenses)
+      PROMPT_LICENSES=1
+      shift
       ;;
     -h|--help)
       usage
@@ -218,17 +272,85 @@ is_pe64() {
   [ "$machine" = "8664" ]
 }
 
+# The licence choices an earlier run made: one key=value line each, 1 accepted
+# and 0 declined. deps/ is gitignored, like the downloads it describes.
+license_state_get() {
+  [ -f "$LICENSE_STATE" ] || return 0
+  sed -n "s/^$1=\([01]\)$/\1/p" "$LICENSE_STATE" | tail -n 1
+}
+
+license_state_set() {
+  local key="$1" value="$2" tmp="$LICENSE_STATE.partial.$$"
+  mkdir -p "$(dirname "$LICENSE_STATE")" || return 1
+  CLEANUP+=("$tmp")
+  if [ -f "$LICENSE_STATE" ]; then
+    grep -v "^$key=" "$LICENSE_STATE" > "$tmp" || true
+  else
+    : > "$tmp"
+  fi
+  printf '%s=%s\n' "$key" "$value" >> "$tmp" || return 1
+  mv -f "$tmp" "$LICENSE_STATE"
+}
+
+# Whether to download $2 under the licence at $3. $1 is the key the answer is
+# saved under; $4 names the variable that answers without a prompt (1 accepts,
+# 0 declines). When --prompt-licenses is given, an earlier answer is ignored
+# and the question is asked again. Returns 1, downloading nothing, when the
+# licence is not accepted.
+accept_license() {
+  local key="$1" what="$2" licence="$3" var="$4" saved answer
+  case "${!var:-}" in
+    1)
+      license_state_set "$key" 1
+      return 0
+      ;;
+    0)
+      license_state_set "$key" 0
+      return 1
+      ;;
+  esac
+  if [ "$PROMPT_LICENSES" != 1 ]; then
+    saved="$(license_state_get "$key")"
+    if [ "$saved" = 1 ]; then
+      return 0
+    elif [ "$saved" = 0 ]; then
+      echo "note: $what: the licence was declined before, so it is skipped (run ./build.sh --prompt-licenses to accept it)" >&2
+      return 1
+    fi
+  fi
+  if [ ! -t 0 ] && [ "$PROMPT_LICENSES" != 1 ]; then
+    return 1
+  fi
+  {
+    echo "$what"
+    echo "Downloading it means accepting the licence: $licence"
+    printf 'Accept the licence and download it? [y/N] '
+  } >&2
+  if ! read -r answer; then
+    echo "no answer (not interactive); leaving the licence choice as it was" >&2
+    return 1
+  fi
+  case "$answer" in
+    [yY]*)
+      license_state_set "$key" 1
+      return 0
+      ;;
+    *)
+      license_state_set "$key" 0
+      return 1
+      ;;
+  esac
+}
+
 fetch_sdk() {
   if [ "${MSVC_SDK_FETCH:-1}" = "0" ]; then
     return 1
   fi
-  if [ "${XWIN_ACCEPT_LICENSE:-}" != "1" ]; then
-    cat >&2 <<'EOF'
-build.sh can download the MSVC + Windows SDK with xwin. That requires accepting
-the Microsoft Software License Terms:
-  https://go.microsoft.com/fwlink/?LinkId=2086102
-To accept them and download, run again with XWIN_ACCEPT_LICENSE=1.
-EOF
+  if ! accept_license xwin \
+      "The MSVC + Windows SDK is not installed (build.sh downloads it with xwin)" \
+      "https://go.microsoft.com/fwlink/?LinkId=2086102" \
+      XWIN_ACCEPT_LICENSE; then
+    echo "not downloading the MSVC + Windows SDK; set MSVC_SDK=/path/to/msvc or run ./build.sh --prompt-licenses" >&2
     return 1
   fi
 
@@ -344,7 +466,14 @@ fetch_d3dcompiler() {
   if [ "$ours" = 1 ] && is_pe64 "$dest"; then
     D3DCOMPILER_DLL="$dest"
   fi
-  if [ "${D3DCOMPILER_FETCH:-1}" = "0" ] || [ "${D3DCOMPILER_ACCEPT_LICENSE:-}" != "1" ]; then
+  if [ "${D3DCOMPILER_FETCH:-1}" = "0" ]; then
+    [ -n "$D3DCOMPILER_DLL" ]
+    return
+  fi
+  if ! accept_license d3dcompiler \
+      "No native 64-bit d3dcompiler_47.dll was found (host ray tracing needs one under Wine)" \
+      "https://aka.ms/WinSDKLicenseURL" \
+      D3DCOMPILER_ACCEPT_LICENSE; then
     [ -n "$D3DCOMPILER_DLL" ]
     return
   fi
@@ -379,6 +508,209 @@ fetch_d3dcompiler() {
   D3DCOMPILER_DLL="$dest"
 }
 
+# The FSR runtime AMD ships in its FidelityFX SDK: the loader, the upscaler and
+# the frame generator. larp.exe loads them from LARP_FSR_PATH (bin/fsr by
+# default); the loader picks FSR 4 on the cards that have it, else FSR 3.1.
+FSR_STAMP="FidelityFX SDK v$FSR_VERSION $FSR_LOADER_SHA256 $FSR_UPSCALER_SHA256 $FSR_FRAMEGEN_SHA256"
+fsr_present() {
+  is_pe64 "$FSR_DIR/amd_fidelityfx_loader_dx12.dll" \
+    && is_pe64 "$FSR_DIR/amd_fidelityfx_upscaler_dx12.dll" \
+    && is_pe64 "$FSR_DIR/amd_fidelityfx_framegeneration_dx12.dll"
+}
+fsr_ready() {
+  installed "$FSR_DIR" "$FSR_STAMP" && fsr_present
+}
+
+# The DLSS model NGX loads for upscaling, from NVIDIA's DLSS SDK.
+DLSS_STAMP="DLSS v$DLSS_VERSION $DLSS_SHA256"
+dlss_present() {
+  is_pe64 "$DLSS_DIR/nvngx_dlss.dll"
+}
+dlss_ready() {
+  installed "$DLSS_DIR" "$DLSS_STAMP" && dlss_present
+}
+
+# Leaves URL $1 with SHA-256 $3 at file $2, downloading it unless an identical
+# copy is already there.
+fetch_file() {
+  local url="$1" dest="$2" want="$3" actual
+  if [ ! -f "$dest" ] || [ "$(sha256_of "$dest" 2>/dev/null || true)" != "$want" ]; then
+    echo "Downloading $url ..." >&2
+    download "$url" "$dest" || {
+      echo "error: failed to download $url" >&2
+      return 1
+    }
+  fi
+  actual="$(sha256_of "$dest" 2>/dev/null || true)"
+  if [ "$actual" != "$want" ]; then
+    rm -f "$dest"
+    echo "error: checksum mismatch for $url (expected $want, got ${actual:-none})" >&2
+    return 1
+  fi
+}
+
+# Writes member $2 of zip $1 to file $3.
+extract_zip_member() {
+  local archive="$1" member="$2" out="$3" ok=0
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -p "$archive" "$member" > "$out" 2>/dev/null && ok=1
+  elif command -v bsdtar >/dev/null 2>&1; then
+    bsdtar -xOf "$archive" "$member" > "$out" 2>/dev/null && ok=1
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import sys, zipfile; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read(sys.argv[2]))' \
+      "$archive" "$member" > "$out" 2>/dev/null && ok=1
+  else
+    echo "error: unzip, bsdtar, or python3 is required to extract $member" >&2
+    return 1
+  fi
+  if [ "$ok" != 1 ] || [ ! -s "$out" ]; then
+    echo "error: could not extract $member from $archive" >&2
+    return 1
+  fi
+}
+
+# Fetches the FSR DLLs into $FSR_DIR. $1=1 replaces an earlier install even
+# when its files are present.
+fetch_fsr() {
+  local force="${1:-0}" tmp="$FSR_DIR.partial.$$" f
+  if [ "$force" != 1 ] && fsr_present; then
+    fsr_ready || echo "Using FSR files already in $FSR_DIR" >&2
+    return 0
+  fi
+  if ! accept_license fsr \
+      "AMD's FidelityFX SDK is not installed (FSR upscaling and frame generation)" \
+      "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/v$FSR_VERSION/docs/license.md" \
+      FSR_ACCEPT_LICENSE; then
+    echo "not downloading the FSR files; the F10 menu will not offer FSR (run ./build.sh --prompt-licenses to accept the licence)" >&2
+    return 1
+  fi
+  CLEANUP+=("$tmp")
+  rm -rf "$tmp"
+  mkdir -p "$(dirname "$tmp")" || return 1
+  mkdir "$tmp" || return 1
+  fetch_file "$FSR_BASE_URL/amd_fidelityfx_loader_dx12.dll" \
+    "$tmp/amd_fidelityfx_loader_dx12.dll" "$FSR_LOADER_SHA256" || return 1
+  fetch_file "$FSR_BASE_URL/amd_fidelityfx_upscaler_dx12.dll" \
+    "$tmp/amd_fidelityfx_upscaler_dx12.dll" "$FSR_UPSCALER_SHA256" || return 1
+  fetch_file "$FSR_BASE_URL/amd_fidelityfx_framegeneration_dx12.dll" \
+    "$tmp/amd_fidelityfx_framegeneration_dx12.dll" "$FSR_FRAMEGEN_SHA256" || return 1
+  for f in amd_fidelityfx_loader_dx12.dll amd_fidelityfx_upscaler_dx12.dll amd_fidelityfx_framegeneration_dx12.dll; do
+    if ! is_pe64 "$tmp/$f"; then
+      echo "error: the fetched $f is not a 64-bit Windows DLL" >&2
+      return 1
+    fi
+  done
+  # The folder also holds Proton's amdxcffx64.dll for --fsr4-fg: replace only
+  # the files fetched here, leaving anything else in place.
+  mkdir -p "$FSR_DIR" || return 1
+  rm -f "$FSR_DIR/$STAMP"
+  for f in amd_fidelityfx_loader_dx12.dll amd_fidelityfx_upscaler_dx12.dll amd_fidelityfx_framegeneration_dx12.dll; do
+    install -m 0644 "$tmp/$f" "$FSR_DIR/$f" || return 1
+  done
+  printf '%s\n' "$FSR_STAMP" > "$FSR_DIR/$STAMP" || return 1
+  echo "Fetched AMD FidelityFX SDK v$FSR_VERSION into $FSR_DIR" >&2
+}
+
+# Fetches NVIDIA's DLSS model into $DLSS_DIR. $1=1 replaces an earlier install
+# even when its file is present.
+fetch_dlss() {
+  local force="${1:-0}" tmp="$DLSS_DIR.partial.$$" archive="$HERE/cache/dlss/$DLSS_ASSET"
+  if [ "$force" != 1 ] && dlss_present; then
+    dlss_ready || echo "Using DLSS files already in $DLSS_DIR" >&2
+    return 0
+  fi
+  if ! accept_license dlss \
+      "NVIDIA's DLSS model is not installed (DLSS upscaling)" \
+      "https://github.com/NVIDIA/DLSS/blob/v$DLSS_VERSION/LICENSE.txt" \
+      DLSS_ACCEPT_LICENSE; then
+    echo "not downloading the DLSS model; the F10 menu will not offer DLSS (run ./build.sh --prompt-licenses to accept the licence)" >&2
+    return 1
+  fi
+  fetch_archive "$DLSS_URL" "$archive" "$DLSS_SHA256" || return 1
+  CLEANUP+=("$tmp")
+  rm -rf "$tmp"
+  mkdir -p "$(dirname "$tmp")" || return 1
+  mkdir "$tmp" || return 1
+  extract_zip_member "$archive" "$DLSS_MEMBER" "$tmp/nvngx_dlss.dll" || return 1
+  if ! is_pe64 "$tmp/nvngx_dlss.dll" \
+      || [ "$(sha256_of "$tmp/nvngx_dlss.dll" 2>/dev/null || true)" != "$DLSS_DLL_SHA256" ]; then
+    echo "error: $DLSS_MEMBER in $archive is not the pinned 64-bit nvngx_dlss.dll" >&2
+    return 1
+  fi
+  # Other models a user put here stay.
+  mkdir -p "$DLSS_DIR" || return 1
+  rm -f "$DLSS_DIR/$STAMP"
+  install -m 0644 "$tmp/nvngx_dlss.dll" "$DLSS_DIR/nvngx_dlss.dll" || return 1
+  printf '%s\n' "$DLSS_STAMP" > "$DLSS_DIR/$STAMP" || return 1
+  echo "Fetched NVIDIA DLSS v$DLSS_VERSION into $DLSS_DIR" >&2
+}
+
+# Streamline, which DLSS frame generation and Reflex through it run on: the
+# interposer, the plugins the layer asks for (DLSS-G, Reflex, PCL) and the
+# DLSS-G model. larp.exe looks in LARP_STREAMLINE_DIR, else bin/streamline.
+STREAMLINE_STAMP="Streamline v$STREAMLINE_VERSION $STREAMLINE_SHA256"
+streamline_present() {
+  is_pe64 "$STREAMLINE_DIR/sl.interposer.dll" \
+    && is_pe64 "$STREAMLINE_DIR/sl.common.dll" \
+    && is_pe64 "$STREAMLINE_DIR/sl.dlss_g.dll" \
+    && is_pe64 "$STREAMLINE_DIR/sl.reflex.dll" \
+    && is_pe64 "$STREAMLINE_DIR/sl.pcl.dll" \
+    && is_pe64 "$STREAMLINE_DIR/nvngx_dlssg.dll"
+}
+streamline_ready() {
+  installed "$STREAMLINE_DIR" "$STREAMLINE_STAMP" && streamline_present
+}
+
+# Fetches NVIDIA's Streamline files into $STREAMLINE_DIR. $1=1 replaces an
+# earlier install even when its files are present.
+fetch_streamline() {
+  local force="${1:-0}" tmp="$STREAMLINE_DIR.partial.$$" archive="$HERE/cache/streamline/$STREAMLINE_ASSET" f
+  if [ "$force" != 1 ] && streamline_present; then
+    streamline_ready || echo "Using Streamline files already in $STREAMLINE_DIR" >&2
+    return 0
+  fi
+  if ! accept_license streamline \
+      "NVIDIA's Streamline is not installed (DLSS frame generation and Reflex through it)" \
+      "https://github.com/NVIDIA-RTX/Streamline/blob/v$STREAMLINE_VERSION/license.txt" \
+      STREAMLINE_ACCEPT_LICENSE; then
+    echo "not downloading Streamline; DLSS frame generation and Streamline's Reflex will not be offered (run ./build.sh --prompt-licenses to accept the licence)" >&2
+    return 1
+  fi
+  fetch_archive "$STREAMLINE_URL" "$archive" "$STREAMLINE_SHA256" || return 1
+  CLEANUP+=("$tmp")
+  rm -rf "$tmp"
+  mkdir -p "$(dirname "$tmp")" || return 1
+  mkdir "$tmp" || return 1
+  for f in sl.interposer.dll sl.common.dll sl.dlss.dll sl.dlss_d.dll sl.dlss_g.dll \
+      sl.deepdvc.dll sl.directsr.dll sl.nis.dll sl.nvperf.dll sl.pcl.dll sl.reflex.dll \
+      nvngx_dlssg.dll NvLowLatencyVk.dll; do
+    extract_zip_member "$archive" "bin/x64/$f" "$tmp/$f" || return 1
+    if ! is_pe64 "$tmp/$f"; then
+      echo "error: bin/x64/$f in $archive is not a 64-bit Windows DLL" >&2
+      return 1
+    fi
+  done
+  # Other models or plugins a user put here stay.
+  mkdir -p "$STREAMLINE_DIR" || return 1
+  rm -f "$STREAMLINE_DIR/$STAMP"
+  for f in sl.interposer.dll sl.common.dll sl.dlss.dll sl.dlss_d.dll sl.dlss_g.dll \
+      sl.deepdvc.dll sl.directsr.dll sl.nis.dll sl.nvperf.dll sl.pcl.dll sl.reflex.dll \
+      nvngx_dlssg.dll NvLowLatencyVk.dll; do
+    install -m 0644 "$tmp/$f" "$STREAMLINE_DIR/$f" || return 1
+  done
+  printf '%s\n' "$STREAMLINE_STAMP" > "$STREAMLINE_DIR/$STAMP" || return 1
+  echo "Fetched NVIDIA Streamline v$STREAMLINE_VERSION into $STREAMLINE_DIR" >&2
+}
+
+# What the F10 menu's upscaler, frame generator and Reflex rows need. Each is
+# optional and its licence is asked for before it is downloaded.
+fetch_f10_files() {
+  fetch_fsr "$REINSTALL" || echo "warning: FSR files are not installed; FSR will not be offered in the F10 menu" >&2
+  fetch_dlss "$REINSTALL" || echo "warning: DLSS files are not installed; DLSS will not be offered in the F10 menu" >&2
+  fetch_streamline "$REINSTALL" \
+    || echo "warning: Streamline files are not installed; DLSS frame generation will not be offered and Reflex is the driver's own" >&2
+}
+
 # Settled before the SDK and DXC downloads, so a missing DLL stops the build early. A DLL the
 # launcher is told to use (D3DCOMPILER_47, which `launch-linux.sh --rebuild` passes on) settles
 # it here as it does there. Its path is made absolute: the deploy step runs from $HERE.
@@ -395,8 +727,8 @@ if [ -n "$D3DCOMPILER_DLL" ]; then
   echo "Using native d3dcompiler_47: $D3DCOMPILER_DLL" >&2
 elif [ "${D3DCOMPILER_FETCH:-1}" = "0" ]; then
   echo "warning: building without a native d3dcompiler_47.dll (D3DCOMPILER_FETCH=0); under Wine, host ray tracing will be off. See README-LINUX.md" >&2
-elif [ "${D3DCOMPILER_ACCEPT_LICENSE:-}" = "1" ]; then
-  echo "error: could not fetch a native d3dcompiler_47.dll (see README-LINUX.md). Run again with D3DCOMPILER_FETCH=0 to build without it." >&2
+elif [ "${D3DCOMPILER_ACCEPT_LICENSE:-}" = "1" ] || [ "$(license_state_get d3dcompiler)" = "1" ]; then
+  echo "error: could not fetch a native d3dcompiler_47.dll (see README-LINUX.md). Check the download and run ./build.sh again, or run with D3DCOMPILER_FETCH=0 to build without it." >&2
   exit 1
 else
   cat >&2 <<EOF
@@ -405,7 +737,8 @@ Under Wine, larp.exe needs one for host ray tracing; without it, lighting is deg
 build.sh can download it from Microsoft's Microsoft.Windows.SDK.CPP package. That requires
 accepting the Windows SDK License Terms:
   https://aka.ms/WinSDKLicenseURL
-To accept them and download, run again with D3DCOMPILER_ACCEPT_LICENSE=1.
+To accept them and download, run again with ./build.sh --prompt-licenses
+(or set D3DCOMPILER_ACCEPT_LICENSE=1).
 To build without it, run again with D3DCOMPILER_FETCH=0.
 Or copy your own 64-bit d3dcompiler_47.dll into $HERE/bin, or name it with
 D3DCOMPILER_47=/path/to/d3dcompiler_47.dll (see README-LINUX.md).
@@ -424,7 +757,7 @@ if [ -z "$SDK" ]; then
   fi
 fi
 if [ -z "$SDK" ] || [ ! -d "$SDK" ]; then
-  echo "error: could not find MSVC/Windows SDK sysroot. Set MSVC_SDK=/path/to/msvc, or XWIN_ACCEPT_LICENSE=1 to download one." >&2
+  echo "error: could not find MSVC/Windows SDK sysroot. Set MSVC_SDK=/path/to/msvc, run ./build.sh --prompt-licenses, or set XWIN_ACCEPT_LICENSE=1 to download one." >&2
   exit 1
 fi
 if ! sdk_layout_ok "$SDK"; then
@@ -433,7 +766,7 @@ error: $SDK is not laid out for /winsysroot: it needs VC/Tools/MSVC/<version>/li
 and "Windows Kits/10". Plain "xwin splat" makes a crt/ + sdk/ layout that does not build.
 Recreate it with:
   xwin --accept-license splat --use-winsysroot-style --preserve-ms-arch-notation --output "$SDK"
-or delete it (and unset MSVC_SDK) and run XWIN_ACCEPT_LICENSE=1 ./build.sh to download it into deps/msvc.
+or delete it (and unset MSVC_SDK) and run ./build.sh --prompt-licenses (or XWIN_ACCEPT_LICENSE=1 ./build.sh) to download it into deps/msvc.
 EOF
   exit 1
 fi
@@ -521,6 +854,9 @@ if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
   fi
 fi
 
+# The F10 menu's optional run-time pieces, after the build's own dependencies.
+fetch_f10_files
+
 unset RUSTFLAGS
 export CARGO_BUILD_TARGET=x86_64-pc-windows-msvc
 export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link
@@ -565,6 +901,20 @@ fi
 
 echo "Built: $OUT_BIN ($(du -h "$OUT_BIN" | cut -f1))"
 
+# Copies the .dll files of folder $1 into $2, unless they are already there.
+deploy_dlls() {
+  local src="$1" dest="$2" f found=0
+  [ -d "$src" ] || return 0
+  mkdir -p "$dest" || return 1
+  [ "$(cd "$src" && pwd -P)" = "$(cd "$dest" && pwd -P)" ] && return 0
+  for f in "$src"/*.dll; do
+    [ -f "$f" ] || continue
+    install -m 0644 "$f" "$dest/$(basename "$f")" || return 1
+    found=1
+  done
+  [ "$found" = 0 ] || echo "Deployed to: $dest"
+}
+
 if [ -n "$DEPLOY_DIR" ]; then
   mkdir -p "$DEPLOY_DIR"
   install -m 0755 "$OUT_BIN" "$DEPLOY_DIR/larp.exe"
@@ -575,6 +925,10 @@ if [ -n "$DEPLOY_DIR" ]; then
     fi
     echo "Deployed to: $DEPLOY_DIR/d3dcompiler_47.dll"
   fi
+  deploy_dlls "$FSR_DIR" "$DEPLOY_DIR/fsr" || echo "warning: could not deploy the FSR files to $DEPLOY_DIR/fsr" >&2
+  deploy_dlls "$DLSS_DIR" "$DEPLOY_DIR/dlss" || echo "warning: could not deploy the DLSS files to $DEPLOY_DIR/dlss" >&2
+  deploy_dlls "$STREAMLINE_DIR" "$DEPLOY_DIR/streamline" \
+    || echo "warning: could not deploy the Streamline files to $DEPLOY_DIR/streamline" >&2
 elif [ -f "$HERE/bin/larp.exe" ] && ! cmp -s -- "$OUT_BIN" "$HERE/bin/larp.exe"; then
   # launch-linux.sh runs bin/larp.exe when there is one, not the build in target/.
   echo "note: $HERE/bin/larp.exe is another build, and it is the one launch-linux.sh runs. To run this build: ./build.sh --deploy bin, or ./launch-linux.sh --rebuild" >&2
