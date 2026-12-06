@@ -123,12 +123,12 @@ class OptionsTests(unittest.TestCase):
         script = 'win_path() { printf "%s" "$1"; }; HERE=/example; ' + cleanup + '\nprintf "TRANSFER=<%s> OTHER=<%s>\n" "${LARP_TRANSFER_STATS-unset}" "${LARP_OTHER-unset}"'
         for value in ('1', '0', None):
             with self.subTest(value=value):
-                env = {'PATH': os.environ['PATH'], 'LARP_OTHER': 'remove'}
+                env = {'PATH': os.environ['PATH'], 'LARP_OTHER': 'kept'}
                 if value is not None:
                     env['LARP_TRANSFER_STATS'] = value
                 result = subprocess.run(['bash', '-euo', 'pipefail', '-c', script], env=env, text=True, capture_output=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout.strip(), f'TRANSFER=<{value if value is not None else "unset"}> OTHER=<unset>')
+                self.assertEqual(result.stdout.strip(), f'TRANSFER=<{value if value is not None else "unset"}> OTHER=<kept>')
 
     def test_streamline_dir_survives_launcher_environment_cleanup(self):
         source = (ROOT / 'launch-linux.sh').read_text()
@@ -143,6 +143,20 @@ class OptionsTests(unittest.TestCase):
                 result = subprocess.run(['bash', '-euo', 'pipefail', '-c', script], env=env, text=True, capture_output=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.strip(), f'<{shown}>')
+    def test_unknown_larp_overrides_pass_through_and_launcher_values_win(self):
+        source = (ROOT / 'launch-linux.sh').read_text()
+        start = source.index('# Save supported user overrides before cleaning inherited LARP_* variables')
+        end = source.index('if [ -n "$USER_SONY_PAD" ]', start)
+        script = ('win_path() { printf "Z:%s" "$1"; }; HERE=/example; BIN=/nonexistent; OPT_FRAME_RATE=; OPT_OWNED_DURABLES=none; '
+                  + source[start:end]
+                  + '\nfor v in LARP_LOG LARP_D3D12_DEBUG LARP_CACHE_DIR LARP_FRAME_RATE LARP_OWNED_DURABLES LARP_DLSS_PATH LARP_RESOLUTION; do printf "%s=<%s>\\n" "$v" "${!v-unset}"; done')
+        env = {'PATH': os.environ['PATH'], 'LARP_LOG': 'debug', 'LARP_D3D12_DEBUG': '1', 'LARP_CACHE_DIR': 'C:\\stale',
+               'LARP_FRAME_RATE': '30', 'LARP_OWNED_DURABLES': 'STALE1', 'RESOLUTION': '2560x1440', 'LARP_RESOLUTION': '1280x720'}
+        result = subprocess.run(['bash', '-euo', 'pipefail', '-c', script], env=env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, 'LARP_LOG=<debug>\nLARP_D3D12_DEBUG=<1>\nLARP_CACHE_DIR=<Z:/example/cache>\n'
+                         'LARP_FRAME_RATE=<unset>\nLARP_OWNED_DURABLES=<none>\nLARP_DLSS_PATH=<unset>\nLARP_RESOLUTION=<2560x1440>\n')
+
     def test_streamline_dir_option(self):
         r,_=self.run_options('streamline_dir=bin/sl\n');self.assertEqual(r.returncode,0,r.stderr);self.assertIn(f'LARP_STREAMLINE_DIR={ROOT}/bin/sl\n',r.stdout)
 

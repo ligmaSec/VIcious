@@ -1139,7 +1139,10 @@ USER_STREAMLINE_DIR="${LARP_STREAMLINE_DIR:-}"
 USER_PERF_OVERLAY="${LARP_PERF_OVERLAY:-}"
 USER_TRANSFER_STATS="${LARP_TRANSFER_STATS:-}"
 
-for k in $(env | grep -o '^LARP_[A-Z0-9_]*' || true); do unset "$k"; done
+# Clear only what the launcher sets below (paths it converts to Windows form, and values it
+# decides), so a stale one cannot win. Every other LARP_* override reaches the title as given.
+unset LARP_CACHE_DIR LARP_DATA_DIR LARP_DLSS_PATH LARP_STREAMLINE_DIR LARP_FSR_PATH LARP_SDL_PATH \
+  LARP_FRAME_RATE LARP_OWNED_DURABLES LARP_BINDINGS LARP_DUALSENSE_ICONS LARP_DUALSENSE_ICONS_PATH
 LARP_CACHE_DIR="$(win_path "$HERE/cache")"; export LARP_CACHE_DIR
 LARP_DATA_DIR="$(win_path "$HERE/data")"; export LARP_DATA_DIR
 if [ -n "$USER_PERF_OVERLAY" ]; then export LARP_PERF_OVERLAY="$USER_PERF_OVERLAY"; fi

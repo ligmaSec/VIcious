@@ -117,8 +117,15 @@ other preload libraries. MangoHud and Wine run inside the isolated namespace.
 Keep gamemode-session.sh beside launch-linux.sh when copying the launcher.
 
 `LARP_PERF_OVERLAY` (alias `perf_overlay`) accepts a boolean and shows the
-layer performance panel at startup. F9 toggles it while playing. The value
-is preserved through the launcher environment cleanup.
+layer performance panel at startup. F9 toggles it while playing.
+
+Any `LARP_*` variable in the environment reaches the title as given (for
+example `LARP_LOG=debug ./launch-linux.sh`). The launcher replaces only the
+ones it sets itself: `LARP_CACHE_DIR`, `LARP_DATA_DIR`, the path variables it
+converts to Windows form (`LARP_DLSS_PATH`, `LARP_STREAMLINE_DIR`,
+`LARP_FSR_PATH`, `LARP_SDL_PATH`, `LARP_BINDINGS`,
+`LARP_DUALSENSE_ICONS_PATH`), `LARP_DUALSENSE_ICONS`, `LARP_OWNED_DURABLES`
+and `LARP_FRAME_RATE`, which come from their options instead.
 
 Steam's inherited gameoverlayrenderer preload entries are removed at the
 start of start.sh and launch-linux.sh. This disables Steam Overlay injection
