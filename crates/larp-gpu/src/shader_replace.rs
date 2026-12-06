@@ -198,6 +198,54 @@ fn files() -> &'static HashMap<(String, &'static str), File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
 }
 
+/// A digest of the replacement files in use: their names, stages and
+/// bytes. A replacement's DXIL names its pipeline
+/// (`crate::pipeline::blobs::name`) without changing the translator's
+/// build, so the pipeline cache's manifest is keyed by this too.
+pub(crate) fn fingerprint() -> Option<[u8; 32]> {
+    let files = FOLDER.get()?.as_ref().ok()?;
+    static FINGERPRINT: OnceLock<[u8; 32]> = OnceLock::new();
+    Some(*FINGERPRINT.get_or_init(|| {
+        let mut hash = blake3::Hasher::new();
+        let mut keys: Vec<(&String, &'static str)> = files.keys().map(|(name, stage)| (name, *stage)).collect();
+        keys.sort();
+        for (name, stage) in keys {
+            let Some(file) = files.get(&(name.clone(), stage)) else { continue };
+            hash.update(name.as_bytes());
+            hash.update(stage.as_bytes());
+            hash.update(&(file.bytes.len() as u64).to_le_bytes());
+            hash.update(&file.bytes);
+            // What its `.views` and `.interface` files declare is part of
+            // the host shader too, and so of the pipeline's root signature.
+            hash.update(&(file.views.len() as u64).to_le_bytes());
+            for view in &file.views {
+                hash.update(&[view.k, view.slot]);
+                hash.update(&view.dword.to_le_bytes());
+                hash.update(&[u8::from(view.positions)]);
+            }
+            hash.update(&[u8::from(file.heap)]);
+            match &file.interface {
+                None => {
+                    hash.update(&[0]);
+                }
+                Some(interface) => {
+                    hash.update(&[1]);
+                    hash.update(&interface.group_base.unwrap_or(u32::MAX).to_le_bytes());
+                    hash.update(&[u8::from(interface.strides)]);
+                    hash.update(&(interface.samplers.len() as u64).to_le_bytes());
+                    for (words, compare) in &interface.samplers {
+                        for word in words {
+                            hash.update(&word.to_le_bytes());
+                        }
+                        hash.update(&[u8::from(*compare)]);
+                    }
+                }
+            }
+        }
+        *hash.finalize().as_bytes()
+    }))
+}
+
 /// The replacements' folder: `LARP_SHADER_REPLACE` when set, else the
 /// first that exists of `<executable's folder>\shader-replace` and
 /// `<executable's folder>\..\..\shader-replace`.

@@ -613,7 +613,10 @@ impl HostPipeline {
         for &(s, _, quad) in &stages {
             translation(s, quad)?;
         }
-        let host = host()?;
+        let Some(host) = host() else {
+            super::cache_gc::note_host_failure();
+            return None;
+        };
 
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
@@ -751,6 +754,7 @@ impl HostPipeline {
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
+                super::cache_gc::note_host_failure();
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
                 return None;
             }

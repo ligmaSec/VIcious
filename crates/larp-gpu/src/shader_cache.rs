@@ -13,7 +13,8 @@
 //! must be added to `encode` and `decode` too (entries of older builds
 //! are ignored anyway).
 
-use std::path::PathBuf;
+use std::fs::File;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -22,18 +23,91 @@ use larp_shader::emit::{HostShader, StaticSampler, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
-static CACHE: OnceLock<Cache> = OnceLock::new();
+use crate::pipeline::cache_gc;
+
+static ROOT: OnceLock<PathBuf> = OnceLock::new();
+static CURRENT_GEN: OnceLock<String> = OnceLock::new();
+static LEASE: OnceLock<File> = OnceLock::new();
+static CACHE: OnceLock<Option<Cache>> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in `dir` from now on.
+///
+/// The cache is opened at its first use, under `dir/<translator build>`:
+/// a translation's key holds the build, so no entry of one build is ever
+/// read by another. Cleanup of older builds runs later, after warm-up, in
+/// `crate::shader_cache_gc` (outside this file so GC edits do not invalidate
+/// cached translations).
 pub fn use_shader_cache(dir: PathBuf) {
-    match Cache::open(dir) {
-        Ok(cache) => {
-            let _ = CACHE.set(cache);
-        }
-        Err(e) => tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh"),
+    let dir = std::path::absolute(&dir).unwrap_or(dir);
+    let _ = ROOT.set(dir);
+}
+
+/// The cache for this build, opened at its first use.
+fn cache() -> Option<&'static Cache> {
+    CACHE.get_or_init(open_cache).as_ref()
+}
+
+fn open_cache() -> Option<Cache> {
+    let root = ROOT.get()?;
+    if !cache_gc::is_safe_dir(root) {
+        tracing::warn!(root = %root.display(), "shader cache: root is not a plain directory, every shader is translated afresh");
+        return None;
     }
+    let generation = hex(build());
+    let dir = root.join(&generation);
+    let Some(lease) = cache_gc::lock_shared(root, &generation) else {
+        tracing::warn!(dir = %dir.display(), "shader cache: could not acquire shared lease, every shader is translated afresh");
+        return None;
+    };
+    let _ = LEASE.set(lease);
+    if std::fs::symlink_metadata(&dir).is_ok() && !cache_gc::is_safe_dir(&dir) {
+        tracing::warn!(dir = %dir.display(), "shader cache: generation folder is not a plain directory, every shader is translated afresh");
+        return None;
+    }
+    match Cache::open(&dir) {
+        Ok(cache) => {
+            if !cache_gc::is_safe_dir(&dir) {
+                tracing::warn!(dir = %dir.display(), "shader cache: generation folder is not a plain directory, every shader is translated afresh");
+                return None;
+            }
+            cache_gc::stamp_last_used(&dir);
+            let _ = CURRENT_GEN.set(generation);
+            Some(cache)
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh");
+            None
+        }
+    }
+}
+
+/// What identifies this translator, by which the entries are kept apart.
+pub(crate) fn build_id() -> &'static [u8; 32] {
+    build()
+}
+
+/// The shader cache root and active generation name, for `crate::shader_cache_gc`.
+pub(crate) fn gc_target() -> Option<(&'static Path, &'static str)> {
+    Some((ROOT.get()?.as_path(), CURRENT_GEN.get()?.as_str()))
+}
+
+/// Refreshes `.last-used` for the active shader generation (called at exit so
+/// long sessions remain fresh).
+pub(crate) fn touch_last_used() {
+    if let Some((root, current)) = gc_target() {
+        cache_gc::stamp_last_used(&root.join(current));
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
 }
 
 /// Shaders found in the cache and translated since the start.
@@ -121,7 +195,7 @@ fn translation(
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    match CACHE.get() {
+    match cache() {
         Some(cache) => cached(
             cache,
             id,

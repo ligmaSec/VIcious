@@ -58,6 +58,9 @@ const SHADERS_FILE: &str = "created-shaders.bin";
 const SHADERS_TAG: &[u8; 8] = b"VICPSHD1";
 /// The keys of the pipelines a draw asked a quad mask variant of, a line each.
 const QUADS_FILE: &str = "quad-pipelines.txt";
+/// Written once a run reaches the world (`make::wait_until_all_made`) so
+/// `cache_gc` knows `created-pipelines.bin` includes the second batch too.
+const WORLD_REACHED_FILE: &str = "created-world-reached.txt";
 
 /// The stages a record names, by their number in it.
 const STAGES: [&str; 8] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
@@ -284,6 +287,11 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         }
     }
     if !new.is_empty() {
+        if disk.whole == 0 {
+            // A fresh creation list starts without the world's second batch:
+            // drop any marker left from an older list that was removed.
+            let _ = std::fs::remove_file(dir.join(WORLD_REACHED_FILE));
+        }
         match append(&dir.join(FILE), disk.whole, TAG, &new) {
             Ok(whole) => disk.whole = whole,
             Err(e) => {
@@ -326,18 +334,49 @@ fn parse_shaders(bytes: &[u8]) -> (HashMap<String, Vec<u8>>, u64) {
 }
 
 /// The container of every shader a listed creation names, by its hash as
-/// logged; empty with no cache folder or no file.
-pub(crate) fn containers() -> HashMap<String, Vec<u8>> {
-    let Some(dir) = super::blobs::dir() else { return HashMap::new() };
-    parse_shaders(&std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default()).0
+/// logged, its byte length, and whether the file existed, was non-empty and
+/// parsed whole to EOF.
+pub(crate) fn containers_checked() -> (HashMap<String, Vec<u8>>, u64, bool) {
+    let Some(dir) = super::blobs::dir() else {
+        return (HashMap::new(), 0, false);
+    };
+    containers_checked_at(dir)
 }
 
-/// The keys of the pipelines a draw of some run asked a quad mask variant
-/// of.
+fn containers_checked_at(dir: &Path) -> (HashMap<String, Vec<u8>>, u64, bool) {
+    let Ok(bytes) = std::fs::read(dir.join(SHADERS_FILE)) else {
+        return (HashMap::new(), 0, false);
+    };
+    let len = bytes.len() as u64;
+    let (stored, whole) = parse_shaders(&bytes);
+    let complete = !stored.is_empty() && whole == len;
+    (stored, len, complete)
+}
+
+/// The keys of the pipelines a draw of some run asked a quad mask variant of.
 pub(crate) fn quads() -> HashSet<String> {
     let Some(dir) = super::blobs::dir() else { return HashSet::new() };
-    let listed = std::fs::read_to_string(dir.join(QUADS_FILE)).unwrap_or_default();
-    listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect()
+    quads_checked_at(dir).0
+}
+
+/// The quad-mask keys and whether `quad-pipelines.txt` was either absent or
+/// read cleanly as UTF-8 without I/O errors.
+pub(crate) fn quads_checked() -> (HashSet<String>, bool) {
+    let Some(dir) = super::blobs::dir() else {
+        return (HashSet::new(), false);
+    };
+    quads_checked_at(dir)
+}
+
+fn quads_checked_at(dir: &Path) -> (HashSet<String>, bool) {
+    match std::fs::read_to_string(dir.join(QUADS_FILE)) {
+        Ok(listed) => (
+            listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect(),
+            true,
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (HashSet::new(), true),
+        Err(_) => (HashSet::new(), false),
+    }
 }
 
 /// One creation read back from the file.
@@ -478,9 +517,172 @@ fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
     (records, whole as u64)
 }
 
-/// Every creation the file holds; empty with no cache
-/// folder or no file.
-pub(crate) fn list() -> Vec<Listed> {
-    let Some(dir) = super::blobs::dir() else { return Vec::new() };
-    parse(&std::fs::read(dir.join(FILE)).unwrap_or_default()).0
+/// Every creation the file holds, its byte length, and whether the file
+/// existed, was non-empty and parsed whole to EOF.
+pub(crate) fn list_checked() -> (Vec<Listed>, u64, bool) {
+    let Some(dir) = super::blobs::dir() else {
+        return (Vec::new(), 0, false);
+    };
+    list_checked_at(dir)
+}
+
+fn list_checked_at(dir: &Path) -> (Vec<Listed>, u64, bool) {
+    let Ok(bytes) = std::fs::read(dir.join(FILE)) else {
+        return (Vec::new(), 0, false);
+    };
+    let len = bytes.len() as u64;
+    let (records, whole) = parse(&bytes);
+    let complete = !records.is_empty() && whole == len;
+    (records, len, complete)
+}
+
+/// Records that the title finished building its world render phases
+/// (`make::wait_until_all_made`) after a successful save, binding the marker
+/// to the creation list, shader store, and quad-variant list sizes.
+pub(crate) fn mark_world_reached() {
+    let Some(dir) = super::blobs::dir() else { return };
+    mark_world_reached_at(dir);
+}
+
+fn mark_world_reached_at(dir: &Path) {
+    let Ok(list_meta) = std::fs::metadata(dir.join(FILE)) else { return };
+    let Ok(shaders_meta) = std::fs::metadata(dir.join(SHADERS_FILE)) else { return };
+    if list_meta.len() <= TAG.len() as u64 || shaders_meta.len() <= SHADERS_TAG.len() as u64 {
+        return;
+    }
+    let has_quads = std::fs::metadata(dir.join(QUADS_FILE)).is_ok_and(|m| m.len() > 0);
+    let text = format!(
+        "bytes={}\nshaders_bytes={}\nhas_quads={}\n",
+        list_meta.len(),
+        shaders_meta.len(),
+        u8::from(has_quads)
+    );
+    let _ = super::cache_gc::write_atomic(&dir.join(WORLD_REACHED_FILE), text.as_bytes());
+}
+
+/// Whether a previous run reached the world and the exact snapshot replayed
+/// here (`list_bytes`, `shaders_bytes`, `has_quads`) meets or exceeds it.
+pub(crate) fn world_reached_for_snapshot(list_bytes: u64, shaders_bytes: u64, has_quads: bool) -> bool {
+    let Some(dir) = super::blobs::dir() else { return false };
+    world_reached_at(dir, list_bytes, shaders_bytes, has_quads)
+}
+
+fn world_reached_at(dir: &Path, list_bytes: u64, shaders_bytes: u64, has_quads: bool) -> bool {
+    let Ok(text) = std::fs::read_to_string(dir.join(WORLD_REACHED_FILE)) else {
+        return false;
+    };
+    let mut min_bytes = None;
+    let mut min_shaders_bytes = None;
+    let mut expects_quads = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(v) = line.strip_prefix("bytes=") {
+            min_bytes = v.parse::<u64>().ok();
+        } else if let Some(v) = line.strip_prefix("shaders_bytes=") {
+            min_shaders_bytes = v.parse::<u64>().ok();
+        } else if let Some(v) = line.strip_prefix("has_quads=") {
+            expects_quads = v == "1";
+        }
+    }
+    let (Some(min_bytes), Some(min_shaders_bytes)) = (min_bytes, min_shaders_bytes) else {
+        return false;
+    };
+    if min_bytes <= TAG.len() as u64 || min_shaders_bytes <= SHADERS_TAG.len() as u64 {
+        return false;
+    }
+    if expects_quads && !has_quads {
+        return false;
+    }
+    list_bytes >= min_bytes && shaders_bytes >= min_shaders_bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn temp(what: &str) -> std::path::PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "larp-created-{}-{}-{what}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn checked_parsers_reject_missing_empty_and_truncated_files() {
+        let dir = temp("checked");
+        assert!(!list_checked_at(&dir).2);
+        assert!(!containers_checked_at(&dir).2);
+        assert!(quads_checked_at(&dir).1, "absent quad file is valid before first quad draw");
+
+        // Corrupt (non-UTF-8) quad-pipelines.txt must fail completeness.
+        std::fs::write(dir.join(QUADS_FILE), [0xff, 0xfe, b'\n']).unwrap();
+        assert!(!quads_checked_at(&dir).1);
+        std::fs::write(dir.join(QUADS_FILE), "0123456789abcdef0123456789abcdef\n").unwrap();
+        let (quads, quads_ok) = quads_checked_at(&dir);
+        assert!(quads_ok);
+        assert_eq!(quads.len(), 1);
+
+        // One valid record: 1 compute shader, no stream state.
+        let mut body = vec![1u8, 5u8];
+        body.extend_from_slice(&0x0123_4567_89ab_cdef_u64.to_le_bytes());
+        body.push(0);
+        let mut bytes = TAG.to_vec();
+        bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&body);
+        std::fs::write(dir.join(FILE), &bytes).unwrap();
+        let (records, len, ok) = list_checked_at(&dir);
+        assert!(ok);
+        assert_eq!(len, bytes.len() as u64);
+        assert_eq!(records.len(), 1);
+
+        // Trailing truncated bytes must fail completeness.
+        let mut truncated = bytes.clone();
+        truncated.extend_from_slice(&[10, 0, 0, 0, 1, 2]);
+        std::fs::write(dir.join(FILE), &truncated).unwrap();
+        assert!(!list_checked_at(&dir).2);
+
+        // Valid shader store vs truncated shader store.
+        let mut sbytes = SHADERS_TAG.to_vec();
+        let blob = b"shader-container";
+        sbytes.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+        sbytes.extend_from_slice(blob);
+        std::fs::write(dir.join(SHADERS_FILE), &sbytes).unwrap();
+        assert!(containers_checked_at(&dir).2);
+
+        sbytes.extend_from_slice(&[99, 0, 0, 0, 1]);
+        std::fs::write(dir.join(SHADERS_FILE), &sbytes).unwrap();
+        assert!(!containers_checked_at(&dir).2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn world_reached_marker_checks_list_shaders_and_quads_snapshot() {
+        let dir = temp("world");
+        assert!(!world_reached_at(&dir, 100, 100, true));
+
+        let mut list = TAG.to_vec();
+        list.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let mut shaders = SHADERS_TAG.to_vec();
+        shaders.extend_from_slice(&[9, 10, 11, 12]);
+        std::fs::write(dir.join(FILE), &list).unwrap();
+        std::fs::write(dir.join(SHADERS_FILE), &shaders).unwrap();
+        std::fs::write(dir.join(QUADS_FILE), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n").unwrap();
+        mark_world_reached_at(&dir);
+
+        let ll = list.len() as u64;
+        let sl = shaders.len() as u64;
+        assert!(world_reached_at(&dir, ll, sl, true));
+        assert!(!world_reached_at(&dir, ll - 1, sl, true), "smaller list rejected");
+        assert!(!world_reached_at(&dir, ll, sl - 1, true), "smaller shader store rejected");
+        assert!(!world_reached_at(&dir, ll, sl, false), "missing quads rejected when expected");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
