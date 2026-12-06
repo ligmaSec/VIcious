@@ -255,6 +255,23 @@ struct Buffer {
     sparse: Option<Arc<crate::sparse::Sparse>>,
 }
 
+impl Buffer {
+    /// Whether this is a large buffer with all of its units free.
+    fn is_empty_large(&self) -> bool {
+        self.free.as_ref().is_some_and(|f| f.len() == 1 && f.get(&0) == Some(&UNITS))
+    }
+}
+
+/// A queued upload to a piece, carrying the piece's id (so releasing the piece
+/// cancels any pending copy before it is submitted) and the backing reserved
+/// buffer (kept alive until the copy's submission finishes so its sparse tile
+/// mappings cannot be torn down ahead of the copy).
+struct QueuedCopy {
+    copy: crate::host::CopyUp,
+    piece_id: u64,
+    sparse: Option<Arc<crate::sparse::Sparse>>,
+}
+
 /// Frames a released piece's buffer units and sparse span wait before reuse,
 /// covering pending `CopyUp`s and pre-recorded lists not yet submitted.
 const REUSE_FRAMES: u64 = 3;
@@ -289,7 +306,7 @@ struct State {
     by_object: crate::host::FastMap<usize, u64>,
     resting: VecDeque<(u64, u64, Rest)>,
     /// Copies waiting for the next submission, and their bytes.
-    copies: Vec<crate::host::CopyUp>,
+    copies: Vec<QueuedCopy>,
     bytes: u64,
     upload: Option<Upload>,
     next_id: u64,
@@ -339,9 +356,12 @@ impl State {
     }
 
     /// What waited for frames and submissions that have now finished is free again.
-    fn settle(&mut self) {
+    /// Returns any removed buffers' `Shadow`s so the caller can forget them
+    /// from `crate::memory` and retire them outside `STATE`/`SHADOWS` locks.
+    fn settle(&mut self) -> Vec<Arc<crate::shadow::Shadow>> {
+        let mut forgotten = Vec::new();
         if self.resting.is_empty() {
-            return;
+            return forgotten;
         }
         let frame = crate::frame::current();
         let (started, finished) = crate::host::submissions();
@@ -359,20 +379,49 @@ impl State {
             add(SETTLED, 1);
             match rest {
                 Rest::Units(slot, first, n, span) => {
-                    if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
+                    let emptied = if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
                         give(free, first, n);
-                    }
+                        free.len() == 1 && free.get(&0) == Some(&UNITS)
+                    } else {
+                        false
+                    };
                     drop(span);
-                }
-                Rest::Own(slot) => {
-                    if let Some(b) = self.buffers.remove(&slot) {
+                    // Drop completely empty large buffers only when another
+                    // completely empty large buffer already exists as a spare
+                    // (matching `heaps.rs`), avoiding 256 MiB thrashing at
+                    // boundary workloads while still returning peak buffers.
+                    if emptied && self.buffers.iter().any(|(&k, b)| k != slot && b.is_empty_large())
+                        && let Some(b) = self.buffers.remove(&slot)
+                    {
+                        self.drop_copies_for(&b.resource);
                         let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
                         for s in slot..slot + b.slots {
                             self.taken[s as usize] = false;
-                            if let Some(e) = shadows.get_mut(s as usize) {
-                                *e = None;
+                            if let Some(old) = shadows.get_mut(s as usize).and_then(Option::take)
+                                && s == slot
+                            {
+                                forgotten.push(old);
                             }
                         }
+                        drop(shadows);
+                        let start = slot_address(slot);
+                        crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
+                        drop(b);
+                    }
+                }
+                Rest::Own(slot) => {
+                    if let Some(b) = self.buffers.remove(&slot) {
+                        self.drop_copies_for(&b.resource);
+                        let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+                        for s in slot..slot + b.slots {
+                            self.taken[s as usize] = false;
+                            if let Some(old) = shadows.get_mut(s as usize).and_then(Option::take)
+                                && s == slot
+                            {
+                                forgotten.push(old);
+                            }
+                        }
+                        drop(shadows);
                         // Views staged there answer no more.
                         let start = slot_address(slot);
                         crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
@@ -382,6 +431,26 @@ impl State {
                     }
                 }
             }
+        }
+        forgotten
+    }
+
+    /// Drops any queued uploads targeting `resource` before its buffer is removed.
+    fn drop_copies_for(&mut self, resource: &ID3D12Resource) {
+        use windows::core::Interface;
+        let raw = resource.as_raw();
+        let mut dropped_bytes = 0u64;
+        self.copies.retain(|q| {
+            if q.copy.to.as_raw() == raw {
+                dropped_bytes += q.copy.len;
+                false
+            } else {
+                true
+            }
+        });
+        if dropped_bytes != 0 {
+            self.bytes = self.bytes.saturating_sub(dropped_bytes);
+            DRAINED.notify_all();
         }
     }
 
@@ -525,6 +594,21 @@ impl State {
         }
         if self.by_object.get(&p.object) == Some(&address) {
             self.by_object.remove(&p.object);
+        }
+        // Cancel any unsubmitted uploads for this released piece so neither a
+        // dropped sparse buffer nor a reused range receives an orphaned copy.
+        let mut dropped_bytes = 0u64;
+        self.copies.retain(|q| {
+            if q.piece_id == p.id {
+                dropped_bytes += q.copy.len;
+                false
+            } else {
+                true
+            }
+        });
+        if dropped_bytes != 0 {
+            self.bytes = self.bytes.saturating_sub(dropped_bytes);
+            DRAINED.notify_all();
         }
         let ready_frame = crate::frame::current().saturating_add(REUSE_FRAMES);
         let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
@@ -681,10 +765,10 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     let began = std::time::Instant::now();
     let kind = kind_of(vtable);
     let plen = (len as u64).max(1).next_multiple_of(UNIT);
-    let (address, id) = {
+    let (forgotten, made) = {
         let mut g = state();
         let s = g.get_or_insert_with(State::default);
-        s.settle();
+        let forgotten = s.settle();
         // The same object made again with no end between: its piece is
         // not the title's any more.
         if let Some(&old) = s.by_object.get(&object) {
@@ -709,37 +793,43 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 }
             }
         }
-        let Some((slot, offset, span)) = s.room(plen) else {
+        if let Some((slot, offset, span)) = s.room(plen) {
+            let address = slot_address(slot) + offset;
+            s.next_id += 1;
+            let id = s.next_id;
+            s.pieces.insert(
+                address,
+                Piece {
+                    id,
+                    slot,
+                    offset,
+                    len: plen,
+                    system,
+                    used: len,
+                    object,
+                    bind,
+                    kind,
+                    written: false,
+                    span,
+                    #[cfg(feature = "diagnostics")]
+                    bound: false,
+                },
+            );
+            for part in system / REACH..=(system + len.max(1) - 1) / REACH {
+                s.by_system.entry(part).or_default().push(address);
+            }
+            s.by_object.insert(object, address);
+            (forgotten, Some((address, id)))
+        } else {
             add(REFUSED, 1);
-            return None;
-        };
-        let address = slot_address(slot) + offset;
-        s.next_id += 1;
-        let id = s.next_id;
-        s.pieces.insert(
-            address,
-            Piece {
-                id,
-                slot,
-                offset,
-                len: plen,
-                system,
-                used: len,
-                object,
-                bind,
-                kind,
-                written: false,
-                span,
-                #[cfg(feature = "diagnostics")]
-                bound: false,
-            },
-        );
-        for part in system / REACH..=(system + len.max(1) - 1) / REACH {
-            s.by_system.entry(part).or_default().push(address);
+            (forgotten, None)
         }
-        s.by_object.insert(object, address);
-        (address, id)
     };
+    for shadow in forgotten {
+        crate::memory::forget_shadow(&shadow);
+        crate::host::retire(shadow);
+    }
+    let (address, id) = made?;
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
     made_bind(bind, kind, vtable);
@@ -801,19 +891,24 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     }
     let mut g = state();
     let s = g.get_or_insert_with(State::default);
-    let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
-    else {
+    let Some((to, sparse, offset_in)) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| {
+        let b = s.buffers.get(&p.slot)?;
+        Some((b.resource.clone(), b.sparse.clone(), p.offset))
+    }) else {
         s.bytes = s.bytes.saturating_sub(len as u64);
         return;
     };
-    let (to, offset_in) = to;
-    s.copies.push(crate::host::CopyUp {
-        class: crate::host::CopyClass::Pieces,
-        to,
-        from: buffer,
-        offset,
-        at: offset_in + at,
-        len: len as u64,
+    s.copies.push(QueuedCopy {
+        copy: crate::host::CopyUp {
+            class: crate::host::CopyClass::Pieces,
+            to,
+            from: buffer,
+            offset,
+            at: offset_in + at,
+            len: len as u64,
+        },
+        piece_id: id,
+        sparse,
     });
 }
 
@@ -844,19 +939,34 @@ fn release_room(len: u64) {
 }
 
 /// The copies waiting for the submission about to start (`Host::pieces_send`,
-/// ahead of its lists).
-pub(crate) fn take() -> Vec<crate::host::CopyUp> {
+/// ahead of its lists), along with the reserved `Sparse` buffers they target so
+/// the caller can keep their tile mappings alive until the submission finishes.
+pub(crate) fn take() -> (Vec<crate::host::CopyUp>, Vec<Arc<crate::sparse::Sparse>>) {
     let mut g = state();
-    let Some(s) = g.as_mut() else { return Vec::new() };
-    s.settle();
-    let copies = std::mem::take(&mut s.copies);
+    let Some(s) = g.as_mut() else { return (Vec::new(), Vec::new()) };
+    let queued = std::mem::take(&mut s.copies);
     let had = s.bytes;
     s.bytes = 0;
+    let forgotten = s.settle();
     drop(g);
+    for shadow in forgotten {
+        crate::memory::forget_shadow(&shadow);
+        crate::host::retire(shadow);
+    }
     if had != 0 {
         DRAINED.notify_all();
     }
-    copies
+    let mut copies = Vec::with_capacity(queued.len());
+    let mut sparses = Vec::new();
+    for q in queued {
+        copies.push(q.copy);
+        if let Some(sp) = q.sparse
+            && !sparses.iter().any(|existing| Arc::ptr_eq(existing, &sp))
+        {
+            sparses.push(sp);
+        }
+    }
+    (copies, sparses)
 }
 
 /// The title finished writing a vertex copy whose vertex buffer uses `len`

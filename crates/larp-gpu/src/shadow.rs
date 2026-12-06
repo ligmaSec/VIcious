@@ -3406,6 +3406,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
         };
         if let Some(old) = map.insert((start, resource), Entry { end, shadow: None, taken, upload, object }) {
             told = told.max(old.end);
+            stale.extend(old.shadow);
         }
         // The buffer answers for its range from now on (and the one it
         // replaced no more for its own). Told under the lock, as every
@@ -3413,6 +3414,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
         crate::descriptor::stage::changed(start, told);
     }
     for shadow in stale {
+        crate::memory::forget_shadow(&shadow);
         crate::host::retire(shadow);
     }
     if take.is_some() {
@@ -3621,6 +3623,12 @@ static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
     sends: Vec::new(),
     staging: crate::staging::Staging::new("upload memory of buffer objects and taken buffers", crate::bufobj::upload_memory),
 });
+
+/// Drops excess finished idle 16 MiB upload arenas from [`OWNED_SENDS`].
+pub(crate) fn trim_staging() {
+    let gone = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner()).staging.trim(2);
+    drop(gone);
+}
 /// Whether [`OWNED_SENDS`] may hold any (asked at every submission).
 static OWNED_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 

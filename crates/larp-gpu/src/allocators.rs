@@ -104,17 +104,32 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 /// Allocators reset, with no list recorded from them, by kind.
 static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
 
+/// Most reset allocators kept idle per kind (`DIRECT`, `COPY`): excess
+/// spike allocators are dropped so their peak command-buffer memory is
+/// returned to the driver instead of accumulating for the run.
+const FREE_CAP: [usize; 2] = [32, 16];
+
 /// Resets an allocator no lease and no thread holds and keeps it for reuse.
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
 fn free(pooled: Arc<Pooled>) {
+    let kind = pooled.kind;
+    let free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+    if free[kind].len() >= FREE_CAP[kind] {
+        drop(free);
+        drop(pooled);
+        return;
+    }
+    drop(free);
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
     if let Err(e) = unsafe { pooled.allocator.Reset() } {
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
-    let kind = pooled.kind;
-    FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+    let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+    if free[kind].len() < FREE_CAP[kind] {
+        free[kind].push(pooled);
+    }
 }
 
 /// A thread's allocators for the frame, by kind.

@@ -897,7 +897,7 @@ impl Presenting {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
         self.retiring.retain(|(value, _)| *value > finished);
-        let index = match self.lists.iter().position(|l| l.sent <= finished) {
+        let mut index = match self.lists.iter().position(|l| l.sent <= finished) {
             Some(i) => i,
             None => {
                 // SAFETY: plain object creation.
@@ -922,6 +922,25 @@ impl Presenting {
                 }
             }
         };
+        // Drop excess finished spike allocators/lists beyond a small steady-state pool.
+        const KEEP_OWN_LISTS: usize = 4;
+        let mut idle_kept = 0usize;
+        let mut i = 0;
+        while i < self.lists.len() {
+            if i != index && self.lists[i].sent <= finished {
+                if idle_kept < KEEP_OWN_LISTS {
+                    idle_kept += 1;
+                    i += 1;
+                } else {
+                    self.lists.remove(i);
+                    if i < index {
+                        index -= 1;
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
         let own = &mut self.lists[index];
         // SAFETY: the list's last run has finished; `record` records into
         // an open list; the list is closed before it runs.
@@ -1552,8 +1571,10 @@ pub(crate) fn present(
 static SL_EACH: AtomicU32 = AtomicU32::new(0);
 static SL_EARLIER: Mutex<Option<View>> = Mutex::new(None);
 static SL_SIDE: Mutex<Option<Presenting>> = Mutex::new(None);
+static SL_STRETCHED: Mutex<Option<(ID3D12Resource, [u32; 2], i32)>> = Mutex::new(None);
 
-/// Streamline's frame generation off, its resources kept.
+/// Streamline's frame generation off; waits for our helper side lists on
+/// `Presenting::fence` before dropping `SL_SIDE` and `SL_STRETCHED`.
 fn streamline_off() {
     crate::streamline::dlssg(false, 1);
     SL_EACH.store(0, Relaxed);
@@ -1561,6 +1582,18 @@ fn streamline_off() {
     RUNNING.store(0, Relaxed);
     forget_inputs();
     *held(&SL_EARLIER) = None;
+    let side = held(&SL_SIDE).take();
+    let stretched = held(&SL_STRETCHED).take();
+    if let Some(p) = side {
+        // `SL_SIDE` runs via `Host::run_own` and signals `Presenting::fence`,
+        // not the title submission counter tracked by `host::retire()`. Wait on
+        // `Presenting::fence` (matching FSR teardown in `switch()`) so in-flight
+        // lists and Streamline tag copies finish before dropping allocators,
+        // lists, and `SL_STRETCHED`.
+        p.wait();
+        drop(p);
+    }
+    drop(stretched);
     tracing::info!("DLSS frame generation: off; the title's frames are presented as they are");
 }
 
@@ -1568,8 +1601,7 @@ fn streamline_off() {
 /// stretched to the window: a render target of the window's size and
 /// format, in [`PICTURE_REST`] between uses, made again when either changes.
 fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
-    static MADE: Mutex<Option<(ID3D12Resource, [u32; 2], i32)>> = Mutex::new(None);
-    let mut made = held(&MADE);
+    let mut made = held(&SL_STRETCHED);
     if let Some((t, w, f)) = made.as_ref()
         && *w == window
         && *f == format.0

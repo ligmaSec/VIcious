@@ -625,7 +625,8 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
     let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
     // SAFETY: plain inputs, no descriptions.
     unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
-    let structure = buffer(
+    let structure = buffer_in(
+        crate::heaps::Kind::CardSmall,
         info.ResultDataMaxSizeInBytes,
         D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
         "ray tracing structure",
@@ -656,7 +657,14 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
 /// tracing's (`crate::hostmem`): every caller is.
 #[track_caller]
 fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option<ID3D12Resource> {
-    buffer_in(crate::heaps::Kind::Card, size, state, what)
+    let kind = if size <= 256 << 10 {
+        crate::heaps::Kind::CardSmall
+    } else if size <= 2 << 20 {
+        crate::heaps::Kind::CardMedium
+    } else {
+        crate::heaps::Kind::Card
+    };
+    buffer_in(kind, size, state, what)
 }
 
 /// A transient per-frame device-local buffer (scratch, decoded inputs, instance
@@ -1959,6 +1967,48 @@ pub(crate) fn sweep() {
         if kept.as_ref().is_some_and(|(made_at, _)| *made_at != BOTTOMS.load(Ordering::Relaxed)) {
             *kept = None;
         }
+    }
+    // Prune `HEAP_SLOTS.built` entries whose top-level structure is no longer
+    // in `MAP` (e.g. removed by a build/copy refusal path that bypassed `ended`).
+    // Any live heap slots still showing those dead top levels are queued on
+    // `pending_ended` (matching `ended()`) so their descriptors and `Shown`
+    // backings stay coupled until `reclaim_ended()` remakes them at a GPU-idle
+    // point.
+    let retired_built: Vec<Shown> = {
+        let m = map();
+        let mut s = heap_slots();
+        let mut retired = Vec::new();
+        if let Some(s) = s.as_mut() {
+            let dead: Vec<u64> = s
+                .built
+                .keys()
+                .copied()
+                .filter(|k| m.as_ref().and_then(|m| m.get(k)).is_none_or(|st| !st.top))
+                .collect();
+            let ready_frame = crate::frame::current().saturating_add(REUSE_FRAMES);
+            for k in dead {
+                if let Some(old) = s.built.remove(&k) {
+                    retired.push(old);
+                }
+                let ended_slots: Vec<(u64, u64)> = s
+                    .by_handle
+                    .iter()
+                    .filter_map(|(&h, (title, now))| {
+                        (*title == k).then(|| now.as_ref().map(|n| (h, n.gpu))).flatten()
+                    })
+                    .collect();
+                for (handle, gpu) in ended_slots {
+                    if !s.pending_ended.iter().any(|p| p.handle == handle && p.title == k && p.gpu == gpu) {
+                        s.pending_ended.push_back(PendingEnded { handle, title: k, gpu, ready_frame, stamp: 0 });
+                    }
+                }
+            }
+            PENDING_ENDED_COUNT.store(s.pending_ended.len(), Ordering::Release);
+        }
+        retired
+    };
+    for old in retired_built {
+        crate::host::retire(old);
     }
     reclaim_ended();
     if HEAP_SLOTS_COUNT.load(Ordering::Relaxed) != 0 {

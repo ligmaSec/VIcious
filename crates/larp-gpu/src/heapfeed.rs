@@ -245,6 +245,12 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     follow: Follow::new(),
 });
 
+/// Drops excess finished idle 16 MiB upload arenas from [`FEED`].
+pub(crate) fn trim_staging() {
+    let gone = FEED.lock().unwrap_or_else(|e| e.into_inner()).staging.trim(2);
+    drop(gone);
+}
+
 /// The transient pool's title range `[from, to)` ([`transient_pool`]).
 static TRANSIENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 

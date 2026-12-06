@@ -1216,6 +1216,68 @@ impl HostHeap {
         }
     }
 
+    /// Nulls host slots whose `VIEWS` table entry has ended (the title released
+    /// the `Resource`), retiring their `kept[index]` host resources so released
+    /// textures (including alias-pool textures) and buffers do not remain pinned
+    /// in non-pooled or copied descriptor slots.
+    ///
+    /// Scans `made` in bounded chunks so recording threads are never stalled
+    /// behind a full-heap lock hold, and revalidates every candidate live via
+    /// `view_at` under `self.made` so newly created or reused views are never
+    /// nulled.
+    pub(crate) fn sweep_ended(
+        &self,
+        ended: Option<&crate::host::FastSet<u64>>,
+        generations: &[u32],
+        handle_at: impl Fn(u32) -> Option<u64>,
+    ) {
+        if self.sampler {
+            return;
+        }
+        const CHUNK: usize = 4096;
+        let total = self.count as usize;
+        for start in (0..total).step_by(CHUNK) {
+            let end = (start + CHUNK).min(total);
+            let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(slice) = made.get_mut(start..end) else { break };
+            for (offset, slot) in slice.iter_mut().enumerate() {
+                let key = *slot;
+                if key == 0 || key == REMADE_AWAY {
+                    continue;
+                }
+                let generation = (key >> 32) as u32;
+                if generation >> super::KIND_SHIFT != 0 {
+                    continue;
+                }
+                let entry = key as u32;
+                let candidate = match ended {
+                    Some(keys) => keys.contains(&key),
+                    None => generations.get(entry as usize).copied() != Some(generation),
+                };
+                if !candidate {
+                    continue;
+                }
+                // Revalidate live under `self.made`: a view created or reused
+                // after the pre-filter is still live and must not be nulled.
+                if view_at(entry, generation).is_some() {
+                    continue;
+                }
+                let index = (start + offset) as u32;
+                let handle = handle_at(index);
+                if handle.is_some_and(crate::texevents::sweep_keeps) {
+                    continue;
+                }
+                *slot = 0;
+                self.make_null(index);
+                self.note_buffer(index, None);
+                if let Some(h) = handle {
+                    crate::texevents::not_shown(h);
+                    crate::rt::unshow(h);
+                }
+            }
+        }
+    }
+
     /// Makes host slot `index` null again, as it is before its view is
     /// made: a null view of the kind it held.
     fn unmake(&self, made: &mut [u64], index: u32) {

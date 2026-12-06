@@ -127,7 +127,6 @@ struct PendingNumber {
 /// Frames the submit thread must begin before stamping a retiring memory
 /// number for GPU fence completion (matches `crate::slotfree::FRAMES`).
 const REUSE_FRAMES: u64 = 3;
-
 /// A numbered copy.
 struct Numbered {
     shadow: Arc<Shadow>,
@@ -410,9 +409,28 @@ impl Memory {
         }
     }
 
+    /// Nulls dynamic slot `n` in every live `HostHeap` so `HostHeap::kept`
+    /// drops its COM reference to the old buffer once GPU work using `n` has
+    /// finished.
+    fn null_slot_in_heaps(&mut self, n: usize) {
+        for (&host_ptr, run) in &mut self.heaps {
+            if let Some(shown) = run.shown.get_mut(n)
+                && *shown != 0
+            {
+                // SAFETY: `descriptor::Heap::drop` calls `forget_heap(host_ptr)`
+                // under `MEMORY` before `HostHeap` is dropped, so every key in
+                // `self.heaps` points to a live `HostHeap` while `MEMORY` is held.
+                let heap = unsafe { &*(host_ptr as *const HostHeap) };
+                heap.null_raw_uav_at(run.base + 1 + n as u32);
+                *shown = 0;
+            }
+        }
+    }
+
     /// Reclaims retiring numbers whose `REUSE_FRAMES` + GPU submission fence
-    /// wait has completed, freeing their indices and bumping `handed` so heaps
-    /// null their slots cleanly.
+    /// wait has completed, nulling their `HostHeap` raw UAV slots so
+    /// `HostHeap::kept` drops COM references promptly, freeing their indices,
+    /// and bumping `handed`.
     fn reclaim_pending(&mut self) {
         if self.pending_free.is_empty() {
             return;
@@ -432,6 +450,7 @@ impl Memory {
             }
             let p = self.pending_free.pop_front().unwrap();
             if let Some(Slot::Retiring { shadow, .. }) = self.copies.get_mut(p.index).and_then(Option::take) {
+                self.null_slot_in_heaps(p.index);
                 crate::host::retire(shadow);
                 self.free.push(p.index as u32);
                 reclaimed = true;
@@ -505,8 +524,9 @@ impl Memory {
 
     /// Reclaims number `n` immediately once its copy has been idle and its
     /// last submission has finished on the GPU: clears its directory pages,
-    /// frees `copies[n]`, and retires its backing `Shadow` behind any
-    /// currently running submission.
+    /// nulls its `HostHeap` raw UAV slots so `HostHeap::kept` drops its COM
+    /// reference immediately, frees `copies[n]`, and retires its backing
+    /// `Shadow` behind any currently running submission.
     fn give_back_now(&mut self, n: usize) -> bool {
         let Some(slot) = self.copies.get_mut(n) else {
             return false;
@@ -523,6 +543,7 @@ impl Memory {
             }
         }
         self.by_shadow.remove(&c.key());
+        self.null_slot_in_heaps(n);
         crate::host::retire(c.shadow);
         self.handed += 1;
         GIVEN_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -615,6 +636,7 @@ pub(crate) fn forget_shadow(shadow: &Arc<Shadow>) {
     }
     let mut guard = memory();
     let Some(m) = guard.as_mut() else { return };
+    m.reclaim_pending();
     let indices: Vec<usize> = m
         .copies
         .iter()
@@ -827,8 +849,9 @@ pub(crate) fn ready(
     let (handed, copies) = (m.handed, &m.copies);
     let run = m.heaps.get_mut(&key)?;
     if run.handed != handed {
-        // Slots of numbers handed out (or given back) since: the copy that
-        // has the number now, or the null view.
+        // Slots of numbers handed out (or reclaimed) since: the copy that
+        // has the number now, or the null view (resting slots keep their old
+        // descriptor untouched until in-flight GPU work finishes).
         run.shown.resize(copies.len(), 0);
         for (n, c) in copies.iter().enumerate() {
             let id = match c {

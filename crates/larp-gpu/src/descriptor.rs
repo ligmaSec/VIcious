@@ -382,6 +382,63 @@ pub(crate) fn null_dynamic(heap: usize, index: u32) {
     }
 }
 
+/// Once a second (`crate::host::sweep`): nulls shader-visible host slots whose
+/// title `Resource` has been released (`VIEWS` generation advanced), releasing
+/// any `ID3D12Resource` pinned in `HostHeap::kept`. Skips work when no resource
+/// views have ended since the last sweep.
+pub(crate) fn sweep() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST_ENDED: AtomicU64 = AtomicU64::new(0);
+    let last = LAST_ENDED.load(Ordering::Relaxed);
+    if ENDED_COUNT.load(Ordering::Acquire) == last {
+        return;
+    }
+    enum SweepFilter {
+        Exact(crate::host::FastSet<u64>),
+        Fallback(Vec<u32>),
+    }
+    let (next_last, filter) = match ended_keys_in(last) {
+        Some((upto, keys)) => {
+            if keys.is_empty() {
+                LAST_ENDED.store(upto, Ordering::Relaxed);
+                return;
+            }
+            (upto, SweepFilter::Exact(keys.into_iter().collect()))
+        }
+        None => {
+            // `ENDED` wrapped since the last sweep (> ENDED_LOG releases):
+            // snapshot current generations under `VIEWS` as a pre-filter; every
+            // candidate is revalidated live via `view_at` under `HostHeap::made`.
+            let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            let upto = ENDED_COUNT.load(Ordering::Acquire);
+            let gens = views.list.iter().map(|(_, g)| *g).collect();
+            (upto, SweepFilter::Fallback(gens))
+        }
+    };
+    LAST_ENDED.store(next_last, Ordering::Relaxed);
+    let targets: Vec<(std::sync::Arc<host::HostHeap>, u64, Option<u64>, u32)> = {
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        heaps
+            .iter()
+            .filter_map(|&(_, _, h)| {
+                // SAFETY: registered heaps are live while `SHADER_HEAPS` read lock is
+                // held (`Heap::drop` removes itself under `SHADER_HEAPS` write lock).
+                let heap = unsafe { &*(h as *const Heap) };
+                let host = heap.host.get().and_then(|h| h.as_ref()).cloned()?;
+                let step = increment(heap.desc.kind).map(u64::from);
+                Some((host, heap.start, step, heap.desc.count))
+            })
+            .collect()
+    };
+    for (host, start, step, count) in targets {
+        let handle_at = |index: u32| step.and_then(|s| (index < count).then(|| start + u64::from(index) * s));
+        match &filter {
+            SweepFilter::Exact(keys) => host.sweep_ended(Some(keys), &[], handle_at),
+            SweepFilter::Fallback(gens) => host.sweep_ended(None, gens, handle_at),
+        }
+    }
+}
+
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
@@ -1385,12 +1442,12 @@ pub(crate) fn records_line(frames: f64) {
 }
 
 /// Table entries whose view a release ended ([`forget`]): the last
-/// [`ENDED_LOG`] of them as (count after it, entry), and in [`ENDED_COUNT`]
-/// how many there were. For what keeps, from one frame to the next, what a
-/// slot's view reads without a draw naming the slot (`crate::draw`'s pass
-/// over the buffer views shaders pick by index): it hears of a release
-/// here. A table's entry hears of it at once (`stage::forgot`).
-static ENDED: std::sync::Mutex<std::collections::VecDeque<(u64, u32)>> =
+/// [`ENDED_LOG`] of them as (count after it, entry, ended generation), and in
+/// [`ENDED_COUNT`] how many there were. For what keeps, from one frame to the
+/// next, what a slot's view reads without a draw naming the slot
+/// (`crate::draw`'s pass over the buffer views shaders pick by index): it hears
+/// of a release here. A table's entry hears of it at once (`stage::forgot`).
+static ENDED: std::sync::Mutex<std::collections::VecDeque<(u64, u32, u32)>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 static ENDED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Entries [`ENDED`] keeps: after more releases than this between two asks,
@@ -1414,6 +1471,27 @@ pub(crate) fn ended_in(after: u64, upto: u64) -> Option<Vec<u32>> {
         return None;
     }
     Some(log.iter().rev().skip_while(|e| e.0 > upto).take_while(|e| e.0 > after).map(|e| e.1).collect())
+}
+
+/// The `(generation << 32) | entry` keys whose views releases ended after
+/// `after`, along with the `ENDED_COUNT` observed under the log lock; `None` if
+/// the log wrapped and no longer holds all entries since `after`.
+fn ended_keys_in(after: u64) -> Option<(u64, Vec<u64>)> {
+    let log = ENDED.lock().unwrap_or_else(|e| e.into_inner());
+    let upto = ENDED_COUNT.load(std::sync::atomic::Ordering::Acquire);
+    if upto <= after {
+        return Some((upto, Vec::new()));
+    }
+    if log.front().is_none_or(|e| e.0 > after + 1) {
+        return None;
+    }
+    let keys = log
+        .iter()
+        .rev()
+        .take_while(|e| e.0 > after)
+        .map(|e| u64::from(e.2) << 32 | u64::from(e.1))
+        .collect();
+    Some((upto, keys))
 }
 
 /// The table entry the record at `handle` names, if it names one: a view of
@@ -1457,7 +1535,11 @@ pub(crate) fn forget(resource: usize) {
             ended.pop_front();
         }
         // (The count is given under the log's lock: the log's are in order.)
-        ended.push_back((ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1, i));
+        ended.push_back((
+            ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1,
+            i,
+            generation,
+        ));
         // Under the lock: a staged view made of the entry after this asks
         // for its generation and finds the new one.
         stage::forgot(i, generation);

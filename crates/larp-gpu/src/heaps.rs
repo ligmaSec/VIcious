@@ -57,10 +57,13 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 /// A heap's size, and the largest buffer cut from one (larger ones are
-/// committed, as before). Small long-lived card buffers ([`Kind::CardSmall`])
-/// use smaller heaps so a 64 KiB buffer cannot pin a 128 MiB heap.
+/// committed, as before). Medium (1 MiB) and small (64 KiB) card allocations
+/// use dedicated size-class pools so they cannot splinter 4 MiB holes in
+/// 128 MiB [`Kind::Card`] heaps or pin a 128 MiB heap with a 64 KiB buffer.
 const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
+const MEDIUM_HEAP: u64 = 64 << 20;
+const MEDIUM_MOST: u64 = 16 << 20;
 const SMALL_HEAP: u64 = 16 << 20;
 const SMALL_MOST: u64 = 4 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
@@ -70,38 +73,42 @@ const STEP: u64 = 64 << 10;
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
 pub(crate) enum Kind {
-    /// The card's memory for long-lived structures and sparse tile chunks
-    /// (128 MiB heaps); shaders may write it.
+    /// The card's memory for large long-lived structures (4 MiB+ RT slabs and
+    /// 4 MiB streamed geometry tile chunks; 128 MiB heaps); shaders may write it.
     Card = 0,
+    /// The card's memory for medium long-lived allocations (1 MiB RT positions
+    /// tile chunks; 64 MiB heaps), kept apart from 4 MiB pools.
+    CardMedium = 1,
     /// The card's memory for transient per-frame buffers (RT scratch, decoded
     /// inputs, instance arrays; 128 MiB heaps), kept apart from long-lived
     /// pieces so spike heaps empty cleanly.
-    CardScratch = 1,
-    /// The card's memory for small long-lived per-list buffers (indirect
-    /// arguments; 16 MiB heaps), kept apart from 128 MiB pools.
-    CardSmall = 2,
+    CardScratch = 2,
+    /// The card's memory for small long-lived allocations (64 KiB RT structure
+    /// tile chunks, empty TLAS, per-list indirect arguments; 16 MiB heaps).
+    CardSmall = 3,
     /// Upload memory, mapped for writing.
-    Upload = 3,
+    Upload = 4,
     /// Read-back memory.
-    ReadBack = 4,
+    ReadBack = 5,
     /// System memory the CPU maps (write-back) and shaders read and write
     /// (`Host::shared_buffer`'s).
-    Shared = 5,
+    Shared = 6,
 }
 
-const KINDS: usize = 6;
+const KINDS: usize = 7;
 
 impl Kind {
     /// Where its heaps lie, for `crate::hostmem`.
     fn place(self) -> crate::hostmem::Place {
         match self {
-            Kind::Card | Kind::CardScratch | Kind::CardSmall => crate::hostmem::Place::Card,
+            Kind::Card | Kind::CardMedium | Kind::CardScratch | Kind::CardSmall => crate::hostmem::Place::Card,
             Kind::Upload | Kind::ReadBack | Kind::Shared => crate::hostmem::Place::Pc,
         }
     }
 
     fn heap_size(self) -> u64 {
         match self {
+            Kind::CardMedium => MEDIUM_HEAP,
             Kind::CardSmall => SMALL_HEAP,
             _ => HEAP,
         }
@@ -109,6 +116,7 @@ impl Kind {
 
     fn most(self) -> u64 {
         match self {
+            Kind::CardMedium => MEDIUM_MOST,
             Kind::CardSmall => SMALL_MOST,
             _ => MOST,
         }
@@ -196,7 +204,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: heap_size,
         Properties: match kind {
-            Kind::Card | Kind::CardScratch | Kind::CardSmall => {
+            Kind::Card | Kind::CardMedium | Kind::CardScratch | Kind::CardSmall => {
                 D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
             }
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },

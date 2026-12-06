@@ -103,6 +103,16 @@ impl Class {
         }
     }
 
+    /// The heap size-class pool for this buffer's chunks so 64 KiB, 1 MiB, and
+    /// 4 MiB tiles never splinter each other's holes.
+    fn heap_kind(self) -> crate::heaps::Kind {
+        match self {
+            Class::Geometry => crate::heaps::Kind::Card,
+            Class::Positions => crate::heaps::Kind::CardMedium,
+            Class::Structures => crate::heaps::Kind::CardSmall,
+        }
+    }
+
     /// The least tiled resources tier a buffer of it is reserved at: where nothing touches a
     /// chunk that is not mapped, the first; where a read or a late write may (module comment,
     /// the pieces' buffers), the second.
@@ -320,7 +330,7 @@ impl Sparse {
                 k.idle_at = None;
                 continue;
             }
-            match crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk) {
+            match crate::heaps::tiles(&host.device, self.class.heap_kind(), self.class.pool(), self.chunk) {
                 Some(tiles) => {
                     entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
                     to_map.insert((self.id, c));

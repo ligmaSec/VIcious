@@ -222,6 +222,10 @@ struct Queries {
     segment: Option<u32>,
     /// Answers the list's steps name, each once.
     held: Vec<Arc<Answers>>,
+    /// Peak chunk count needed during consecutive resets below `chunks.len()`,
+    /// and how many resets have elapsed in the current window (`reset`).
+    peak_chunks: usize,
+    resets: u32,
 }
 
 struct Chunk {
@@ -577,7 +581,31 @@ pub(crate) fn close(list: &crate::host::HostList) {
 
 /// `list` is reset: its slots are free, the answers it held let go.
 pub(crate) fn reset(list: &crate::host::HostList) {
+    /// Trim excess query chunks only after this many consecutive resets below
+    /// `chunks.len()`, keeping the recent peak so steady >512-query lists do
+    /// not destroy and recreate query heaps/buffers every frame while bursts
+    /// still release excess chunks.
+    const TRIM_WINDOW: u32 = 64;
     let mut q = list.queries().state();
+    let needed = q.used.div_ceil(CHUNK) as usize;
+    if q.chunks.len() > 1 {
+        if needed >= q.chunks.len() {
+            q.peak_chunks = 0;
+            q.resets = 0;
+        } else {
+            q.peak_chunks = q.peak_chunks.max(needed);
+            q.resets += 1;
+            if q.resets >= TRIM_WINDOW {
+                let keep = q.peak_chunks.max(1);
+                q.chunks.truncate(keep);
+                q.peak_chunks = 0;
+                q.resets = 0;
+            }
+        }
+    } else {
+        q.peak_chunks = 0;
+        q.resets = 0;
+    }
     q.used = 0;
     q.segment = None;
     q.open.clear();
