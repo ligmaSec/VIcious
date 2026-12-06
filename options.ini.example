@@ -6,6 +6,12 @@ console=series-x
 ; Leave empty to use the in-game frame-rate setting.
 frame_rate=
 stream_budget=default
+; Offline add-on licences by name, comma-separated: ultimate, vice_city.
+; ultimate  = Ultimate Edition Upgrade (9PN4LLBR8RCH)
+; vice_city = Vintage Vice City Pack (9PLVSSH8849X)
+licenses=
+; Raw Xbox Store durable IDs, in addition to licenses=.
+owned_durables=
 intro=0
 gamemode=0
 mangohud=0

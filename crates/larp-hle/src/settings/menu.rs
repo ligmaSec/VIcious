@@ -7,7 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-use larp_game::settings::{Page, When};
+use larp_game::settings::{Page, Target, When};
 use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
 use crate::modules::gameinput::bindings;
@@ -46,8 +46,8 @@ pub(super) struct Menu {
     open: bool,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
-    cursor: [usize; 4],
-    top: [usize; 4],
+    cursor: [usize; 5],
+    top: [usize; 5],
     /// On the bindings page: the row and the control waiting for a key.
     bind_cursor: usize,
     bind_capture: Option<usize>,
@@ -67,8 +67,8 @@ pub(super) struct Menu {
     note: Option<String>,
 }
 
-const PAGES: [Page; 4] = [Page::Picture, Page::Controls, Page::Bindings, Page::Untested];
-const PAGE_NAMES: [&str; 4] = ["Picture", "Controls", "Keys", "Untested"];
+const PAGES: [Page; 5] = [Page::Picture, Page::Controls, Page::Bindings, Page::Dlc, Page::Untested];
+const PAGE_NAMES: [&str; 5] = ["Picture", "Controls", "Keys", "DLC", "Untested"];
 const TAB_START_COLUMN: u16 = 32;
 
 /// The options of page `page`, by index into the state's.
@@ -312,7 +312,15 @@ fn change(s: &mut State, o: usize, to: Pick) {
         Err(e) => format!("not written to {} ({e})", s.path.display()),
     };
     let opt = &mut s.opts[o];
-    let when = match opt.when(s.live) {
+    // The two DLC entries are file-only even if their declared timing is
+    // ever changed to a live one: the title reads durable licences once,
+    // at content start, and a live change would only confuse the run.
+    let start_only = matches!(def.target, Target::DlcUltimateEdition | Target::DlcViceCityPack);
+    let when = match (start_only, opt.when(s.live)) {
+        (true, _) => When::Start("the title asks for durable licences once, when its content starts"),
+        (false, when) => when,
+    };
+    let when = match when {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
             super::ours(def.target, to.map(|i| def.choices[i].value));
@@ -332,6 +340,8 @@ fn change(s: &mut State, o: usize, to: Pick) {
         was,
         opt.text(to)
     );
+    s.menu.note =
+        start_only.then(|| "Saved for next start; restart before loading a save with DLCs enabled.".to_owned());
 }
 
 /// Words of `text` in lines of at most `width` characters.
@@ -489,6 +499,7 @@ fn show(s: &State) {
         Page::Picture => "Read in the title's code.",
         Page::Controls => "Native mouse, wheel, auto-centre, and live button prompts.",
         Page::Bindings => "Select a control, then press its new key or mouse button.",
+        Page::Dlc => "Offline add-on allowlist; restart before loading a DLC save.",
         Page::Untested => "Read by the title; their effect on this host is not known.",
     };
     rows.push(row(
@@ -624,13 +635,13 @@ mod tests {
         let mut menu = Menu {
             page: 2, // Bindings
             bind_cursor: 20,
-            cursor: [0, 0, 0, 0],
-            top: [0, 0, 7, 0],
+            cursor: [0, 0, 0, 0, 0],
+            top: [0, 0, 7, 0, 0],
             ..Default::default()
         };
-        menu.page = 3; // Untested
+        menu.page = 4; // Untested
         sync_scroll_for_active_page(&mut menu);
-        assert_eq!(menu.top[3], 0);
+        assert_eq!(menu.top[4], 0);
         menu.page = 2; // Back to Bindings
         sync_scroll_for_active_page(&mut menu);
         assert_eq!(menu.top[2], 7);

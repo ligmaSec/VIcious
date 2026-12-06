@@ -1,4 +1,49 @@
 #!/usr/bin/env bash
+LARP_DLC_ULTIMATE_ID=9PN4LLBR8RCH
+LARP_DLC_VICE_CITY_ID=9PLVSSH8849X
+
+# Friendly names for the two durable add-ons the F10 DLC page and
+# `options.ini` `licenses` know, as their Xbox Store IDs.
+normalize_licenses() {
+  local LC_ALL=C
+  local raw="$1"
+  raw="${raw#"${raw%%[![:space:]]*}"}"
+  raw="${raw%"${raw##*[![:space:]]}"}"
+  local low="${raw,,}"
+  case "$low" in
+    ""|none|off|false|0)
+      printf 'none'
+      return 0
+      ;;
+  esac
+  local words="${raw//[,[:space:]]/ }"
+  local -a tokens=()
+  read -r -a tokens <<< "$words"
+  if [ "${#tokens[@]}" -eq 0 ]; then
+    return 1
+  fi
+  local out="" tok name id
+  for tok in "${tokens[@]}"; do
+    name="${tok,,}"
+    case "$name" in
+      ultimate|ultimate_edition|ultimate-edition|ultimate_upgrade|ultimate-upgrade|upgrade)
+        id=$LARP_DLC_ULTIMATE_ID
+        ;;
+      vice|vice_city|vice-city|vicecity|vice_city_pack|vice-city-pack|vintage_vice_city|vintage-vice-city|vintage_vice_city_pack|vintage-vice-city-pack)
+        id=$LARP_DLC_VICE_CITY_ID
+        ;;
+      *)
+        return 1
+        ;;
+    esac
+    case ",$out," in
+      *",$id,"*) ;;
+      *) out="${out:+$out,}$id" ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
 normalize_owned_durables() {
   local LC_ALL=C
   local raw="$1"
@@ -46,6 +91,7 @@ larp_option_target() {
   case "$key" in
     LARP_FRAME_RATE) REPLY=FRAME_RATE ;;
     OWNED_DURABLES|LARP_OWNED_DURABLES|LARP_OWNED) REPLY=OWNED_DURABLES ;;
+    LICENSES|LARP_LICENSES) REPLY=LICENSES ;;
     PERF_OVERLAY|LARP_PERF_OVERLAY) REPLY=LARP_PERF_OVERLAY ;;
     LARP_TRANSFER_STATS) REPLY=LARP_TRANSFER_STATS ;;
     GAME_DIR|PROTON|CONSOLE|FRAME_RATE|STREAM_BUDGET|INTRO|D3DCOMPILER_47|LARP_EXE|WINEDEBUG|WINEFSYNC|WINEDLLOVERRIDES|WINEDLLPATH|FSR_WATERMARK|FSR_FG_WATERMARK|MLFG_UPGRADE|LOW_LATENCY_LAYER|ENABLE_VKBASALT|MANGOHUD|MANGOHUD_CONFIG|MANGOHUD_CONFIGFILE) REPLY=$key ;;
@@ -135,8 +181,22 @@ larp_validate_options() {
     case "$value" in fp8|int8|int8_lite|int8_rdna2) printf -v "$variable" '%s' "$value"; export "${variable?}";; *) larp_option_error "$variable must be fp8, int8, int8_lite or int8_rdna2"; return 1;; esac
   done
   local raw_owned="${OWNED_DURABLES:-${LARP_OWNED_DURABLES:-${LARP_OWNED:-none}}}"
+  local raw_licenses="${LICENSES:-${LARP_LICENSES:-none}}"
+  local license_ids
+  if license_ids="$(normalize_licenses "$raw_licenses")"; then :
+  else
+    larp_option_error 'licenses must be none or a comma-separated list of: ultimate, vice_city'
+    return 1
+  fi
+  local combined_owned="$raw_owned"
+  if [[ $license_ids != none && -n $license_ids ]]; then
+    case "$combined_owned" in
+      ""|none) combined_owned="$license_ids" ;;
+      *) combined_owned="$combined_owned,$license_ids" ;;
+    esac
+  fi
   # shellcheck disable=SC2034 # Consumed by the sourcing launcher.
-  if OPT_OWNED_DURABLES="$(normalize_owned_durables "$raw_owned")"; then :
+  if OPT_OWNED_DURABLES="$(normalize_owned_durables "$combined_owned")"; then :
   else larp_option_error 'owned_durables must be none or alphanumeric Store IDs'; return 1; fi
   # Expand paths only as data. $HOME, $() and backticks are never evaluated. A relative path
   # from options.ini is relative to the launcher's folder; one from the command line or the
@@ -171,10 +231,10 @@ larp_validate_options() {
 larp_print_options() {
   local variable
   printf 'Configuration: INI defaults < environment < command-line arguments\n'
-  printf 'GAME_DIR=%s\nPROTON=%s\nCONSOLE=%s\nFRAME_RATE=%s\nSTREAM_BUDGET=%s\nGAMEMODE=%s\nMANGOHUD=%s\nVKD3D_DIR=%s\n' "${GAME_DIR:-(auto)}" "${PROTON:-(auto)}" "$CONSOLE" "${FRAME_RATE:-(game settings)}" "$STREAM_BUDGET" "${GAMEMODE:-0}" "${MANGOHUD:-0}" "${VKD3D_DIR:-$HERE/vkd3d-proton}"
+  printf 'GAME_DIR=%s\nPROTON=%s\nCONSOLE=%s\nFRAME_RATE=%s\nSTREAM_BUDGET=%s\nGAMEMODE=%s\nMANGOHUD=%s\nVKD3D_DIR=%s\nLICENSES=%s\nOWNED_DURABLES=%s\n' "${GAME_DIR:-(auto)}" "${PROTON:-(auto)}" "$CONSOLE" "${FRAME_RATE:-(game settings)}" "$STREAM_BUDGET" "${GAMEMODE:-0}" "${MANGOHUD:-0}" "${VKD3D_DIR:-$HERE/vkd3d-proton}" "${LICENSES:-none}" "${OPT_OWNED_DURABLES:-none}"
   while IFS= read -r variable; do
     [[ -n $variable ]] || continue
-    case "$variable" in GAME_DIR|PROTON|CONSOLE|FRAME_RATE|STREAM_BUDGET|GAMEMODE|MANGOHUD|VKD3D_DIR) continue;; esac
+    case "$variable" in GAME_DIR|PROTON|CONSOLE|FRAME_RATE|STREAM_BUDGET|GAMEMODE|MANGOHUD|VKD3D_DIR|LICENSES|OWNED_DURABLES) continue;; esac
     printf '%s=%s\n' "$variable" "${!variable-}"
   done < <(printf '%s\n' "${!LARP_CONFIG_KEYS[@]}" | sort)
 }
