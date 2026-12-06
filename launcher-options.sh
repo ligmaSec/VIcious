@@ -56,6 +56,7 @@ larp_option_target() {
     SDL_PATH|LARP_SDL_PATH) REPLY=LARP_SDL_PATH ;;
     FSR_PATH|LARP_FSR_PATH) REPLY=LARP_FSR_PATH ;;
     DLSS_PATH|LARP_DLSS_PATH) REPLY=LARP_DLSS_PATH ;;
+    STREAMLINE_DIR|LARP_STREAMLINE_DIR) REPLY=LARP_STREAMLINE_DIR ;;
     SHADER_OPT|MESH_EDGE_FLAGS|SONY_PAD|DUALSENSE_RUMBLE|HAPTICS_GAIN_DB|HAPTICS_LOG|PAD_EFFECTS_LOG|DUALSENSE_ICONS|DUALSENSE_ICONS_PATH|PHONE_PHOTO_BACK|DSP_PASS|DSP_PASS_GAIN|DSP_PASS_MAX_IR|DSP_PHONE|DSP_LOG) REPLY=$key ;;
     *)
       if [[ $key =~ ^(MESA|RADV|ACO|VKD3D|DXVK|DXIL_SPIRV|FSR4|PROTON_FSR4|LOW_LATENCY_LAYER|SDL)_[A-Z0-9_]+$ ]]; then REPLY=$key
@@ -141,7 +142,7 @@ larp_validate_options() {
   # from options.ini is relative to the launcher's folder; one from the command line or the
   # environment is relative to the folder the launcher was started in, as a shell reads it.
   local base
-  for variable in GAME_DIR PROTON D3DCOMPILER_47 LARP_EXE SDL_PATH LARP_SDL_PATH LARP_FSR_PATH LARP_DLSS_PATH DUALSENSE_ICONS_PATH; do
+  for variable in GAME_DIR PROTON D3DCOMPILER_47 LARP_EXE SDL_PATH LARP_SDL_PATH LARP_FSR_PATH LARP_DLSS_PATH LARP_STREAMLINE_DIR DUALSENSE_ICONS_PATH; do
     value=${!variable-}; [[ -n $value ]] || continue
     if [[ -v LARP_INI_VALUES[$variable] ]]; then base=$HERE; else base=$PWD; fi
     if [[ $value == \~/* ]]; then value=$HOME/${value:2};

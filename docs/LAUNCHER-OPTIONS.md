@@ -49,6 +49,7 @@ contains a comment marker.
 | `fsr_path` | Alias for `LARP_FSR_PATH`; default `bin/fsr/` when present. |
 | `fsr4_fg` | `1` turns on FSR 4 frame generation, like `--fsr4-fg` or `FSR4_FG=1`. |
 | `dlss_path` | Alias for `LARP_DLSS_PATH`; default `bin/dlss/` when present. |
+| `streamline_dir` | Alias for `LARP_STREAMLINE_DIR`: the folder with NVIDIA Streamline's files, which DLSS frame generation needs; default `bin/streamline/` when present, else `streamline/` beside larp.exe. |
 | `sdl_path` | Alias for `LARP_SDL_PATH`; otherwise SDL is loaded beside larp.exe. |
 | `d3dcompiler_47` | Path to the native x64 shader compiler DLL. |
 | `larp_exe` | Alternate executable, useful for diagnostic probes. |

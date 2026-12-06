@@ -130,6 +130,22 @@ class OptionsTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.strip(), f'TRANSFER=<{value if value is not None else "unset"}> OTHER=<unset>')
 
+    def test_streamline_dir_survives_launcher_environment_cleanup(self):
+        source = (ROOT / 'launch-linux.sh').read_text()
+        start = source.index('# Save supported user overrides before cleaning inherited LARP_* variables')
+        end = source.index('if [ -n "$USER_SDL_PATH" ]', start)
+        script = 'win_path() { printf "Z:%s" "$1"; }; HERE=/example; BIN=/example/bin; ' + source[start:end] + '\nprintf "<%s>\n" "${LARP_STREAMLINE_DIR-unset}"'
+        for value, shown in (('/opt/streamline', 'Z:/opt/streamline'), (None, 'unset')):
+            with self.subTest(value=value):
+                env = {'PATH': os.environ['PATH']}
+                if value is not None:
+                    env['LARP_STREAMLINE_DIR'] = value
+                result = subprocess.run(['bash', '-euo', 'pipefail', '-c', script], env=env, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), f'<{shown}>')
+    def test_streamline_dir_option(self):
+        r,_=self.run_options('streamline_dir=bin/sl\n');self.assertEqual(r.returncode,0,r.stderr);self.assertIn(f'LARP_STREAMLINE_DIR={ROOT}/bin/sl\n',r.stdout)
+
     def test_disabled_wrappers_need_no_helpers(self):
         script='source "$1/launcher-options.sh"; GAMEMODE=0; MANGOHUD=0; larp_runtime_wrappers; printf "%s" "${#RUNTIME_WRAPPERS[@]}"'
         r=subprocess.run(['/bin/bash','-euo','pipefail','-c',script,'test',str(ROOT)],env={'PATH':'/nonexistent','HOME':os.environ['HOME']},capture_output=True,text=True)
