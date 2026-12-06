@@ -54,6 +54,7 @@ static DIR: OnceLock<PathBuf> = OnceLock::new();
 /// Keeps compiled pipelines and the lists of the title's creations in
 /// `dir` from now on; `build` identifies the executable.
 pub fn use_pipeline_cache(dir: PathBuf, build: &str) {
+    let dir = std::path::absolute(&dir).unwrap_or(dir);
     let _ = DIR.set(dir);
     super::cache_gc::init(build);
 }
@@ -73,13 +74,15 @@ fn entries() -> Option<PathBuf> {
     Some(
         ENTRIES
             .get_or_init(|| {
-                if crate::pix::capturing() {
+                let path = if crate::pix::capturing() {
                     dir.join("blobs-pix")
                 } else if let Some(host) = vkd3d_host() {
                     dir.join(format!("blobs-{host}"))
                 } else {
                     dir.join("blobs")
-                }
+                };
+                super::cache_gc::acquire_entries_lease(dir, &path);
+                path
             })
             .clone(),
     )
@@ -294,9 +297,16 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
 
 /// The entry's file for the pipeline named `name` ([`name`], 32 hex
 /// digits).
-fn path_of(dir: &Path, name: &str) -> PathBuf {
+pub(crate) fn path_of(dir: &Path, name: &str) -> PathBuf {
     let split = name.len().min(2);
     dir.join(&name[..split]).join(&name[split..])
+}
+
+/// A unique temporary file beside `path`, so concurrent writers never contend
+/// on the same temporary name.
+pub(crate) fn temp_path_of(path: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    path.with_extension(format!("{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, Relaxed)))
 }
 
 /// An entry's header: [`TAG`], the blob's length (u64, little-endian) and
@@ -647,7 +657,7 @@ fn write(name: &str, blob: &[u8], replace: bool) {
         return;
     }
     let began = Instant::now();
-    let tmp = path.with_extension("tmp");
+    let tmp = temp_path_of(&path);
     let written = path
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
@@ -685,12 +695,11 @@ pub(crate) fn save_soon() {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && WRITTEN.load(Relaxed) == written && !super::cache_gc::waiting() {
+    if !super::created::waiting() && WRITTEN.load(Relaxed) == written {
         return;
     }
     LAST.store(now, Relaxed);
     WRITTEN.store(written, Relaxed);
-    super::cache_gc::save_soon();
     send(Job::Created);
 }
 
@@ -701,7 +710,6 @@ pub(crate) fn end() {
     while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(10));
     }
-    super::cache_gc::end();
     say("the end");
 }
 

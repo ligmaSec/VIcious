@@ -1,4 +1,5 @@
-//! Keeps the pipeline cache from stacking up across builds.
+//! Keeps the pipeline cache from stacking up across builds without evicting
+//! active, recent, or unobserved-but-valid entries.
 //!
 //! A blob's name is a hash of what the host pipeline is made from
 //! (`super::blobs::name`), so a translation change gives the pipelines it
@@ -9,386 +10,613 @@
 //! driver change, which gives the entries a folder of their own
 //! (`super::blobs::vkd3d_host`).
 //!
-//! Two passes run once a run, after the menu's warm-up has drained:
+//! Cleanup runs once per process, on a low-priority background thread after
+//! the menu's warm-up drains:
 //!
-//! - `prune_host_folders_at` removes the `blobs-<host>` folders of
-//!   other vkd3d-proton builds, shader interface keys and driver cache
-//!   UUIDs. Nothing in them can be used by this host.
-//! - `run_after_warmup` keeps the entries whose names this build's
-//!   warm-up produced. A manifest of those names is written beside them
-//!   (`manifests/<key>.names`), and an entry that is not in it and was
-//!   written before this process began is removed. A `.done` marker is
-//!   written first, so a manifest is never used before a warm-up has
-//!   actually drained; a `.cleaned` marker keeps later runs of the same
-//!   build from scanning again.
+//! - `shader_cache::prune_after_warmup` prunes old `cache/shaders/<build>`
+//!   generations (keeping the current build, the newest other build, any build
+//!   used within a grace period, and the legacy flat layout for a grace
+//!   period).
+//! - `prune_host_folders_at` removes sibling `blobs-<host>` folders that have
+//!   not been used within [`HOST_GRACE`] and are not locked by another live
+//!   process.
+//! - `collect_at` sweeps entries in the current entries folder only when the
+//!   menu warm-up replayed an intact, world-populated creation list with no
+//!   missing shaders or host failures, and only while holding an exclusive
+//!   cross-process lease on that entries folder. Entries named by this run,
+//!   queued in the writer, written since process start, or within
+//!   [`UNSEEN_GRACE`] (unless unseen entries older than [`MIN_UNSEEN_AGE`]
+//!   exceed [`MAX_UNSEEN_BYTES`]) are kept.
 //!
-//! The manifest's key is the translator build (`shader_cache::build_id`)
-//! and a fingerprint of the replacement shaders, which change the DXIL a
-//! pipeline is named by without changing the translator's build. A run
-//! with `LARP_SKIP_PIPELINES` (or `LARP_LEAVE_OUT`) is not used: its
-//! warm-up deliberately leaves pipelines out, so its manifest would be
-//! incomplete. `LARP_CACHE_GC=0` turns all of it off.
+//! `LARP_CACHE_GC=0` turns all pipeline and shader cache cleanup off. Runs
+//! with `LARP_SKIP_PIPELINES` or PIX capture (`crate::pix::capturing`) do not
+//! sweep.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, Once, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::blobs;
 
-/// The manifest's format, part of its key. Bumped when the sweep's own
-/// rules change, so a manifest a broken or older sweep marked `.cleaned`
-/// is not trusted again.
-const MANIFEST_FORMAT: &str = "larp-pipeline-cache-manifest-v2";
-/// The folder of the manifests, under the pipelines' folder.
-const MANIFESTS: &str = "manifests";
+/// Format version stored in `<entries>/.gc-state.txt`.
+const GC_STATE_FORMAT: &str = "larp-pipeline-cache-gc-v3";
+/// Per-entries-folder sweep state file.
+const GC_STATE_FILE: &str = ".gc-state.txt";
+/// Explicit last-used timestamp marker inside each host/shader cache folder.
+const LAST_USED_FILE: &str = ".last-used";
 /// A blob name is 32 lower-case hex digits (`super::blobs::name`).
 const NAME_LEN: usize = 32;
-/// A `.tmp` file a killed writer left is removed after this.
+/// Unused sibling `blobs-<host>` folders are kept for this long before removal
+/// so driver rollbacks, `VKD3D_CONFIG=fault`, `VKD3D_STRIX_HALO_UMA=1`, and
+/// multi-GPU switches stay warm.
+const HOST_GRACE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// Unseen pipeline blobs older than this are removed on an eligible sweep.
+const UNSEEN_GRACE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// Minimum age before an unseen blob can be evicted under the unseen-size
+/// budget (same-day rollbacks, switch experiments, and recent gameplay stay).
+const MIN_UNSEEN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// Soft byte budget for unseen blobs aged between [`MIN_UNSEEN_AGE`] and
+/// [`UNSEEN_GRACE`]: oldest unseen blobs beyond this budget are evicted first.
+const MAX_UNSEEN_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+/// Minimum interval between completed sweeps for the same build key on the
+/// same entries folder (a build key change or incomplete sweep runs sooner).
+const SWEEP_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+/// A `.tmp` file left by a killed writer is removed after this.
 const STALE_TMP: Duration = Duration::from_secs(24 * 60 * 60);
+/// Orphan `.lock-*` files whose target directory no longer exists are cleaned
+/// up after this long to avoid Unix inode-unlink lock races.
+const LOCK_ORPHAN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// This run's names: those seen, those the manifest already holds, and
-/// those not written to it yet. `written` is filled from the manifest when
-/// it is first needed; `noted` is this run's names.
-#[derive(Default)]
-struct State {
-    loaded: bool,
-    noted: HashSet<String>,
-    written: HashSet<String>,
-    pending: Vec<String>,
+/// Names observed by this process (`blobs::pipeline`).
+static NOTED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+/// When this process started; entries written since are never swept.
+static START: OnceLock<SystemTime> = OnceLock::new();
+/// What the executable was built from (`larp`'s stamp).
+static BUILD: OnceLock<String> = OnceLock::new();
+/// Whether a host failure occurred before naming a pipeline (e.g. device loss).
+static HOST_FAILURE: AtomicBool = AtomicBool::new(false);
+/// The sweep runs at most once per process.
+static WARMED: Once = Once::new();
+/// Whether pipeline cache GC is enabled for this process (read once).
+static ENABLED: OnceLock<bool> = OnceLock::new();
+/// Shared cross-process lease on the active entries folder (`<root>/.lock-<name>`).
+static ENTRIES_LEASE: Mutex<Option<(PathBuf, String, File)>> = Mutex::new(None);
+
+/// Parses `LARP_CACHE_GC` (`0`, `false`, `off` disable GC; unset or anything
+/// else enables it).
+pub(crate) fn parse_gc_enabled(value: Option<&OsStr>) -> bool {
+    let Some(value) = value else {
+        return true;
+    };
+    let Some(text) = value.to_str() else {
+        return true;
+    };
+    let trimmed = text.trim();
+    !(trimmed == "0" || trimmed.eq_ignore_ascii_case("false") || trimmed.eq_ignore_ascii_case("off"))
 }
 
-static STATE: Mutex<Option<State>> = Mutex::new(None);
-/// When this process started; entries written since are never swept, so a
-/// run and the sweep can never race over a file this run just wrote.
-static START: OnceLock<SystemTime> = OnceLock::new();
-/// What the executable was built from (`larp`'s stamp): a new build can
-/// give a pipeline a new name without changing the translator's build.
-static BUILD: OnceLock<String> = OnceLock::new();
-/// The sweep runs at most once a process.
-static WARMED: Once = Once::new();
-/// Whether the switches that make the warm-up incomplete are set (read once).
-static ENABLED: OnceLock<bool> = OnceLock::new();
+/// Whether `LARP_CACHE_GC` explicitly disabled cache cleanup (shared by both
+/// pipeline and shader caches).
+pub(crate) fn gc_disabled_by_env() -> bool {
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    *DISABLED.get_or_init(|| !parse_gc_enabled(std::env::var_os("LARP_CACHE_GC").as_deref()))
+}
 
 fn enabled() -> bool {
     *ENABLED.get_or_init(|| {
-        if std::env::var_os("LARP_CACHE_GC").is_some_and(|v| v == "0") {
+        if gc_disabled_by_env() {
             tracing::info!(
-                "pipeline cache: LARP_CACHE_GC=0, old entries and host folders are kept"
+                "cache gc: LARP_CACHE_GC=0, old pipeline entries, host folders and shader generations are kept"
             );
             return false;
         }
-        for name in ["LARP_SKIP_PIPELINES", "LARP_LEAVE_OUT"] {
-            if std::env::var_os(name).is_some_and(|v| !v.is_empty()) {
-                tracing::info!(
-                    switch = name,
-                    "pipeline cache: pipelines are skipped, so this run does not sweep old entries"
-                );
-                return false;
-            }
+        if std::env::var_os("LARP_SKIP_PIPELINES").is_some_and(|v| !v.is_empty()) {
+            tracing::info!(
+                switch = "LARP_SKIP_PIPELINES",
+                "pipeline cache: pipelines are skipped, so this run does not sweep old entries"
+            );
+            return false;
         }
         true
     })
 }
 
 /// Remembers when this process began, what it was built from, and whether
-/// the sweep is enabled.
+/// cleanup is enabled.
 pub(crate) fn init(build: &str) {
     let _ = START.set(SystemTime::now());
     let _ = BUILD.set(build.to_owned());
     let _ = enabled();
 }
 
-/// Whether names are waiting to be written to the manifest.
-pub(crate) fn waiting() -> bool {
-    STATE
+/// Records that a host failure (such as device removal during root signature
+/// creation) aborted a pipeline before it could be named, suppressing sweeps.
+pub(crate) fn note_host_failure() {
+    HOST_FAILURE.store(true, Ordering::Relaxed);
+}
+
+/// Records a blob name produced (or passed over) by this process. Called from
+/// `super::blobs::pipeline` before `on_disk`, so passed-over entries are noted
+/// too. Never performs disk I/O.
+pub(crate) fn note(name: &str) {
+    if !is_name(name) || blobs::dir().is_none() || crate::pix::capturing() || !enabled() {
+        return;
+    }
+    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    noted.get_or_insert_with(HashSet::new).insert(name.to_owned());
+}
+
+fn is_noted(name: &str) -> bool {
+    NOTED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .is_some_and(|s| !s.pending.is_empty())
+        .is_some_and(|set| set.contains(name))
 }
 
-/// The name a host pipeline was made (or passed over) by: one of the
-/// manifest's names. Called from `super::blobs::pipeline` before it tests
-/// whether the entry is on disk, so a passed-over pipeline is listed too.
-pub(crate) fn note(name: &str) {
-    if !is_name(name) || blobs::dir().is_none() || !enabled() {
-        return;
-    }
-    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let state = state.get_or_insert_with(State::default);
-    if state.noted.insert(name.to_owned()) {
-        state.pending.push(name.to_owned());
-    }
+fn seen_snapshot() -> HashSet<String> {
+    NOTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .cloned()
+        .unwrap_or_default()
 }
 
-/// Writes the names not on the manifest yet. The `false` return means the
-/// manifest could not be written; the names are kept for the next try.
-pub(crate) fn flush() -> bool {
-    if !enabled() {
+/// Whether `meta` is a symlink or (on Windows) any reparse point such as an
+/// NTFS directory junction.
+pub(crate) fn is_reparse_or_symlink(meta: &Metadata) -> bool {
+    if meta.file_type().is_symlink() {
         return true;
     }
-    let Some(dir) = blobs::dir() else { return true };
+    #[cfg(windows)]
     {
-        let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        if state.as_ref().is_none_or(|s| s.pending.is_empty()) {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
             return true;
         }
     }
-    let Some(key) = manifest_key() else {
-        tracing::debug!("pipeline cache: the manifest's key is not known yet, its names are kept");
-        return false;
+    false
+}
+
+/// Whether `path` exists as a plain directory and is not a symlink or Windows
+/// reparse point.
+pub(crate) fn is_safe_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && !is_reparse_or_symlink(&meta))
+}
+
+/// Whether `path` exists as a plain file and is not a symlink or reparse point.
+pub(crate) fn is_safe_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && !is_reparse_or_symlink(&meta))
+}
+
+/// Path of the cross-process lock file in `parent` guarding child directory
+/// `name`. Keeping lock files in `parent` (outside `name`) lets Windows remove
+/// `parent/name` while holding the exclusive lock.
+pub(crate) fn lock_file_path(parent: &Path, name: &str) -> PathBuf {
+    parent.join(format!(".lock-{name}"))
+}
+
+fn open_lock_file(parent: &Path, name: &str) -> Option<File> {
+    if !is_safe_dir(parent) {
+        return None;
+    }
+    let path = lock_file_path(parent, name);
+    if std::fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_file() || is_reparse_or_symlink(&meta)) {
+        return None;
+    }
+    OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).ok()
+}
+
+/// Acquires a blocking shared OS lock on `parent/.lock-<name>` (waiting if
+/// another process is currently deleting `parent/<name>`).
+#[allow(clippy::incompatible_msrv)] // repo toolchain is pinned to 1.98.1
+pub(crate) fn lock_shared(parent: &Path, name: &str) -> Option<File> {
+    let file = open_lock_file(parent, name)?;
+    file.lock_shared().ok()?;
+    Some(file)
+}
+
+/// Attempts a non-blocking exclusive OS lock on `parent/.lock-<name>`. Returns
+/// `None` if another process holds a shared or exclusive lock.
+#[allow(clippy::incompatible_msrv)] // repo toolchain is pinned to 1.98.1
+pub(crate) fn try_lock_exclusive(parent: &Path, name: &str) -> Option<File> {
+    let file = open_lock_file(parent, name)?;
+    file.try_lock().ok()?;
+    Some(file)
+}
+
+/// Removes orphan `.lock-<name>` files in `parent` whose target directory
+/// `parent/<name>` does not exist and whose lock file is older than
+/// [`LOCK_ORPHAN_AGE`].
+#[allow(clippy::incompatible_msrv)] // repo toolchain is pinned to 1.98.1
+pub(crate) fn cleanup_orphan_locks(parent: &Path, now: SystemTime) {
+    if !is_safe_dir(parent) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
     };
-    let path = names_path(dir, &key);
-    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let state = state.get_or_insert_with(State::default);
-    if !state.loaded {
-        match read_names(&path) {
-            Ok(names) => state.written.extend(names),
-            Err(e) => {
-                tracing::warn!(error = %e, path = %path.display(), "pipeline cache: the manifest does not read");
-                return false;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(target) = name.strip_prefix(".lock-") else {
+            continue;
+        };
+        if target.is_empty() || target.contains(['/', '\\']) || target == "." || target == ".." {
+            continue;
+        }
+        let path = entry.path();
+        if !is_safe_file(&path) || parent.join(target).exists() {
+            continue;
+        }
+        if !is_older_than(&path, now, LOCK_ORPHAN_AGE) {
+            continue;
+        }
+        // Only remove if no process holds a lock on it.
+        if let Ok(file) = OpenOptions::new().read(true).write(true).open(&path)
+            && file.try_lock().is_ok()
+        {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Stamps `dir/.last-used` with the current Unix timestamp (seconds).
+pub(crate) fn stamp_last_used(dir: &Path) {
+    stamp_last_used_at(dir, SystemTime::now());
+}
+
+pub(crate) fn stamp_last_used_at(dir: &Path, when: SystemTime) {
+    if !is_safe_dir(dir) {
+        return;
+    }
+    let Ok(secs) = when.duration_since(UNIX_EPOCH).map(|d| d.as_secs()) else {
+        return;
+    };
+    let _ = write_atomic(&dir.join(LAST_USED_FILE), format!("{secs}\n").as_bytes());
+}
+
+/// Reads the last-used timestamp of `dir`: prefers `dir/.last-used`, falling
+/// back (for legacy pre-patch folders) to the newest mtime of `dir` and its
+/// direct two-hex shard subdirectories.
+pub(crate) fn read_last_used(dir: &Path) -> Option<SystemTime> {
+    let marker = dir.join(LAST_USED_FILE);
+    if is_safe_file(&marker) {
+        if let Ok(text) = std::fs::read_to_string(&marker)
+            && let Some(secs) = text.lines().next().and_then(|l| l.trim().parse::<u64>().ok())
+        {
+            return Some(UNIX_EPOCH + Duration::from_secs(secs));
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&marker)
+            && let Ok(modified) = meta.modified()
+        {
+            return Some(modified);
+        }
+    }
+    let mut newest = std::fs::symlink_metadata(dir).ok()?.modified().ok()?;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if !is_hex(name, 2) {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if meta.is_dir()
+                && !is_reparse_or_symlink(&meta)
+                && let Ok(modified) = meta.modified()
+                && modified > newest
+            {
+                newest = modified;
             }
         }
-        state.loaded = true;
     }
-    let fresh: Vec<String> = std::mem::take(&mut state.pending)
-        .into_iter()
-        .filter(|name| !state.written.contains(name))
-        .collect();
-    if fresh.is_empty() {
-        return true;
+    Some(newest)
+}
+
+/// Acquires a shared cross-process lease on `entries` (stored under `root`)
+/// and stamps `entries/.last-used`. Called once when `blobs::entries()` picks
+/// this run's entries folder.
+pub(crate) fn acquire_entries_lease(root: &Path, entries: &Path) {
+    if !is_safe_dir(root) {
+        tracing::warn!(root = %root.display(), "pipeline cache: cache root is not a plain directory, lease skipped");
+        return;
     }
-    let mut names: Vec<&str> = state.written.iter().map(String::as_str).collect();
-    names.extend(fresh.iter().map(String::as_str));
-    names.sort_unstable();
-    let mut text = String::with_capacity(names.iter().map(|name| name.len() + 1).sum());
-    for name in names {
-        text.push_str(name);
-        text.push('\n');
+    let Some(name) = entries.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let Some(file) = lock_shared(root, name) else {
+        tracing::warn!(folder = %entries.display(), "pipeline cache: could not acquire shared entries lease");
+        return;
+    };
+    if std::fs::create_dir_all(entries).is_ok() && is_safe_dir(entries) {
+        stamp_last_used(entries);
     }
-    match write_atomic(&path, text.as_bytes()) {
-        Ok(()) => {
-            state.written.extend(fresh);
-            true
+    let mut lease = ENTRIES_LEASE.lock().unwrap_or_else(|e| e.into_inner());
+    *lease = Some((root.to_path_buf(), name.to_owned(), file));
+}
+
+struct ExclusiveEntriesGuard {
+    root: PathBuf,
+    name: String,
+    exclusive: Option<File>,
+}
+
+impl Drop for ExclusiveEntriesGuard {
+    fn drop(&mut self) {
+        // Release the exclusive lock before restoring our shared lease.
+        self.exclusive.take();
+        if let Some(shared) = lock_shared(&self.root, &self.name) {
+            let mut lease = ENTRIES_LEASE.lock().unwrap_or_else(|e| e.into_inner());
+            *lease = Some((self.root.clone(), self.name.clone(), shared));
         }
-        Err(e) => {
-            state.pending.extend(fresh);
-            tracing::warn!(error = %e, path = %path.display(), "pipeline cache: the manifest is not written");
-            false
-        }
     }
 }
 
-/// Called once a second by the host's sweep, with the list's save: writes
-/// the names seen since the last time, so a killed run keeps them.
-pub(crate) fn save_soon() {
-    let _ = flush();
+/// Temporarily upgrades this process's shared entries lease to an exclusive
+/// non-blocking lease. Returns `None` if another process is using the same
+/// entries folder (or if no safe lease was held), restoring our shared lease.
+fn try_acquire_exclusive_entries_lease() -> Option<ExclusiveEntriesGuard> {
+    let (root, name) = {
+        let mut lease = ENTRIES_LEASE.lock().unwrap_or_else(|e| e.into_inner());
+        let (root, name, shared) = lease.take()?;
+        drop(shared);
+        (root, name)
+    };
+    if let Some(exclusive) = try_lock_exclusive(&root, &name) {
+        Some(ExclusiveEntriesGuard {
+            root,
+            name,
+            exclusive: Some(exclusive),
+        })
+    } else {
+        // Another process holds a shared lease on the same entries folder.
+        if let Some(shared) = lock_shared(&root, &name) {
+            let mut lease = ENTRIES_LEASE.lock().unwrap_or_else(|e| e.into_inner());
+            *lease = Some((root, name, shared));
+        }
+        None
+    }
 }
 
-/// At the end of a run: the names seen since the last save.
-pub(crate) fn end() {
-    let _ = flush();
-}
-
-/// The menu's warm-up has drained: sweep the cache, on a thread of its
-/// own, below the title's work. Called once from `super::make::progress`.
-pub(crate) fn warmup_finished() {
-    if !enabled() {
+/// The menu's warm-up has drained: run shader and pipeline cache cleanup once,
+/// on a low-priority background thread. `replay_complete` is true only when
+/// `created-pipelines.bin` and `created-shaders.bin` parsed whole to EOF, all
+/// shader containers were present, and an earlier run reached the world.
+pub(crate) fn warmup_finished(replay_complete: bool) {
+    if !enabled() || crate::pix::capturing() {
         return;
     }
     WARMED.call_once(|| {
         let spawned = std::thread::Builder::new()
             .name("larp-cache-gc".into())
-            .spawn(run_after_warmup);
+            .spawn(move || run_after_warmup(replay_complete));
         if let Err(e) = spawned {
-            tracing::warn!(error = %e, "pipeline cache: no thread to sweep old entries");
+            tracing::warn!(error = %e, "cache gc: no thread to sweep old entries");
         }
     });
 }
 
-fn run_after_warmup() {
+fn lower_thread_priority() {
+    #[cfg(windows)]
+    // SAFETY: a plain call on our own background thread.
+    unsafe {
+        use windows::Win32::System::Threading::*;
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+fn run_after_warmup(replay_complete: bool) {
+    lower_thread_priority();
+
+    if crate::pix::capturing() || !enabled() {
+        return;
+    }
+
+    // Translated shader generations first (shares this low-priority thread and
+    // respects LARP_CACHE_GC=0, active leases, rollback, and legacy flat grace).
+    crate::shader_cache::prune_after_warmup();
+
     let Some(dir) = blobs::dir().cloned() else {
         return;
     };
-    if crate::pix::capturing() {
-        tracing::debug!("pipeline cache: a capture run keeps its entries apart, nothing is swept");
+    if !is_safe_dir(&dir) {
+        tracing::warn!(dir = %dir.display(), "pipeline cache: root is not a plain directory, cleanup skipped");
         return;
     }
     let Some(entries) = blobs::entries_dir() else {
         return;
     };
+    if !is_safe_dir(&entries) {
+        tracing::warn!(dir = %entries.display(), "pipeline cache: entries folder is not a plain directory, cleanup skipped");
+        return;
+    }
+
     let began = Instant::now();
-    let hosts = prune_host_folders_at(&dir, &entries);
+    let now = SystemTime::now();
+    let hosts = prune_host_folders_at(&dir, &entries, now, HOST_GRACE);
+    cleanup_orphan_locks(&dir, now);
     if hosts > 0 {
         tracing::info!(
             folders = hosts,
-            "pipeline cache: the entries of other hosts are removed"
+            "pipeline cache: unused entries folders of other hosts are removed"
         );
     }
-    if !flush() {
+
+    if !replay_complete {
+        tracing::debug!(
+            "pipeline cache: creation list is missing, incomplete, or not yet world-populated; unseen entries are kept"
+        );
+        return;
+    }
+    if HOST_FAILURE.load(Ordering::Relaxed) {
+        tracing::warn!("pipeline cache: a host failure occurred during warm-up, unseen entries are kept");
         return;
     }
     let Some(key) = manifest_key() else {
-        tracing::warn!("pipeline cache: no manifest key, old entries are kept");
+        tracing::warn!("pipeline cache: no build key, unseen entries are kept");
         return;
     };
-    if cleaned(&dir, &key) {
-        tracing::debug!(
-            key,
-            "pipeline cache: this build's entries were swept already"
-        );
-        prune_old_manifests(&dir, &key);
+
+    let Some(_exclusive) = try_acquire_exclusive_entries_lease() else {
+        tracing::debug!("pipeline cache: another instance shares this entries folder, sweep skipped");
+        return;
+    };
+    if !is_safe_dir(&entries) {
         return;
     }
-    if !write_done(&dir, &key) {
+
+    let prev = read_gc_state(&entries);
+    if !should_sweep(prev.as_ref(), &key, now, SWEEP_INTERVAL) {
+        tracing::debug!(key, "pipeline cache: this build's entries were swept recently");
         return;
     }
-    let mut names = read_names(&names_path(&dir, &key)).unwrap_or_default();
-    names.extend(seen_snapshot());
+
+    let names = seen_snapshot();
     if names.is_empty() {
-        tracing::warn!(
-            key,
-            "pipeline cache: the manifest is empty, old entries are kept"
-        );
+        tracing::warn!(key, "pipeline cache: no pipeline names were observed, unseen entries are kept");
         return;
     }
-    let before = names.len();
-    let Some((scanned, deleted, bytes)) = collect_at(
+
+    let start = *START.get_or_init(SystemTime::now);
+    let Some(stats) = collect_at(
         &entries,
         &names,
-        *START.get_or_init(SystemTime::now),
+        start,
+        now,
+        UNSEEN_GRACE,
+        MIN_UNSEEN_AGE,
+        MAX_UNSEEN_BYTES,
+        &is_noted,
         &blobs::queued,
     ) else {
-        tracing::warn!(key, "pipeline cache: the entries' folder does not read, it is not swept");
+        tracing::warn!(key, "pipeline cache: entries folder does not read, sweep skipped");
         return;
     };
-    if write_cleaned(&dir, &key).is_err() {
-        tracing::warn!(key, "pipeline cache: the sweep's marker is not written");
+
+    if write_gc_state(&entries, &key, now, stats.complete).is_err() {
+        tracing::warn!(key, "pipeline cache: sweep state could not be written");
     }
-    prune_old_manifests(&dir, &key);
     tracing::info!(
         key,
-        names = before,
-        scanned,
-        deleted,
-        deleted_mb = format_args!("{:.1}", bytes as f64 / 1e6),
+        names = names.len(),
+        scanned = stats.scanned,
+        deleted = stats.deleted,
+        deleted_mb = format_args!("{:.1}", stats.deleted_bytes as f64 / 1e6),
+        kept_unseen = stats.kept_unseen,
+        kept_unseen_mb = format_args!("{:.1}", stats.kept_unseen_bytes as f64 / 1e6),
+        complete = stats.complete,
         hosts,
         ms = began.elapsed().as_millis() as u64,
-        "pipeline cache: entries this build does not name are removed"
+        "pipeline cache: stale unseen entries are removed"
     );
 }
 
-/// The manifest for the translator, replacements and executable in use, as
-/// 32 hex digits: the translator's build, whose DXIL the names are made
-/// from, a fingerprint of the replacement shaders, which swaps that DXIL
-/// (`crate::shader_replace::apply`) without changing the build, and the
-/// executable's stamp, since a change in the layer can change a name too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GcState {
+    last_sweep_unix: u64,
+    last_key: String,
+    complete: bool,
+}
+
+fn read_gc_state(entries: &Path) -> Option<GcState> {
+    let path = entries.join(GC_STATE_FILE);
+    if !is_safe_file(&path) {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut format_ok = false;
+    let mut last_sweep_unix = None;
+    let mut last_key = None;
+    let mut complete = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(v) = line.strip_prefix("format=") {
+            format_ok = v == GC_STATE_FORMAT;
+        } else if let Some(v) = line.strip_prefix("last_sweep_unix=") {
+            last_sweep_unix = v.parse::<u64>().ok();
+        } else if let Some(v) = line.strip_prefix("last_key=") {
+            if is_name(v) {
+                last_key = Some(v.to_owned());
+            }
+        } else if let Some(v) = line.strip_prefix("complete=") {
+            complete = v == "1";
+        }
+    }
+    if !format_ok {
+        return None;
+    }
+    Some(GcState {
+        last_sweep_unix: last_sweep_unix?,
+        last_key: last_key?,
+        complete,
+    })
+}
+
+fn write_gc_state(entries: &Path, key: &str, now: SystemTime, complete: bool) -> std::io::Result<()> {
+    let secs = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let text = format!(
+        "format={GC_STATE_FORMAT}\nlast_sweep_unix={secs}\nlast_key={key}\ncomplete={}\n",
+        u8::from(complete)
+    );
+    write_atomic(&entries.join(GC_STATE_FILE), text.as_bytes())
+}
+
+fn should_sweep(prev: Option<&GcState>, key: &str, now: SystemTime, interval: Duration) -> bool {
+    let Some(prev) = prev else {
+        return true;
+    };
+    if !prev.complete || prev.last_key != key {
+        return true;
+    }
+    let Ok(now_secs) = now.duration_since(UNIX_EPOCH).map(|d| d.as_secs()) else {
+        return false;
+    };
+    // If the clock moved backwards (e.g. dual-boot RTC offset), wait rather
+    // than rescanning on every launch, unless the build key changed above.
+    now_secs.saturating_sub(prev.last_sweep_unix) >= interval.as_secs()
+}
+
+/// Identifies the translator, replacement shaders, and executable in use, as
+/// 32 lower-case hex digits.
 fn manifest_key() -> Option<String> {
     let build = crate::shader_cache::build_id();
     let replacements = crate::shader_replace::fingerprint()?;
     let executable = BUILD.get().map(String::as_bytes).unwrap_or_default();
     let mut hash = blake3::Hasher::new();
-    hash.update(&(MANIFEST_FORMAT.len() as u64).to_le_bytes());
-    hash.update(MANIFEST_FORMAT.as_bytes());
+    hash.update(&(GC_STATE_FORMAT.len() as u64).to_le_bytes());
+    hash.update(GC_STATE_FORMAT.as_bytes());
     hash.update(build);
     hash.update(&replacements);
     hash.update(&(executable.len() as u64).to_le_bytes());
     hash.update(executable);
-    let key = hash.finalize().to_hex()[..32].to_owned();
-    tracing::debug!(
-        key,
-        build = %build.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-        replacements = %replacements.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-        "pipeline cache: this run's manifest"
-    );
-    Some(key)
+    Some(hash.finalize().to_hex()[..32].to_owned())
 }
 
-fn manifests(dir: &Path) -> PathBuf {
-    dir.join(MANIFESTS)
-}
-
-fn names_path(dir: &Path, key: &str) -> PathBuf {
-    manifests(dir).join(format!("{key}.names"))
-}
-
-fn done_path(dir: &Path, key: &str) -> PathBuf {
-    manifests(dir).join(format!("{key}.done"))
-}
-
-fn cleaned_path(dir: &Path, key: &str) -> PathBuf {
-    manifests(dir).join(format!("{key}.cleaned"))
-}
-
-/// Marks the manifest complete: it was written after a warm-up that
-/// drained, so every entry this build names is in it.
-fn write_done(dir: &Path, key: &str) -> bool {
-    let names = match read_names(&names_path(dir, key)) {
-        Ok(names) => names,
-        Err(e) => {
-            tracing::warn!(error = %e, "pipeline cache: the manifest does not read, it is not marked done");
-            return false;
-        }
-    };
-    if names.is_empty() {
-        return false;
+/// Removes sibling `blobs-<host>` folders that have been unused for longer
+/// than `grace` and are not locked by another live process. `blobs` (native
+/// Windows or fallback) and `blobs-pix` (capture) are never removed, and when
+/// `current` is either, nothing is removed.
+fn prune_host_folders_at(dir: &Path, current: &Path, now: SystemTime, grace: Duration) -> usize {
+    if !is_safe_dir(dir) || !is_safe_dir(current) {
+        return 0;
     }
-    let text = format!("{MANIFEST_FORMAT}\nnames={}\n", names.len());
-    match write_atomic(&done_path(dir, key), text.as_bytes()) {
-        Ok(()) => true,
-        Err(e) => {
-            tracing::warn!(error = %e, "pipeline cache: the manifest is not marked done");
-            false
-        }
-    }
-}
-
-/// Whether a completed sweep has already run for this manifest, and no
-/// new name has been added to it since: a name new to this build (a code
-/// change that renames pipelines, say) means there may be entries to
-/// remove now, so the sweep runs again.
-fn cleaned(dir: &Path, key: &str) -> bool {
-    let (Ok(done), Ok(cleaned), Ok(names)) = (
-        modified(&done_path(dir, key)),
-        modified(&cleaned_path(dir, key)),
-        modified(&names_path(dir, key)),
-    ) else {
-        return false;
-    };
-    cleaned >= done && names <= done
-}
-
-fn write_cleaned(dir: &Path, key: &str) -> std::io::Result<()> {
-    let text = format!("{MANIFEST_FORMAT}\n");
-    write_atomic(&cleaned_path(dir, key), text.as_bytes())
-}
-
-fn modified(path: &Path) -> std::io::Result<SystemTime> {
-    std::fs::metadata(path)?.modified()
-}
-
-fn seen_snapshot() -> HashSet<String> {
-    STATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map(|state| state.noted.clone())
-        .unwrap_or_default()
-}
-
-/// The `blobs-<host>` folders of other hosts, removed. `blobs` (the host
-/// could not be read) and `blobs-pix` (a capture run) are kept, and if this
-/// run's entries are in either, nothing is removed: a failed host read must
-/// not delete the entries a successful one wrote.
-fn prune_host_folders_at(dir: &Path, current: &Path) -> usize {
-    let name = current
+    let current_name = current
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or_default();
-    if name == "blobs" || name == "blobs-pix" {
+    if current_name == "blobs" || current_name == "blobs-pix" {
         return 0;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -408,166 +636,289 @@ fn prune_host_folders_at(dir: &Path, current: &Path) -> usize {
         let Some(host) = name.strip_prefix("blobs-") else {
             continue;
         };
-        if !is_hex(host, 16) {
+        if !is_hex(host, 16) || !is_safe_dir(&path) {
             continue;
         }
-        let Ok(kind) = entry.file_type() else {
+        let Some(_lock) = try_lock_exclusive(dir, name) else {
+            tracing::debug!(folder = %path.display(), "pipeline cache: another host's folder is active, kept");
             continue;
         };
-        if kind.is_symlink() || !kind.is_dir() {
+        // Re-check directory safety and last-used time under the exclusive lock.
+        if !is_safe_dir(&path) {
+            continue;
+        }
+        let Some(last_used) = read_last_used(&path) else {
+            continue;
+        };
+        let Ok(age) = now.duration_since(last_used) else {
+            // Future timestamp (clock skew): do not delete.
+            continue;
+        };
+        if age <= grace {
             continue;
         }
         match std::fs::remove_dir_all(&path) {
             Ok(()) => {
                 removed += 1;
-                tracing::debug!(folder = %path.display(), "pipeline cache: another host's entries are removed");
+                tracing::debug!(
+                    folder = %path.display(),
+                    unused_hours = age.as_secs() / 3600,
+                    "pipeline cache: another host's unused entries are removed"
+                );
             }
             Err(e) => {
-                tracing::warn!(error = %e, folder = %path.display(), "pipeline cache: another host's folder is not removed")
+                tracing::warn!(error = %e, folder = %path.display(), "pipeline cache: another host's folder is not removed");
             }
         }
     }
     removed
 }
 
-/// Removes the entries of `entries` that `names` does not hold and that
-/// were written before `start`; `queued` says what the writer still has.
-/// Returns how many and their bytes.
+#[derive(Debug, Default)]
+struct CollectStats {
+    scanned: u64,
+    deleted: u64,
+    deleted_bytes: u64,
+    kept_unseen: u64,
+    kept_unseen_bytes: u64,
+    complete: bool,
+}
+
+struct Candidate {
+    path: PathBuf,
+    name: String,
+    len: u64,
+    age: Duration,
+}
+
+/// Parses a writer temporary filename in a 2-hex shard directory:
+/// `<30-hex>.tmp` (legacy) or `<30-hex>.<pid>-<seq>.tmp` (current).
+/// Returns the 30-hex stem if valid.
+fn parse_tmp_stem(file_name: &str) -> Option<&str> {
+    let body = file_name.strip_suffix(".tmp")?;
+    if is_hex(body, NAME_LEN - 2) {
+        return Some(body);
+    }
+    let (stem, tag) = body.split_once('.')?;
+    if !is_hex(stem, NAME_LEN - 2) {
+        return None;
+    }
+    let (pid, seq) = tag.split_once('-')?;
+    if !pid.is_empty()
+        && !seq.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && seq.bytes().all(|b| b.is_ascii_digit())
+    {
+        Some(stem)
+    } else {
+        None
+    }
+}
+
+/// Sweeps `entries`, removing unseen entries older than `unseen_grace` (and
+/// oldest unseen entries aged at least `min_unseen_age` when remaining unseen
+/// entries exceed `max_unseen_bytes`). Never deletes entries named in `names`,
+/// currently noted via `live_noted`, queued via `queued`, or modified at or
+/// after `start`. Empty 2-hex shard folders are left in place so the writer's
+/// `create_dir_all` never races a directory removal.
+#[allow(clippy::too_many_arguments)]
 fn collect_at(
     entries: &Path,
     names: &HashSet<String>,
     start: SystemTime,
+    now: SystemTime,
+    unseen_grace: Duration,
+    min_unseen_age: Duration,
+    max_unseen_bytes: u64,
+    live_noted: &dyn Fn(&str) -> bool,
     queued: &dyn Fn(&str) -> bool,
-) -> Option<(u64, u64, u64)> {
+) -> Option<CollectStats> {
+    if !is_safe_dir(entries) {
+        return None;
+    }
     let dirs = std::fs::read_dir(entries).ok()?;
-    let now = SystemTime::now();
-    let (mut scanned, mut deleted, mut bytes) = (0, 0, 0);
-    for dir in dirs.flatten() {
-        let path = dir.path();
-        let Ok(kind) = dir.file_type() else { continue };
-        if kind.is_symlink() || !kind.is_dir() {
+    let mut stats = CollectStats {
+        complete: true,
+        ..Default::default()
+    };
+    let mut expired: Vec<Candidate> = Vec::new();
+    let mut recent_unseen: Vec<Candidate> = Vec::new();
+
+    for dir in dirs {
+        let Ok(dir) = dir else {
+            stats.complete = false;
             continue;
-        }
+        };
+        let path = dir.path();
         let name = dir.file_name();
         let Some(short) = name.to_str() else { continue };
         if !is_hex(short, 2) {
             continue;
         }
+        if !is_safe_dir(&path) {
+            continue;
+        }
         let Ok(files) = std::fs::read_dir(&path) else {
+            stats.complete = false;
             continue;
         };
-        for file in files.flatten() {
+        for file in files {
+            let Ok(file) = file else {
+                stats.complete = false;
+                continue;
+            };
             let rest = file.file_name();
             let Some(rest) = rest.to_str() else { continue };
             let path = file.path();
-            let Ok(kind) = file.file_type() else { continue };
-            if kind.is_symlink() || !kind.is_file() {
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                stats.complete = false;
+                continue;
+            };
+            if is_reparse_or_symlink(&meta) || !meta.is_file() {
                 continue;
             }
-            if let Some(stem) = rest.strip_suffix(".tmp") {
-                if is_hex(stem, NAME_LEN - 2) && is_older_than(&path, now, STALE_TMP) {
+            if let Some(stem) = parse_tmp_stem(rest) {
+                let full_name = format!("{short}{stem}");
+                if !queued(&full_name)
+                    && meta
+                        .modified()
+                        .ok()
+                        .and_then(|m| now.duration_since(m).ok())
+                        .is_some_and(|age| age > STALE_TMP)
+                {
                     let _ = std::fs::remove_file(&path);
                 }
                 continue;
             }
-            // The file name is the name without its first two digits, which
-            // are the name of the folder it is in (`super::blobs::path_of`).
             if !is_hex(rest, NAME_LEN - 2) {
                 continue;
             }
-            let name = format!("{short}{rest}");
-            scanned += 1;
-            if names.contains(&name) || queued(&name) {
+            let full_name = format!("{short}{rest}");
+            stats.scanned += 1;
+            if names.contains(&full_name) || live_noted(&full_name) || queued(&full_name) {
                 continue;
             }
-            let Ok(meta) = file.metadata() else { continue };
             let Ok(modified) = meta.modified() else {
+                stats.complete = false;
                 continue;
             };
             if modified >= start {
                 continue;
             }
-            if std::fs::remove_file(&path).is_ok() {
-                deleted += 1;
-                bytes += meta.len();
+            let Ok(age) = now.duration_since(modified) else {
+                continue;
+            };
+            let candidate = Candidate {
+                path,
+                name: full_name,
+                len: meta.len(),
+                age,
+            };
+            if age > unseen_grace {
+                expired.push(candidate);
+            } else {
+                recent_unseen.push(candidate);
             }
         }
-        // A two-hex folder that is empty now.
-        let _ = std::fs::remove_dir(&path);
     }
-    Some((scanned, deleted, bytes))
+
+    // Apply the soft byte budget to remaining unseen entries (oldest first,
+    // never evicting entries younger than `min_unseen_age`).
+    let mut remaining_bytes: u64 = recent_unseen.iter().map(|c| c.len).sum();
+    let mut to_delete = expired;
+    let mut kept: Vec<Candidate> = Vec::with_capacity(recent_unseen.len());
+    if remaining_bytes > max_unseen_bytes {
+        recent_unseen.sort_by(|a, b| b.age.cmp(&a.age).then_with(|| a.name.cmp(&b.name)));
+        for candidate in recent_unseen {
+            if remaining_bytes > max_unseen_bytes && candidate.age >= min_unseen_age {
+                remaining_bytes = remaining_bytes.saturating_sub(candidate.len);
+                to_delete.push(candidate);
+            } else {
+                kept.push(candidate);
+            }
+        }
+    } else {
+        kept = recent_unseen;
+    }
+
+    stats.kept_unseen = kept.len() as u64;
+    stats.kept_unseen_bytes = kept.iter().map(|c| c.len).sum();
+
+    for candidate in to_delete {
+        // Re-check live state and metadata right before unlink to close any
+        // window with a pipeline requested or replaced during the scan.
+        if live_noted(&candidate.name) || queued(&candidate.name) {
+            stats.kept_unseen += 1;
+            stats.kept_unseen_bytes += candidate.len;
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&candidate.path) else {
+            continue;
+        };
+        if is_reparse_or_symlink(&meta) || !meta.is_file() {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            stats.complete = false;
+            continue;
+        };
+        if modified >= start {
+            stats.kept_unseen += 1;
+            stats.kept_unseen_bytes += meta.len();
+            continue;
+        }
+        match std::fs::remove_file(&candidate.path) {
+            Ok(()) => {
+                stats.deleted += 1;
+                stats.deleted_bytes += meta.len();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                stats.complete = false;
+            }
+        }
+    }
+
+    Some(stats)
 }
 
-fn is_older_than(path: &Path, now: SystemTime, age: Duration) -> bool {
-    std::fs::metadata(path)
+pub(crate) fn is_older_than(path: &Path, now: SystemTime, age: Duration) -> bool {
+    std::fs::symlink_metadata(path)
         .and_then(|meta| meta.modified())
         .ok()
         .and_then(|modified| now.duration_since(modified).ok())
         .is_some_and(|old| old > age)
 }
 
-/// A manifest's names; an empty set with no file.
-fn read_names(path: &Path) -> std::io::Result<HashSet<String>> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashSet::new()),
-        Err(e) => return Err(e),
-    };
-    Ok(text
-        .lines()
-        .filter(|line| is_name(line))
-        .map(str::to_owned)
-        .collect())
-}
-
-/// Keeps this build's manifest and one before it (for a rollback); the
-/// files of the others are removed.
-fn prune_old_manifests(dir: &Path, current: &str) {
-    let Ok(entries) = std::fs::read_dir(manifests(dir)) else {
-        return;
-    };
-    let mut keys: HashMap<String, SystemTime> = HashMap::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let Some(key) = name.split_once('.').map(|(key, _)| key) else {
-            continue;
-        };
-        if !is_name(key) || key == current {
-            continue;
-        }
-        let modified = entry
-            .metadata()
-            .and_then(|meta| meta.modified())
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-        keys.entry(key.to_owned())
-            .and_modify(|at| *at = (*at).max(modified))
-            .or_insert(modified);
-    }
-    let mut keys: Vec<(String, SystemTime)> = keys.into_iter().collect();
-    keys.sort_by_key(|(_, at)| std::cmp::Reverse(*at));
-    for (key, _) in keys.into_iter().skip(1) {
-        for suffix in [".names", ".done", ".cleaned"] {
-            let path = manifests(dir).join(format!("{key}{suffix}"));
-            let _ = std::fs::remove_file(&path);
-        }
-    }
-}
-
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// Writes `bytes` to `path` via a unique sibling temporary file and atomic
+/// rename. Refuses to overwrite a symlink or reparse point.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
+        if !is_safe_dir(parent) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "parent directory is a symlink or reparse point",
+            ));
+        }
+    }
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| is_reparse_or_symlink(&meta)) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "destination is a symlink or reparse point",
+        ));
     }
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let tmp = path.with_extension(format!(
-        "tmp-{}-{}",
+    let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
+    let tmp = path.with_file_name(format!(
+        ".{base}.tmp-{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     let written = (|| {
-        let mut file = std::fs::File::create(&tmp)?;
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         file.write_all(bytes)?;
-        file.sync_all()
+        file.sync_data()
     })();
     let renamed = written.and_then(|()| std::fs::rename(&tmp, path));
     if renamed.is_err() {
@@ -576,15 +927,12 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     renamed
 }
 
-fn is_name(name: &str) -> bool {
+pub(crate) fn is_name(name: &str) -> bool {
     is_hex(name, NAME_LEN)
 }
 
-fn is_hex(text: &str, len: usize) -> bool {
-    text.len() == len
-        && text
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+pub(crate) fn is_hex(text: &str, len: usize) -> bool {
+    text.len() == len && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 #[cfg(test)]
@@ -605,141 +953,217 @@ mod tests {
         dir
     }
 
-    fn age(path: &Path, age: Duration) {
+    fn set_modified(path: &Path, when: SystemTime) {
         let file = fs::OpenOptions::new().write(true).open(path).unwrap();
-        file.set_times(FileTimes::new().set_modified(SystemTime::now() - age))
-            .unwrap();
+        file.set_times(FileTimes::new().set_modified(when)).unwrap();
+    }
+
+    fn write_blob(entries: &Path, name: &str, bytes: &[u8], when: SystemTime) -> PathBuf {
+        let path = blobs::path_of(entries, name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        set_modified(&path, when);
+        path
     }
 
     #[test]
-    fn other_hosts_are_removed() {
+    fn env_parser_honours_opt_out_values() {
+        assert!(parse_gc_enabled(None));
+        assert!(parse_gc_enabled(Some(OsStr::new("1"))));
+        assert!(parse_gc_enabled(Some(OsStr::new(""))));
+        assert!(!parse_gc_enabled(Some(OsStr::new("0"))));
+        assert!(!parse_gc_enabled(Some(OsStr::new(" 0 "))));
+        assert!(!parse_gc_enabled(Some(OsStr::new("false"))));
+        assert!(!parse_gc_enabled(Some(OsStr::new("OFF"))));
+    }
+
+    #[test]
+    fn other_hosts_respect_grace_and_active_locks() {
         let root = temp("hosts");
+        let now = SystemTime::now();
         let current = root.join("blobs-0123456789abcdef");
-        for name in [
-            "blobs-0123456789abcdef",
-            "blobs-fedcba9876543210",
-            "blobs",
-            "blobs-pix",
-            "notes",
+        let recent = root.join("blobs-1111111111111111");
+        let stale = root.join("blobs-2222222222222222");
+        let locked_stale = root.join("blobs-3333333333333333");
+        for dir in [
+            &current,
+            &recent,
+            &stale,
+            &locked_stale,
+            &root.join("blobs"),
+            &root.join("blobs-pix"),
+            &root.join("notes"),
         ] {
-            fs::create_dir_all(root.join(name)).unwrap();
+            fs::create_dir_all(dir).unwrap();
         }
-        assert_eq!(prune_host_folders_at(&root, &current), 1);
+        stamp_last_used_at(&current, now);
+        stamp_last_used_at(&recent, now - Duration::from_secs(2 * 24 * 60 * 60));
+        stamp_last_used_at(&stale, now - Duration::from_secs(10 * 24 * 60 * 60));
+        stamp_last_used_at(&locked_stale, now - Duration::from_secs(10 * 24 * 60 * 60));
+
+        // Simulate a live process holding a shared lease on `locked_stale`.
+        let _active = lock_shared(&root, "blobs-3333333333333333").unwrap();
+
+        assert_eq!(prune_host_folders_at(&root, &current, now, HOST_GRACE), 1);
         assert!(current.is_dir());
-        assert!(!root.join("blobs-fedcba9876543210").exists());
+        assert!(recent.is_dir(), "recently used host must be kept within grace");
+        assert!(!stale.exists(), "stale unused host must be removed");
+        assert!(locked_stale.is_dir(), "active locked host must never be removed");
         assert!(root.join("blobs").is_dir());
         assert!(root.join("blobs-pix").is_dir());
         assert!(root.join("notes").is_dir());
+
+        drop(_active);
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn a_fallback_folder_removes_nothing() {
         let root = temp("fallback");
-        fs::create_dir_all(root.join("blobs-0123456789abcdef")).unwrap();
-        assert_eq!(prune_host_folders_at(&root, &root.join("blobs")), 0);
-        assert!(root.join("blobs-0123456789abcdef").is_dir());
+        let now = SystemTime::now();
+        let other = root.join("blobs-0123456789abcdef");
+        fs::create_dir_all(&other).unwrap();
+        fs::create_dir_all(root.join("blobs")).unwrap();
+        stamp_last_used_at(&other, now - Duration::from_secs(30 * 24 * 60 * 60));
+        assert_eq!(prune_host_folders_at(&root, &root.join("blobs"), now, HOST_GRACE), 0);
+        assert!(other.is_dir());
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn collection_keeps_named_and_new_entries() {
+    fn collection_respects_names_live_notes_fresh_grace_and_budget() {
         let root = temp("collect");
-        let entries = root.join("blobs");
-        let short = entries.join("ab");
-        fs::create_dir_all(&short).unwrap();
-        let named_rest = "a".repeat(30);
-        let dead_rest = "b".repeat(30);
-        let fresh_rest = "c".repeat(30);
-        let named = short.join(&named_rest);
-        let dead = short.join(&dead_rest);
-        let fresh = short.join(&fresh_rest);
-        for path in [&named, &dead, &fresh] {
-            fs::write(path, b"blob").unwrap();
-        }
-        age(&named, Duration::from_secs(60));
-        age(&dead, Duration::from_secs(60));
-        let start = SystemTime::now() - Duration::from_secs(5);
-        let names = HashSet::from([format!("ab{named_rest}")]);
-        let (_, deleted, _) = collect_at(&entries, &names, start, &|_| false).unwrap();
-        assert_eq!(deleted, 1);
-        assert!(named.is_file());
-        assert!(!dead.exists());
-        assert!(fresh.is_file(), "a file written by this run is kept");
-        let _ = fs::remove_dir_all(&root);
-    }
+        let entries = root.join("blobs-0123456789abcdef");
+        fs::create_dir_all(&entries).unwrap();
+        let now = SystemTime::now();
+        let start = now - Duration::from_secs(60);
 
-    #[test]
-    fn collection_keeps_queued_entries() {
-        let root = temp("queued");
-        let entries = root.join("blobs");
-        let short = entries.join("cd");
-        fs::create_dir_all(&short).unwrap();
-        let rest = "b".repeat(30);
-        let path = short.join(&rest);
-        fs::write(&path, b"blob").unwrap();
-        age(&path, Duration::from_secs(60));
-        let start = SystemTime::now();
-        let queued_name = format!("cd{rest}");
-        let (_, deleted, _) = collect_at(&entries, &HashSet::new(), start, &|name| {
-            name == queued_name
-        })
-        .unwrap();
-        assert_eq!(deleted, 0);
-        assert!(path.is_file());
-        let _ = fs::remove_dir_all(&root);
-    }
+        let named_id = format!("ab{}", "1".repeat(30));
+        let live_id = format!("ab{}", "2".repeat(30));
+        let queued_id = format!("ab{}", "3".repeat(30));
+        let fresh_id = format!("ab{}", "4".repeat(30));
+        let today_unseen_id = format!("ab{}", "5".repeat(30));
+        let mid_old_id = format!("cd{}", "6".repeat(30));
+        let mid_newer_id = format!("cd{}", "7".repeat(30));
+        let expired_id = format!("ef{}", "8".repeat(30));
 
-    #[test]
-    fn collection_keeps_temporary_files_until_they_are_stale() {
-        let root = temp("tmp");
-        let entries = root.join("blobs");
-        let short = entries.join("ef");
-        fs::create_dir_all(&short).unwrap();
-        let path = short.join(format!("{}.tmp", "c".repeat(30)));
-        fs::write(&path, b"half").unwrap();
-        let start = SystemTime::now();
-        let (_, deleted, _) = collect_at(&entries, &HashSet::new(), start, &|_| false).unwrap();
-        assert_eq!(deleted, 0);
-        assert!(
-            path.is_file(),
-            "a temporary file this run may write is kept"
-        );
-        age(&path, STALE_TMP + Duration::from_secs(1));
-        collect_at(&entries, &HashSet::new(), start, &|_| false).unwrap();
-        assert!(!path.exists(), "a stale temporary file is removed");
-        let _ = fs::remove_dir_all(&root);
-    }
+        let named = write_blob(&entries, &named_id, &[0u8; 64], now - Duration::from_secs(20 * 86_400));
+        let live = write_blob(&entries, &live_id, &[0u8; 64], now - Duration::from_secs(20 * 86_400));
+        let queued = write_blob(&entries, &queued_id, &[0u8; 64], now - Duration::from_secs(20 * 86_400));
+        let fresh = write_blob(&entries, &fresh_id, &[0u8; 64], now - Duration::from_secs(5));
+        // Unseen, < MIN_UNSEEN_AGE (12 h): never evicted even over budget.
+        let today_unseen = write_blob(&entries, &today_unseen_id, &[0u8; 100], now - Duration::from_secs(12 * 3600));
+        // Unseen, within UNSEEN_GRACE but >= MIN_UNSEEN_AGE: oldest evicted when over 150-byte budget.
+        let mid_old = write_blob(&entries, &mid_old_id, &[0u8; 100], now - Duration::from_secs(5 * 86_400));
+        let mid_newer = write_blob(&entries, &mid_newer_id, &[0u8; 40], now - Duration::from_secs(2 * 86_400));
+        // Unseen, past UNSEEN_GRACE (10 d): always deleted.
+        let expired = write_blob(&entries, &expired_id, &[0u8; 64], now - Duration::from_secs(10 * 86_400));
 
-    #[test]
-    fn manifests_ignore_a_torn_last_line() {
-        let root = temp("names");
-        let path = names_path(&root, "0123456789abcdef0123456789abcdef");
-        write_atomic(&path, b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nbbbb").unwrap();
-        let names = read_names(&path).unwrap();
-        assert!(names.contains("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
-        assert_eq!(names.len(), 1);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_cleaned_marker_must_be_newer_than_done_and_names() {
-        let root = temp("cleaned");
-        let key = "0123456789abcdef0123456789abcdef";
-        write_atomic(&names_path(&root, key), b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n").unwrap();
-        std::thread::sleep(Duration::from_millis(20));
-        write_atomic(&done_path(&root, key), b"done\n").unwrap();
-        assert!(!cleaned(&root, key));
-        std::thread::sleep(Duration::from_millis(20));
-        write_atomic(&cleaned_path(&root, key), b"done\n").unwrap();
-        assert!(cleaned(&root, key));
-        std::thread::sleep(Duration::from_millis(20));
-        write_atomic(
-            &names_path(&root, key),
-            b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n",
+        let names = HashSet::from([named_id]);
+        let stats = collect_at(
+            &entries,
+            &names,
+            start,
+            now,
+            UNSEEN_GRACE,
+            MIN_UNSEEN_AGE,
+            150,
+            &|name| name == live_id,
+            &|name| name == queued_id,
         )
         .unwrap();
-        assert!(!cleaned(&root, key), "a name new since the sweep runs it again");
+
+        assert!(stats.complete);
+        assert_eq!(stats.deleted, 2);
+        assert!(named.is_file(), "named entry kept");
+        assert!(live.is_file(), "entry noted during scan kept");
+        assert!(queued.is_file(), "queued entry kept");
+        assert!(fresh.is_file(), "entry written after process start kept");
+        assert!(today_unseen.is_file(), "entry younger than MIN_UNSEEN_AGE kept");
+        assert!(mid_newer.is_file(), "newer entry fitting within budget kept");
+        assert!(!mid_old.exists(), "oldest over-budget unseen entry evicted");
+        assert!(!expired.exists(), "expired unseen entry evicted");
+        assert!(entries.join("ef").is_dir(), "empty 2-hex shard dir kept to avoid writer race");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collection_handles_unique_and_legacy_tmp_files_and_queued_guard() {
+        let root = temp("tmp");
+        let entries = root.join("blobs-0123456789abcdef");
+        fs::create_dir_all(&entries).unwrap();
+        let now = SystemTime::now();
+        let start = now - Duration::from_secs(10);
+
+        let id1 = format!("ef{}", "a".repeat(30));
+        let id2 = format!("ef{}", "b".repeat(30));
+        let id3 = format!("ef{}", "c".repeat(30));
+
+        let unique_tmp = blobs::temp_path_of(&blobs::path_of(&entries, &id1));
+        fs::create_dir_all(unique_tmp.parent().unwrap()).unwrap();
+        fs::write(&unique_tmp, b"half").unwrap();
+        set_modified(&unique_tmp, now - STALE_TMP - Duration::from_secs(60));
+
+        let queued_tmp = blobs::temp_path_of(&blobs::path_of(&entries, &id2));
+        fs::write(&queued_tmp, b"active").unwrap();
+        set_modified(&queued_tmp, now - STALE_TMP - Duration::from_secs(60));
+
+        let legacy_tmp = blobs::path_of(&entries, &id3).with_extension("tmp");
+        fs::write(&legacy_tmp, b"old").unwrap();
+        set_modified(&legacy_tmp, now - STALE_TMP - Duration::from_secs(60));
+
+        let fresh_tmp = blobs::temp_path_of(&blobs::path_of(&entries, &id3));
+        fs::write(&fresh_tmp, b"writing").unwrap();
+        set_modified(&fresh_tmp, now - Duration::from_secs(5));
+
+        collect_at(
+            &entries,
+            &HashSet::new(),
+            start,
+            now,
+            UNSEEN_GRACE,
+            MIN_UNSEEN_AGE,
+            MAX_UNSEEN_BYTES,
+            &|_| false,
+            &|name| name == id2,
+        )
+        .unwrap();
+
+        assert!(!unique_tmp.exists(), "stale unique tmp removed");
+        assert!(queued_tmp.is_file(), "queued tmp kept");
+        assert!(!legacy_tmp.exists(), "stale legacy tmp removed");
+        assert!(fresh_tmp.is_file(), "fresh tmp kept");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gc_state_handles_key_change_rollback_interval_and_incomplete_retry() {
+        let root = temp("state");
+        let entries = root.join("blobs-0123456789abcdef");
+        fs::create_dir_all(&entries).unwrap();
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let key_a = "a".repeat(32);
+        let key_b = "b".repeat(32);
+
+        assert!(should_sweep(None, &key_a, t0, SWEEP_INTERVAL));
+
+        write_gc_state(&entries, &key_a, t0, true).unwrap();
+        let state = read_gc_state(&entries).unwrap();
+        assert!(!should_sweep(Some(&state), &key_a, t0 + Duration::from_secs(3600), SWEEP_INTERVAL));
+        assert!(
+            should_sweep(Some(&state), &key_b, t0 + Duration::from_secs(60), SWEEP_INTERVAL),
+            "different build key (upgrade or rollback) must trigger sweep"
+        );
+        assert!(
+            should_sweep(Some(&state), &key_a, t0 + SWEEP_INTERVAL, SWEEP_INTERVAL),
+            "same build key re-sweeps after SWEEP_INTERVAL to collect newly aged blobs"
+        );
+
+        // Incomplete sweep must retry on the next eligible run.
+        write_gc_state(&entries, &key_a, t0, false).unwrap();
+        let incomplete = read_gc_state(&entries).unwrap();
+        assert!(should_sweep(Some(&incomplete), &key_a, t0 + Duration::from_secs(1), SWEEP_INTERVAL));
+
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -33,12 +33,11 @@ fn host_gpu_failed(what: &str) -> ! {
     unreachable!("the process has ended")
 }
 
-/// Keeps the host's translations of the title's shaders in `dir` (a
-/// folder of the cache) across runs, and its compiled pipelines beside it
-/// (`pipelines`).
-pub fn use_shader_cache(dir: std::path::PathBuf, build: &str) {
-    larp_gpu::pipeline::use_pipeline_cache(dir.with_file_name("pipelines"), build);
-    larp_gpu::shader_cache::use_shader_cache(dir);
+/// Keeps the host's translations of the title's shaders in `shaders` and its
+/// compiled pipelines in `pipelines` across runs.
+pub fn use_shader_cache(shaders: std::path::PathBuf, pipelines: std::path::PathBuf, build: &str) {
+    larp_gpu::pipeline::use_pipeline_cache(pipelines, build);
+    larp_gpu::shader_cache::use_shader_cache(shaders);
 }
 
 pub use larp_gpu::pipeline::{save_pipeline_cache, stacks_at_stall, wait_until_all_made};

@@ -58,6 +58,9 @@ const SHADERS_FILE: &str = "created-shaders.bin";
 const SHADERS_TAG: &[u8; 8] = b"VICPSHD1";
 /// The keys of the pipelines a draw asked a quad mask variant of, a line each.
 const QUADS_FILE: &str = "quad-pipelines.txt";
+/// Written once a run reaches the world (`make::wait_until_all_made`) so
+/// `cache_gc` knows `created-pipelines.bin` includes the second batch too.
+const WORLD_REACHED_FILE: &str = "created-world-reached.txt";
 
 /// The stages a record names, by their number in it.
 const STAGES: [&str; 8] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
@@ -284,6 +287,11 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         }
     }
     if !new.is_empty() {
+        if disk.whole == 0 {
+            // A fresh creation list starts without the world's second batch:
+            // drop any marker left from an older list that was removed.
+            let _ = std::fs::remove_file(dir.join(WORLD_REACHED_FILE));
+        }
         match append(&dir.join(FILE), disk.whole, TAG, &new) {
             Ok(whole) => disk.whole = whole,
             Err(e) => {
@@ -326,10 +334,21 @@ fn parse_shaders(bytes: &[u8]) -> (HashMap<String, Vec<u8>>, u64) {
 }
 
 /// The container of every shader a listed creation names, by its hash as
-/// logged; empty with no cache folder or no file.
-pub(crate) fn containers() -> HashMap<String, Vec<u8>> {
-    let Some(dir) = super::blobs::dir() else { return HashMap::new() };
-    parse_shaders(&std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default()).0
+/// logged, and whether the file existed, was non-empty and parsed whole to EOF.
+pub(crate) fn containers_checked() -> (HashMap<String, Vec<u8>>, bool) {
+    let Some(dir) = super::blobs::dir() else {
+        return (HashMap::new(), false);
+    };
+    containers_checked_at(dir)
+}
+
+fn containers_checked_at(dir: &Path) -> (HashMap<String, Vec<u8>>, bool) {
+    let Ok(bytes) = std::fs::read(dir.join(SHADERS_FILE)) else {
+        return (HashMap::new(), false);
+    };
+    let (stored, whole) = parse_shaders(&bytes);
+    let complete = !stored.is_empty() && whole as usize == bytes.len();
+    (stored, complete)
 }
 
 /// The keys of the pipelines a draw of some run asked a quad mask variant
@@ -478,9 +497,137 @@ fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
     (records, whole as u64)
 }
 
-/// Every creation the file holds; empty with no cache
-/// folder or no file.
-pub(crate) fn list() -> Vec<Listed> {
-    let Some(dir) = super::blobs::dir() else { return Vec::new() };
-    parse(&std::fs::read(dir.join(FILE)).unwrap_or_default()).0
+/// Every creation the file holds, and whether the file existed, was non-empty
+/// and parsed whole to EOF.
+pub(crate) fn list_checked() -> (Vec<Listed>, bool) {
+    let Some(dir) = super::blobs::dir() else {
+        return (Vec::new(), false);
+    };
+    list_checked_at(dir)
+}
+
+fn list_checked_at(dir: &Path) -> (Vec<Listed>, bool) {
+    let Ok(bytes) = std::fs::read(dir.join(FILE)) else {
+        return (Vec::new(), false);
+    };
+    let (records, whole) = parse(&bytes);
+    let complete = !records.is_empty() && whole as usize == bytes.len();
+    (records, complete)
+}
+
+/// Records that the title finished building its world render phases
+/// (`make::wait_until_all_made`), binding the marker to the list's current size.
+pub(crate) fn mark_world_reached() {
+    let Some(dir) = super::blobs::dir() else { return };
+    mark_world_reached_at(dir);
+}
+
+fn mark_world_reached_at(dir: &Path) {
+    let Ok(meta) = std::fs::metadata(dir.join(FILE)) else { return };
+    if meta.len() <= TAG.len() as u64 {
+        return;
+    }
+    let text = format!("bytes={}\n", meta.len());
+    let _ = super::cache_gc::write_atomic(&dir.join(WORLD_REACHED_FILE), text.as_bytes());
+}
+
+/// Whether a previous run reached the world and wrote a list at least as large
+/// as the current `created-pipelines.bin` marker expects.
+pub(crate) fn world_reached_for_list() -> bool {
+    let Some(dir) = super::blobs::dir() else { return false };
+    world_reached_at(dir)
+}
+
+fn world_reached_at(dir: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(dir.join(WORLD_REACHED_FILE)) else {
+        return false;
+    };
+    let Some(min_bytes) = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("bytes="))
+        .and_then(|value| value.parse::<u64>().ok())
+    else {
+        return false;
+    };
+    if min_bytes <= TAG.len() as u64 {
+        return false;
+    }
+    std::fs::metadata(dir.join(FILE)).is_ok_and(|meta| meta.len() >= min_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn temp(what: &str) -> std::path::PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "larp-created-{}-{}-{what}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn checked_parsers_reject_missing_empty_and_truncated_files() {
+        let dir = temp("checked");
+        assert!(!list_checked_at(&dir).1);
+        assert!(!containers_checked_at(&dir).1);
+
+        // One valid record: 1 compute shader, no stream state.
+        let mut body = vec![1u8, 5u8];
+        body.extend_from_slice(&0x0123_4567_89ab_cdef_u64.to_le_bytes());
+        body.push(0);
+        let mut bytes = TAG.to_vec();
+        bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&body);
+        std::fs::write(dir.join(FILE), &bytes).unwrap();
+        let (records, ok) = list_checked_at(&dir);
+        assert!(ok);
+        assert_eq!(records.len(), 1);
+
+        // Trailing truncated bytes must fail completeness.
+        let mut truncated = bytes.clone();
+        truncated.extend_from_slice(&[10, 0, 0, 0, 1, 2]);
+        std::fs::write(dir.join(FILE), &truncated).unwrap();
+        assert!(!list_checked_at(&dir).1);
+
+        // Valid shader store vs truncated shader store.
+        let mut sbytes = SHADERS_TAG.to_vec();
+        let blob = b"shader-container";
+        sbytes.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+        sbytes.extend_from_slice(blob);
+        std::fs::write(dir.join(SHADERS_FILE), &sbytes).unwrap();
+        assert!(containers_checked_at(&dir).1);
+
+        sbytes.extend_from_slice(&[99, 0, 0, 0, 1]);
+        std::fs::write(dir.join(SHADERS_FILE), &sbytes).unwrap();
+        assert!(!containers_checked_at(&dir).1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn world_reached_marker_requires_list_at_least_as_large() {
+        let dir = temp("world");
+        assert!(!world_reached_at(&dir));
+
+        let mut bytes = TAG.to_vec();
+        bytes.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        std::fs::write(dir.join(FILE), &bytes).unwrap();
+        mark_world_reached_at(&dir);
+        assert!(world_reached_at(&dir));
+
+        // A smaller recreated list must not reuse an older world-reached marker.
+        let mut smaller = TAG.to_vec();
+        smaller.extend_from_slice(&[1, 2]);
+        std::fs::write(dir.join(FILE), &smaller).unwrap();
+        assert!(!world_reached_at(&dir));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

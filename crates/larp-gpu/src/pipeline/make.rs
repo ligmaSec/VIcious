@@ -875,8 +875,9 @@ fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
-        let list = super::created::list();
-        let containers = super::created::containers();
+        let (list, list_complete) = super::created::list_checked();
+        let (containers, containers_complete) = super::created::containers_checked();
+        let world_reached = super::created::world_reached_for_list();
         let with_variant = super::created::quads();
         let target_sets: HashSet<String> = list
             .iter()
@@ -904,26 +905,33 @@ fn listed() {
                 variants += 1;
             }
         }
+        let replay_complete = list_complete && containers_complete && without_shader == 0 && world_reached;
+        LISTED_COMPLETE.store(replay_complete, Ordering::Release);
         tracing::info!(
             listed = list.len(),
             queued,
             quad_mask_variants = variants,
             their_target_sets = target_sets.len(),
             without_a_stored_shader = without_shader,
+            replay_complete,
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        LISTED_QUEUED.store(true, Ordering::Release);
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread to queue the listed ones");
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        LISTED_COMPLETE.store(false, Ordering::Release);
+        LISTED_QUEUED.store(true, Ordering::Release);
     }
     progress();
 }
 
 /// Whether [`listed`] has queued all it had.
 static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
+/// Whether [`listed`] replayed an intact, world-populated creation list with
+/// no missing shader containers (the trust gate for `super::cache_gc`).
+static LISTED_COMPLETE: AtomicBool = AtomicBool::new(false);
 
 /// Whether the title is kept at its menu ([`holding_input`]).
 static HOLD: AtomicBool = AtomicBool::new(false);
@@ -968,6 +976,10 @@ pub fn wait_until_all_made() {
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
+    // The title's second batch is now created and made: persist any newly
+    // noted creations and mark the list world-populated for future GC runs.
+    super::blobs::save_created();
+    super::created::mark_world_reached();
     tracing::info!(
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
@@ -1007,9 +1019,9 @@ fn progress() {
             let hold = HOLD.load(Ordering::Relaxed);
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
-                if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
+                if hold && LISTED_QUEUED.load(Ordering::Acquire) && since.elapsed() >= HOLD_EMPTY {
                     HOLD.store(false, Ordering::Relaxed);
-                    super::cache_gc::warmup_finished();
+                    super::cache_gc::warmup_finished(LISTED_COMPLETE.load(Ordering::Acquire));
                     tracing::info!(made, "pipelines: every queued one is made, the title gets its input");
                 }
                 if !HOLD.load(Ordering::Relaxed) {
