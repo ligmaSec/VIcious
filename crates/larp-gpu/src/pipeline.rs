@@ -929,9 +929,11 @@ pub fn stacks_at_stall(dump: fn()) {
 }
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title
-/// creates, in `dir` (a folder of the cache) across runs.
-pub fn use_pipeline_cache(dir: std::path::PathBuf) {
-    blobs::use_pipeline_cache(dir);
+/// creates, in `dir` (a folder of the cache) across runs. `build` is what
+/// the executable was built from: a change to it is a change to the names
+/// a pipeline can have, so the sweep (`cache_gc`) runs again.
+pub fn use_pipeline_cache(dir: std::path::PathBuf, build: &str) {
+    blobs::use_pipeline_cache(dir, build);
 }
 
 /// The title's watchdog heartbeat is at `at` (`larp_loader::watchdog_heartbeat`):

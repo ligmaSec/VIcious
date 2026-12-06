@@ -52,10 +52,10 @@ use windows::Win32::Graphics::Direct3D12::*;
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Keeps compiled pipelines and the lists of the title's creations in
-/// `dir` from now on.
-pub fn use_pipeline_cache(dir: PathBuf) {
+/// `dir` from now on; `build` identifies the executable.
+pub fn use_pipeline_cache(dir: PathBuf, build: &str) {
     let _ = DIR.set(dir);
-    super::cache_gc::init();
+    super::cache_gc::init(build);
 }
 
 /// The folder they are kept in, if any.

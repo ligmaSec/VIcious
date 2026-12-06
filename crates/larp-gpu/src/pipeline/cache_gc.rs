@@ -64,6 +64,9 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// When this process started; entries written since are never swept, so a
 /// run and the sweep can never race over a file this run just wrote.
 static START: OnceLock<SystemTime> = OnceLock::new();
+/// What the executable was built from (`larp`'s stamp): a new build can
+/// give a pipeline a new name without changing the translator's build.
+static BUILD: OnceLock<String> = OnceLock::new();
 /// The sweep runs at most once a process.
 static WARMED: Once = Once::new();
 /// Whether the switches that make the warm-up incomplete are set (read once).
@@ -90,9 +93,11 @@ fn enabled() -> bool {
     })
 }
 
-/// Remembers when this process began, and whether the sweep is enabled.
-pub(crate) fn init() {
+/// Remembers when this process began, what it was built from, and whether
+/// the sweep is enabled.
+pub(crate) fn init(build: &str) {
     let _ = START.set(SystemTime::now());
+    let _ = BUILD.set(build.to_owned());
     let _ = enabled();
 }
 
@@ -276,18 +281,22 @@ fn run_after_warmup() {
     );
 }
 
-/// The manifest for the translator and replacements in use, as 32 hex
-/// digits: the translator's build, whose DXIL the names are made from, and
-/// a fingerprint of the replacement shaders, which swaps that DXIL
-/// (`crate::shader_replace::apply`) without changing the build.
+/// The manifest for the translator, replacements and executable in use, as
+/// 32 hex digits: the translator's build, whose DXIL the names are made
+/// from, a fingerprint of the replacement shaders, which swaps that DXIL
+/// (`crate::shader_replace::apply`) without changing the build, and the
+/// executable's stamp, since a change in the layer can change a name too.
 fn manifest_key() -> Option<String> {
     let build = crate::shader_cache::build_id();
     let replacements = crate::shader_replace::fingerprint()?;
+    let executable = BUILD.get().map(String::as_bytes).unwrap_or_default();
     let mut hash = blake3::Hasher::new();
     hash.update(&(MANIFEST_FORMAT.len() as u64).to_le_bytes());
     hash.update(MANIFEST_FORMAT.as_bytes());
     hash.update(build);
     hash.update(&replacements);
+    hash.update(&(executable.len() as u64).to_le_bytes());
+    hash.update(executable);
     let key = hash.finalize().to_hex()[..32].to_owned();
     tracing::debug!(
         key,
@@ -337,15 +346,19 @@ fn write_done(dir: &Path, key: &str) -> bool {
     }
 }
 
-/// Whether a completed sweep has already run for this manifest.
+/// Whether a completed sweep has already run for this manifest, and no
+/// new name has been added to it since: a name new to this build (a code
+/// change that renames pipelines, say) means there may be entries to
+/// remove now, so the sweep runs again.
 fn cleaned(dir: &Path, key: &str) -> bool {
-    let (Ok(done), Ok(cleaned)) = (
+    let (Ok(done), Ok(cleaned), Ok(names)) = (
         modified(&done_path(dir, key)),
         modified(&cleaned_path(dir, key)),
+        modified(&names_path(dir, key)),
     ) else {
         return false;
     };
-    cleaned >= done
+    cleaned >= done && names <= done
 }
 
 fn write_cleaned(dir: &Path, key: &str) -> std::io::Result<()> {
@@ -710,13 +723,23 @@ mod tests {
     }
 
     #[test]
-    fn a_cleaned_marker_must_be_newer_than_done() {
+    fn a_cleaned_marker_must_be_newer_than_done_and_names() {
         let root = temp("cleaned");
         let key = "0123456789abcdef0123456789abcdef";
+        write_atomic(&names_path(&root, key), b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
         write_atomic(&done_path(&root, key), b"done\n").unwrap();
         assert!(!cleaned(&root, key));
+        std::thread::sleep(Duration::from_millis(20));
         write_atomic(&cleaned_path(&root, key), b"done\n").unwrap();
         assert!(cleaned(&root, key));
+        std::thread::sleep(Duration::from_millis(20));
+        write_atomic(
+            &names_path(&root, key),
+            b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n",
+        )
+        .unwrap();
+        assert!(!cleaned(&root, key), "a name new since the sweep runs it again");
         let _ = fs::remove_dir_all(&root);
     }
 }
