@@ -9,15 +9,9 @@
 // Units: linear light in nits, BT.709 primaries, until the output's encoding.
 //
 // Where the swap chain cannot present HDR the picture's highlights are rolled
-// off into SDR's range (`RollOff`) before the interface is laid over it, so
-// the interface keeps its own white.
-//
-// The optional tonemapper is RenoDX's PsychoV (test 17), vendored unchanged
-// under `renodx/` (MIT, `renodx/LICENSE`). Experimental: it runs over the
-// picture the title already tonemapped, not before the title's tonemapper as
-// a full RenoDX retrofit would.
-
-#include "renodx/src/shaders/tonemap/psychov/test17.hlsl"
+// off into SDR's range (`RollOff`) before the interface is laid over it.
+// PsychoV runs in the final scene composite replacement; this pass applies
+// paper white and host output encoding without a second PsychoV curve.
 
 Texture2D<float4> planes[3] : register(t0);
 SamplerState stretch : register(s0);
@@ -36,8 +30,8 @@ cbuffer Constants : register(b0) {
   float ui_white;
   // The display's peak, in nits.
   float peak;
-  // TONEMAP_*.
-  uint tonemap;
+  // Reserved (the scene composite now owns tone mapping).
+  uint reserved;
   // OUTPUT_*.
   uint output;
   // The nits an HDR picture's diffuse white is taken to be at (BT.2408).
@@ -57,9 +51,6 @@ static const uint DECODE_G22_P2020 = 3;
 static const uint DECODE_KIND = 0xFF;
 static const uint DECODE_STUDIO = 0x100;
 static const uint DECODE_STUDIO8 = 0x200;
-
-static const uint TONEMAP_NONE = 0;
-static const uint TONEMAP_PSYCHOV = 1;
 
 static const uint OUTPUT_HDR10 = 0;
 static const uint OUTPUT_SDR = 1;
@@ -154,18 +145,10 @@ float3 Picture(float3 c) {
   // peak * reference / paper_white (`crate::hdr::title_peak`), so relative
   // to its white it reaches peak / paper_white.
   float3 relative = linear_c / reference;
-  float top = peak / paper_white;
+  float top = min(peak / paper_white, 10000.f / reference);
   if (output == OUTPUT_SDR) {
-    // No HDR to present it in: into SDR's range, once, before the planes
-    // over it are laid. PsychoV maps to white itself; its result is only
-    // held inside the range.
-    if (tonemap == TONEMAP_PSYCHOV) {
-      relative = RollOff(renodx::tonemap::psychov::psychotm_test17(relative, 1.f), 1.f);
-    } else {
-      relative = RollOff(relative, top);
-    }
-  } else if (tonemap == TONEMAP_PSYCHOV) {
-    relative = renodx::tonemap::psychov::psychotm_test17(relative, top);
+    // Roll the already mapped HDR picture into SDR's range once, before UI.
+    relative = RollOff(relative, top);
   }
   return relative * paper_white;
 }

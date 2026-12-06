@@ -55,7 +55,7 @@ pub enum Target {
     /// display is in HDR mode. The title asks once, at its start.
     HdrMode,
     /// What tonemaps the HDR picture (`larp_gpu::hdr`): 0 the title's own,
-    /// 1 RenoDX's PsychoV over it (experimental).
+    /// 1 RenoDX's PsychoV in the scene composite (experimental).
     HdrTonemapper,
     /// The display's peak brightness under HDR output, in nits.
     HdrPeak,
@@ -351,7 +351,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "hdr_tonemapper",
         page: Page::Picture,
         label: "HDR tonemapper",
-        about: "title (recommended): the title's own tonemapper. psychov: EXPERIMENTAL and unfinished; it roughly halves highlight brightness and shifts colours.",
+        about: "When the title renders HDR: the title's own tonemapper, or RenoDX PsychoV replacing the final tone/output LUT in the main scene composite (experimental; other shader variants retain the title's curve).",
         target: Target::HdrTonemapper,
         choices: &[c("title", 0.0), c("psychov", 1.0)],
         when: When::Now,
