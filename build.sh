@@ -586,6 +586,7 @@ fetch_fsr() {
   fi
   CLEANUP+=("$tmp")
   rm -rf "$tmp"
+  mkdir -p "$(dirname "$tmp")" || return 1
   mkdir "$tmp" || return 1
   fetch_file "$FSR_BASE_URL/amd_fidelityfx_loader_dx12.dll" \
     "$tmp/amd_fidelityfx_loader_dx12.dll" "$FSR_LOADER_SHA256" || return 1
@@ -628,6 +629,7 @@ fetch_dlss() {
   fetch_archive "$DLSS_URL" "$archive" "$DLSS_SHA256" || return 1
   CLEANUP+=("$tmp")
   rm -rf "$tmp"
+  mkdir -p "$(dirname "$tmp")" || return 1
   mkdir "$tmp" || return 1
   extract_zip_member "$archive" "$DLSS_MEMBER" "$tmp/nvngx_dlss.dll" || return 1
   if ! is_pe64 "$tmp/nvngx_dlss.dll" \
@@ -677,6 +679,7 @@ fetch_streamline() {
   fetch_archive "$STREAMLINE_URL" "$archive" "$STREAMLINE_SHA256" || return 1
   CLEANUP+=("$tmp")
   rm -rf "$tmp"
+  mkdir -p "$(dirname "$tmp")" || return 1
   mkdir "$tmp" || return 1
   for f in sl.interposer.dll sl.common.dll sl.dlss.dll sl.dlss_d.dll sl.dlss_g.dll \
       sl.deepdvc.dll sl.directsr.dll sl.nis.dll sl.nvperf.dll sl.pcl.dll sl.reflex.dll \
