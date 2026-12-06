@@ -37,6 +37,9 @@ Optional environment variables:
   GAMEMODE=1                          Wrap Wine in gamemoderun (0 by default)
   MANGOHUD=1                          Wrap Wine in mangohud (0 by default)
   VKD3D_DIR=/path/to/dlls|proton       Project DLL folder, or Proton stock DLLs
+  VKD3D_STRIX_HALO_UMA=1               AMD Strix Halo graphics: use the vkd3d-proton build with the
+                                       UMA patch (vkd3d-proton-strix-halo/) and turn the patch on.
+                                       Experimental: that build has not been run in the game
   CONSOLE=series-x|series-s            Target console profile (default: series-x)
   RESOLUTION=3840x2160|2560x1440|...   Override output resolution (LARP_RESOLUTION)
   FRAME_RATE=30|40|60                  Override options.ini frame_rate cap
@@ -234,6 +237,9 @@ elif [ -f "$VKD3D_DIR/d3d12.dll" ] && [ -f "$VKD3D_DIR/d3d12core.dll" ]; then
 elif [ -f "$VKD3D_DIR/d3d12.dll" ] || [ -f "$VKD3D_DIR/d3d12core.dll" ]; then
   echo "error: incomplete $VKD3D_DIR/ directory (need both d3d12.dll and d3d12core.dll)" >&2
   exit 1
+elif [ "${VKD3D_STRIX_HALO_UMA:-0}" = 1 ] && [ "$VKD3D_DIR" = "$HERE/vkd3d-proton-strix-halo" ]; then
+  echo "error: VKD3D_STRIX_HALO_UMA=1 needs d3d12.dll and d3d12core.dll in $VKD3D_DIR/ (the build with the Strix Halo UMA patch), or VKD3D_DIR=... naming a build of your own with it" >&2
+  exit 1
 else
   echo "warning: $VKD3D_DIR/{d3d12,d3d12core}.dll not present; using Proton's stock vkd3d-proton (AMD RADV users should apply patches/vkd3d-proton-wave32.patch + patches/dxil-spirv-typed-uav-coherence.patch)" >&2
 fi
@@ -319,6 +325,34 @@ has_rdna2_gpu() {
     case "$(cat "$dev/class" 2>/dev/null)" in
       0x03*)
         if is_rdna2_device "$(cat "$dev/device" 2>/dev/null)"; then
+          return 0
+        fi
+        ;;
+    esac
+  done
+  return 1
+}
+
+# Whether PCI device ID $1 (as sysfs gives it) is the graphics of an AMD Strix Halo chip
+# (Ryzen AI Max, Radeon 8050S and 8060S): the one device the UMA patch acts on.
+is_strix_halo_device() {
+  [ "$1" = "0x1586" ]
+}
+
+# Whether the game plays on Strix Halo graphics. $1 as for has_rdna2_gpu. Like that check it
+# reads the PCI devices, so with a second AMD card chosen by VKD3D_FILTER_DEVICE_NAME it
+# still answers yes; vkd3d-proton itself tests the device the game runs on.
+has_strix_halo_gpu() {
+  local select="${1:-}" dev
+  if [[ "$select" =~ ^0*([0-9a-f]{1,4}):0*([0-9a-f]{1,4}) ]]; then
+    [ "${BASH_REMATCH[1]}" = "1002" ] && is_strix_halo_device "0x${BASH_REMATCH[2]}"
+    return
+  fi
+  for dev in /sys/bus/pci/devices/*; do
+    [ "$(cat "$dev/vendor" 2>/dev/null)" = "0x1002" ] || continue
+    case "$(cat "$dev/class" 2>/dev/null)" in
+      0x03*)
+        if is_strix_halo_device "$(cat "$dev/device" 2>/dev/null)"; then
           return 0
         fi
         ;;
@@ -1139,6 +1173,16 @@ if [ -n "$USER_MESH_COUNTS" ]; then export LARP_MESH_COUNTS="$USER_MESH_COUNTS";
 # exists. It is not turned on: whether it is needed is known from testers' reports alone.
 if [ -z "$USER_RT_COPY_SRV" ] && [ "$NVIDIA_ON" -eq 0 ] && has_rdna2_gpu "$MESA_SELECT"; then
   echo "note: this is an AMD RDNA2 card (RX 6000 series). If ray tracing looks wrong or major graphical issues are encountered, start with RT_COPY_SRV=1, an experimental workaround for these cards under RADV (see README-LINUX.md). RT_COPY_SRV=0 hides this note." | tee -a "$LOG" >&2
+fi
+# The Strix Halo UMA opt-in on another GPU, an NVIDIA card beside the Strix Halo chip
+# included: its patch does nothing there.
+if [ "${VKD3D_STRIX_HALO_UMA:-}" = 1 ] && { [ "$NVIDIA_ON" -ne 0 ] || ! has_strix_halo_gpu "$MESA_SELECT"; }; then
+  echo "warning: VKD3D_STRIX_HALO_UMA=1, but the game does not run on AMD Strix Halo graphics (PCI 1002:1586). The patch does nothing on another GPU, and the game still runs on this vkd3d-proton: $VKD3D_PROTON_USED" | tee -a "$LOG" >&2
+fi
+# On Strix Halo graphics with VKD3D_STRIX_HALO_UMA neither chosen nor declined: say that the
+# opt-in exists. It is not turned on: it has not been run in the game.
+if [ -z "${VKD3D_STRIX_HALO_UMA:-}" ] && [ "$NVIDIA_ON" -eq 0 ] && has_strix_halo_gpu "$MESA_SELECT"; then
+  echo "note: this is AMD Strix Halo graphics (Radeon 8050S/8060S). VKD3D_STRIX_HALO_UMA=1 starts the game on a vkd3d-proton build that treats its memory as shared with the CPU (see docs/LINUX-UMA-MLFG.md); it is experimental and has not been run in the game. VKD3D_STRIX_HALO_UMA=0 hides this note." | tee -a "$LOG" >&2
 fi
 if [ -n "$USER_DSP_PASS" ]; then export LARP_DSP_PASS="$USER_DSP_PASS"; fi
 if [ -n "$USER_DSP_PASS_GAIN" ]; then export LARP_DSP_PASS_GAIN="$USER_DSP_PASS_GAIN"; fi

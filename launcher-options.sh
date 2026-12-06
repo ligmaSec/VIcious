@@ -117,7 +117,7 @@ larp_validate_options() {
   case "${FRAME_RATE:-}" in ''|30|40|60) ;; *) larp_option_error 'frame_rate must be 30, 40 or 60 (or unset)'; return 1;; esac
   STREAM_BUDGET=${STREAM_BUDGET:-default}
   [[ $STREAM_BUDGET == default || $STREAM_BUDGET =~ ^[1-9][0-9]{0,6}$ ]] || { larp_option_error 'stream_budget must be default or a positive MB count'; return 1; }
-  for variable in GAMEMODE MANGOHUD INTRO FSR4_FG LARP_PERF_OVERLAY LARP_TRANSFER_STATS LARP_NO_NETNS VKD3D_FORCE_WAVE32 WINEFSYNC FSR_WATERMARK FSR_FG_WATERMARK FSR4_UPGRADE MLFG_UPGRADE LOW_LATENCY_LAYER LOW_LATENCY_LAYER_REFLEX LOW_LATENCY_LAYER_FORCE_DECOUPLED LOW_LATENCY_LAYER_SPOOF_NVIDIA SDL_JOYSTICK_DISABLE_UDEV SONY_PAD DUALSENSE_RUMBLE PHONE_PHOTO_BACK HAPTICS_LOG PAD_EFFECTS_LOG DSP_LOG; do
+  for variable in GAMEMODE MANGOHUD INTRO FSR4_FG LARP_PERF_OVERLAY LARP_TRANSFER_STATS LARP_NO_NETNS VKD3D_FORCE_WAVE32 VKD3D_STRIX_HALO_UMA WINEFSYNC FSR_WATERMARK FSR_FG_WATERMARK FSR4_UPGRADE MLFG_UPGRADE LOW_LATENCY_LAYER LOW_LATENCY_LAYER_REFLEX LOW_LATENCY_LAYER_FORCE_DECOUPLED LOW_LATENCY_LAYER_SPOOF_NVIDIA SDL_JOYSTICK_DISABLE_UDEV SONY_PAD DUALSENSE_RUMBLE PHONE_PHOTO_BACK HAPTICS_LOG PAD_EFFECTS_LOG DSP_LOG; do
     value=${!variable-}; [[ -n $value ]] || continue
     case "${value,,}" in 1|true|yes|on) printf -v "$variable" '%s' 1;; 0|false|no|off) printf -v "$variable" '%s' 0;; *) larp_option_error "$variable must be 0 or 1 (or true/false)"; return 1;; esac
     export "${variable?}"
@@ -152,6 +152,16 @@ larp_validate_options() {
   if [[ -n ${VKD3D_DIR:-} && $VKD3D_DIR != proton && $VKD3D_DIR != /* ]]; then
     if [[ -v LARP_INI_VALUES[VKD3D_DIR] ]]; then base=$HERE; else base=$PWD; fi
     if [[ $VKD3D_DIR == \~/* ]]; then VKD3D_DIR=$HOME/${VKD3D_DIR:2}; else VKD3D_DIR=$base/$VKD3D_DIR; fi
+  fi
+  # The Strix Halo UMA opt-in needs the DLLs built with its patch: they take the place of
+  # the usual pair, which is built without it, however that folder is named (options.ini.example
+  # names it). Another folder chosen with vkd3d_dir or VKD3D_DIR is left alone: a build of
+  # the user's own.
+  if [[ ${VKD3D_STRIX_HALO_UMA:-0} == 1 ]]; then
+    value=${VKD3D_DIR:-}; while [[ $value == */ && $value != / ]]; do value=${value%/}; done
+    if [[ -z $value || $value == "$HERE/vkd3d-proton" || $value -ef $HERE/vkd3d-proton ]]; then
+      VKD3D_DIR=$HERE/vkd3d-proton-strix-halo
+    fi
   fi
   # shellcheck disable=SC2034 # The sourcing launcher consumes these globals.
   OPT_FRAME_RATE=${FRAME_RATE:-}
