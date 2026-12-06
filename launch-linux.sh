@@ -181,6 +181,15 @@ if [ "$CHECK_CONFIG" = 1 ]; then
 fi
 larp_runtime_wrappers
 larp_gamescope_command
+# gamescope's window stays open until every process the game started has
+# ended: the session script ends what Wine leaves hung after the game exits.
+if [ ${#GAMESCOPE_CMD[@]} -gt 0 ]; then
+  if [ ! -f "$HERE/gamescope-session.sh" ]; then
+    echo "error: gamescope=1 needs gamescope-session.sh beside launch-linux.sh" >&2
+    exit 1
+  fi
+  GAMESCOPE_CMD+=(bash "$HERE/gamescope-session.sh")
+fi
 VKD3D_DIR="${VKD3D_DIR:-$HERE/vkd3d-proton}"
 
 if [ -z "${GAME_DIR:-}" ] && [ -f "$HERE/game-dir.txt" ]; then

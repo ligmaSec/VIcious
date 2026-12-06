@@ -123,7 +123,11 @@ other preload libraries. MangoHud and Wine run inside the isolated namespace.
 Keep gamemode-session.sh beside launch-linux.sh when copying the launcher.
 
 With `gamescope=1`, gamescope is the outermost command: `gamescope ... --
-[gamemoderun gamemode-session.sh] [unshare -rn] [mangohud] wine larp.exe`. The
+gamescope-session.sh [gamemoderun gamemode-session.sh] [unshare -rn] [mangohud]
+wine larp.exe`. gamescope keeps its window open until every process the game
+started has ended, and Wine can leave a hung `winedevice.exe` behind after the
+game exits; `gamescope-session.sh` gives what is left five seconds to end, then
+ends it, so the window closes with the game. Keep it beside `launch-linux.sh`. The
 game uses Wine's X11 driver inside gamescope's own XWayland, so `WAYLAND=1` is
 ignored with a warning. For HDR, add `--hdr-enabled` to `gamescope_args` and set
 `HDR=on`. `--check-config` prints the gamescope command it would run as
