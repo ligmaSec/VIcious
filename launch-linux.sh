@@ -44,7 +44,8 @@ Optional environment variables:
   RESOLUTION=3840x2160|2560x1440|...   Override output resolution (LARP_RESOLUTION)
   FRAME_RATE=30|40|60                  Override options.ini frame_rate cap
   STREAM_BUDGET=default|<MB>           Override options.ini stream_budget
-  OWNED_DURABLES=none|ID1,ID2          Override options.ini owned_durables (Xbox Store durable IDs; also LARP_OWNED)
+  LICENSES=ultimate,vice_city         Named offline add-ons from options.ini licenses (also LARP_LICENSES)
+  OWNED_DURABLES=none|ID1,ID2          Additional raw Xbox Store durable IDs (also LARP_OWNED)
   INTRO=1                              Play intro instead of -skipToIIS
   VKD3D_FORCE_WAVE32=1|0               Force Wave32 on AMD RADV (default: 1)
   VKD3D_CONFIG=...                     Default: dxr11,no_descriptor_heap
@@ -1283,7 +1284,7 @@ if [ "$PROBE_MODE" = 1 ]; then
 fi
 
 cd "$HERE"
-echo "Launching larp.exe (console=$CONSOLE, frame_rate=${OPT_FRAME_RATE:-settings.ini}, stream_budget=$OPT_STREAM_BUDGET, owned_durables=$OPT_OWNED_DURABLES, proton=$(basename "$PROTON"), wave32=$WAVE32_SHOWN, netns=$NETNS_MODE, display=$WAYLAND_MODE, hdr=${USER_HDR:-auto}, ps_icons=$USER_DUALSENSE_ICONS, fsr4_fg=$FSR4_FG_SHOWN)" | tee -a "$LOG"
+echo "Launching larp.exe (console=$CONSOLE, frame_rate=${OPT_FRAME_RATE:-settings.ini}, stream_budget=$OPT_STREAM_BUDGET, licenses=${LICENSES:-none}, owned_durables=$OPT_OWNED_DURABLES, proton=$(basename "$PROTON"), wave32=$WAVE32_SHOWN, netns=$NETNS_MODE, display=$WAYLAND_MODE, hdr=${USER_HDR:-auto}, ps_icons=$USER_DUALSENSE_ICONS, fsr4_fg=$FSR4_FG_SHOWN)" | tee -a "$LOG"
 echo "Log: $LOG (symlink: $HERE/logs/play.log)"
 {
   echo "[launcher] larp.exe=$EXE_PATH build=$EXE_BUILD"
@@ -1293,7 +1294,7 @@ echo "Log: $LOG (symlink: $HERE/logs/play.log)"
   echo "[launcher] mesa_icd=${VK_DRIVER_FILES:-system default}"
   echo "[launcher] vkd3d_source=$VKD3D_DIR"
   echo "[launcher] proton=$PROTON"
-  echo "[launcher] options frame_rate=${OPT_FRAME_RATE:-settings.ini} stream_budget=$OPT_STREAM_BUDGET owned_durables=$OPT_OWNED_DURABLES"
+  echo "[launcher] options frame_rate=${OPT_FRAME_RATE:-settings.ini} stream_budget=$OPT_STREAM_BUDGET licenses=${LICENSES:-none} owned_durables=$OPT_OWNED_DURABLES"
   echo "[launcher] vkd3d-proton=$VKD3D_PROTON_USED"
   echo "[launcher] dxgi=$DXGI_SRC"
   echo "[launcher] display=$WAYLAND_MODE hdr=${USER_HDR:-auto} peak=${USER_HDR_PEAK:-1000} paper_white=${USER_HDR_PAPER_WHITE:-203} tonemap=${USER_HDR_TONEMAP:-title} DXVK_HDR=${DXVK_HDR:-unset}"

@@ -71,6 +71,10 @@ pub enum Target {
     VehicleAutoCentre,
     /// In-game button prompt style: auto (live per active input), xbox, playstation, or keys.
     Prompts,
+    /// The Ultimate Edition Upgrade in the offline Xbox Store allowlist.
+    DlcUltimateEdition,
+    /// The Vintage Vice City Pack in the offline Xbox Store allowlist.
+    DlcViceCityPack,
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
@@ -101,6 +105,8 @@ impl Target {
             Target::WheelSensitivity => Some("0.008"),
             Target::VehicleAutoCentre => Some("auto"),
             Target::Prompts => Some("auto"),
+            // `default` follows the launcher's `licenses`/`owned_durables`.
+            Target::DlcUltimateEdition | Target::DlcViceCityPack => Some("launcher"),
         }
     }
 
@@ -125,7 +131,9 @@ impl Target {
             | Target::MouseInvertY
             | Target::WheelSensitivity
             | Target::VehicleAutoCentre
-            | Target::Prompts => false,
+            | Target::Prompts
+            | Target::DlcUltimateEdition
+            | Target::DlcViceCityPack => false,
         }
     }
 }
@@ -177,6 +185,8 @@ pub enum Page {
     Controls,
     /// The keyboard/mouse bindings, edited in the menu.
     Bindings,
+    /// Offline durable add-on allowlist: the named DLC entries.
+    Dlc,
     /// Fields the title reads whose effect on this host is not known.
     Untested,
 }
@@ -590,6 +600,26 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("auto", 0.0), c("xbox", 1.0), c("playstation", 2.0), c("keys", 3.0)],
         when: When::Now,
         env: Some("LARP_PROMPTS"),
+    },
+    Setting {
+        key: "ultimate_edition",
+        page: Page::Dlc,
+        label: "Ultimate Edition Upgrade",
+        about: "Offline allowlist entry for Store ID 9PN4LLBR8RCH, not a real entitlement check. The title asks once, at content start, so a change applies at the next start. `default` follows the launcher.",
+        target: Target::DlcUltimateEdition,
+        choices: SWITCH,
+        when: When::Start("the title asks for durable licences once, when its content starts"),
+        env: None,
+    },
+    Setting {
+        key: "vice_city_pack",
+        page: Page::Dlc,
+        label: "Vice City Pack",
+        about: "Offline allowlist entry for Store ID 9PLVSSH8849X, not a real entitlement check. The title asks once, at content start, so a change applies at the next start. `default` follows the launcher.",
+        target: Target::DlcViceCityPack,
+        choices: SWITCH,
+        when: When::Start("the title asks for durable licences once, when its content starts"),
+        env: None,
     },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),

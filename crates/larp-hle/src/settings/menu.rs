@@ -7,7 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-use larp_game::settings::{Page, When};
+use larp_game::settings::{Page, Target, When};
 use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
 use crate::modules::gameinput::bindings;
@@ -46,8 +46,8 @@ pub(super) struct Menu {
     open: bool,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
-    cursor: [usize; 4],
-    top: [usize; 4],
+    cursor: [usize; 5],
+    top: [usize; 5],
     /// On the bindings page: the row and the control waiting for a key.
     bind_cursor: usize,
     bind_capture: Option<usize>,
@@ -67,8 +67,8 @@ pub(super) struct Menu {
     note: Option<String>,
 }
 
-const PAGES: [Page; 4] = [Page::Picture, Page::Controls, Page::Bindings, Page::Untested];
-const PAGE_NAMES: [&str; 4] = ["Picture", "Controls", "Keys", "Untested"];
+const PAGES: [Page; 5] = [Page::Picture, Page::Controls, Page::Bindings, Page::Dlc, Page::Untested];
+const PAGE_NAMES: [&str; 5] = ["Picture", "Controls", "Keys", "DLC", "Untested"];
 const TAB_START_COLUMN: u16 = 32;
 
 /// The options of page `page`, by index into the state's.
@@ -304,15 +304,40 @@ fn change(s: &mut State, o: usize, to: Pick) {
         return;
     }
     let (was, def) = (opt.text(opt.wanted), opt.def);
+    // The two DLC entries are file-only even if their declared timing is
+    // ever changed to a live one: the title reads durable licences once,
+    // at content start, and a live change would only confuse the run.
+    let start_only = matches!(def.target, Target::DlcUltimateEdition | Target::DlcViceCityPack);
+    // A DLC entry does nothing in this run, so one the file did not take
+    // did not change at all: keep the old value to let the next try write.
+    let before = start_only.then(|| (opt.wanted, s.file.clone()));
     opt.wanted = to;
     let text = to.map_or("default", |i| def.choices[i].text);
     s.file.set(def.key, text, def.page);
     let saved = match save(&s.path, &s.file.text()) {
         Ok(()) => format!("written to {}", s.path.display()),
-        Err(e) => format!("not written to {} ({e})", s.path.display()),
+        Err(e) => {
+            let saved = format!("not written to {} ({e})", s.path.display());
+            if let Some((wanted, file)) = before {
+                s.opts[o].wanted = wanted;
+                s.file = file;
+                println!(
+                    "settings       menu: {} {was} -> {} not saved, {saved}; it stays {was}",
+                    def.key,
+                    s.opts[o].text(to)
+                );
+                s.menu.note = Some(format!("Not saved ({e}); {} stays {was}.", def.label));
+                return;
+            }
+            saved
+        }
     };
     let opt = &mut s.opts[o];
-    let when = match opt.when(s.live) {
+    let when = match (start_only, opt.when(s.live)) {
+        (true, _) => When::Start("the title asks for durable licences once, when its content starts"),
+        (false, when) => when,
+    };
+    let when = match when {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
             super::ours(def.target, to.map(|i| def.choices[i].value));
@@ -332,6 +357,8 @@ fn change(s: &mut State, o: usize, to: Pick) {
         was,
         opt.text(to)
     );
+    s.menu.note =
+        start_only.then(|| "Saved for next start; restart before loading a save with DLCs enabled.".to_owned());
 }
 
 /// Words of `text` in lines of at most `width` characters.
@@ -489,6 +516,7 @@ fn show(s: &State) {
         Page::Picture => "Read in the title's code.",
         Page::Controls => "Native mouse, wheel, auto-centre, and live button prompts.",
         Page::Bindings => "Select a control, then press its new key or mouse button.",
+        Page::Dlc => "Offline add-on allowlist; restart before loading a DLC save.",
         Page::Untested => "Read by the title; their effect on this host is not known.",
     };
     rows.push(row(
@@ -620,17 +648,55 @@ mod tests {
     }
 
     #[test]
+    fn a_dlc_entry_the_file_did_not_take_stays_as_it_was() {
+        let opts = larp_game::settings::SETTINGS
+            .iter()
+            .map(|def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
+            .collect();
+        // A file where the folder should be: the save cannot succeed.
+        let blocker = std::env::temp_dir().join(format!("larp-dlc-save-test-{}", std::process::id()));
+        std::fs::write(&blocker, b"").unwrap();
+        let mut s = State {
+            path: blocker.join("settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts,
+            menu: Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let o = s.opts.iter().position(|o| o.def.key == "ultimate_edition").unwrap();
+        change(&mut s, o, Some(1));
+        assert_eq!(s.opts[o].wanted, None);
+        assert!(!s.file.text().contains("ultimate_edition"));
+        let note = s.menu.note.clone();
+        let _ = std::fs::remove_file(&blocker);
+        assert!(note.as_deref().is_some_and(|n| n.starts_with("Not saved")), "{note:?}");
+    }
+
+    #[test]
+    fn dlc_entries_fit_their_rows() {
+        for def in larp_game::settings::SETTINGS.iter().filter(|d| d.page == Page::Dlc) {
+            let lines = wrap(def.about, usize::from(COLUMNS - 2));
+            assert!(lines.len() <= ABOUT_ROWS, "{}: about takes {} lines", def.key, lines.len());
+            let opt = super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None };
+            let editing = format!("< {} >", opt.text(None));
+            assert!(VALUE_AT as usize + editing.len() < WHEN_AT as usize, "{}: {editing:?} runs into the timing", def.key);
+        }
+    }
+
+    #[test]
     fn switching_from_bindings_does_not_corrupt_destination_scroll() {
         let mut menu = Menu {
             page: 2, // Bindings
             bind_cursor: 20,
-            cursor: [0, 0, 0, 0],
-            top: [0, 0, 7, 0],
+            cursor: [0, 0, 0, 0, 0],
+            top: [0, 0, 7, 0, 0],
             ..Default::default()
         };
-        menu.page = 3; // Untested
+        menu.page = 4; // Untested
         sync_scroll_for_active_page(&mut menu);
-        assert_eq!(menu.top[3], 0);
+        assert_eq!(menu.top[4], 0);
         menu.page = 2; // Back to Bindings
         sync_scroll_for_active_page(&mut menu);
         assert_eq!(menu.top[2], 7);

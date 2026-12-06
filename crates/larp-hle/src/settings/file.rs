@@ -4,6 +4,7 @@
 
 use larp_game::settings::{Page, SETTINGS, Setting, When};
 
+#[derive(Clone)]
 pub(super) struct File {
     lines: Vec<String>,
 }
@@ -33,6 +34,7 @@ pub(super) fn section(page: Page) -> &'static str {
         Page::Picture => "picture",
         Page::Controls => "controls",
         Page::Bindings => "bindings",
+        Page::Dlc => "dlc",
         Page::Untested => "untested",
     }
 }
@@ -157,12 +159,15 @@ pub(super) fn default_text() -> String {
 ; reported in the log and ignored.
 ",
     );
-    for page in [Page::Picture, Page::Controls, Page::Untested] {
+    for page in [Page::Picture, Page::Controls, Page::Dlc, Page::Untested] {
         out.push('\n');
         match page {
             Page::Picture => out.push_str("; Settings whose effect was read in the title's code.\n"),
             Page::Controls => out.push_str("; Controls: native mouse, wheel, auto-centre, and live button prompts.\n"),
             Page::Bindings => continue,
+            Page::Dlc => out.push_str(
+                "; DLC: offline allowlist for the two named Xbox Store add-ons (also `licenses` in options.ini).\n",
+            ),
             Page::Untested => out.push_str(
                 "; Untested: settings the title reads whose effect on this host is not known. Quality levels:\n\
                  ; low, medium, high, ultra.\n",

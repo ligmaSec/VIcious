@@ -41,6 +41,8 @@ contains a comment marker.
 | `console` | `series-x` (default) or `series-s`. |
 | `frame_rate` | `30`, `40`, `60`, or empty for in-game settings. |
 | `stream_budget` | `default` or a positive MB count. |
+| `licenses` | Offline add-on licences by name: `ultimate` (Ultimate Edition Upgrade, `9PN4LLBR8RCH`) and `vice_city` (Vintage Vice City Pack, `9PLVSSH8849X`), comma-separated; empty or `none` = none. These are allowlist entries, not real entitlement checks. |
+| `owned_durables` | Raw Xbox Store durable IDs, comma-separated; added to `licenses`. Empty or `none` = none. |
 | `intro` | `0` skips the intro; `1` plays it. |
 | `gamemode` / `gamemoderun` | `0` by default; `1` wraps Wine in `gamemoderun`. |
 | `mangohud` | `0` by default; `1` wraps Wine in `mangohud`. |
@@ -54,6 +56,15 @@ contains a comment marker.
 | `d3dcompiler_47` | Path to the native x64 shader compiler DLL. |
 | `larp_exe` | Alternate executable, useful for diagnostic probes. |
 | `no_netns` | Alias for `LARP_NO_NETNS`; `1` disables the launcher's network namespace. |
+
+`licenses` and `owned_durables` feed the same offline allowlist (`LARP_OWNED_DURABLES`);
+`licenses` just maps the two names to their store IDs. The `DLC` page in the F10 menu
+writes the two named entries to `settings.ini`; the title asks for durable licences
+once, when its content starts, so a change takes effect at the next start. Restart
+before loading a save that uses either add-on. An `on` or `off` saved from that page
+wins over `licenses` and `owned_durables` for its add-on; `default` (or no entry)
+follows them. Set `licenses=` in `options.ini` before launching to have it from the
+first check.
 
 Booleans accept `0/1`, `false/true`, `no/yes`, `off/on`. Requesting GameMode or
 MangoHud with its helper absent fails before prefix setup. The wrapper order is

@@ -122,6 +122,8 @@ The package is under the [Windows SDK licence](https://aka.ms/WinSDKLicenseURL),
 
 The Linux launcher also reads console, Proton, Mesa/vkd3d, FSR and optional GameMode/MangoHud settings from `options.ini`. See [the configuration reference](docs/LAUNCHER-OPTIONS.md) and `options.ini.example`. Use `./launch-linux.sh --check-config` to check effective values without starting Wine.
 
+Offline add-ons can be allowed by name in `options.ini`: `licenses=ultimate,vice_city` maps to the Ultimate Edition Upgrade (`9PN4LLBR8RCH`) and the Vintage Vice City Pack (`9PLVSSH8849X`); `owned_durables=` takes raw Store IDs in addition. The `DLC` page in the F10 menu writes the two named entries to `settings.ini`; the title asks for durable licences once, when its content starts, so a change takes effect at the next start. Restart before loading a save that uses either add-on.
+
 ### AMD RADV `vkd3d-proton` Patches
 
 `vkd3d-proton/` next to `launch-linux.sh` holds a prebuilt 64-bit `d3d12.dll` and `d3d12core.dll`, which the launcher installs into the prefix. They are [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton) at commit `71cae091b065` (its `subprojects/dxil-spirv` at `b540c8a2484e`) with two of the patches in `patches/`, which AMD GPUs on Mesa RADV need:
