@@ -351,7 +351,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "hdr_tonemapper",
         page: Page::Picture,
         label: "HDR tonemapper",
-        about: "Under HDR output: the title's own tonemapper, or RenoDX PsychoV replacing the final tone/output LUT in the main scene composite (experimental; other shader variants retain the title's curve).",
+        about: "When the title renders HDR: the title's own tonemapper, or RenoDX PsychoV replacing the final tone/output LUT in the main scene composite (experimental; other shader variants retain the title's curve).",
         target: Target::HdrTonemapper,
         choices: &[c("title", 0.0), c("psychov", 1.0)],
         when: When::Now,

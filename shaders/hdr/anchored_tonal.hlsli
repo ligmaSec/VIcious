@@ -29,7 +29,7 @@ float3 SceneAnchoredTonal(float3 scene, float contrast) {
         + displacement / (1.f + magnitude * exp2(-1.f / max(magnitude, 1e-20f)));
     float3 graded = exp2(mad(exponent, min(input_stops, 0.f), output_highlight_stops));
 
-    float3 distance = max(graded - 1.f, 0.f);
+    float3 distance = min(max(graded - 1.f, 0.f), 1e18f);
     float3 distance_squared = distance * distance;
     float3 flat_distance = (1.f + distance_squared)
         * exp2(-1.f / max(distance_squared, 1e-20f));

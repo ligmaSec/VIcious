@@ -64,7 +64,10 @@ pub(crate) fn scene_word(word: u32) -> u32 {
     let c = look();
     match word {
         0 => u32::from(active() && c.tonemapper == Tonemapper::PsychoV),
-        1 => (c.peak / c.paper_white).to_bits(),
+        // Title-encoding peak in units of 203 nits, matching `title_peak()`
+        // so PsychoV stays inside the 10,000-nit PQ ceiling before the title's
+        // HDR blit encodes it.
+        1 => (title_peak_for(c) / REFERENCE).to_bits(),
         _ => 0,
     }
 }
@@ -255,19 +258,22 @@ pub fn status() -> String {
             match l.tonemapper {
                 Tonemapper::Title => format!("{shown}; peak {:.0}, paper white {:.0} nits", l.peak, l.paper_white),
                 Tonemapper::PsychoV => {
-                    format!("{shown}; PsychoV scene (EXPERIMENTAL); peak {:.0}, paper white {:.0}", l.peak, l.paper_white)
+                    format!("{shown}; PsychoV scene (exp.); peak {:.0}, paper white {:.0}", l.peak, l.paper_white)
                 }
             }
         }
     }
 }
 
+fn title_peak_for(l: Look) -> f32 {
+    (l.peak * REFERENCE / l.paper_white).min(10000.0)
+}
+
 /// The peak the title is to tonemap for, in nits: the pass scales an HDR
 /// picture by paper white / [`REFERENCE`], so the peak divided by that. The
 /// same luminance is retained for scene variants using the title's curve.
 pub fn title_peak() -> f32 {
-    let l = look();
-    (l.peak * REFERENCE / l.paper_white).min(10000.0)
+    title_peak_for(look())
 }
 
 /// The luminance the title is told the display has at its asking (min,
@@ -506,7 +512,7 @@ struct Constants {
     paper_white: f32,
     ui_white: f32,
     peak: f32,
-    tonemap: u32,
+    reserved: u32,
     output: u32,
     reference: f32,
     sdr_gamma: f32,
@@ -724,7 +730,7 @@ pub(crate) fn record(
         peak: c.peak,
         // PsychoV runs in the scene composite, before the title's final LUT.
         // Other scene shader variants keep the title's curve for now.
-        tonemap: 0,
+        reserved: 0,
         output: u32::from(!hdr10),
         reference: REFERENCE,
         sdr_gamma: SDR_GAMMA,
@@ -899,8 +905,8 @@ impl ToSdr {
             let root = i as f32 / 4095.0;
             *code = ((root * root).powf(1.0 / SDR_GAMMA) * 255.0).round() as u8;
         }
-        // PsychoV's picture is below the peak already; rolled off the same,
-        // it is a little darker than shown.
+        // Both tonemappers target the display peak; roll highlights down to SDR
+        // from that ceiling.
         ToSdr { nits, codes, paper_white: l.paper_white, top: l.peak.max(l.ui_white) / l.paper_white }
     }
 

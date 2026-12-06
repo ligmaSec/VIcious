@@ -619,7 +619,13 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     // live scene tonemapper controls. Never overwrite a title binding.
     if hash == "7c649c422f6208e4" && stage == "pixel" {
         if with.user_data.iter().any(|u| u.index < 2) {
-            tracing::warn!(hash, "scene HDR replacement refused: reserved user words are occupied");
+            REFUSED.fetch_add(1, Relaxed);
+            tracing::warn!(
+                hash,
+                stage,
+                file = %file.path.display(),
+                "shader replacement refused: reserved scene HDR user words 0..2 are occupied; the translation is used"
+            );
             return None;
         }
         for index in 0..2 {

@@ -48,11 +48,15 @@ reads each binding.
 
 The final composite `7c649c422f6208e4.pixel.hlsl` also receives live HDR
 controls in unused user-data dwords 0 and 1: scene PsychoV enabled (u32),
-and peak / paper white (f32 bits). `shader_replace::apply` declares these
-as host words (`hdr::USER_SCENE_HDR`) and refuses the replacement if the
-translation occupies either word. They add no resource bindings. The
-experimental path replaces the final B +0x3e0 LUT after the grading LUTs;
-other variants retain the title's tone mapping.
+and the title-encoding peak in units of 203 nits (f32 bits, `hdr::title_peak() / 203`,
+capped at 10,000 nits for PQ). `shader_replace::apply` declares these as
+host words (`hdr::USER_SCENE_HDR`) and refuses the replacement (incrementing
+the refusal counter) if the translation occupies either word. They add no
+resource bindings. The experimental path replaces the final B +0x3e0 LUT
+after the grading LUTs only on the unclamped HDR path (`!_4076`) with a
+valid non-degenerate linear-nits LUT and finite, monotonic anchors with
+sufficient Naka-Rushton headroom; any rejected state and other shader
+variants fall back to the title's exact native LUT lookup.
 
 ### User data: `b0, space0`
 

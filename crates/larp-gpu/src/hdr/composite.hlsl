@@ -145,7 +145,7 @@ float3 Picture(float3 c) {
   // peak * reference / paper_white (`crate::hdr::title_peak`), so relative
   // to its white it reaches peak / paper_white.
   float3 relative = linear_c / reference;
-  float top = peak / paper_white;
+  float top = min(peak / paper_white, 10000.f / reference);
   if (output == OUTPUT_SDR) {
     // Roll the already mapped HDR picture into SDR's range once, before UI.
     relative = RollOff(relative, top);
