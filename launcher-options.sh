@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 normalize_owned_durables() {
   local LC_ALL=C
   local raw="$1"
@@ -122,6 +123,7 @@ larp_validate_options() {
     case "$value" in fp8|int8|int8_lite|int8_rdna2) printf -v "$variable" '%s' "$value"; export "${variable?}";; *) larp_option_error "$variable must be fp8, int8, int8_lite or int8_rdna2"; return 1;; esac
   done
   local raw_owned="${OWNED_DURABLES:-${LARP_OWNED_DURABLES:-${LARP_OWNED:-none}}}"
+  # shellcheck disable=SC2034 # Consumed by the sourcing launcher.
   if OPT_OWNED_DURABLES="$(normalize_owned_durables "$raw_owned")"; then :
   else larp_option_error 'owned_durables must be none or alphanumeric Store IDs'; return 1; fi
   # Expand paths only as data. $HOME, $() and backticks are never evaluated.

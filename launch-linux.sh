@@ -640,7 +640,7 @@ fi
 # prefix, its two DLLs are owned as well.
 larp_dll_overrides() {
   local own="d3d12=n,b;d3d12core=n,b;dxgi=n,b;d3d11=n,b;d3dcompiler_47=n,b;${NVAPI_OVERRIDES}mmdevapi=b;winemenubuilder.exe=d"
-  local kept="" entry name entries=()
+  local kept_dlls="" entry name entries=()
   # Split into an array, not by an unquoted expansion: Wine takes entries such as
   # '*dxgi=n', which the shell would otherwise match against the files in this directory.
   IFS=';' read -r -a entries <<< "${1:-}"
@@ -648,13 +648,13 @@ larp_dll_overrides() {
     name=${entry%%=*}
     case "$name" in
       d3d12|d3d12core|dxgi|d3d11|d3dcompiler_47|mmdevapi|winemenubuilder.exe|'') ;;
-      nvapi64|nvofapi64) [ -n "$NVAPI_OVERRIDES" ] || kept="${kept:+$kept;}$entry" ;;
-      *) kept="${kept:+$kept;}$entry" ;;
+      nvapi64|nvofapi64) [ -n "$NVAPI_OVERRIDES" ] || kept_dlls="${kept_dlls:+$kept_dlls;}$entry" ;;
+      *) kept_dlls="${kept_dlls:+$kept_dlls;}$entry" ;;
     esac
   done
-  printf '%s\n' "${kept:+$kept;}$own"
+  printf '%s\n' "${kept_dlls:+$kept_dlls;}$own"
 }
-export WINEDLLOVERRIDES="$(larp_dll_overrides "${WINEDLLOVERRIDES:-}")"
+WINEDLLOVERRIDES="$(larp_dll_overrides "${WINEDLLOVERRIDES:-}")"; export WINEDLLOVERRIDES
 export DISABLE_LSFGVK=1
 
 DLLPATHS=()
@@ -1102,7 +1102,7 @@ if [ -n "$USER_BINDINGS" ]; then
     export LARP_BINDINGS="$USER_BINDINGS"
   else
     BINDINGS_ABS="$(realpath -m "$USER_BINDINGS")"
-    export LARP_BINDINGS="$(win_path "$BINDINGS_ABS")"
+    LARP_BINDINGS="$(win_path "$BINDINGS_ABS")"; export LARP_BINDINGS
   fi
 fi
 if [ -n "$USER_BINDINGS_ONLY" ]; then export LARP_BINDINGS_ONLY="$USER_BINDINGS_ONLY"; fi
