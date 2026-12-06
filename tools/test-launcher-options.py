@@ -147,15 +147,22 @@ class OptionsTests(unittest.TestCase):
         source = (ROOT / 'launch-linux.sh').read_text()
         start = source.index('# Save supported user overrides before cleaning inherited LARP_* variables')
         end = source.index('if [ -n "$USER_SONY_PAD" ]', start)
+        check_child = (
+            "bash -c 'for v in LARP_LOG LARP_D3D12_DEBUG LARP_CACHE_DIR LARP_FRAME_RATE "
+            "LARP_OWNED_DURABLES LARP_DLSS_PATH LARP_FSR_PATH LARP_RESOLUTION LARP_RELAUNCHED_FROM; "
+            "do printf \"%s=<%s>\\n\" \"$v\" \"${!v-unset}\"; done'"
+        )
         script = ('win_path() { printf "Z:%s" "$1"; }; HERE=/example; BIN=/nonexistent; OPT_FRAME_RATE=; OPT_OWNED_DURABLES=none; '
                   + source[start:end]
-                  + '\nfor v in LARP_LOG LARP_D3D12_DEBUG LARP_CACHE_DIR LARP_FRAME_RATE LARP_OWNED_DURABLES LARP_DLSS_PATH LARP_RESOLUTION; do printf "%s=<%s>\\n" "$v" "${!v-unset}"; done')
+                  + '\n' + check_child)
         env = {'PATH': os.environ['PATH'], 'LARP_LOG': 'debug', 'LARP_D3D12_DEBUG': '1', 'LARP_CACHE_DIR': 'C:\\stale',
-               'LARP_FRAME_RATE': '30', 'LARP_OWNED_DURABLES': 'STALE1', 'RESOLUTION': '2560x1440', 'LARP_RESOLUTION': '1280x720'}
+               'LARP_FRAME_RATE': '30', 'LARP_OWNED_DURABLES': 'STALE1', 'LARP_DLSS_PATH': '/opt/dlss',
+               'LARP_FSR_PATH': '', 'LARP_RELAUNCHED_FROM': '1234', 'RESOLUTION': '2560x1440', 'LARP_RESOLUTION': '1280x720'}
         result = subprocess.run(['bash', '-euo', 'pipefail', '-c', script], env=env, text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, 'LARP_LOG=<debug>\nLARP_D3D12_DEBUG=<1>\nLARP_CACHE_DIR=<Z:/example/cache>\n'
-                         'LARP_FRAME_RATE=<unset>\nLARP_OWNED_DURABLES=<none>\nLARP_DLSS_PATH=<unset>\nLARP_RESOLUTION=<2560x1440>\n')
+                         'LARP_FRAME_RATE=<unset>\nLARP_OWNED_DURABLES=<none>\nLARP_DLSS_PATH=<Z:/opt/dlss>\n'
+                         'LARP_FSR_PATH=<unset>\nLARP_RESOLUTION=<2560x1440>\nLARP_RELAUNCHED_FROM=<unset>\n')
 
     def test_streamline_dir_option(self):
         r,_=self.run_options('streamline_dir=bin/sl\n');self.assertEqual(r.returncode,0,r.stderr);self.assertIn(f'LARP_STREAMLINE_DIR={ROOT}/bin/sl\n',r.stdout)
