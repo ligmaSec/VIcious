@@ -13,32 +13,114 @@
 //! must be added to `encode` and `decode` too (entries of older builds
 //! are ignored anyway).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::SystemTime;
 
 use larp_pipeline::{Cache, Converter};
 use larp_shader::emit::{HostShader, StaticSampler, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
-static CACHE: OnceLock<Cache> = OnceLock::new();
+static ROOT: OnceLock<PathBuf> = OnceLock::new();
+static CACHE: OnceLock<Option<Cache>> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in `dir` from now on.
+///
+/// The cache is opened at its first use, under `dir/<translator build>`:
+/// a translation's key holds the build, so no entry of one build is ever
+/// read by another. The folders of older builds are removed then (the one
+/// before it is kept for a rollback), as is the flat layout older builds
+/// wrote.
 pub fn use_shader_cache(dir: PathBuf) {
-    match Cache::open(dir) {
+    let _ = ROOT.set(dir);
+}
+
+/// The cache for this build, opened at its first use.
+fn cache() -> Option<&'static Cache> {
+    CACHE.get_or_init(open_cache).as_ref()
+}
+
+fn open_cache() -> Option<Cache> {
+    let root = ROOT.get()?;
+    let generation = hex(build());
+    let dir = root.join(&generation);
+    match Cache::open(&dir) {
         Ok(cache) => {
-            let _ = CACHE.set(cache);
+            let root = root.clone();
+            let spawned = std::thread::Builder::new()
+                .name("larp-shader-cache-prune".into())
+                .spawn(move || prune_generations(&root, &generation));
+            if let Err(e) = spawned {
+                tracing::warn!(error = %e, "shader cache: no thread to remove older builds' entries");
+            }
+            Some(cache)
         }
-        Err(e) => tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh"),
+        Err(e) => {
+            tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh");
+            None
+        }
     }
 }
 
 /// What identifies this translator, by which the entries are kept apart.
 pub(crate) fn build_id() -> &'static [u8; 32] {
     build()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
+fn is_hex(text: &str, len: usize) -> bool {
+    text.len() == len && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Removes the entries of older builds (all but the current and the newest
+/// other, for a rollback) and the flat layout older builds wrote. A
+/// translation's key holds its build, so an entry of another build is
+/// never read.
+fn prune_generations(root: &Path, current: &str) {
+    let Ok(entries) = std::fs::read_dir(root) else { return };
+    let mut older: Vec<(Option<SystemTime>, PathBuf)> = Vec::new();
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_symlink() || !kind.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name == current {
+            continue;
+        }
+        let path = entry.path();
+        if is_hex(name, 2) {
+            // The flat layout: `shaders/<two hex>/<the rest>`.
+            if std::fs::remove_dir_all(&path).is_ok() {
+                removed += 1;
+            }
+        } else if is_hex(name, 64) {
+            older.push((entry.metadata().and_then(|meta| meta.modified()).ok(), path));
+        }
+    }
+    older.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    for (_, path) in older.into_iter().skip(1) {
+        if std::fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        tracing::info!(generations = removed, "shader cache: the entries of older builds are removed");
+    }
 }
 
 /// Shaders found in the cache and translated since the start.
@@ -126,7 +208,7 @@ fn translation(
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    match CACHE.get() {
+    match cache() {
         Some(cache) => cached(
             cache,
             id,
@@ -431,4 +513,44 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         constant_reads,
         slot_views,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    fn temp() -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "larp-shader-cache-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn older_generations_are_removed() {
+        let root = temp();
+        let current = "a".repeat(64);
+        let newer = "b".repeat(64);
+        let older = "c".repeat(64);
+        // In creation order, so their modification times do too.
+        for name in [&older, &newer, &current, &"ab".to_string()] {
+            fs::create_dir_all(root.join(name)).unwrap();
+            fs::write(root.join(name).join("entry"), b"x").unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        prune_generations(&root, &current);
+        assert!(root.join(&current).is_dir());
+        assert!(root.join(&newer).is_dir(), "the previous build is kept");
+        assert!(!root.join(&older).exists());
+        assert!(!root.join("ab").exists(), "the flat layout is removed");
+        let _ = fs::remove_dir_all(&root);
+    }
 }
