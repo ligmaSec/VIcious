@@ -340,6 +340,51 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn persistent_built_evicts_after_idle_resets_and_not_tables_done() {
+    let mut state = Box::<State>::default();
+    let mut built = Box::<Built>::default();
+    built.made = true;
+    built.idle = 0;
+    built.words.resize(128, 1);
+    built.entries.resize(64, 2);
+    built.at.resize(128, 3);
+    built.owing.resize(2, 4);
+    built.bytes.resize(8, 5);
+    state.persistent.push(built);
+
+    // `tables_done` clears `made` without advancing `idle` or freeing buffers.
+    state.tables_done();
+    {
+        let b = &state.persistent[0];
+        assert!(!b.made);
+        assert_eq!(b.idle, 0);
+        assert!(b.has_storage());
+    }
+
+    // Clears 1 through `PERSISTENT_IDLE_RESETS - 1` keep buffers allocated.
+    for expected_idle in 1..PERSISTENT_IDLE_RESETS {
+        state.clear();
+        let b = &state.persistent[0];
+        assert!(!b.made);
+        assert_eq!(b.idle, expected_idle);
+        assert!(b.has_storage());
+    }
+
+    // The `PERSISTENT_IDLE_RESETS`-th consecutive unused clear frees all vectors.
+    state.clear();
+    let b = &state.persistent[0];
+    assert!(!b.made);
+    assert_eq!(b.idle, 0);
+    assert!(!b.has_storage());
+
+    // Further clears on an already-empty copy stay at `idle == 0`.
+    state.clear();
+    assert_eq!(state.persistent[0].idle, 0);
+    assert!(!state.persistent[0].has_storage());
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -831,6 +876,13 @@ impl State {
     }
 }
 
+/// Consecutive list resets/clears without use at which a command list frees
+/// its cached copy of a persistent descriptor table ([`State::persistent`]).
+/// Every copy is rebuilt after a list reset anyway (`made = false`), so freeing
+/// unused copies drops host RAM held for tables a list no longer draws without
+/// adding work on active tables.
+const PERSISTENT_IDLE_RESETS: u8 = 64;
+
 /// A view table's list of host view slots ([`State::table_lists`]): a word
 /// per slot of the table, the slot its entry's record names
 /// ([`State::list_entry`]) for an entry its layout names and the null slot
@@ -895,6 +947,8 @@ impl State {
 struct Built {
     /// It holds a list.
     made: bool,
+    /// List resets/clears since this persistent copy was last built.
+    idle: u8,
     /// Where it stands: the part of the title's list, the host list
     /// ([`HostList::id`]), the state's serial in the order of lists
     /// ([`State::live`]), the view heap (`heap_key`), the persistent
@@ -948,6 +1002,32 @@ struct Built {
     /// entries the build found anew, a bit by the entry's slot of the table
     /// (their work was done by the build; the carried ones' is owed work).
     found: Vec<u64>,
+}
+
+impl Built {
+    fn has_storage(&self) -> bool {
+        self.words.capacity() != 0
+            || self.entries.capacity() != 0
+            || self.at.capacity() != 0
+            || self.owing.capacity() != 0
+            || self.bytes.capacity() != 0
+            || self.records.capacity() != 0
+            || self.before.capacity() != 0
+            || self.before_bytes.capacity() != 0
+            || self.found.capacity() != 0
+    }
+
+    fn reset_persistent(&mut self) {
+        self.made = false;
+        if !self.has_storage() {
+            self.idle = 0;
+            return;
+        }
+        self.idle = self.idle.saturating_add(1);
+        if self.idle >= PERSISTENT_IDLE_RESETS {
+            *self = Self::default();
+        }
+    }
 }
 
 /// The counts a list's entries were walked under ([`Built`]):
@@ -2111,9 +2191,10 @@ impl State {
         live.end();
         seen.clear();
         root_uav_slots.reuse();
-        // (Kept with their vectors' room: a list reset forgets them.)
+        // (Kept with their vectors' room: a list reset forgets them; persistent
+        // copies unused for `PERSISTENT_IDLE_RESETS` resets free their buffers.)
         table_slots.iter_mut().flatten().for_each(SlotTable::forget);
-        persistent.iter_mut().for_each(|b| b.made = false);
+        persistent.iter_mut().for_each(|b| b.reset_persistent());
         singles.0 = 0;
         singles.1.reuse();
         list_views.reuse();
@@ -5214,8 +5295,10 @@ impl State {
                 && built.heap == heap_key
                 && built.counts.moved == now.moved;
             built.made = false;
-            std::mem::swap(&mut built.entries, &mut built.before);
-            std::mem::swap(&mut built.bytes, &mut built.before_bytes);
+            if from_before {
+                std::mem::swap(&mut built.entries, &mut built.before);
+                std::mem::swap(&mut built.bytes, &mut built.before_bytes);
+            }
             built.entries.clear();
             built.bytes.clear();
             let count = tablefill::entries(described, &mut built.entries)?;
@@ -5230,7 +5313,9 @@ impl State {
                 built.at.clear();
                 built.at.resize(built.words.len(), 0);
                 built.records.clear();
-                built.records.resize(built.entries.len(), None);
+                if layout != 0 {
+                    built.records.resize(built.entries.len(), None);
+                }
             }
             // What lasted until a count that moved is owed again by a
             // carried entry, as by a standing list's below.
@@ -5248,7 +5333,9 @@ impl State {
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
                 // SAFETY: an entry of the table in the view heap, 32 bytes.
-                let record = title(k).map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() });
+                let record = (layout != 0)
+                    .then(|| title(k).map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() }))
+                    .flatten();
                 // The entry of the list before, if its word was found from
                 // this very record; and whether its word names bytes by
                 // their place (the slots of those are in the entries' order).
@@ -5298,7 +5385,9 @@ impl State {
                 changed |= entry.word != built.words[k as usize];
                 built.words[k as usize] = entry.word;
                 built.at[k as usize] = i as u16 + 1;
-                built.records[i] = record;
+                if layout != 0 {
+                    built.records[i] = record;
+                }
                 built.entries[i] = walked(e, &entry);
             }
             built.owe();
@@ -5307,7 +5396,7 @@ impl State {
             }
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
-            (built.counts, built.count, built.layout, built.made) = (now, count, layout, true);
+            (built.counts, built.count, built.layout, built.made, built.idle) = (now, count, layout, true, 0);
             tablefill::add(if matches!(described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient }, 1);
             tablefill::add(N::Entries, built.entries.len() as u64);
             tablefill::add(N::Bytes, built.bytes.len() as u64);
