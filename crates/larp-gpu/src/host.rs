@@ -12939,8 +12939,10 @@ impl Host {
             let mut factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
             // With Streamline, its proxy: the swap chain made through it is
             // Streamline's, which presents and paces DLSS-G's frames.
+            let mut streamline = false;
             if let Some(proxy) = crate::streamline::upgrade_factory(&factory) {
                 factory = proxy;
+                streamline = true;
             }
             // Presents that the screen's refresh does not hold, where the
             // system has them ([`TEARING`]).
@@ -12972,8 +12974,20 @@ impl Host {
                 .cast::<IDXGISwapChain3>()?;
             // AMD's frame generation swap chain over ours, when asked for
             // (`crate::fsrfg::wrap`): FSR frame generation then shows and
-            // paces its frames itself.
-            let swap_chain = crate::fsrfg::wrap(&swap_chain, &self.queues[crate::queues::GRAPHICS]).unwrap_or(swap_chain);
+            // paces its frames itself. Not over Streamline's proxy: each of
+            // the two presents and paces generated frames of its own, and
+            // neither is made to sit under the other.
+            let swap_chain = if streamline {
+                if crate::fsrfg::proxy_asked() {
+                    tracing::warn!(
+                        "FSR frame generation: AMD's swap chain was asked for (FSR_FG_PROXY=1), but the swap chain is \
+                         Streamline's; the layer shows and paces FSR's frames itself"
+                    );
+                }
+                swap_chain
+            } else {
+                crate::fsrfg::wrap(&swap_chain, &self.queues[crate::queues::GRAPHICS]).unwrap_or(swap_chain)
+            };
             let hdr10 = crate::hdr::active() && crate::hdr::prepare(&swap_chain);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
