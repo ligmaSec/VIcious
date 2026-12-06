@@ -314,7 +314,6 @@ accept_license() {
     if [ "$saved" = 1 ]; then
       return 0
     elif [ "$saved" = 0 ]; then
-      echo "note: $what: the licence was declined before, so it is skipped (run ./build.sh --prompt-licenses to accept it)" >&2
       return 1
     fi
   fi
@@ -350,7 +349,6 @@ fetch_sdk() {
       "The MSVC + Windows SDK is not installed (build.sh downloads it with xwin)" \
       "https://go.microsoft.com/fwlink/?LinkId=2086102" \
       XWIN_ACCEPT_LICENSE; then
-    echo "not downloading the MSVC + Windows SDK; set MSVC_SDK=/path/to/msvc or run ./build.sh --prompt-licenses" >&2
     return 1
   fi
 
@@ -581,8 +579,8 @@ fetch_fsr() {
       "AMD's FidelityFX SDK is not installed (FSR upscaling and frame generation)" \
       "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/v$FSR_VERSION/docs/license.md" \
       FSR_ACCEPT_LICENSE; then
-    echo "not downloading the FSR files; the F10 menu will not offer FSR (run ./build.sh --prompt-licenses to accept the licence)" >&2
-    return 1
+    echo "note: not downloading the FSR files; the F10 menu will not offer FSR (run ./build.sh --prompt-licenses to accept the licence)" >&2
+    return 0
   fi
   CLEANUP+=("$tmp")
   rm -rf "$tmp"
@@ -623,8 +621,8 @@ fetch_dlss() {
       "NVIDIA's DLSS model is not installed (DLSS upscaling)" \
       "https://github.com/NVIDIA/DLSS/blob/v$DLSS_VERSION/LICENSE.txt" \
       DLSS_ACCEPT_LICENSE; then
-    echo "not downloading the DLSS model; the F10 menu will not offer DLSS (run ./build.sh --prompt-licenses to accept the licence)" >&2
-    return 1
+    echo "note: not downloading the DLSS model; the F10 menu will not offer DLSS (run ./build.sh --prompt-licenses to accept the licence)" >&2
+    return 0
   fi
   fetch_archive "$DLSS_URL" "$archive" "$DLSS_SHA256" || return 1
   CLEANUP+=("$tmp")
@@ -673,8 +671,8 @@ fetch_streamline() {
       "NVIDIA's Streamline is not installed (DLSS frame generation and Reflex through it)" \
       "https://github.com/NVIDIA-RTX/Streamline/blob/v$STREAMLINE_VERSION/license.txt" \
       STREAMLINE_ACCEPT_LICENSE; then
-    echo "not downloading Streamline; DLSS frame generation and Streamline's Reflex will not be offered (run ./build.sh --prompt-licenses to accept the licence)" >&2
-    return 1
+    echo "note: not downloading Streamline; DLSS frame generation will not be offered and Reflex is the driver's own (run ./build.sh --prompt-licenses to accept the licence)" >&2
+    return 0
   fi
   fetch_archive "$STREAMLINE_URL" "$archive" "$STREAMLINE_SHA256" || return 1
   CLEANUP+=("$tmp")
