@@ -1685,6 +1685,9 @@ fn create() -> windows::core::Result<Host> {
     // And NVIDIA's Aftermath takes no device made before it was enabled.
     #[cfg(feature = "aftermath")]
     crate::aftermath::enable();
+    // And NVIDIA's driver applies this program's profile to the process,
+    // which has the shader heap setting from here on.
+    crate::nvprofile::apply();
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer under its switch, in every build: a fault that
@@ -1728,6 +1731,8 @@ fn create() -> windows::core::Result<Host> {
         let mut device: Option<ID3D12Device> = None;
         D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        // Before any swap chain is made.
+        crate::streamline::init(&device);
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
         enhanced_barriers(&device)?;
@@ -12896,7 +12901,12 @@ impl Host {
         self.log_video_memory("right before the swap chain is made");
         // SAFETY: plain object creation for our window.
         unsafe {
-            let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let mut factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            // With Streamline, its proxy: the swap chain made through it is
+            // Streamline's, which presents and paces DLSS-G's frames.
+            if let Some(proxy) = crate::streamline::upgrade_factory(&factory) {
+                factory = proxy;
+            }
             // Presents that the screen's refresh does not hold, where the
             // system has them ([`TEARING`]).
             let mut tearing = windows::core::BOOL(0);
