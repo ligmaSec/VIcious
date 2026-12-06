@@ -15,6 +15,7 @@ Commands:
 - `wave`: query D3D12 wave capability (not an actual shader's wave size).
 - `copy`: submit a 64 KiB GPU buffer roundtrip using a D3D12 DIRECT queue and
   verify bytes; it is not an SDMA or game's transfer-queue test.
+- `copy-queue`: perform the same roundtrip with a D3D12 COPY queue; reports the Vulkan queue family via vkd3d-proton interop and verifies the copied bytes; does not measure game workload.
 - `fsr`: compile a tiny HLSL sample and enumerate FSR providers; no inference.
 - `fg [401|402] [width height]`: create/query/destroy FSR FG context; default
   401 and render size 640x368. No frame generation dispatch or presentation.

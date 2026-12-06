@@ -20,7 +20,7 @@ Usage:
   ./launch-linux.sh --game-dir "/path/to/GTA6-Xbox-v1.0.2.1"
   ./launch-linux.sh --rebuild          Build larp.exe from the source first (build.sh), then run that build
   ./launch-linux.sh --options /path/to/options.ini --check-config
-  ./start.sh probe [help|env|dxgi|wave|copy|fsr|fg|controller] [args...]
+  ./start.sh probe [help|env|dxgi|wave|copy|copy-queue|fsr|fg|controller] [args...]
 
 options.ini supports launcher settings and Mesa/RADV/ACO/vkd3d/FSR environment
 variables. Values are literal; shell expansion is not performed.
