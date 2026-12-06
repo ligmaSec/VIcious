@@ -15,7 +15,10 @@ typedef uint32_t(*Query)(void**,Header*);
 typedef uint32_t(*Destroy)(void**,void*);
 int main(int argc,char**argv){
  int version=argc>1?atoi(argv[1]):402;
- HMODULE lib=LoadLibraryExA("Z:\\home\\cachyos\\larp-linux\\bin\\fsr\\amd_fidelityfx_loader_dx12.dll",NULL,LOAD_WITH_ALTERED_SEARCH_PATH);
+ char path[32768];const char *folder=getenv("LARP_FSR_PATH");
+ int n=folder?snprintf(path,sizeof(path),"%s\\amd_fidelityfx_loader_dx12.dll",folder):-1;
+ if(n<0 || (size_t)n>=sizeof(path)){puts("LARP_FSR_PATH missing or too long");return 2;}
+ HMODULE lib=LoadLibraryExA(path,NULL,LOAD_WITH_ALTERED_SEARCH_PATH);
  if(!lib){printf("loader failed %lu\n",GetLastError());return 2;}
  Create create=(Create)GetProcAddress(lib,"ffxCreateContext");Destroy destroy=(Destroy)GetProcAddress(lib,"ffxDestroyContext");
  ID3D12Device *device=NULL;HRESULT hr=D3D12CreateDevice(NULL,D3D_FEATURE_LEVEL_12_0,&IID_ID3D12Device,(void**)&device);if(FAILED(hr)){printf("device failed %lx\n",hr);return 3;}
