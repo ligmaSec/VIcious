@@ -45,7 +45,7 @@ contains a comment marker.
 | `gamemode` / `gamemoderun` | `0` by default; `1` wraps Wine in `gamemoderun`. |
 | `mangohud` | `0` by default; `1` wraps Wine in `mangohud`. |
 | `mesa_icd` | Alias for `VK_DRIVER_FILES`; selects an installed Vulkan ICD. |
-| `vkd3d_dir` | Folder with x64 `d3d12.dll` and `d3d12core.dll`; default project `vkd3d-proton/`. `proton` explicitly selects the runner's stock DLLs. |
+| `vkd3d_dir` | Folder with x64 `d3d12.dll` and `d3d12core.dll`; default project `vkd3d-proton/`. `proton` explicitly selects the runner's stock DLLs. With `VKD3D_STRIX_HALO_UMA=1` and no other folder chosen, `vkd3d-proton-strix-halo/`. |
 | `fsr_path` | Alias for `LARP_FSR_PATH`; folder of `amd_fidelityfx_loader_dx12.dll`, `amd_fidelityfx_upscaler_dx12.dll` and `amd_fidelityfx_framegeneration_dx12.dll`; default `bin/fsr/` when present. A bare `./build.sh` offers to fetch these. |
 | `fsr4_fg` | `1` turns on FSR 4 frame generation, like `--fsr4-fg` or `FSR4_FG=1`. |
 | `dlss_path` | Alias for `LARP_DLSS_PATH`; folder of the DLSS model `nvngx_dlss.dll`; default `bin/dlss/` when present. A bare `./build.sh` offers to fetch it. |

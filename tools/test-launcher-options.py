@@ -146,6 +146,25 @@ class OptionsTests(unittest.TestCase):
     def test_streamline_dir_option(self):
         r,_=self.run_options('streamline_dir=bin/sl\n');self.assertEqual(r.returncode,0,r.stderr);self.assertIn(f'LARP_STREAMLINE_DIR={ROOT}/bin/sl\n',r.stdout)
 
+    def test_strix_halo_uma_chooses_its_dll_folder(self):
+        for text, env, shown in [('VKD3D_STRIX_HALO_UMA=1\n',{},f'{ROOT}/vkd3d-proton-strix-halo'),('VKD3D_STRIX_HALO_UMA=true\n',{},f'{ROOT}/vkd3d-proton-strix-halo'),
+                                 ('VKD3D_STRIX_HALO_UMA=0\n',{},f'{ROOT}/vkd3d-proton'),('VKD3D_STRIX_HALO_UMA=1\n',{'VKD3D_STRIX_HALO_UMA':'0'},f'{ROOT}/vkd3d-proton'),('VKD3D_STRIX_HALO_UMA=1\nvkd3d_dir=./vkd3d-proton\n',{},f'{ROOT}/vkd3d-proton-strix-halo'),('',{},f'{ROOT}/vkd3d-proton'),('',{'VKD3D_STRIX_HALO_UMA':'1'},f'{ROOT}/vkd3d-proton-strix-halo'),
+                                 ('VKD3D_STRIX_HALO_UMA=1\nvkd3d_dir=/own/build\n',{},'/own/build'),('VKD3D_STRIX_HALO_UMA=1\nvkd3d_dir=vkd3d-proton\n',{},f'{ROOT}/vkd3d-proton-strix-halo'),('VKD3D_STRIX_HALO_UMA=1\nvkd3d_dir=vkd3d-proton/\n',{},f'{ROOT}/vkd3d-proton-strix-halo'),('VKD3D_STRIX_HALO_UMA=1\n',{'VKD3D_DIR':f'{ROOT}/./vkd3d-proton//'},f'{ROOT}/vkd3d-proton-strix-halo'),('VKD3D_STRIX_HALO_UMA=0\nvkd3d_dir=vkd3d-proton/\n',{},f'{ROOT}/vkd3d-proton/'),('VKD3D_STRIX_HALO_UMA=1\n',{'VKD3D_DIR':'proton'},'proton')]:
+            with self.subTest(text=text,env=env):
+                r,_=self.run_options(text,env);self.assertEqual(r.returncode,0,r.stderr);self.assertIn(f'VKD3D_DIR={shown}\n',r.stdout)
+        r,_=self.run_options('VKD3D_STRIX_HALO_UMA=maybe\n');self.assertNotEqual(r.returncode,0)
+        with tempfile.TemporaryDirectory(dir=ROOT / 'cache/build-work', prefix='options-test-') as folder:
+            cfg=Path(folder)/'options.ini';cfg.write_text('VKD3D_STRIX_HALO_UMA=true\n')
+            command='source "$1/launcher-options.sh"; HERE="$1"; larp_read_options "$2"; larp_validate_options; bash -c \'printf %s "${VKD3D_STRIX_HALO_UMA-unset}"\''
+            r=subprocess.run(['bash','-euo','pipefail','-c',command,'test',str(ROOT),str(cfg)],env={'PATH':os.environ['PATH'],'HOME':os.environ['HOME']},text=True,capture_output=True)
+            self.assertEqual((r.returncode,r.stdout),(0,'1'),r.stderr)
+    def test_strix_halo_graphics_are_told_by_device_id(self):
+        source = (ROOT / 'launch-linux.sh').read_text()
+        functions = source[source.index('is_strix_halo_device() {'):source.index('proton_has_wine() {')]
+        script = functions + '\nfor s in 1002:1586 1002:1586! 1002:73bf 10de:1586; do if has_strix_halo_gpu "$s"; then printf "%s yes\\n" "$s"; else printf "%s no\\n" "$s"; fi; done'
+        r = subprocess.run(['bash', '-euo', 'pipefail', '-c', script], env={'PATH': os.environ['PATH']}, text=True, capture_output=True)
+        self.assertEqual(r.returncode, 0, r.stderr); self.assertEqual(r.stdout, '1002:1586 yes\n1002:1586! yes\n1002:73bf no\n10de:1586 no\n')
+
     def test_disabled_wrappers_need_no_helpers(self):
         script='source "$1/launcher-options.sh"; GAMEMODE=0; MANGOHUD=0; larp_runtime_wrappers; printf "%s" "${#RUNTIME_WRAPPERS[@]}"'
         r=subprocess.run(['/bin/bash','-euo','pipefail','-c',script,'test',str(ROOT)],env={'PATH':'/nonexistent','HOME':os.environ['HOME']},capture_output=True,text=True)

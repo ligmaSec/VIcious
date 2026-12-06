@@ -131,6 +131,8 @@ The Linux launcher also reads console, Proton, Mesa/vkd3d, FSR and optional Game
 
 The DLLs are built with `-Denable_extended_emulation=true`. Without it, vkd3d-proton turns off WMMA on cards without FP8 matrix support (RDNA3), and FSR 4 frame generation produces black frames (`Missing sufficient features to expose WMMA.`). With it, and with `DXIL_SPIRV_CONFIG=wmma_rdna3_workaround` set, RDNA3 runs FSR 4 frame generation's FP8 shaders emulated in FP16. FSR 4's upscaler keeps its INT8 model: larp hides that variable from Proton's `amdxc64.dll` while the upscaler is made.
 
+`vkd3d-proton-strix-halo/` holds a second pair for AMD Strix Halo graphics (Radeon 8050S/8060S), built from vkd3d-proton v3.2 with a third patch, `patches/vkd3d-proton-strix-halo-uma.patch`. The launcher uses it only with `VKD3D_STRIX_HALO_UMA=1`, and says so on that hardware; see [docs/LINUX-UMA-MLFG.md](docs/LINUX-UMA-MLFG.md). It has not been run in the game.
+
 vkd3d-proton is under the LGPL 2.1 (`vkd3d-proton/LICENSE`). To build the two DLLs yourself, check out that commit with its submodules, apply `patches/vkd3d-proton-wave32.patch` at the top and `patches/dxil-spirv-typed-uav-coherence.patch` in `subprojects/dxil-spirv`, then:
 
 ```bash
@@ -141,7 +143,7 @@ ninja -C build-x64 install
 cp inst/x64/d3d12.dll inst/x64/d3d12core.dll /path/to/larp-linux/vkd3d-proton/
 ```
 
-The log's `[launcher] vkd3d-proton=` line says which build a run used: `patched` (from `vkd3d-proton/`), `stock` (Proton's own) or `none`. Without the patched build `VKD3D_FORCE_WAVE32` does nothing, the `Launching` line says so, and on a machine with an AMD GPU the launcher warns.
+The log's `[launcher] vkd3d-proton=` line says which build a run used: `patched` (with the folder it came from), `stock` (Proton's own) or `none`. Without the patched build `VKD3D_FORCE_WAVE32` does nothing, the `Launching` line says so, and on a machine with an AMD GPU the launcher warns.
 
 ### NVIDIA (DLSS, Reflex)
 
