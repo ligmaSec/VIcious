@@ -60,6 +60,13 @@ Optional environment variables:
                                        (RX 6000) with RADV: read copies of positions through an SRV
                                        (default: 0; unset on such a card, the launcher names it
                                        in a note; 0 hides the note)
+  HEAP_FIRST_LANE=1|0                  RDNA2 pixel-shader heap index WaveReadLaneFirst override
+                                       (default: on on AMD RDNA2, off elsewhere)
+  HEAP_NONUNIFORM=default|off|<hashes> Compute shaders whose heap indices are marked non-uniform
+                                       (default: 3e28ebd6128bd351 on AMD RDNA2; e.g.
+                                       default,3e7c51f5a390d0f0 for indirect light)
+  MESH_COUNTS=exact                    Opt-in: mesh shaders declare requested output counts instead
+                                       of maxima (LARP_MESH_COUNTS=exact)
   DSP_PASS=4|0                         Phone-call audio DSP fix mode (default: 4; 0 disables)
   DSP_PASS_GAIN=5.0                    Phone-call audio DSP gain multiplier (default: 5.0)
   DSP_PASS_MAX_IR=65536                Max impulse-response length in floats for DSP_PASS=4
@@ -1118,6 +1125,9 @@ USER_DUALSENSE_ICONS="${DUALSENSE_ICONS:-${LARP_DUALSENSE_ICONS:-auto}}"
 USER_DUALSENSE_ICONS_PATH="${DUALSENSE_ICONS_PATH:-${LARP_DUALSENSE_ICONS_PATH:-}}"
 USER_PHONE_PHOTO_BACK="${PHONE_PHOTO_BACK:-${LARP_PHONE_PHOTO_BACK:-}}"
 USER_RT_COPY_SRV="${RT_COPY_SRV:-${LARP_RT_COPY_SRV:-}}"
+USER_HEAP_FIRST_LANE="${HEAP_FIRST_LANE:-${LARP_HEAP_FIRST_LANE:-}}"
+USER_HEAP_NONUNIFORM="${HEAP_NONUNIFORM:-${LARP_HEAP_NONUNIFORM:-}}"
+USER_MESH_COUNTS="${MESH_COUNTS:-${LARP_MESH_COUNTS:-}}"
 USER_DSP_PASS="${DSP_PASS:-${LARP_DSP_PASS:-}}"
 USER_DSP_PASS_GAIN="${DSP_PASS_GAIN:-${LARP_DSP_PASS_GAIN:-}}"
 USER_DSP_PASS_MAX_IR="${DSP_PASS_MAX_IR:-${LARP_DSP_PASS_MAX_IR:-}}"
@@ -1164,6 +1174,9 @@ if [ -n "$USER_SPEAKER_SCANNER" ]; then export LARP_SPEAKER_SCANNER="$USER_SPEAK
 if [ -n "$USER_PAD_EFFECTS_LOG" ]; then export LARP_PAD_EFFECTS_LOG="$USER_PAD_EFFECTS_LOG"; fi
 if [ -n "$USER_PHONE_PHOTO_BACK" ]; then export LARP_PHONE_PHOTO_BACK="$USER_PHONE_PHOTO_BACK"; fi
 if [ -n "$USER_RT_COPY_SRV" ]; then export LARP_RT_COPY_SRV="$USER_RT_COPY_SRV"; fi
+if [ -n "$USER_HEAP_FIRST_LANE" ]; then export LARP_HEAP_FIRST_LANE="$USER_HEAP_FIRST_LANE"; fi
+if [ -n "$USER_HEAP_NONUNIFORM" ]; then export LARP_HEAP_NONUNIFORM="$USER_HEAP_NONUNIFORM"; fi
+if [ -n "$USER_MESH_COUNTS" ]; then export LARP_MESH_COUNTS="$USER_MESH_COUNTS"; fi
 # On an RDNA2 card with RT_COPY_SRV neither chosen nor declined: say that the workaround
 # exists. It is not turned on: whether it is needed is known from testers' reports alone.
 if [ -z "$USER_RT_COPY_SRV" ] && [ "$NVIDIA_ON" -eq 0 ] && has_rdna2_gpu "$MESA_SELECT"; then
