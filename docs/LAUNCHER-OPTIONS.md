@@ -28,7 +28,9 @@ Values may be unquoted or surrounded by single/double quotes. Full-line comments
 start with `#` or `;`; inline comments start after whitespace outside quotes.
 Quotes have no shell meaning: `$HOME`, `$(...)`, backticks and escape sequences
 are not executed/expanded. Use absolute Linux paths, `~/...`, or project-relative
-paths for launcher files/directories. Quote a value that contains a comment marker.
+paths for launcher files/directories. A relative path given on the command line or
+in the environment is relative to the working directory instead. Quote a value that
+contains a comment marker.
 
 ## Launcher keys
 
@@ -45,7 +47,9 @@ paths for launcher files/directories. Quote a value that contains a comment mark
 | `mesa_icd` | Alias for `VK_DRIVER_FILES`; selects an installed Vulkan ICD. |
 | `vkd3d_dir` | Folder with x64 `d3d12.dll` and `d3d12core.dll`; default project `vkd3d-proton/`. `proton` explicitly selects the runner's stock DLLs. |
 | `fsr_path` | Alias for `LARP_FSR_PATH`; default `bin/fsr/` when present. |
+| `fsr4_fg` | `1` turns on FSR 4 frame generation, like `--fsr4-fg` or `FSR4_FG=1`. |
 | `dlss_path` | Alias for `LARP_DLSS_PATH`; default `bin/dlss/` when present. |
+| `streamline_dir` | Alias for `LARP_STREAMLINE_DIR`: the folder with NVIDIA Streamline's files, which DLSS frame generation needs; default `bin/streamline/` when present, else `streamline/` beside larp.exe. |
 | `sdl_path` | Alias for `LARP_SDL_PATH`; otherwise SDL is loaded beside larp.exe. |
 | `d3dcompiler_47` | Path to the native x64 shader compiler DLL. |
 | `larp_exe` | Alternate executable, useful for diagnostic probes. |

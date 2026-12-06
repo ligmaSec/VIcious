@@ -142,7 +142,9 @@ The log's `[launcher] vkd3d-proton=` line says which build a run used: `patched`
 - copies the driver's NGX core (`_nvngx.dll`, `nvngx.dll`) into the prefix's `system32`, from `nvidia/wine` beside the driver's `libGLX_nvidia.so.0` (or `NVIDIA_WINE_DLL_DIR=...`), and exports `NVIDIA_WINE_DLL_DIR`;
 - copies Proton's dxvk-nvapi (`nvapi64.dll`, `nvofapi64.dll`) there and sets `DXVK_ENABLE_NVAPI=1` unless you set it yourself, so DXVK reports the card as NVIDIA's instead of an AMD one.
 
-That is what `larp.exe` needs to find DLSS, DLSS frame generation and Reflex; whether the F10 menu offers each still depends on the card, the driver and the models in `bin/dlss/`, and the log's `dlss` and `Reflex:` lines say why one is not there.
+That is what `larp.exe` needs to find DLSS and Reflex; whether the F10 menu offers each still depends on the card, the driver and the models in `bin/dlss/`, and the log's `dlss` and `Reflex:` lines say why one is not there.
+
+DLSS frame generation also needs NVIDIA's Streamline, which the launcher does not install. Put `sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll` and the model `nvngx_dlssg.dll` in a `streamline` folder beside `larp.exe` (`bin/streamline/`), or name their folder with `LARP_STREAMLINE_DIR=...` (`streamline_dir` in `options.ini`). Without them the F10 menu does not offer it, and the log's `Streamline:` line says what was missing.
 
 The launcher keeps track of its own copies: they follow the driver and Proton, and leave the prefix when NVIDIA setup is off. A different DLL already in their place is set aside as `<name>.larp-saved` and comes back then; one you put over the launcher's copy later is left alone.
 

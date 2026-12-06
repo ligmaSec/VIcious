@@ -60,6 +60,46 @@ class OptionsTests(unittest.TestCase):
         r,_=self.run_options('[vkd3d]\nVKD3D_FORCE_WAVE32=1\n[fsr]\nFSR4_MODEL=int8_lite\n')
         self.assertEqual(r.returncode,0,r.stderr);self.assertIn('VKD3D_FORCE_WAVE32=1',r.stdout)
 
+    def test_dualsense_icons_has_three_states(self):
+        for given, shown in [('auto','auto'),('Auto','auto'),('1','1'),('off','0')]:
+            with self.subTest(given=given):
+                r,_=self.run_options(f'dualsense_icons={given}\n');self.assertEqual(r.returncode,0,r.stderr);self.assertIn(f'DUALSENSE_ICONS={shown}\n',r.stdout)
+                r,_=self.run_options('dualsense_icons=0\n',{'DUALSENSE_ICONS':given});self.assertEqual(r.returncode,0,r.stderr);self.assertIn(f'DUALSENSE_ICONS={shown}\n',r.stdout)
+        r,_=self.run_options('dualsense_icons=sometimes\n');self.assertNotEqual(r.returncode,0);self.assertIn('auto, 0 or 1',r.stderr)
+
+    def test_paths_are_checked_without_reading_options(self):
+        script='source "$1/launcher-options.sh"; HERE="$1"; GAME_DIR=rel/game; larp_validate_options; printf "%s\n" "$GAME_DIR"'
+        with tempfile.TemporaryDirectory(dir=ROOT/'cache/build-work') as folder:
+            r=subprocess.run(['bash','-euo','pipefail','-c',script,'test',str(ROOT)],env={'PATH':os.environ['PATH'],'HOME':os.environ['HOME']},cwd=folder,capture_output=True,text=True)
+            self.assertEqual(r.returncode,0,r.stderr);self.assertEqual(r.stdout,f'{folder}/rel/game\n')
+    def test_relative_paths_follow_their_source(self):
+        # From options.ini: relative to the launcher's folder. From the command line or the
+        # environment: relative to the folder the launcher was started in.
+        clean={'PATH':os.environ['PATH'],'HOME':os.environ['HOME']}
+        with tempfile.TemporaryDirectory(dir=ROOT/'cache/build-work') as folder:
+            cfg=Path(folder)/'options.ini';cfg.write_text('game_dir=ini-game\nlarp_exe=bin/other.exe\nvkd3d_dir=ini-vkd3d\n')
+            launch=['bash',str(ROOT/'launch-linux.sh'),'--options',str(cfg),'--check-config']
+            r=subprocess.run(launch,env=clean,cwd=folder,capture_output=True,text=True)
+            self.assertEqual(r.returncode,0,r.stderr)
+            for expected in [f'GAME_DIR={ROOT}/ini-game\n',f'LARP_EXE={ROOT}/bin/other.exe\n',f'VKD3D_DIR={ROOT}/ini-vkd3d\n']:self.assertIn(expected,r.stdout)
+            r=subprocess.run(launch+['--game-dir','./cli-game'],env=clean,cwd=folder,capture_output=True,text=True)
+            self.assertEqual(r.returncode,0,r.stderr);self.assertIn(f'GAME_DIR={folder}/./cli-game\n',r.stdout)
+            r=subprocess.run(launch,env={**clean,'GAME_DIR':'env-game','LARP_EXE':'env.exe','VKD3D_DIR':'env-vkd3d'},cwd=folder,capture_output=True,text=True)
+            self.assertEqual(r.returncode,0,r.stderr)
+            for expected in [f'GAME_DIR={folder}/env-game\n',f'LARP_EXE={folder}/env.exe\n',f'VKD3D_DIR={folder}/env-vkd3d\n']:self.assertIn(expected,r.stdout)
+            r=subprocess.run(launch,env={**clean,'GAME_DIR':'/abs/game','PROTON':'~/proton'},cwd=folder,capture_output=True,text=True)
+            self.assertEqual(r.returncode,0,r.stderr);self.assertIn('GAME_DIR=/abs/game\n',r.stdout);self.assertIn(f'PROTON={os.environ["HOME"]}/proton\n',r.stdout)
+
+    def test_fsr4_fg_is_read_from_options_ini(self):
+        clean={'PATH':os.environ['PATH'],'HOME':os.environ['HOME']}
+        with tempfile.TemporaryDirectory(dir=ROOT/'cache/build-work') as folder:
+            for text, env, args, shown in [('fsr4_fg=1\n',{},[],'1'),('fsr4_fg=TRUE\n',{},[],'1'),('fsr4_fg=1\n',{'FSR4_FG':'0'},[],'0'),('fsr4_fg=0\n',{},['--fsr4-fg'],'1')]:
+                with self.subTest(text=text,env=env,args=args):
+                    cfg=Path(folder)/'options.ini';cfg.write_text(text)
+                    r=subprocess.run(['bash',str(ROOT/'launch-linux.sh'),'--options',str(cfg),'--check-config']+args,env={**clean,**env},capture_output=True,text=True)
+                    self.assertEqual(r.returncode,0,r.stderr);self.assertIn(f'FSR4_FG={shown}\n',r.stdout)
+        r,_=self.run_options('fsr4_fg=maybe\n');self.assertNotEqual(r.returncode,0)
+
     def test_explicit_missing_options_is_an_error(self):
         r=subprocess.run(['bash',str(ROOT/'launch-linux.sh'),'--options','/nonexistent-larp-test/options.ini','--check-config'],env={'PATH':os.environ['PATH'],'HOME':os.environ['HOME']},capture_output=True,text=True)
         self.assertNotEqual(r.returncode,0)
@@ -89,6 +129,22 @@ class OptionsTests(unittest.TestCase):
                 result = subprocess.run(['bash', '-euo', 'pipefail', '-c', script], env=env, text=True, capture_output=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.strip(), f'TRANSFER=<{value if value is not None else "unset"}> OTHER=<unset>')
+
+    def test_streamline_dir_survives_launcher_environment_cleanup(self):
+        source = (ROOT / 'launch-linux.sh').read_text()
+        start = source.index('# Save supported user overrides before cleaning inherited LARP_* variables')
+        end = source.index('if [ -n "$USER_SDL_PATH" ]', start)
+        script = 'win_path() { printf "Z:%s" "$1"; }; HERE=/example; BIN=/example/bin; ' + source[start:end] + '\nprintf "<%s>\n" "${LARP_STREAMLINE_DIR-unset}"'
+        for value, shown in (('/opt/streamline', 'Z:/opt/streamline'), (None, 'unset')):
+            with self.subTest(value=value):
+                env = {'PATH': os.environ['PATH']}
+                if value is not None:
+                    env['LARP_STREAMLINE_DIR'] = value
+                result = subprocess.run(['bash', '-euo', 'pipefail', '-c', script], env=env, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), f'<{shown}>')
+    def test_streamline_dir_option(self):
+        r,_=self.run_options('streamline_dir=bin/sl\n');self.assertEqual(r.returncode,0,r.stderr);self.assertIn(f'LARP_STREAMLINE_DIR={ROOT}/bin/sl\n',r.stdout)
 
     def test_disabled_wrappers_need_no_helpers(self):
         script='source "$1/launcher-options.sh"; GAMEMODE=0; MANGOHUD=0; larp_runtime_wrappers; printf "%s" "${#RUNTIME_WRAPPERS[@]}"'

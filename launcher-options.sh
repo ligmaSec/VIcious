@@ -34,6 +34,8 @@ normalize_owned_durables() {
 
 #!/usr/bin/env bash
 # options.ini parsing for launch-linux.sh. Values are data, never shell code.
+# The options whose value came from options.ini (larp_read_options fills it).
+declare -gA LARP_INI_VALUES=()
 larp_option_error() { printf 'error: %s\n' "$*" >&2; return 1; }
 larp_trim() {
   REPLY="${1#"${1%%[![:space:]]*}"}"
@@ -54,6 +56,7 @@ larp_option_target() {
     SDL_PATH|LARP_SDL_PATH) REPLY=LARP_SDL_PATH ;;
     FSR_PATH|LARP_FSR_PATH) REPLY=LARP_FSR_PATH ;;
     DLSS_PATH|LARP_DLSS_PATH) REPLY=LARP_DLSS_PATH ;;
+    STREAMLINE_DIR|LARP_STREAMLINE_DIR) REPLY=LARP_STREAMLINE_DIR ;;
     SHADER_OPT|MESH_EDGE_FLAGS|SONY_PAD|DUALSENSE_RUMBLE|HAPTICS_GAIN_DB|HAPTICS_LOG|PAD_EFFECTS_LOG|DUALSENSE_ICONS|DUALSENSE_ICONS_PATH|PHONE_PHOTO_BACK|DSP_PASS|DSP_PASS_GAIN|DSP_PASS_MAX_IR|DSP_PHONE|DSP_LOG) REPLY=$key ;;
     *)
       if [[ $key =~ ^(MESA|RADV|ACO|VKD3D|DXVK|DXIL_SPIRV|FSR4|PROTON_FSR4|LOW_LATENCY_LAYER|SDL)_[A-Z0-9_]+$ ]]; then REPLY=$key
@@ -81,7 +84,7 @@ larp_option_value() {
 }
 larp_read_options() {
   local file=$1 line key value target section=launcher number=0
-  declare -gA LARP_CONFIG_KEYS=()
+  declare -gA LARP_CONFIG_KEYS=() LARP_INI_VALUES=()
   if [[ ! -v FRAME_RATE && -v LARP_FRAME_RATE ]]; then export FRAME_RATE="$LARP_FRAME_RATE"; fi
   [[ -f $file ]] || return 0
   while IFS= read -r line || [[ -n $line ]]; do
@@ -104,7 +107,7 @@ larp_read_options() {
     larp_option_value "${line#*=}" || { larp_option_error "$file:$number: invalid value for '$key'"; return 1; }; value=$REPLY
     # Empty entries leave the default. External environment values take priority.
     [[ -n $value ]] || continue
-    if [[ ! -v $target ]]; then export "$target=$value"; fi
+    if [[ ! -v $target ]]; then export "$target=$value"; LARP_INI_VALUES[$target]=1; fi
   done < "$file"
 }
 larp_validate_options() {
@@ -114,11 +117,19 @@ larp_validate_options() {
   case "${FRAME_RATE:-}" in ''|30|40|60) ;; *) larp_option_error 'frame_rate must be 30, 40 or 60 (or unset)'; return 1;; esac
   STREAM_BUDGET=${STREAM_BUDGET:-default}
   [[ $STREAM_BUDGET == default || $STREAM_BUDGET =~ ^[1-9][0-9]{0,6}$ ]] || { larp_option_error 'stream_budget must be default or a positive MB count'; return 1; }
-  for variable in GAMEMODE MANGOHUD INTRO LARP_PERF_OVERLAY LARP_TRANSFER_STATS LARP_NO_NETNS VKD3D_FORCE_WAVE32 WINEFSYNC FSR_WATERMARK FSR_FG_WATERMARK FSR4_UPGRADE MLFG_UPGRADE LOW_LATENCY_LAYER LOW_LATENCY_LAYER_REFLEX LOW_LATENCY_LAYER_FORCE_DECOUPLED LOW_LATENCY_LAYER_SPOOF_NVIDIA SDL_JOYSTICK_DISABLE_UDEV SONY_PAD DUALSENSE_RUMBLE DUALSENSE_ICONS PHONE_PHOTO_BACK HAPTICS_LOG PAD_EFFECTS_LOG DSP_LOG; do
+  for variable in GAMEMODE MANGOHUD INTRO FSR4_FG LARP_PERF_OVERLAY LARP_TRANSFER_STATS LARP_NO_NETNS VKD3D_FORCE_WAVE32 WINEFSYNC FSR_WATERMARK FSR_FG_WATERMARK FSR4_UPGRADE MLFG_UPGRADE LOW_LATENCY_LAYER LOW_LATENCY_LAYER_REFLEX LOW_LATENCY_LAYER_FORCE_DECOUPLED LOW_LATENCY_LAYER_SPOOF_NVIDIA SDL_JOYSTICK_DISABLE_UDEV SONY_PAD DUALSENSE_RUMBLE PHONE_PHOTO_BACK HAPTICS_LOG PAD_EFFECTS_LOG DSP_LOG; do
     value=${!variable-}; [[ -n $value ]] || continue
     case "${value,,}" in 1|true|yes|on) printf -v "$variable" '%s' 1;; 0|false|no|off) printf -v "$variable" '%s' 0;; *) larp_option_error "$variable must be 0 or 1 (or true/false)"; return 1;; esac
     export "${variable?}"
   done
+  # Three states: auto swaps the prompts with the pad in use, 1 and 0 force them on or off.
+  if [[ -n ${DUALSENSE_ICONS-} ]]; then
+    case "${DUALSENSE_ICONS,,}" in
+      auto) DUALSENSE_ICONS=auto;; 1|true|yes|on) DUALSENSE_ICONS=1;; 0|false|no|off) DUALSENSE_ICONS=0;;
+      *) larp_option_error 'DUALSENSE_ICONS must be auto, 0 or 1 (or true/false)'; return 1;;
+    esac
+    export DUALSENSE_ICONS
+  fi
   for variable in FSR4_MODEL PROTON_FSR4_MODEL; do
     value=${!variable-}; [[ -n $value ]] || continue; value=${value,,}
     case "$value" in fp8|int8|int8_lite|int8_rdna2) printf -v "$variable" '%s' "$value"; export "${variable?}";; *) larp_option_error "$variable must be fp8, int8, int8_lite or int8_rdna2"; return 1;; esac
@@ -127,15 +138,20 @@ larp_validate_options() {
   # shellcheck disable=SC2034 # Consumed by the sourcing launcher.
   if OPT_OWNED_DURABLES="$(normalize_owned_durables "$raw_owned")"; then :
   else larp_option_error 'owned_durables must be none or alphanumeric Store IDs'; return 1; fi
-  # Expand paths only as data. $HOME, $() and backticks are never evaluated.
-  for variable in GAME_DIR PROTON D3DCOMPILER_47 LARP_EXE LARP_SDL_PATH LARP_FSR_PATH LARP_DLSS_PATH DUALSENSE_ICONS_PATH; do
+  # Expand paths only as data. $HOME, $() and backticks are never evaluated. A relative path
+  # from options.ini is relative to the launcher's folder; one from the command line or the
+  # environment is relative to the folder the launcher was started in, as a shell reads it.
+  local base
+  for variable in GAME_DIR PROTON D3DCOMPILER_47 LARP_EXE SDL_PATH LARP_SDL_PATH LARP_FSR_PATH LARP_DLSS_PATH LARP_STREAMLINE_DIR DUALSENSE_ICONS_PATH; do
     value=${!variable-}; [[ -n $value ]] || continue
+    if [[ -v LARP_INI_VALUES[$variable] ]]; then base=$HERE; else base=$PWD; fi
     if [[ $value == \~/* ]]; then value=$HOME/${value:2};
-    elif [[ $value != /* && ! $value =~ ^[A-Za-z]: ]]; then value=$HERE/$value; fi
+    elif [[ $value != /* && ! $value =~ ^[A-Za-z]: ]]; then value=$base/$value; fi
     printf -v "$variable" '%s' "$value"; export "${variable?}"
   done
   if [[ -n ${VKD3D_DIR:-} && $VKD3D_DIR != proton && $VKD3D_DIR != /* ]]; then
-    if [[ $VKD3D_DIR == \~/* ]]; then VKD3D_DIR=$HOME/${VKD3D_DIR:2}; else VKD3D_DIR=$HERE/$VKD3D_DIR; fi
+    if [[ -v LARP_INI_VALUES[VKD3D_DIR] ]]; then base=$HERE; else base=$PWD; fi
+    if [[ $VKD3D_DIR == \~/* ]]; then VKD3D_DIR=$HOME/${VKD3D_DIR:2}; else VKD3D_DIR=$base/$VKD3D_DIR; fi
   fi
   # shellcheck disable=SC2034 # The sourcing launcher consumes these globals.
   OPT_FRAME_RATE=${FRAME_RATE:-}

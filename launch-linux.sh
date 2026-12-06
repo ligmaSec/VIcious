@@ -46,6 +46,8 @@ Optional environment variables:
   VKD3D_FORCE_WAVE32=1|0               Force Wave32 on AMD RADV (default: 1)
   VKD3D_CONFIG=...                     Default: dxr11,no_descriptor_heap
   LARP_NO_NETNS=1                      Disable unshare -rn network namespace isolation
+  LARP_STREAMLINE_DIR=/path/to/files   NVIDIA Streamline's files, which DLSS frame generation needs
+                                       (default: bin/streamline, else the streamline folder beside larp.exe)
   WAYLAND=1|0                          Use Wine's Wayland driver instead of XWayland (default: 0;
                                        needed for HDR on a Wayland desktop)
   HDR=auto|on|off                      HDR output (default: auto, on when the display reports HDR:
@@ -113,7 +115,6 @@ CHECK_CONFIG=0
 OPTIONS_EXPLICIT=0
 PROBE_MODE=0
 PROBE_ARGS=()
-FSR4_FG="${FSR4_FG:-0}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -154,6 +155,7 @@ if [ "$OPTIONS_EXPLICIT" = 1 ] && [ ! -f "$OPTIONS_INI" ]; then
 fi
 larp_read_options "$OPTIONS_INI"
 larp_validate_options
+FSR4_FG="${FSR4_FG:-0}"
 if [ "$CHECK_CONFIG" = 1 ]; then
   larp_print_options
   exit 0
@@ -1093,6 +1095,7 @@ USER_BINDINGS_ONLY="${BINDINGS_ONLY:-${LARP_BINDINGS_ONLY:-}}"
 USER_SDL_PATH="${SDL_PATH:-${LARP_SDL_PATH:-}}"
 USER_FSR_PATH="${LARP_FSR_PATH:-}"
 USER_DLSS_PATH="${LARP_DLSS_PATH:-}"
+USER_STREAMLINE_DIR="${LARP_STREAMLINE_DIR:-}"
 USER_PERF_OVERLAY="${LARP_PERF_OVERLAY:-}"
 USER_TRANSFER_STATS="${LARP_TRANSFER_STATS:-}"
 
@@ -1103,6 +1106,9 @@ if [ -n "$USER_PERF_OVERLAY" ]; then export LARP_PERF_OVERLAY="$USER_PERF_OVERLA
 if [ -n "$USER_TRANSFER_STATS" ]; then export LARP_TRANSFER_STATS="$USER_TRANSFER_STATS"; fi
 if [ -n "$USER_DLSS_PATH" ]; then LARP_DLSS_PATH="$(win_path "$USER_DLSS_PATH")"; export LARP_DLSS_PATH;
 elif [ -d "$BIN/dlss" ]; then LARP_DLSS_PATH="$(win_path "$BIN/dlss")"; export LARP_DLSS_PATH; fi
+# Without either, larp.exe looks in the streamline folder beside itself.
+if [ -n "$USER_STREAMLINE_DIR" ]; then LARP_STREAMLINE_DIR="$(win_path "$USER_STREAMLINE_DIR")"; export LARP_STREAMLINE_DIR;
+elif [ -d "$BIN/streamline" ]; then LARP_STREAMLINE_DIR="$(win_path "$BIN/streamline")"; export LARP_STREAMLINE_DIR; fi
 if [ -n "$USER_FSR_PATH" ]; then LARP_FSR_PATH="$(win_path "$USER_FSR_PATH")"; export LARP_FSR_PATH;
 elif [ -d "$BIN/fsr" ]; then LARP_FSR_PATH="$(win_path "$BIN/fsr")"; export LARP_FSR_PATH; fi
 if [ -n "$USER_SDL_PATH" ]; then LARP_SDL_PATH="$(win_path "$USER_SDL_PATH")"; export LARP_SDL_PATH;
