@@ -116,7 +116,7 @@ The Linux launcher also reads console, Proton, Mesa/vkd3d, FSR and optional Game
 
 ### AMD RADV `vkd3d-proton` Patches
 
-`vkd3d-proton/` next to `launch-linux.sh` holds a prebuilt 64-bit `d3d12.dll` and `d3d12core.dll`, which the launcher installs into the prefix. They are [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton) at commit `71cae091b065` (its `subprojects/dxil-spirv` at `b540c8a2484e`) with the two patches in `patches/`, which AMD GPUs on Mesa RADV need:
+`vkd3d-proton/` next to `launch-linux.sh` holds a prebuilt 64-bit `d3d12.dll` and `d3d12core.dll`, which the launcher installs into the prefix. They are [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton) at commit `71cae091b065` (its `subprojects/dxil-spirv` at `b540c8a2484e`) with two of the patches in `patches/`, which AMD GPUs on Mesa RADV need:
 
 - `patches/vkd3d-proton-wave32.patch` — Caps `WaveLaneCountMax` to 32 when `VKD3D_FORCE_WAVE32=1` so `larp.exe` uses Wave32 compute paths instead of dropping compute shaders.
 - `patches/dxil-spirv-typed-uav-coherence.patch` — Marks typed UAV buffers coherent to avoid RADV face-network / skinning corruption.
