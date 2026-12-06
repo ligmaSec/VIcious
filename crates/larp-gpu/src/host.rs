@@ -1771,6 +1771,39 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        let adapter_desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
+        let is_amd = adapter_desc.is_some_and(|d| d.VendorId == 0x1002);
+        larp_shader::emit::set_host_amd(is_amd);
+        // AMD RDNA 2 (GFX10.3): matched by PCI device ID (covers Linux/RADV where
+        // vkd3d-proton reports byte offset views via descriptor buffers) or by lacking
+        // `D3D12_OPTIONS22.CreateByteOffsetViewsSupported` (Windows RDNA 2 drivers).
+        let device_id = adapter_desc.map_or(0, |d| d.DeviceId);
+        let no_byte_offset_views = is_amd && {
+            let mut options = [0i32; 4];
+            device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE(65),
+                    options.as_mut_ptr().cast(),
+                    size_of_val(&options) as u32,
+                )
+                .is_err()
+                || options[1] == 0
+        };
+        let rdna2 = is_amd && (is_rdna2_device_id(device_id) || no_byte_offset_views);
+        larp_shader::emit::set_host_rdna2(rdna2);
+        if is_amd {
+            tracing::info!(
+                device_id = format_args!("{device_id:#06x}"),
+                rdna2,
+                no_byte_offset_views,
+                heap_first_lane = larp_shader::emit::heap_first_lane(),
+                heap_nonuniform = ?larp_shader::emit::heap_nonuniform_programs()
+                    .iter()
+                    .map(|h| format!("{h:016x}"))
+                    .collect::<Vec<_>>(),
+                "host device: AMD GPU detected (RDNA 2 workarounds: LARP_HEAP_FIRST_LANE, LARP_HEAP_NONUNIFORM)"
+            );
+        }
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
@@ -10923,6 +10956,11 @@ impl HostList {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn kept_for_test(&self, object: &impl Interface) -> bool {
+        self.deferred().kept_ids.contains(&(object.as_raw() as usize))
+    }
+
     /// Whether this is the list's first sight of `id` since its reset: the
     /// address of a thing alive that the list then holds as one
     /// ([`HostList::hold`]), among the objects' own ([`HostList::keep`]).
@@ -13669,6 +13707,49 @@ fn pump() {
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
+        }
+    }
+}
+
+/// Whether PCI device ID `device_id` (under AMD vendor `0x1002`) is an AMD
+/// RDNA 2 (GFX10.3) GPU: Navi 21–24 discrete cards (RX 6000 / Radeon PRO W6000)
+/// and RDNA 2 APUs (Van Gogh / Steam Deck, Rembrandt, Mendocino, Raphael /
+/// Dragon Range). Excludes `0x73f0` (Navi 33, RDNA 3).
+fn is_rdna2_device_id(device_id: u32) -> bool {
+    matches!(
+        device_id,
+        0x73a0..=0x73af
+            | 0x73bf
+            | 0x73c0..=0x73df
+            | 0x73e0..=0x73ef
+            | 0x73ff
+            | 0x7420..=0x7424
+            | 0x743f
+            | 0x1435
+            | 0x1506
+            | 0x163f
+            | 0x164d
+            | 0x164e
+            | 0x1681
+    )
+}
+
+#[cfg(test)]
+mod rdna2_id_tests {
+    use super::is_rdna2_device_id;
+
+    #[test]
+    fn matches_rx_6000_and_rdna2_apus() {
+        for id in [0x73bf, 0x73df, 0x73ef, 0x73ff, 0x743f, 0x163f, 0x1681] {
+            assert!(is_rdna2_device_id(id), "{id:#06x} should match RDNA 2");
+        }
+    }
+
+    #[test]
+    fn excludes_rdna3_and_rdna4() {
+        // 0x73f0 Navi 33, 0x744c RX 7900 XTX, 0x747e RX 7800 XT, 0x7550 RX 9070 XT
+        for id in [0x73f0, 0x744c, 0x747e, 0x7550, 0x15bf, 0x150e, 0x0000] {
+            assert!(!is_rdna2_device_id(id), "{id:#06x} must not match RDNA 2");
         }
     }
 }
