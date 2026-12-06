@@ -15,12 +15,17 @@ creation/destruction, not frame-generation image quality or inference.
 
 ## Opt-in Strix Halo UMA adaptation
 
-The bundled vkd3d-proton DLLs include patches/vkd3d-proton-strix-halo-uma.patch
-in addition to the existing Wave32 and typed-UAV patches. To enable it:
+The bundled vkd3d-proton DLLs do not include
+patches/vkd3d-proton-strix-halo-uma.patch: a build with it has not been run
+in the game yet, and the bundled DLLs are the ones every card gets. Build
+vkd3d-proton with it (see the end of this section) and point the launcher at
+your build to enable it:
 
 ```sh
-VKD3D_STRIX_HALO_UMA=1 ./launch-linux.sh
+VKD3D_DIR=/path/to/your/build VKD3D_STRIX_HALO_UMA=1 ./launch-linux.sh
 ```
+
+With the bundled DLLs, VKD3D_STRIX_HALO_UMA does nothing.
 
 It is disabled by default. Set it to 0 (or unset it) and restart to restore
 normal classification. It applies only to AMD 1002:1586 reported by Vulkan as
@@ -40,10 +45,13 @@ a hidden flip-discard swapchain created. The enabled path reported UMA=1,
 CacheCoherentUMA=1. The ML 4.0.1 context creation/destruction probe also passed.
 Long gameplay and other GPUs have not been validated for this adaptation.
 
-To rebuild the DLLs, use vkd3d-proton v3.2 with the existing project patches
-and apply the UMA patch, then build for Windows x64 with the repository's
-build-win64.txt cross file. SHA-256 and build options are in
-vkd3d-proton/BUILD-INFO.json. This is an opt-in project build, not an upstream
+To build DLLs with it, follow the build steps in README-LINUX.md ("AMD RADV
+vkd3d-proton Patches") with two changes: check out vkd3d-proton v3.2 (commit
+16ff748bd71a, its subprojects/dxil-spirv at 7ce4a2d2aae9) instead of the commit
+the README names, and also apply patches/vkd3d-proton-strix-halo-uma.patch at
+the top of the checkout. That is the build the checks above were made with.
+The patch applies to the README's older commit too, but nothing here was
+checked on such a build. This is an opt-in project build, not an upstream
 vkd3d-proton release.
 
 ## Reuse an existing Linux DXC
