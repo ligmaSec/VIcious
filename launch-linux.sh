@@ -20,6 +20,7 @@ Usage:
   ./launch-linux.sh --game-dir "/path/to/GTA6-Xbox-v1.0.2.1"
   ./launch-linux.sh --rebuild          Build larp.exe from the source first (build.sh), then run that build
   ./launch-linux.sh --options /path/to/options.ini --check-config
+  ./start.sh probe [help|env|dxgi|wave|copy|fsr|fg|controller] [args...]
 
 options.ini supports launcher settings and Mesa/RADV/ACO/vkd3d/FSR environment
 variables. Values are literal; shell expansion is not performed.
@@ -107,9 +108,12 @@ source "$HERE/launcher-options.sh"
 OPTIONS_INI="$HERE/options.ini"
 CHECK_CONFIG=0
 OPTIONS_EXPLICIT=0
+PROBE_MODE=0
+PROBE_ARGS=()
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    probe) PROBE_MODE=1; shift; PROBE_ARGS=("$@"); break ;;
     --options)
       [ $# -ge 2 ] || { echo "error: --options requires a path" >&2; exit 1; }
       OPTIONS_INI="$2"; OPTIONS_EXPLICIT=1; shift 2
@@ -458,16 +462,21 @@ fi
 
 CONSOLE="${CONSOLE:-series-x}"
 STAMP="$(date +%Y%m%d-%H%M%S)"
-if [ -f "$HERE/logs/play.log" ] && [ ! -L "$HERE/logs/play.log" ]; then
-  mv "$HERE/logs/play.log" "$HERE/logs/play-prev-$STAMP.log"
-fi
-LOG="$HERE/logs/play-$STAMP.log"
-if [ -e "$LOG" ]; then
-  LOG="$(mktemp "$HERE/logs/play-$STAMP.XXXXXX.log")"
+if [ "$PROBE_MODE" = 1 ]; then
+  LOG="$HERE/logs/probe-$STAMP.log"
+  if [ -e "$LOG" ]; then LOG="$(mktemp "$HERE/logs/probe-$STAMP.XXXXXX.log")"; else : > "$LOG"; fi
 else
-  : > "$LOG"
+  if [ -f "$HERE/logs/play.log" ] && [ ! -L "$HERE/logs/play.log" ]; then
+    mv "$HERE/logs/play.log" "$HERE/logs/play-prev-$STAMP.log"
+  fi
+  LOG="$HERE/logs/play-$STAMP.log"
+  if [ -e "$LOG" ]; then
+    LOG="$(mktemp "$HERE/logs/play-$STAMP.XXXXXX.log")"
+  else
+    : > "$LOG"
+  fi
+  ln -sfn "$(basename "$LOG")" "$HERE/logs/play.log"
 fi
-ln -sfn "$(basename "$LOG")" "$HERE/logs/play.log"
 
 # Which build runs. larp.exe carries the commit it was built from, with -dirty after it when
 # the source differed from that commit (apps/larp/src/stamp.rs), and the launcher reads that
@@ -1167,6 +1176,20 @@ fi
 if [ "${GAMEMODE:-0}" = 1 ] && [ "$NETNS_MODE" = isolated ]; then
   RUNTIME_WRAPPERS=("${RUNTIME_WRAPPERS[@]:1}")
   LAUNCH_CMD=(gamemoderun bash "$HERE/gamemode-session.sh" "${LAUNCH_CMD[@]}")
+fi
+
+if [ "$PROBE_MODE" = 1 ]; then
+  if [ ! -f "$BIN/larp-probe.exe" ]; then
+    echo "error: $BIN/larp-probe.exe not found; run bash tools/probe/build.sh" >&2
+    exit 1
+  fi
+  CONTROLLER_SDL_DLL="$(win_path "$BIN/SDL3.dll")"; export CONTROLLER_SDL_DLL
+  echo "Probe: ${PROBE_ARGS[*]:-help}; Proton=$(basename "$PROTON"); netns=$NETNS_MODE; log=$LOG" >&2
+  set +e
+  "${LAUNCH_CMD[@]}" "${RUNTIME_WRAPPERS[@]}" "$WINE" "$BIN/larp-probe.exe" "${PROBE_ARGS[@]}" 2>&1 | tee -a "$LOG"
+  probe_rc=${PIPESTATUS[0]}
+  set -e
+  exit "$probe_rc"
 fi
 
 cd "$HERE"
