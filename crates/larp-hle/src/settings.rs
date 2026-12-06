@@ -806,6 +806,8 @@ pub unsafe fn applying(block: *mut u8) {
             }
         }
     }
+    // SAFETY: the caller's block, writable.
+    unsafe { ui_layout(block, first) };
     if first && let Some(peak) = title_peak {
         ours.push(format!("HDR peak brightness {peak} nits, set by hand (the layer's tonemapping)"));
     }
@@ -818,6 +820,54 @@ pub unsafe fn applying(block: *mut u8) {
                 format!("ours put in: {}", ours.join(", "))
             }
         );
+    }
+}
+
+/// The output size this run's first settings apply made current: the size
+/// the title makes its targets at, once (`(0, 0)` before it).
+static RUN_OUTPUT: Mutex<(u32, u32)> = Mutex::new((0, 0));
+
+/// Retail b99f876b: the UI plane (the video settings' `uiOverlay` +0x638 and
+/// `uiResolution` +0x63C, +0x640). With it on, the title makes a second set
+/// of back buffers at that size, draws its interface into it and hands both
+/// planes over (`larp_gpu` planes / `hdr` composites each over the window).
+/// With an output other than 4K it is on at 4K so the UI stays crisp; at 4K
+/// it is off (a flag the title saved from a run at another size would
+/// otherwise stay on). The size is the run's, from its first apply: the
+/// title makes its back buffers once.
+///
+/// # Safety
+/// `block` must be the title's settings block, writable.
+unsafe fn ui_layout(block: *mut u8, first: bool) {
+    let Some((width_at, height_at)) = SETTINGS.iter().find_map(|d| match d.target {
+        Target::OutputSize { width_at, height_at } => Some((width_at, height_at)),
+        _ => None,
+    }) else {
+        return;
+    };
+    let mut run = RUN_OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: inside the block (the table), by the caller.
+    unsafe {
+        if first {
+            *run = (read(block, width_at, Kind::U32) as u32, read(block, height_at, Kind::U32) as u32);
+            println!(
+                "ui layout      output {}x{}; the title's UI plane as it came: on {}, {}x{}",
+                run.0,
+                run.1,
+                read(block, 0x638, Kind::Bool),
+                read(block, 0x63C, Kind::U32),
+                read(block, 0x640, Kind::U32)
+            );
+        }
+        match *run {
+            (0, _) | (_, 0) => {}
+            (3840, 2160) => write(block, 0x638, Kind::Bool, 0.0),
+            _ => {
+                write(block, 0x638, Kind::Bool, 1.0);
+                write(block, 0x63C, Kind::U32, 3840.0);
+                write(block, 0x640, Kind::U32, 2160.0);
+            }
+        }
     }
 }
 
