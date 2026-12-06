@@ -253,6 +253,10 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "keys" | "kbm" | "keyboard" | "pc" => Some(3.0),
             _ => None,
         },
+        // These have no environment variable of their own; `load` seeds
+        // them from the launcher's owned-durables list (`licenses` in
+        // `options.ini`).
+        Target::DlcUltimateEdition | Target::DlcViceCityPack => None,
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -319,6 +323,14 @@ fn ours(target: Target, value: Option<f64>) {
                 _ => Choice::Auto,
             });
         }
+        Target::DlcUltimateEdition => crate::modules::xstore::set_dlc(
+            crate::modules::xstore::Dlc::UltimateEdition,
+            value.map(|v| v != 0.0),
+        ),
+        Target::DlcViceCityPack => crate::modules::xstore::set_dlc(
+            crate::modules::xstore::Dlc::ViceCityPack,
+            value.map(|v| v != 0.0),
+        ),
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
@@ -336,6 +348,8 @@ fn ours_status(target: Target) -> String {
         Target::SpeakerGain => larp_loader::haptics::speaker_status(),
         Target::HdrMode | Target::HdrTonemapper | Target::HdrPeak | Target::HdrPaperWhite => larp_gpu::hdr::status(),
         Target::Prompts => crate::modules::prompts::status(),
+        Target::DlcUltimateEdition => crate::modules::xstore::dlc_status(crate::modules::xstore::Dlc::UltimateEdition),
+        Target::DlcViceCityPack => crate::modules::xstore::dlc_status(crate::modules::xstore::Dlc::ViceCityPack),
         Target::MouseSensitivity
         | Target::MouseInvertY
         | Target::WheelSensitivity
@@ -421,6 +435,9 @@ pub fn load(path: PathBuf) {
         }
     }
     for o in &mut opts {
+        // A DLC entry at `default` stays `None` here, so xstore follows the
+        // launcher's allowlist (`options.ini` `licenses`/`owned_durables`)
+        // and an `on` chosen from the menu is still written to the file.
         o.running = o.wanted;
         ours(o.def.target, o.written());
     }
@@ -636,7 +653,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::MouseInvertY
             | Target::WheelSensitivity
             | Target::VehicleAutoCentre
-            | Target::Prompts => None,
+            | Target::Prompts
+            | Target::DlcUltimateEdition
+            | Target::DlcViceCityPack => None,
         }
     }
 }
@@ -672,7 +691,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::MouseInvertY
             | Target::WheelSensitivity
             | Target::VehicleAutoCentre
-            | Target::Prompts => {}
+            | Target::Prompts
+            | Target::DlcUltimateEdition
+            | Target::DlcViceCityPack => {}
         }
     }
 }

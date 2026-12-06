@@ -7,7 +7,10 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
+use std::sync::OnceLock;
+#[cfg(not(test))]
+use std::sync::atomic::AtomicU8;
 
 use super::xasync::{self, AsyncBlock, E_ILLEGAL_METHOD_CALL};
 use super::xgameruntime::{
@@ -144,6 +147,106 @@ extern "system" fn license_for_package_async(
     let ours = text(package).is_some_and(|p| p == xpackage::identifier());
     license_for(ours, block)
 }
+/// The store's IDs of the two durable add-ons the F10 menu names, and the
+/// launcher's `licenses` option maps to.
+pub(crate) const ULTIMATE_EDITION_ID: &str = "9PN4LLBR8RCH";
+pub(crate) const VICE_CITY_PACK_ID: &str = "9PLVSSH8849X";
+
+/// One of the two named durable add-ons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Dlc {
+    UltimateEdition,
+    ViceCityPack,
+}
+
+impl Dlc {
+    pub(crate) const fn id(self) -> &'static str {
+        match self {
+            Dlc::UltimateEdition => ULTIMATE_EDITION_ID,
+            Dlc::ViceCityPack => VICE_CITY_PACK_ID,
+        }
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Dlc::UltimateEdition => "Ultimate Edition Upgrade",
+            Dlc::ViceCityPack => "Vice City Pack",
+        }
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            Dlc::UltimateEdition => 0,
+            Dlc::ViceCityPack => 1,
+        }
+    }
+}
+
+const DLC_UNSET: u8 = 0;
+const DLC_OFF: u8 = 1;
+const DLC_ON: u8 = 2;
+#[cfg(not(test))]
+static DLC_OVERRIDE: [AtomicU8; 2] = [AtomicU8::new(DLC_UNSET), AtomicU8::new(DLC_UNSET)];
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_DLC_OVERRIDE: std::cell::Cell<[u8; 2]> = const { std::cell::Cell::new([DLC_UNSET; 2]) };
+}
+
+/// What the F10 menu (or the settings file) says about `dlc`, over the
+/// launcher's allowlist: `None` follows `LARP_OWNED_DURABLES`/`options.ini`.
+pub(crate) fn set_dlc(dlc: Dlc, on: Option<bool>) {
+    let value = match on {
+        Some(true) => DLC_ON,
+        Some(false) => DLC_OFF,
+        None => DLC_UNSET,
+    };
+    #[cfg(test)]
+    TEST_DLC_OVERRIDE.with(|cell| {
+        let mut values = cell.get();
+        values[dlc.index()] = value;
+        cell.set(values);
+    });
+    #[cfg(not(test))]
+    DLC_OVERRIDE[dlc.index()].store(value, std::sync::atomic::Ordering::Release);
+    let state = match on {
+        Some(true) => "on",
+        Some(false) => "off",
+        None => "launcher default",
+    };
+    if on.is_some() {
+        tracing::info!(dlc = dlc.label(), state, "store: DLC allowlist changed");
+    } else {
+        tracing::debug!(dlc = dlc.label(), state, "store: DLC allowlist changed");
+    }
+}
+
+fn dlc_override(dlc: Dlc) -> Option<bool> {
+    #[cfg(test)]
+    let value = TEST_DLC_OVERRIDE.with(|cell| cell.get()[dlc.index()]);
+    #[cfg(not(test))]
+    let value = DLC_OVERRIDE[dlc.index()].load(std::sync::atomic::Ordering::Acquire);
+    match value {
+        DLC_ON => Some(true),
+        DLC_OFF => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether the launcher's allowlist (`LARP_OWNED_DURABLES`, or its
+/// `LARP_OWNED`/`VICTORY_OWNED_DURABLES` fallbacks) names `dlc`.
+pub(crate) fn env_owns(dlc: Dlc) -> bool {
+    owned_durables().iter().any(|id| id.eq_ignore_ascii_case(dlc.id()))
+}
+
+/// A line for the F10 menu: what the allowlist answers for `dlc`.
+pub(crate) fn dlc_status(dlc: Dlc) -> String {
+    match (dlc_override(dlc), env_owns(dlc)) {
+        (Some(true), _) | (None, true) => format!("{}: on (offline allowlist)", dlc.label()),
+        (Some(false), _) | (None, false) => format!("{}: off (offline allowlist)", dlc.label()),
+    }
+}
+
 /// Parses a comma- or whitespace-separated list of ASCII alphanumeric Xbox
 /// Store durable IDs. Empty values and `none`/`off`/`false`/`0` disable durable
 /// grants; invalid tokens are logged and skipped.
@@ -209,7 +312,18 @@ fn owned_durables() -> &'static [String] {
 }
 
 fn is_durable_owned(store_id: Option<&str>, owned_ids: &[String]) -> bool {
-    store_id.is_some_and(|id| owned_ids.iter().any(|owned| id.eq_ignore_ascii_case(owned)))
+    let Some(id) = store_id else {
+        return false;
+    };
+    // The F10 menu's choice, or the settings file's, is the answer for the
+    // two named add-ons; anything else follows the launcher's list.
+    if let Some(dlc) = [Dlc::UltimateEdition, Dlc::ViceCityPack]
+        .into_iter()
+        .find(|dlc| id.eq_ignore_ascii_case(dlc.id()))
+    {
+        return dlc_override(dlc).unwrap_or_else(|| owned_ids.iter().any(|owned| id.eq_ignore_ascii_case(owned)));
+    }
+    owned_ids.iter().any(|owned| id.eq_ignore_ascii_case(owned))
 }
 
 #[cfg(test)]
@@ -629,6 +743,24 @@ mod tests {
             resolve_owned_durables(Some("9PLVSSH8849X"), Some("9ABC12345678"), Some("9PN4LLBR8RCH")),
             vec!["9PLVSSH8849X"]
         );
+    }
+
+    #[test]
+    fn dlc_override_wins_over_the_launcher_allowlist() {
+        let id = Some(ULTIMATE_EDITION_ID);
+        assert!(!is_durable_owned(id, &[]));
+
+        set_dlc(Dlc::UltimateEdition, Some(true));
+        assert!(is_durable_owned(id, &[]));
+        assert!(dlc_status(Dlc::UltimateEdition).contains("on"));
+
+        set_dlc(Dlc::UltimateEdition, Some(false));
+        assert!(!is_durable_owned(id, &[ULTIMATE_EDITION_ID.to_owned()]));
+        assert!(dlc_status(Dlc::UltimateEdition).contains("off"));
+
+        set_dlc(Dlc::UltimateEdition, None);
+        assert!(is_durable_owned(id, &[ULTIMATE_EDITION_ID.to_owned()]));
+        set_dlc(Dlc::UltimateEdition, None);
     }
 
     #[test]
