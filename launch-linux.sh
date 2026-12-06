@@ -113,7 +113,6 @@ CHECK_CONFIG=0
 OPTIONS_EXPLICIT=0
 PROBE_MODE=0
 PROBE_ARGS=()
-FSR4_FG="${FSR4_FG:-0}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -154,6 +153,7 @@ if [ "$OPTIONS_EXPLICIT" = 1 ] && [ ! -f "$OPTIONS_INI" ]; then
 fi
 larp_read_options "$OPTIONS_INI"
 larp_validate_options
+FSR4_FG="${FSR4_FG:-0}"
 if [ "$CHECK_CONFIG" = 1 ]; then
   larp_print_options
   exit 0

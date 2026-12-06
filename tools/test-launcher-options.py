@@ -90,6 +90,16 @@ class OptionsTests(unittest.TestCase):
             r=subprocess.run(launch,env={**clean,'GAME_DIR':'/abs/game','PROTON':'~/proton'},cwd=folder,capture_output=True,text=True)
             self.assertEqual(r.returncode,0,r.stderr);self.assertIn('GAME_DIR=/abs/game\n',r.stdout);self.assertIn(f'PROTON={os.environ["HOME"]}/proton\n',r.stdout)
 
+    def test_fsr4_fg_is_read_from_options_ini(self):
+        clean={'PATH':os.environ['PATH'],'HOME':os.environ['HOME']}
+        with tempfile.TemporaryDirectory(dir=ROOT/'cache/build-work') as folder:
+            for text, env, args, shown in [('fsr4_fg=1\n',{},[],'1'),('fsr4_fg=TRUE\n',{},[],'1'),('fsr4_fg=1\n',{'FSR4_FG':'0'},[],'0'),('fsr4_fg=0\n',{},['--fsr4-fg'],'1')]:
+                with self.subTest(text=text,env=env,args=args):
+                    cfg=Path(folder)/'options.ini';cfg.write_text(text)
+                    r=subprocess.run(['bash',str(ROOT/'launch-linux.sh'),'--options',str(cfg),'--check-config']+args,env={**clean,**env},capture_output=True,text=True)
+                    self.assertEqual(r.returncode,0,r.stderr);self.assertIn(f'FSR4_FG={shown}\n',r.stdout)
+        r,_=self.run_options('fsr4_fg=maybe\n');self.assertNotEqual(r.returncode,0)
+
     def test_explicit_missing_options_is_an_error(self):
         r=subprocess.run(['bash',str(ROOT/'launch-linux.sh'),'--options','/nonexistent-larp-test/options.ini','--check-config'],env={'PATH':os.environ['PATH'],'HOME':os.environ['HOME']},capture_output=True,text=True)
         self.assertNotEqual(r.returncode,0)

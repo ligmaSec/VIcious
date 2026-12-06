@@ -47,6 +47,7 @@ contains a comment marker.
 | `mesa_icd` | Alias for `VK_DRIVER_FILES`; selects an installed Vulkan ICD. |
 | `vkd3d_dir` | Folder with x64 `d3d12.dll` and `d3d12core.dll`; default project `vkd3d-proton/`. `proton` explicitly selects the runner's stock DLLs. |
 | `fsr_path` | Alias for `LARP_FSR_PATH`; default `bin/fsr/` when present. |
+| `fsr4_fg` | `1` turns on FSR 4 frame generation, like `--fsr4-fg` or `FSR4_FG=1`. |
 | `dlss_path` | Alias for `LARP_DLSS_PATH`; default `bin/dlss/` when present. |
 | `sdl_path` | Alias for `LARP_SDL_PATH`; otherwise SDL is loaded beside larp.exe. |
 | `d3dcompiler_47` | Path to the native x64 shader compiler DLL. |
