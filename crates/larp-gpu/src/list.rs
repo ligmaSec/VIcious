@@ -131,6 +131,7 @@ struct List {
     /// The title's waits for earlier work (pipeline sync 0x420) recorded
     /// since its last reset ([`sync_wait`]).
     syncs: std::sync::atomic::AtomicU32,
+    transfer_stats: [std::sync::atomic::AtomicU64; 4],
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -815,6 +816,7 @@ fn new_list(
         taken: std::sync::atomic::AtomicBool::new(false),
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
+        transfer_stats: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
     });
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
@@ -869,6 +871,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
+        for counter in &list.transfer_stats { counter.store(0, std::sync::atomic::Ordering::Relaxed); }
     }
     with_state(this, |host, state| {
         host.reset();
@@ -1121,6 +1124,20 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
 
 /// Buffer to buffer: both are host memory, copied at submission (on the
 /// card where a side is memory the GPU owns, [`copy_owned`]).
+/// Command counts recorded on a title list; sampled for each submission.
+pub(crate) fn transfer_counts(this: This) -> [u64; 4] {
+    if this.is_null() { return [0; 4]; }
+    // SAFETY: the queue receives title-owned list objects.
+    let list = unsafe { &*this.cast::<List>() };
+    std::array::from_fn(|i| list.transfer_stats[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+fn transfer_record(this: This, index: usize, amount: u64) {
+    if crate::transfer_stats::enabled() && !this.is_null() {
+        // SAFETY: called only by title-list methods.
+        let list = unsafe { &*this.cast::<List>() };
+        list.transfer_stats[index].fetch_add(amount, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 extern "system" fn copy_buffer_region(
     this: This,
     dst: This,
@@ -1129,6 +1146,8 @@ extern "system" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
+    transfer_record(this, 0, 1);
+    transfer_record(this, 1, len);
     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
@@ -1155,6 +1174,7 @@ fn unlike(dst: This, src: This) -> bool {
 }
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
+    transfer_record(this, 2, 1);
     let _zone = larp_tracy::zone_fine!("list: copy resource");
     let Some(list) = host_list(this) else {
         return;
@@ -1214,6 +1234,7 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
+    transfer_record(this, 3, 1);
     let _zone = larp_tracy::zone_fine!("list: copy texture region");
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
     use windows::core::Interface;

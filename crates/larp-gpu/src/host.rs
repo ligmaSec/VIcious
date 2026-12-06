@@ -6469,6 +6469,7 @@ impl Host {
             if let Err(e) = sent {
                 fail(format_args!("copies could not be sent on the copy queue ({e})"));
             }
+            crate::transfer_stats::internal_copy(run.len() as u64, run.iter().map(|&i| copies[i].len).sum());
             keep_copy(number, (lease, list));
             for copy in run.iter().map(|&i| &copies[i]) {
                 COPY_COUNTS[2 * copy.class as usize].fetch_add(1, Ordering::Relaxed);

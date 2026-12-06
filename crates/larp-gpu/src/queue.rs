@@ -549,6 +549,7 @@ pub(crate) extern "system" fn create(
         return E_INVALIDARG;
     };
     tracing::debug!(?desc, "queues: command queue made");
+    if crate::transfer_stats::enabled() { tracing::info!(?desc, "transfer stats: title queue created"); }
     let queue = Box::new(Queue {
         object: if crate::device::newer() {
             Object::new(&NEWER_FUNCTIONS)
@@ -586,6 +587,7 @@ pub(crate) extern "system" fn create_x(
         return E_INVALIDARG;
     };
     tracing::debug!(desc = ?x, "queues: console command queue made");
+    if crate::transfer_stats::enabled() { tracing::info!(desc = ?x, "transfer stats: title console queue requested"); }
     let desc = QueueDesc {
         kind: x.kind,
         priority: 0,
@@ -630,6 +632,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        if !this.is_null() { crate::transfer_stats::submitted(this as usize, queue(this).kind, lists); }
         larp_tracy::title_thread_name("title: submits");
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
         #[cfg(feature = "diagnostics")]
