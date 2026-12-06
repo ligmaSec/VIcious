@@ -157,14 +157,21 @@ fn vkd3d_host() -> Option<&'static str> {
 }
 
 /// Appends the title's creations the list on disk lacks
-/// (`super::created::save`), and says so.
-pub(crate) fn save_created() {
+/// (`super::created::save`), and says so. Returns `true` when nothing was
+/// pending or the save succeeded durably.
+pub(crate) fn save_created() -> bool {
     match super::created::save() {
-        Some(Ok((new, listed))) if new > 0 => {
-            tracing::debug!(new, listed, "pipeline creations: listed for the next start")
+        Some(Ok((new, listed))) => {
+            if new > 0 {
+                tracing::debug!(new, listed, "pipeline creations: listed for the next start");
+            }
+            true
         }
-        Some(Err(e)) => tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved"),
-        _ => {}
+        Some(Err(e)) => {
+            tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved");
+            false
+        }
+        None => true,
     }
 }
 
@@ -586,6 +593,15 @@ enum Job {
     Entry { name: String, blob: Arc<[u8]>, replace: bool },
     /// The list of the title's creations, and the counts' line after it.
     Created,
+    /// Persists creations after world render phases finish and publishes the
+    /// world-reached marker only if the save succeeds.
+    WorldReached,
+}
+
+/// Queues a background save of creations and, on success, publishes the
+/// world-reached marker for `super::cache_gc`. Never blocks the title thread.
+pub(crate) fn mark_world_reached() {
+    let _ = send(Job::WorldReached);
 }
 
 /// Hands `blob` to the writer.
@@ -630,6 +646,11 @@ fn send(job: Job) -> bool {
                     Job::Created => {
                         save_created();
                         say("a save of the list");
+                    }
+                    Job::WorldReached => {
+                        if save_created() {
+                            super::created::mark_world_reached();
+                        }
                     }
                 }
             }
@@ -710,6 +731,8 @@ pub(crate) fn end() {
     while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(10));
     }
+    super::cache_gc::touch_active_last_used();
+    crate::shader_cache::touch_last_used();
     say("the end");
 }
 

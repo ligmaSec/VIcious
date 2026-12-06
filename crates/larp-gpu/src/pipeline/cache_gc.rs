@@ -68,9 +68,9 @@ const MAX_UNSEEN_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const SWEEP_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 /// A `.tmp` file left by a killed writer is removed after this.
 const STALE_TMP: Duration = Duration::from_secs(24 * 60 * 60);
-/// Orphan `.lock-*` files whose target directory no longer exists are cleaned
-/// up after this long to avoid Unix inode-unlink lock races.
-const LOCK_ORPHAN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// Minimum age before a sweep refreshes the mtime of a live (seen) blob, so
+/// blob mtimes track last-seen recency rather than original compile time.
+const TOUCH_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Names observed by this process (`blobs::pipeline`).
 static NOTED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
@@ -232,43 +232,6 @@ pub(crate) fn try_lock_exclusive(parent: &Path, name: &str) -> Option<File> {
     Some(file)
 }
 
-/// Removes orphan `.lock-<name>` files in `parent` whose target directory
-/// `parent/<name>` does not exist and whose lock file is older than
-/// [`LOCK_ORPHAN_AGE`].
-#[allow(clippy::incompatible_msrv)] // repo toolchain is pinned to 1.98.1
-pub(crate) fn cleanup_orphan_locks(parent: &Path, now: SystemTime) {
-    if !is_safe_dir(parent) {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(parent) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let Some(target) = name.strip_prefix(".lock-") else {
-            continue;
-        };
-        if target.is_empty() || target.contains(['/', '\\']) || target == "." || target == ".." {
-            continue;
-        }
-        let path = entry.path();
-        if !is_safe_file(&path) || parent.join(target).exists() {
-            continue;
-        }
-        if !is_older_than(&path, now, LOCK_ORPHAN_AGE) {
-            continue;
-        }
-        // Only remove if no process holds a lock on it.
-        if let Ok(file) = OpenOptions::new().read(true).write(true).open(&path)
-            && file.try_lock().is_ok()
-        {
-            drop(file);
-            let _ = std::fs::remove_file(&path);
-        }
-    }
-}
-
 /// Stamps `dir/.last-used` with the current Unix timestamp (seconds).
 pub(crate) fn stamp_last_used(dir: &Path) {
     stamp_last_used_at(dir, SystemTime::now());
@@ -284,22 +247,28 @@ pub(crate) fn stamp_last_used_at(dir: &Path, when: SystemTime) {
     let _ = write_atomic(&dir.join(LAST_USED_FILE), format!("{secs}\n").as_bytes());
 }
 
+/// Reads the explicit `dir/.last-used` marker if present. Returns `None` for
+/// pre-patch folders that have never been stamped yet.
+pub(crate) fn read_stamped_last_used(dir: &Path) -> Option<SystemTime> {
+    let marker = dir.join(LAST_USED_FILE);
+    if !is_safe_file(&marker) {
+        return None;
+    }
+    if let Ok(text) = std::fs::read_to_string(&marker)
+        && let Some(secs) = text.lines().next().and_then(|l| l.trim().parse::<u64>().ok())
+        && let Some(when) = UNIX_EPOCH.checked_add(Duration::from_secs(secs))
+    {
+        return Some(when);
+    }
+    std::fs::symlink_metadata(&marker).ok()?.modified().ok()
+}
+
 /// Reads the last-used timestamp of `dir`: prefers `dir/.last-used`, falling
-/// back (for legacy pre-patch folders) to the newest mtime of `dir` and its
+/// back (for sorting unstamped folders) to the newest mtime of `dir` and its
 /// direct two-hex shard subdirectories.
 pub(crate) fn read_last_used(dir: &Path) -> Option<SystemTime> {
-    let marker = dir.join(LAST_USED_FILE);
-    if is_safe_file(&marker) {
-        if let Ok(text) = std::fs::read_to_string(&marker)
-            && let Some(secs) = text.lines().next().and_then(|l| l.trim().parse::<u64>().ok())
-        {
-            return Some(UNIX_EPOCH + Duration::from_secs(secs));
-        }
-        if let Ok(meta) = std::fs::symlink_metadata(&marker)
-            && let Ok(modified) = meta.modified()
-        {
-            return Some(modified);
-        }
+    if let Some(stamped) = read_stamped_last_used(dir) {
+        return Some(stamped);
     }
     let mut newest = std::fs::symlink_metadata(dir).ok()?.modified().ok()?;
     if let Ok(entries) = std::fs::read_dir(dir) {
@@ -322,6 +291,16 @@ pub(crate) fn read_last_used(dir: &Path) -> Option<SystemTime> {
         }
     }
     Some(newest)
+}
+
+/// Refreshes `.last-used` for this process's active entries folder (called at
+/// exit so multi-day sessions remain fresh).
+pub(crate) fn touch_active_last_used() {
+    if let Some(entries) = blobs::entries_dir()
+        && is_safe_dir(&entries)
+    {
+        stamp_last_used(&entries);
+    }
 }
 
 /// Acquires a shared cross-process lease on `entries` (stored under `root`)
@@ -370,6 +349,9 @@ fn try_acquire_exclusive_entries_lease() -> Option<ExclusiveEntriesGuard> {
     let (root, name) = {
         let mut lease = ENTRIES_LEASE.lock().unwrap_or_else(|e| e.into_inner());
         let (root, name, shared) = lease.take()?;
+        // Refresh `.last-used` before briefly releasing our shared lease so
+        // another host's pruner can never treat this folder as expired.
+        stamp_last_used(&root.join(&name));
         drop(shared);
         (root, name)
     };
@@ -425,7 +407,7 @@ fn run_after_warmup(replay_complete: bool) {
 
     // Translated shader generations first (shares this low-priority thread and
     // respects LARP_CACHE_GC=0, active leases, rollback, and legacy flat grace).
-    crate::shader_cache::prune_after_warmup();
+    crate::shader_cache_gc::prune_after_warmup();
 
     let Some(dir) = blobs::dir().cloned() else {
         return;
@@ -445,7 +427,6 @@ fn run_after_warmup(replay_complete: bool) {
     let began = Instant::now();
     let now = SystemTime::now();
     let hosts = prune_host_folders_at(&dir, &entries, now, HOST_GRACE);
-    cleanup_orphan_locks(&dir, now);
     if hosts > 0 {
         tracing::info!(
             folders = hosts,
@@ -583,8 +564,12 @@ fn should_sweep(prev: Option<&GcState>, key: &str, now: SystemTime, interval: Du
     let Ok(now_secs) = now.duration_since(UNIX_EPOCH).map(|d| d.as_secs()) else {
         return false;
     };
-    // If the clock moved backwards (e.g. dual-boot RTC offset), wait rather
-    // than rescanning on every launch, unless the build key changed above.
+    // If a bogus timestamp lies further in the future than UNSEEN_GRACE, do
+    // not stay wedged forever; minor backwards steps (e.g. dual-boot RTC
+    // offset) wait for the clock rather than rescanning every boot.
+    if prev.last_sweep_unix > now_secs.saturating_add(UNSEEN_GRACE.as_secs()) {
+        return true;
+    }
     now_secs.saturating_sub(prev.last_sweep_unix) >= interval.as_secs()
 }
 
@@ -647,7 +632,11 @@ fn prune_host_folders_at(dir: &Path, current: &Path, now: SystemTime, grace: Dur
         if !is_safe_dir(&path) {
             continue;
         }
-        let Some(last_used) = read_last_used(&path) else {
+        // Pre-patch host folders have no `.last-used` marker yet: stamp them
+        // on first sight so a recently read rollback cache gets the full grace
+        // window instead of being deleted on the first patched launch.
+        let Some(last_used) = read_stamped_last_used(&path) else {
+            stamp_last_used_at(&path, now);
             continue;
         };
         let Ok(age) = now.duration_since(last_used) else {
@@ -785,8 +774,10 @@ fn collect_at(
                         .ok()
                         .and_then(|m| now.duration_since(m).ok())
                         .is_some_and(|age| age > STALE_TMP)
+                    && let Err(e) = std::fs::remove_file(&path)
+                    && e.kind() != std::io::ErrorKind::NotFound
                 {
-                    let _ = std::fs::remove_file(&path);
+                    stats.complete = false;
                 }
                 continue;
             }
@@ -795,13 +786,18 @@ fn collect_at(
             }
             let full_name = format!("{short}{rest}");
             stats.scanned += 1;
-            if names.contains(&full_name) || live_noted(&full_name) || queued(&full_name) {
-                continue;
-            }
             let Ok(modified) = meta.modified() else {
                 stats.complete = false;
                 continue;
             };
+            if names.contains(&full_name) || live_noted(&full_name) || queued(&full_name) {
+                // Refresh mtime of live blobs older than TOUCH_INTERVAL so
+                // unseen-blob age reflects last use, not original compile time.
+                if now.duration_since(modified).is_ok_and(|age| age > TOUCH_INTERVAL) {
+                    touch_mtime(&path, now);
+                }
+                continue;
+            }
             if modified >= start {
                 continue;
             }
@@ -822,72 +818,83 @@ fn collect_at(
         }
     }
 
-    // Apply the soft byte budget to remaining unseen entries (oldest first,
-    // never evicting entries younger than `min_unseen_age`).
-    let mut remaining_bytes: u64 = recent_unseen.iter().map(|c| c.len).sum();
-    let mut to_delete = expired;
-    let mut kept: Vec<Candidate> = Vec::with_capacity(recent_unseen.len());
-    if remaining_bytes > max_unseen_bytes {
-        recent_unseen.sort_by(|a, b| b.age.cmp(&a.age).then_with(|| a.name.cmp(&b.name)));
-        for candidate in recent_unseen {
-            if remaining_bytes > max_unseen_bytes && candidate.age >= min_unseen_age {
-                remaining_bytes = remaining_bytes.saturating_sub(candidate.len);
-                to_delete.push(candidate);
-            } else {
-                kept.push(candidate);
-            }
-        }
-    } else {
-        kept = recent_unseen;
-    }
-
-    stats.kept_unseen = kept.len() as u64;
-    stats.kept_unseen_bytes = kept.iter().map(|c| c.len).sum();
-
-    for candidate in to_delete {
-        // Re-check live state and metadata right before unlink to close any
-        // window with a pipeline requested or replaced during the scan.
+    // Helper: attempt to unlink one candidate after re-verifying live state,
+    // parent shard safety, file safety, and mtime. Returns `Some(deleted_len)`
+    // if unlinked (or already gone), or `None` if kept / failed.
+    let try_unlink = |candidate: &Candidate, stats: &mut CollectStats| -> Option<u64> {
         if live_noted(&candidate.name) || queued(&candidate.name) {
-            stats.kept_unseen += 1;
-            stats.kept_unseen_bytes += candidate.len;
-            continue;
+            return None;
         }
-        let Ok(meta) = std::fs::symlink_metadata(&candidate.path) else {
-            continue;
+        if let Some(parent) = candidate.path.parent()
+            && !is_safe_dir(parent)
+        {
+            return None;
+        }
+        let meta = match std::fs::symlink_metadata(&candidate.path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(candidate.len),
+            Err(_) => {
+                stats.complete = false;
+                return None;
+            }
         };
         if is_reparse_or_symlink(&meta) || !meta.is_file() {
-            continue;
+            return None;
         }
         let Ok(modified) = meta.modified() else {
             stats.complete = false;
-            continue;
+            return None;
         };
         if modified >= start {
-            stats.kept_unseen += 1;
-            stats.kept_unseen_bytes += meta.len();
-            continue;
+            return None;
         }
         match std::fs::remove_file(&candidate.path) {
             Ok(()) => {
                 stats.deleted += 1;
                 stats.deleted_bytes += meta.len();
+                Some(candidate.len)
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(candidate.len),
             Err(_) => {
                 stats.complete = false;
+                None
             }
+        }
+    };
+
+    for candidate in expired {
+        if try_unlink(&candidate, &mut stats).is_none() {
+            stats.kept_unseen += 1;
+            stats.kept_unseen_bytes += candidate.len;
+        }
+    }
+
+    // Apply the soft byte budget to remaining unseen entries (oldest first,
+    // never evicting entries younger than `min_unseen_age`), decrementing
+    // remaining bytes only after an actual deletion succeeds.
+    let mut remaining_bytes: u64 = recent_unseen.iter().map(|c| c.len).sum();
+    if remaining_bytes > max_unseen_bytes {
+        recent_unseen.sort_by(|a, b| b.age.cmp(&a.age).then_with(|| a.name.cmp(&b.name)));
+    }
+    for candidate in recent_unseen {
+        if remaining_bytes > max_unseen_bytes
+            && candidate.age >= min_unseen_age
+            && let Some(freed) = try_unlink(&candidate, &mut stats)
+        {
+            remaining_bytes = remaining_bytes.saturating_sub(freed);
+        } else {
+            stats.kept_unseen += 1;
+            stats.kept_unseen_bytes += candidate.len;
         }
     }
 
     Some(stats)
 }
 
-pub(crate) fn is_older_than(path: &Path, now: SystemTime, age: Duration) -> bool {
-    std::fs::symlink_metadata(path)
-        .and_then(|meta| meta.modified())
-        .ok()
-        .and_then(|modified| now.duration_since(modified).ok())
-        .is_some_and(|old| old > age)
+fn touch_mtime(path: &Path, when: SystemTime) {
+    if let Ok(file) = OpenOptions::new().write(true).open(path) {
+        let _ = file.set_times(std::fs::FileTimes::new().set_modified(when));
+    }
 }
 
 /// Writes `bytes` to `path` via a unique sibling temporary file and atomic
@@ -1164,6 +1171,82 @@ mod tests {
         let incomplete = read_gc_state(&entries).unwrap();
         assert!(should_sweep(Some(&incomplete), &key_a, t0 + Duration::from_secs(1), SWEEP_INTERVAL));
 
+        // Wildly-future clock stamp (> UNSEEN_GRACE ahead) must not wedge GC forever.
+        write_gc_state(&entries, &key_a, t0 + UNSEEN_GRACE + Duration::from_secs(3600), true).unwrap();
+        let future = read_gc_state(&entries).unwrap();
+        assert!(should_sweep(Some(&future), &key_a, t0, SWEEP_INTERVAL));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unstamped_pre_patch_host_folder_gets_full_grace_on_first_sight() {
+        let root = temp("prepatch-host");
+        let now = SystemTime::now();
+        let current = root.join("blobs-0123456789abcdef");
+        let legacy = root.join("blobs-aaaaaaaaaaaaaaaa");
+        fs::create_dir_all(&current).unwrap();
+        fs::create_dir_all(&legacy).unwrap();
+        stamp_last_used_at(&current, now);
+        // `legacy` has no `.last-used` marker yet (pre-patch folder).
+        assert_eq!(prune_host_folders_at(&root, &current, now, HOST_GRACE), 0);
+        assert!(legacy.is_dir(), "unstamped pre-patch host folder must not be deleted on first launch");
+        assert!(legacy.join(LAST_USED_FILE).is_file(), "first sight must stamp .last-used");
+
+        // Still kept within HOST_GRACE, removed once grace expires.
+        assert_eq!(
+            prune_host_folders_at(&root, &current, now + Duration::from_secs(3 * 86_400), HOST_GRACE),
+            0
+        );
+        assert!(legacy.is_dir());
+        assert_eq!(
+            prune_host_folders_at(&root, &current, now + Duration::from_secs(8 * 86_400), HOST_GRACE),
+            1
+        );
+        assert!(!legacy.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collection_refreshes_mtime_of_old_seen_blobs() {
+        let root = temp("touch-seen");
+        let entries = root.join("blobs-0123456789abcdef");
+        fs::create_dir_all(&entries).unwrap();
+        let now = SystemTime::now();
+        let start = now - Duration::from_secs(60);
+        let id = format!("ab{}", "9".repeat(30));
+        let path = write_blob(&entries, &id, &[0u8; 32], now - Duration::from_secs(20 * 86_400));
+
+        let names = HashSet::from([id]);
+        collect_at(
+            &entries,
+            &names,
+            start,
+            now,
+            UNSEEN_GRACE,
+            MIN_UNSEEN_AGE,
+            MAX_UNSEEN_BYTES,
+            &|_| false,
+            &|_| false,
+        )
+        .unwrap();
+
+        let refreshed = fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(
+            now.duration_since(refreshed).unwrap_or_default() < Duration::from_secs(60),
+            "seen blob older than TOUCH_INTERVAL should have its mtime refreshed"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn overflow_last_used_timestamp_does_not_panic() {
+        let root = temp("overflow-ts");
+        let dir = root.join("blobs-0123456789abcdef");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(LAST_USED_FILE), format!("{}\n", u64::MAX)).unwrap();
+        // Falls back to marker mtime cleanly instead of panicking on SystemTime overflow.
+        assert!(read_stamped_last_used(&dir).is_some());
         let _ = fs::remove_dir_all(&root);
     }
 }

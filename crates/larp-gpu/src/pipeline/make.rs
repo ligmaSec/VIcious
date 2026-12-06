@@ -875,10 +875,11 @@ fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
-        let (list, list_complete) = super::created::list_checked();
-        let (containers, containers_complete) = super::created::containers_checked();
-        let world_reached = super::created::world_reached_for_list();
-        let with_variant = super::created::quads();
+        let (list, list_bytes, list_complete) = super::created::list_checked();
+        let (containers, shaders_bytes, containers_complete) = super::created::containers_checked();
+        let (with_variant, quads_complete) = super::created::quads_checked();
+        let world_reached =
+            super::created::world_reached_for_snapshot(list_bytes, shaders_bytes, !with_variant.is_empty());
         let target_sets: HashSet<String> = list
             .iter()
             .filter(|listed| with_variant.contains(&listed.key()))
@@ -905,7 +906,8 @@ fn listed() {
                 variants += 1;
             }
         }
-        let replay_complete = list_complete && containers_complete && without_shader == 0 && world_reached;
+        let replay_complete =
+            list_complete && containers_complete && quads_complete && without_shader == 0 && world_reached;
         LISTED_COMPLETE.store(replay_complete, Ordering::Release);
         tracing::info!(
             listed = list.len(),
@@ -976,10 +978,10 @@ pub fn wait_until_all_made() {
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
-    // The title's second batch is now created and made: persist any newly
-    // noted creations and mark the list world-populated for future GC runs.
-    super::blobs::save_created();
-    super::created::mark_world_reached();
+    // The title's second batch is now created and made: queue a background save
+    // on the blobs writer thread that publishes the world-reached marker only
+    // after the save succeeds (no synchronous disk I/O on the title thread).
+    super::blobs::mark_world_reached();
     tracing::info!(
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
