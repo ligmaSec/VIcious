@@ -4,6 +4,9 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// The retail build the title patches here are for (its image's BLAKE3), as gamingwithhomie's main names it.
+const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
 /// Lets the retail build's per-object tint lookup (`+0x50EB750`) give up
 /// when the object is not in the table. The title probes the table's
 /// 16-slot groups until it finds the key and never stops at an empty slot,
