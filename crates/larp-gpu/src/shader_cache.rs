@@ -501,3 +501,6 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         slot_views,
     })
 }
+
+#[cfg(test)]
+mod tests;

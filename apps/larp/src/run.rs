@@ -143,6 +143,7 @@ pub fn run(
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
+    crate::hooks::tint_lookup_exit(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::widescreen::install(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
