@@ -320,9 +320,12 @@ pub(crate) fn forget(resource: usize) {
     // lines of `placed_in_host_written` were views in memory a released
     // texture had held).
     HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
-    let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(through) = through.as_mut() {
-        through.remove(&resource);
+    let old = {
+        let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
+        through.as_mut().and_then(|through| through.remove(&resource))
+    };
+    if let Some(old) = old {
+        crate::host::retire(old);
     }
 }
 

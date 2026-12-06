@@ -554,7 +554,7 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
         "ray tracing structure",
     )?;
     let scratch =
-        buffer(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?;
+        scratch_buffer(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?;
     crate::host::name(&structure, || "host ray tracing: the empty top level".into());
     let list = host.new_list().ok()?;
     let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
@@ -574,18 +574,31 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
     Some(structure)
 }
 
-/// A device-local buffer that shaders may write, starting in `state`; `what` it is for, as
-/// `crate::host::note_buffer` logs it. Counted as ray tracing's (`crate::hostmem`): every
-/// caller is.
+/// A long-lived device-local buffer that shaders may write, starting in `state`;
+/// `what` it is for, as `crate::host::note_buffer` logs it. Counted as ray
+/// tracing's (`crate::hostmem`): every caller is.
 #[track_caller]
 fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option<ID3D12Resource> {
+    buffer_in(crate::heaps::Kind::Card, size, state, what)
+}
+
+/// A transient per-frame device-local buffer (scratch, decoded inputs, instance
+/// arrays), placed in [`crate::heaps::Kind::CardScratch`] so transient spikes do
+/// not interleave with long-lived structures or sparse chunks.
+#[track_caller]
+fn scratch_buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option<ID3D12Resource> {
+    buffer_in(crate::heaps::Kind::CardScratch, size, state, what)
+}
+
+#[track_caller]
+fn buffer_in(kind: crate::heaps::Kind, size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option<ID3D12Resource> {
     let host = host()?;
     // A piece of a heap of ours (`crate::heaps`): a build writes its
     // structure and uses its scratch as it likes, and the decoded inputs and
     // instance arrays are written before the build reads them.
     if let Some(made) = crate::heaps::buffer(
         &host.device,
-        crate::heaps::Kind::Card,
+        kind,
         crate::hostmem::Pool::RayTracing,
         size.max(256).next_multiple_of(256),
         state,
@@ -924,9 +937,9 @@ unsafe impl Send for Structure {}
 static MAP: Mutex<Option<BTreeMap<u64, Structure>>> = Mutex::new(None);
 
 /// The last answer of each post-build slot of the title's staging buffer (its
-/// address): the layer buffer holding the compacted size and where in its mapping. The title
-/// numbers the slots from 0 in every build call, so at most its per-call limit of them exist.
-static SLOTS: Mutex<BTreeMap<u64, (Arc<PostBuild>, usize)>> = Mutex::new(BTreeMap::new());
+/// address): the layer buffer holding the compacted size, where in its mapping,
+/// and the frame it was recorded on (pruned in [`sweep`]).
+static SLOTS: Mutex<BTreeMap<u64, (Arc<PostBuild>, usize, u64)>> = Mutex::new(BTreeMap::new());
 
 /// The title copies `len` bytes from `from` to `to` on `l` (its `CopyBufferRegion`). True if
 /// `from` is a post-build slot the host answered ([`give_sizes`]): the title's copy of a
@@ -938,7 +951,7 @@ pub(crate) fn size_copied(l: &HostList, to: usize, from: usize, len: u64) -> boo
     if len != 8 {
         return false;
     }
-    let Some((post, at)) = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).get(&(from as u64)).cloned() else {
+    let Some((post, at, _)) = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).get(&(from as u64)).cloned() else {
         return false;
     };
     l.defer_write(to as *mut u8, crate::queue::Written::Mapped(at), 8);
@@ -1108,9 +1121,21 @@ fn end_at(at: u64) {
 /// diagnostics' records of it. Dropped here, with no lock of this module held: its buffer, and
 /// its range of a [`Slab`], live on while a top level or a list holds them.
 fn ended(at: u64, gone: Option<Structure>) {
-    // The heap slots that show it keep it until the title writes them again.
-    if let Some(old) = heap_slots().as_mut().and_then(|s| s.built.remove(&at)) {
-        crate::host::retire(old);
+    if let Some(s) = heap_slots().as_mut() {
+        if let Some(old) = s.built.remove(&at) {
+            crate::host::retire(old);
+        }
+        // Drop each heap slot's strong reference to the ended top level's
+        // `Shown` (and its `Arc<Holds>` of BLAS slabs/spans) once in-flight
+        // GPU work finishes; leave `(title, None)` only if the slot still
+        // points to `at` so a future rebuild at `at` can remake it.
+        for (title, now) in s.by_handle.values_mut() {
+            if *title == at
+                && let Some(old) = now.take()
+            {
+                crate::host::retire(old);
+            }
+        }
     }
     #[cfg(feature = "diagnostics")]
     {
@@ -1683,6 +1708,65 @@ const H_UNREADY: usize = 2;
 const H_DISPATCHES: usize = 3;
 const H_NONE_SHOWN: usize = 4;
 static H: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// Current number of entries in `HEAP_SLOTS.by_handle`, so [`unshow`] avoids
+/// locking on ordinary non-RT descriptor updates.
+static HEAP_SLOTS_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Title slot `handle` no longer holds a structure view: removes it from
+/// `HEAP_SLOTS.by_handle` and retires any `Shown` (and its `Arc<Holds>`) it kept.
+pub(crate) fn unshow(handle: u64) {
+    if HEAP_SLOTS_COUNT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let old = {
+        let mut s = heap_slots();
+        let Some(s) = s.as_mut() else { return };
+        let old = s.by_handle.remove(&handle).and_then(|(_, now)| now);
+        HEAP_SLOTS_COUNT.store(s.by_handle.len(), Ordering::Relaxed);
+        old
+    };
+    if let Some(old) = old {
+        crate::host::retire(old);
+    }
+}
+
+/// Periodic cleanup (called once a second from `crate::host::sweep`):
+/// - drops a stale cached [`LIVE`] table whose bottom levels have changed;
+/// - sweeps stale `HEAP_SLOTS.by_handle` entries even when no shader uses
+///   `heap_structures`;
+/// - prunes old post-build staging entries in [`SLOTS`].
+pub(crate) fn sweep() {
+    {
+        let mut kept = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.as_ref().is_some_and(|(made_at, _)| *made_at != BOTTOMS.load(Ordering::Relaxed)) {
+            *kept = None;
+        }
+    }
+    if HEAP_SLOTS_COUNT.load(Ordering::Relaxed) != 0 {
+        let entries: Vec<(u64, u64)> = heap_slots()
+            .as_ref()
+            .map(|s| s.by_handle.iter().map(|(&h, &(t, _))| (h, t)).collect())
+            .unwrap_or_default();
+        let stale: Vec<u64> = entries
+            .into_iter()
+            .filter(|&(h, t)| crate::descriptor::structure_view_at(h) != Some(t))
+            .map(|(h, _)| h)
+            .collect();
+        if !stale.is_empty() {
+            let mut s = heap_slots();
+            if let Some(s) = s.as_mut() {
+                for h in stale {
+                    if let Some((_, Some(old))) = s.by_handle.remove(&h) {
+                        crate::host::retire(old);
+                    }
+                }
+                HEAP_SLOTS_COUNT.store(s.by_handle.len(), Ordering::Relaxed);
+            }
+        }
+    }
+    let now = crate::frame::current();
+    SLOTS.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, (_, _, frame)| now.saturating_sub(*frame) < 600);
+}
 
 /// Makes the host slot at `at` for the title slot `handle`, which holds a structure view of the
 /// top level at `title`: a structure view of the newest top level built there, else of our empty
@@ -1703,6 +1787,7 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     let Some(shown) = shown else {
         H[H_UNREADY].fetch_add(1, Ordering::Relaxed);
         s.by_handle.insert(handle, (title, None));
+        HEAP_SLOTS_COUNT.store(s.by_handle.len(), Ordering::Relaxed);
         return None;
     };
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -1722,6 +1807,7 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     if let Some((_, Some(old))) = s.by_handle.insert(handle, (title, Some(shown))) {
         crate::host::retire(old);
     }
+    HEAP_SLOTS_COUNT.store(s.by_handle.len(), Ordering::Relaxed);
     Some(resource)
 }
 
@@ -1777,6 +1863,16 @@ impl Drop for Remake {
         let Some(shown) = self.shown.take() else { return };
         H[H_RUN].fetch_add(1, Ordering::Relaxed);
         let handles: Vec<u64> = {
+            // Lock order matches `released` (`MAP`, then `HEAP_SLOTS`): do not
+            // resurrect a top level in `s.built` if `ended` already removed it
+            // while this build submission was in flight.
+            let m = map();
+            let alive = m.as_ref().and_then(|m| m.get(&self.dest)).is_some_and(|s| s.top && s.gpu == shown.gpu);
+            if !alive {
+                drop(m);
+                crate::host::retire(shown);
+                return;
+            }
             let mut s = heap_slots();
             let s = s.get_or_insert_with(Slots::default);
             let gpu = shown.gpu;
@@ -1801,6 +1897,7 @@ impl Drop for Remake {
                         crate::host::retire(old);
                     }
                 }
+                HEAP_SLOTS_COUNT.store(s.by_handle.len(), Ordering::Relaxed);
             }
         }
         for handle in now {
@@ -1838,6 +1935,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
                 crate::host::retire(old);
             }
         }
+        HEAP_SLOTS_COUNT.store(s.by_handle.len(), Ordering::Relaxed);
         s.by_handle.iter().filter(|(_, (_, now))| now.is_none()).map(|(&h, _)| h).collect()
     };
     for handle in unmade {
@@ -2923,7 +3021,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let mut passes = false;
     let mut written: Vec<ID3D12Resource> = Vec::new();
     if decoded > 0
-        && let Some(out) = buffer(decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing decoded inputs")
+        && let Some(out) = scratch_buffer(decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing decoded inputs")
     {
         // SAFETY: a live buffer.
         let base = unsafe { out.GetGPUVirtualAddress() };
@@ -2991,7 +3089,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // No room for its instance array: the top level gets no host structure.
             continue;
         };
-        let Some(out) = buffer(u64::from(job.count) * 64, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing instances")
+        let Some(out) = scratch_buffer(u64::from(job.count) * 64, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing instances")
         else {
             continue;
         };
@@ -3297,7 +3395,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let scratch = if scratch_len == 0 {
         None
     } else {
-        let Some(scratch) = buffer(scratch_len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch") else {
+        let Some(scratch) = scratch_buffer(scratch_len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch") else {
             // The structures stay mapped but unbuilt this time: they are taken out.
             let mut m = map();
             for (_, k, _) in &descs {
@@ -3420,7 +3518,10 @@ fn give_sizes(
             if crate::regions::owned(dest as usize, 8) {
                 let from = post.data as usize + 8 * *slot as usize;
                 l.defer_write(dest as *mut u8, crate::queue::Written::Mapped(from), 8);
-                SLOTS.lock().unwrap_or_else(|e| e.into_inner()).insert(dest, (post.clone(), from));
+                SLOTS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(dest, (post.clone(), from, crate::frame::current()));
                 continue;
             }
             let Some(copy) = crate::shadow::find(dest, 8).filter(|c| c.left(dest) >= 8 && !c.owned() && !c.uploaded())

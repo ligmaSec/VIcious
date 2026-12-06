@@ -158,13 +158,15 @@ fn look() -> (Option<Figures>, u64) {
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
         return (l.figures, l.heaps);
     }
+    let heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    let own_card = crate::hostmem::card_total(heaps);
     let asked = ASKED.load(Relaxed);
     l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
         budget: if asked == 0 { system } else { system.min(asked) },
         system,
-        used,
+        used: used.max(own_card),
     });
-    l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    l.heaps = heaps;
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);

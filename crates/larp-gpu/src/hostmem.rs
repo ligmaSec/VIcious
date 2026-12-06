@@ -323,6 +323,18 @@ impl Account {
     }
 }
 
+/// What the layer itself holds on the card (`BYTES` + free space in
+/// `crate::heaps` + `tex_heaps` from `crate::texheap::bytes()`), read
+/// lock-free from atomics so `crate::cardmem::look()` can lower-bound the
+/// system's reported usage without calling `texheap::bytes()` twice.
+pub(crate) fn card_total(tex_heaps: u64) -> u64 {
+    let pools: u64 = BYTES.iter().map(|b| b[Place::Card as usize].load(Ordering::Relaxed)).sum();
+    let heaps_free = HEAPS[Place::Card as usize]
+        .load(Ordering::Relaxed)
+        .saturating_sub(IN_HEAPS[Place::Card as usize].load(Ordering::Relaxed));
+    pools + heaps_free + tex_heaps
+}
+
 /// Reads the account: atomics, and D3D12 Memory Allocator's own counts
 /// (`crate::texheap::bytes`, under the allocator's budget lock, which it
 /// writes only when it asks the system for the budget; no lock of the
