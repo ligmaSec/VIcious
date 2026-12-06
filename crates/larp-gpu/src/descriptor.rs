@@ -708,6 +708,77 @@ fn constant_of(i: u32, generation: u32) -> View {
     View::Constant(payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
 }
 
+/// Zeroes struct padding, inactive union tail words, and unused console tail
+/// words (`desc[12..15]`) in a placed view description so stack leftovers in
+/// unread words do not multiply distinct [`Shape`] or fallback [`Views`]
+/// entries.
+///
+/// Layouts follow x64 `D3D12_RESOURCE_DESC`, `D3D12_SHADER_RESOURCE_VIEW_DESC`,
+/// and `D3D12_UNORDERED_ACCESS_VIEW_DESC`:
+/// - `resource[1]` (padding before `Alignment`), `resource[13]` (tail padding).
+/// - When `resource[0] == 1` (`BUFFER`), host buffer consumers read the buffer
+///   union members regardless of `desc[1]`, so only `desc[9]` (plus `desc[3]`
+///   for SRV) is zeroed.
+/// - Otherwise:
+///   - SRV: `desc[3]` (padding before union), then inactive words in
+///     `desc[4..10]` by `D3D12_SRV_DIMENSION` (`desc[1]`); unknown dimensions
+///     keep `desc[4..10]`.
+///   - UAV: inactive words in `desc[2..10]` by `D3D12_UAV_DIMENSION`
+///     (`desc[1]`); unknown dimensions keep `desc[2..10]`.
+/// - `desc[10..12]` (64-bit GPU address or mip handle) and `desc[15]` (console
+///   flags word written by the title) are preserved.
+fn without_padding(unordered: bool, mut resource: [u32; 14], mut desc: [u32; 16]) -> ([u32; 14], [u32; 16]) {
+    const BUFFER: u32 = 1;
+    resource[1] = 0;
+    resource[13] = 0;
+    if resource[0] == BUFFER {
+        if !unordered {
+            desc[3] = 0;
+        }
+        desc[9] = 0;
+    } else if unordered {
+        match desc[1] {
+            1 => desc[9] = 0,          // BUFFER
+            2 => desc[3..10].fill(0),  // TEXTURE1D
+            3 => desc[5..10].fill(0),  // TEXTURE1DARRAY
+            4 => desc[4..10].fill(0),  // TEXTURE2D
+            5 => desc[6..10].fill(0),  // TEXTURE2DARRAY
+            6 => desc[2..10].fill(0),  // TEXTURE2DMS (dummy field only)
+            7 => desc[4..10].fill(0),  // TEXTURE2DMSARRAY
+            8 => desc[5..10].fill(0),  // TEXTURE3D
+            _ => {}
+        }
+    } else {
+        desc[3] = 0;
+        match desc[1] {
+            1 => desc[9] = 0,          // BUFFER
+            2 => desc[7..10].fill(0),  // TEXTURE1D
+            3 => desc[9] = 0,          // TEXTURE1DARRAY
+            4 => desc[8..10].fill(0),  // TEXTURE2D
+            5 => {}                    // TEXTURE2DARRAY (uses all 6 union words)
+            6 => desc[4..10].fill(0),  // TEXTURE2DMS (dummy field only)
+            7 => desc[6..10].fill(0),  // TEXTURE2DMSARRAY
+            8 => desc[7..10].fill(0),  // TEXTURE3D
+            9 => desc[7..10].fill(0),  // TEXTURECUBE
+            10 => desc[9] = 0,         // TEXTURECUBEARRAY
+            11 => desc[6..10].fill(0), // RAYTRACING_ACCELERATION_STRUCTURE (preserves Location [4..6])
+            _ => {}
+        }
+    }
+    desc[12..15].fill(0);
+    (resource, desc)
+}
+
+fn canonical_placed(view: View) -> View {
+    match view {
+        View::Placed(unordered, resource, desc) => {
+            let (resource, desc) = without_padding(unordered, resource, desc);
+            View::Placed(unordered, resource, desc)
+        }
+        other => other,
+    }
+}
+
 /// A placed view's shape and its address.
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
     let mut rest = [0u32; 14];
@@ -757,12 +828,27 @@ impl Views {
             Err(place) => place,
         };
         if self.shapes >= SHAPES {
+            static FULL: std::sync::Once = std::sync::Once::new();
+            FULL.call_once(|| {
+                tracing::warn!(
+                    shapes = self.shapes,
+                    cap = SHAPES,
+                    "placed view shapes: shape table is full; new placed views fall back to the view table"
+                );
+            });
             return None;
         }
         let at = self.shapes;
         let page = SHAPE_PAGES[at / SHAPE_PAGE].get_or_init(|| (0..SHAPE_PAGE).map(|_| std::sync::OnceLock::new()).collect());
         let _ = page[at % SHAPE_PAGE].set(shape);
         self.shapes += 1;
+        if self.shapes == SHAPES / 2 {
+            tracing::warn!(
+                shapes = self.shapes,
+                cap = SHAPES,
+                "placed view shapes: half of the shape table is full"
+            );
+        }
         SHAPE_INDEX[place].store(at as u32 + 1, std::sync::atomic::Ordering::Release);
         Some(at as u32)
     }
@@ -1472,6 +1558,7 @@ pub(crate) fn write_mip_view(handle: u64, view: View) {
 /// under that lock ([`apart_from_makings`]), so a making reads both before
 /// the write or both after it.
 fn event_record(handle: u64, view: View) {
+    let view = canonical_placed(view);
     let host = view.clone();
     let [i, generation] = words_for(view);
     let carried = stage::carry(&host, i, generation);
@@ -1530,6 +1617,7 @@ fn placed_record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
+    let view = canonical_placed(view);
     let host = view.clone();
     let [i, generation] = words_for(view);
     let carried = stage::carry(&host, i, generation);
@@ -1725,3 +1813,309 @@ static FUNCTIONS: Table<24> = {
     f[10] = start as *const (); // 0x50 GPU
     Table(f)
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::{offset_of, size_of};
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    #[test]
+    fn placed_desc_padding_layout_matches_d3d12() {
+        assert_eq!(D3D12_RESOURCE_DIMENSION_BUFFER.0, 1);
+        assert_eq!(size_of::<D3D12_RESOURCE_DESC>(), 14 * 4);
+        assert_eq!(offset_of!(D3D12_RESOURCE_DESC, Dimension), 0);
+        assert_eq!(offset_of!(D3D12_RESOURCE_DESC, Alignment), 2 * 4);
+        assert_eq!(offset_of!(D3D12_RESOURCE_DESC, Flags), 12 * 4);
+
+        assert_eq!(D3D12_SRV_DIMENSION_BUFFER.0, 1);
+        assert_eq!(D3D12_SRV_DIMENSION_TEXTURE1D.0, 2);
+        assert_eq!(D3D12_SRV_DIMENSION_TEXTURE1DARRAY.0, 3);
+        assert_eq!(D3D12_SRV_DIMENSION_TEXTURE2D.0, 4);
+        assert_eq!(D3D12_SRV_DIMENSION_TEXTURE2DARRAY.0, 5);
+        assert_eq!(D3D12_SRV_DIMENSION_TEXTURE2DMS.0, 6);
+        assert_eq!(D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY.0, 7);
+        assert_eq!(D3D12_SRV_DIMENSION_TEXTURE3D.0, 8);
+        assert_eq!(D3D12_SRV_DIMENSION_TEXTURECUBE.0, 9);
+        assert_eq!(D3D12_SRV_DIMENSION_TEXTURECUBEARRAY.0, 10);
+        assert_eq!(D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0, 11);
+
+        assert_eq!(size_of::<D3D12_SHADER_RESOURCE_VIEW_DESC>(), 10 * 4);
+        assert_eq!(offset_of!(D3D12_SHADER_RESOURCE_VIEW_DESC, Shader4ComponentMapping), 2 * 4);
+        assert_eq!(offset_of!(D3D12_SHADER_RESOURCE_VIEW_DESC, Anonymous), 4 * 4);
+        // Flags is at bytes 16..20 (descriptor word 8); bytes 20..24 are tail padding (word 9).
+        assert_eq!(size_of::<D3D12_BUFFER_SRV>(), 6 * 4);
+        assert_eq!(offset_of!(D3D12_BUFFER_SRV, Flags), 4 * 4);
+        assert_eq!(size_of::<D3D12_TEX1D_SRV>(), 3 * 4);
+        assert_eq!(size_of::<D3D12_TEX1D_ARRAY_SRV>(), 5 * 4);
+        assert_eq!(size_of::<D3D12_TEX2D_SRV>(), 4 * 4);
+        assert_eq!(size_of::<D3D12_TEX2D_ARRAY_SRV>(), 6 * 4);
+        assert_eq!(size_of::<D3D12_TEX2DMS_SRV>(), 4);
+        assert_eq!(size_of::<D3D12_TEX2DMS_ARRAY_SRV>(), 2 * 4);
+        assert_eq!(size_of::<D3D12_TEX3D_SRV>(), 3 * 4);
+        assert_eq!(size_of::<D3D12_TEXCUBE_SRV>(), 3 * 4);
+        assert_eq!(size_of::<D3D12_TEXCUBE_ARRAY_SRV>(), 5 * 4);
+        assert_eq!(size_of::<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV>(), 2 * 4);
+
+        assert_eq!(D3D12_UAV_DIMENSION_BUFFER.0, 1);
+        assert_eq!(D3D12_UAV_DIMENSION_TEXTURE1D.0, 2);
+        assert_eq!(D3D12_UAV_DIMENSION_TEXTURE1DARRAY.0, 3);
+        assert_eq!(D3D12_UAV_DIMENSION_TEXTURE2D.0, 4);
+        assert_eq!(D3D12_UAV_DIMENSION_TEXTURE2DARRAY.0, 5);
+        assert_eq!(D3D12_UAV_DIMENSION_TEXTURE2DMS.0, 6);
+        assert_eq!(D3D12_UAV_DIMENSION_TEXTURE2DMSARRAY.0, 7);
+        assert_eq!(D3D12_UAV_DIMENSION_TEXTURE3D.0, 8);
+
+        assert_eq!(size_of::<D3D12_UNORDERED_ACCESS_VIEW_DESC>(), 10 * 4);
+        assert_eq!(offset_of!(D3D12_UNORDERED_ACCESS_VIEW_DESC, ViewDimension), 4);
+        assert_eq!(offset_of!(D3D12_UNORDERED_ACCESS_VIEW_DESC, Anonymous), 2 * 4);
+        // Flags is at bytes 24..28 (descriptor word 8); bytes 28..32 are tail padding (word 9).
+        assert_eq!(size_of::<D3D12_BUFFER_UAV>(), 8 * 4);
+        assert_eq!(offset_of!(D3D12_BUFFER_UAV, Flags), 6 * 4);
+        assert_eq!(size_of::<D3D12_TEX1D_UAV>(), 4);
+        assert_eq!(size_of::<D3D12_TEX1D_ARRAY_UAV>(), 3 * 4);
+        assert_eq!(size_of::<D3D12_TEX2D_UAV>(), 2 * 4);
+        assert_eq!(size_of::<D3D12_TEX2D_ARRAY_UAV>(), 4 * 4);
+        assert_eq!(size_of::<D3D12_TEX2DMS_UAV>(), 4);
+        assert_eq!(size_of::<D3D12_TEX2DMS_ARRAY_UAV>(), 2 * 4);
+        assert_eq!(size_of::<D3D12_TEX3D_UAV>(), 3 * 4);
+    }
+
+    #[test]
+    fn without_padding_zeros_only_inactive_words_and_deduplicates_shapes() {
+        let srv_cases: &[(u32, usize)] = &[
+            (1, 9),   // BUFFER: active 4..9
+            (2, 7),   // TEXTURE1D: active 4..7
+            (3, 9),   // TEXTURE1DARRAY: active 4..9
+            (4, 8),   // TEXTURE2D: active 4..8
+            (5, 10),  // TEXTURE2DARRAY: active 4..10
+            (6, 4),   // TEXTURE2DMS: dummy only
+            (7, 6),   // TEXTURE2DMSARRAY: active 4..6
+            (8, 7),   // TEXTURE3D: active 4..7
+            (9, 7),   // TEXTURECUBE: active 4..7
+            (10, 9),  // TEXTURECUBEARRAY: active 4..9
+            (11, 6),  // RTAS: active 4..6
+            (99, 10), // unknown: preserve 4..10
+        ];
+        for &(dim, active_end) in srv_cases {
+            let mut r1 = [0x1111_0000; 14];
+            r1[0] = if dim == 1 { 1 } else { 3 };
+            let mut r2 = r1;
+            r1[1] = 0xDEAD_BEEF;
+            r1[13] = 0xCAFE_BABE;
+            r2[1] = 0x1234_5678;
+            r2[13] = 0x9ABC_DEF0;
+
+            let mut d1 = [0u32; 16];
+            for (idx, w) in d1.iter_mut().enumerate() {
+                *w = 0xA000 + idx as u32;
+            }
+            d1[1] = dim;
+            let mut d2 = d1;
+            d2[3] ^= 0xFFFF_FFFF;
+            for w in &mut d2[active_end..10] {
+                *w ^= 0x5555_AAAA;
+            }
+            for w in &mut d2[12..15] {
+                *w ^= 0x3333_CCCC;
+            }
+
+            let (cr1, cd1) = without_padding(false, r1, d1);
+            let (cr2, cd2) = without_padding(false, r2, d2);
+            assert_eq!(cr1, cr2, "SRV dim {dim} resource");
+            assert_eq!(cd1, cd2, "SRV dim {dim} desc");
+            assert_eq!(cr1[1], 0);
+            assert_eq!(cr1[13], 0);
+            assert_eq!(cr1[0], r1[0]);
+            assert_eq!(cr1[2..13], r1[2..13]);
+            assert_eq!(cd1[3], 0);
+            assert_eq!(cd1[0..3], d1[0..3]);
+            assert_eq!(cd1[4..active_end], d1[4..active_end]);
+            assert!(cd1[active_end..10].iter().all(|&w| w == 0));
+            assert_eq!(cd1[10..12], d1[10..12]);
+            assert_eq!(cd1[12..15], [0; 3]);
+            assert_eq!(cd1[15], d1[15]);
+        }
+
+        let uav_cases: &[(u32, usize)] = &[
+            (1, 9),   // BUFFER: active 2..9
+            (2, 3),   // TEXTURE1D: active 2..3
+            (3, 5),   // TEXTURE1DARRAY: active 2..5
+            (4, 4),   // TEXTURE2D: active 2..4
+            (5, 6),   // TEXTURE2DARRAY: active 2..6
+            (6, 2),   // TEXTURE2DMS: dummy only
+            (7, 4),   // TEXTURE2DMSARRAY: active 2..4
+            (8, 5),   // TEXTURE3D: active 2..5
+            (99, 10), // unknown: preserve 2..10
+        ];
+        for &(dim, active_end) in uav_cases {
+            let mut r1 = [0x2222_0000; 14];
+            r1[0] = if dim == 1 { 1 } else { 3 };
+            let mut r2 = r1;
+            r1[1] = 0x11;
+            r2[1] = 0x22;
+            r1[13] = 0x33;
+            r2[13] = 0x44;
+
+            let mut d1 = [0u32; 16];
+            for (idx, w) in d1.iter_mut().enumerate() {
+                *w = 0xB000 + idx as u32;
+            }
+            d1[1] = dim;
+            let mut d2 = d1;
+            for w in &mut d2[active_end..10] {
+                *w ^= 0x7777_8888;
+            }
+            for w in &mut d2[12..15] {
+                *w ^= 0x9999_6666;
+            }
+
+            let (cr1, cd1) = without_padding(true, r1, d1);
+            let (cr2, cd2) = without_padding(true, r2, d2);
+            assert_eq!(cr1, cr2, "UAV dim {dim} resource");
+            assert_eq!(cd1, cd2, "UAV dim {dim} desc");
+            assert_eq!(cd1[0..active_end], d1[0..active_end]);
+            assert!(cd1[active_end..10].iter().all(|&w| w == 0));
+            assert_eq!(cd1[10..12], d1[10..12]);
+            assert_eq!(cd1[12..15], [0; 3]);
+            assert_eq!(cd1[15], d1[15]);
+        }
+
+        // Buffer resource with non-buffer desc[1]: preserve buffer union words (4..9 SRV, 2..9 UAV).
+        let mut r_buf = [0x3333_0000; 14];
+        r_buf[0] = 1; // BUFFER
+        let mut d_buf = [0xC000; 16];
+        d_buf[1] = 4; // TEXTURE2D in view dim, but resource is BUFFER
+        let (_, cd_srv) = without_padding(false, r_buf, d_buf);
+        assert_eq!(cd_srv[3], 0);
+        assert_eq!(cd_srv[4..9], d_buf[4..9]);
+        assert_eq!(cd_srv[9], 0);
+        let (_, cd_uav) = without_padding(true, r_buf, d_buf);
+        assert_eq!(cd_uav[2..9], d_buf[2..9]);
+        assert_eq!(cd_uav[9], 0);
+    }
+
+    #[test]
+    fn placed_and_event_writers_canonicalize_and_round_trip() {
+        let mut slot_a = [0u32; 8];
+        let mut slot_b = [0u32; 8];
+        let mut slot_c = [0u32; 8];
+        let addr_a = slot_a.as_mut_ptr() as u64;
+        let addr_b = slot_b.as_mut_ptr() as u64;
+        let addr_c = slot_c.as_mut_ptr() as u64;
+
+        // 1. Buffer SRV through placed_record: differing padding -> same record; differing active word -> different record.
+        let mut r1 = [0u32; 14];
+        r1[0] = 1; // BUFFER
+        r1[1] = 0x1234;
+        r1[4] = 4096;
+        r1[13] = 0x5678;
+        let mut r2 = r1;
+        r2[1] = 0x9ABC;
+        r2[13] = 0xDEF0;
+
+        let mut d1 = [0u32; 16];
+        d1[0] = 39;
+        d1[1] = 1;
+        d1[3] = 0xAAAA;
+        d1[6] = 64;
+        d1[9] = 0xBBBB;
+        d1[10] = 0x1000;
+        d1[12] = 0x1111;
+        d1[15] = 3;
+        let mut d2 = d1;
+        d2[3] = 0xCCCC;
+        d2[9] = 0xDDDD;
+        d2[12] = 0x2222;
+        let mut d3 = d1;
+        d3[6] = 128; // active NumElements differs
+
+        let read = |addr: u64| {
+            let [tag, i, generation] = read_record::<3>(addr);
+            assert_eq!(tag, VIEW_TAG);
+            (i, generation)
+        };
+
+        placed_record(addr_a, View::Placed(false, r1, d1));
+        placed_record(addr_b, View::Placed(false, r2, d2));
+        placed_record(addr_c, View::Placed(false, r1, d3));
+
+        let rec_a = read(addr_a);
+        let rec_b = read(addr_b);
+        let rec_c = read(addr_c);
+        assert_eq!(rec_a, rec_b);
+        assert_ne!(rec_a, rec_c);
+        assert_eq!(rec_a.1 >> KIND_SHIFT, PLACED);
+        assert_eq!(placed_of(rec_a.0, rec_a.1), Some(canonical_placed(View::Placed(false, r1, d1))));
+
+        // 2. Buffer UAV through placed_record: differing padding -> same record;
+        //    differing desc[3] (FirstElement high word, active on UAV) -> distinct record.
+        let mut u2 = d1;
+        u2[9] = 0xDDDD;
+        u2[12] = 0x2222;
+        let mut u3 = d1;
+        u3[3] = 0xCCCC;
+        placed_record(addr_a, View::Placed(true, r1, d1));
+        placed_record(addr_b, View::Placed(true, r2, u2));
+        placed_record(addr_c, View::Placed(true, r1, u3));
+        let uav_a = read(addr_a);
+        let uav_b = read(addr_b);
+        let uav_c = read(addr_c);
+        assert_eq!(uav_a, uav_b);
+        assert_ne!(uav_a, uav_c);
+        assert_eq!(uav_a.1 >> KIND_SHIFT, PLACED);
+        assert_eq!(placed_of(uav_a.0, uav_a.1), Some(canonical_placed(View::Placed(true, r1, d1))));
+
+        // 3. Mip-handle texture SRV through write_mip_view -> event_record: differing padding -> same MIP record.
+        let mip_handle = crate::mips::from_record(0x4321);
+        let mut rt1 = [0u32; 14];
+        rt1[0] = 3; // TEXTURE2D
+        rt1[1] = 0x1111;
+        rt1[4] = 512;
+        rt1[6] = 512;
+        rt1[13] = 0x2222;
+        let mut rt2 = rt1;
+        rt2[1] = 0x3333;
+        rt2[13] = 0x4444;
+        let mut dt1 = [0u32; 16];
+        dt1[0] = 28;
+        dt1[1] = 4; // TEXTURE2D
+        dt1[3] = 0x5555;
+        dt1[5] = 4; // MipLevels
+        dt1[8] = 0x6666; // inactive union tail
+        dt1[9] = 0x7777;
+        dt1[10] = mip_handle as u32;
+        dt1[11] = (mip_handle >> 32) as u32;
+        dt1[13] = 0x8888;
+        dt1[15] = 3;
+        let mut dt2 = dt1;
+        dt2[3] = 0x9999;
+        dt2[8] = 0xAAAA;
+        dt2[9] = 0xBBBB;
+        dt2[13] = 0xCCCC;
+
+        write_mip_view(addr_a, View::Placed(false, rt1, dt1));
+        write_mip_view(addr_b, View::Placed(false, rt2, dt2));
+        let mip_a = read(addr_a);
+        let mip_b = read(addr_b);
+        assert_eq!(mip_a, mip_b);
+        assert_eq!(mip_a.1 >> KIND_SHIFT, MIP);
+        assert_eq!(placed_of(mip_a.0, mip_a.1), Some(canonical_placed(View::Placed(false, rt1, dt1))));
+
+        // 4. Fallback Views::entry path (address >= 1 << PLACED_ADDRESS_BITS): differing padding -> same table entry.
+        let mut df1 = d1;
+        df1[10] = 0x2000;
+        df1[11] = 1 << (PLACED_ADDRESS_BITS - 32); // forces words_for to fall through to Views::entry
+        let mut df2 = df1;
+        df2[3] = 0xEEEE;
+        df2[9] = 0xFFFF;
+        df2[14] = 0xABCD;
+        placed_record(addr_a, View::Placed(false, r1, df1));
+        placed_record(addr_b, View::Placed(false, r2, df2));
+        let fb_a = read(addr_a);
+        let fb_b = read(addr_b);
+        assert_eq!(fb_a, fb_b);
+        assert_eq!(fb_a.1 >> KIND_SHIFT, 0);
+        assert_eq!(view_at(fb_a.0, fb_a.1), Some(canonical_placed(View::Placed(false, r1, df1))));
+    }
+}
