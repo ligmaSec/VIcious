@@ -18,6 +18,7 @@ mod shader;
 mod stamp;
 mod subrender;
 mod translate;
+mod widescreen;
 
 use std::path::PathBuf;
 

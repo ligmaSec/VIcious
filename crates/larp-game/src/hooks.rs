@@ -348,6 +348,18 @@ pub struct Capacities {
     /// bytes (three in the placer, one in the page allocation). No other
     /// code names the table.
     pub alias_page_table_uses: [(usize, [u8; 3]); 4],
+    /// Call site in back-buffer creation (`0x247AD64 -> 0x5C8F990`) that
+    /// registers the bump pool descriptor (`[r8+8]` holds its byte size).
+    /// Hooked to raise the pool above the 192 MiB floor when ultrawide
+    /// output + UI overlay planes need more room.
+    pub backbuffer_pool_create: CallSite,
+    /// Target RVA of `backbuffer_pool_create`.
+    pub backbuffer_pool_create_target: usize,
+    /// Offsets in `g_devcfg` of the boot output size (`[u32; 2]`), UI
+    /// overlay plane size (`[u32; 2]`), and UI overlay enable flag (`u8`).
+    pub devcfg_output: usize,
+    pub devcfg_ui: usize,
+    pub devcfg_ui_overlay: usize,
 }
 
 /// The title's range allocator with 16-bit node indices (its node array
@@ -1237,6 +1249,40 @@ pub struct PromptMovies {
     pub as3_release_2: usize,
 }
 
+/// Arbitrary-resolution, ultrawide aspect ratio, and FOV scale hooks
+/// (`apps/larp/src/widescreen.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct Widescreen {
+    /// `call 0x5C46E90` inside `frame_settings_fill_device_cfg` (`0x1E0FB30`):
+    /// looks up the requested resolution in the title's fixed five-mode list
+    /// and overwrites `[rsi+0x114]` if matched. For custom sizes our wrapper
+    /// preserves the requested dimensions while keeping the matched mode's
+    /// refresh rate.
+    pub boot_mode_lookup: CallSite,
+    pub boot_mode_lookup_target: usize,
+    /// `call 0x73C790` inside the cached-aspect updater (`0x73C770`), which
+    /// stores the returned aspect into `0x6C32270` (read by `0x73C0D0`).
+    /// For non-16:9 outputs our wrapper supplies the true output aspect while
+    /// leaving `0x73C790` untouched for UI classification.
+    pub aspect_update_call: CallSite,
+    pub aspect_update_target: usize,
+    /// `call 0x3DDC350` inside the camera FOV calculator (`0x4163180`):
+    /// divides `fov * (16/9)` by the returned aspect, which shrinks vertical
+    /// FOV (Vert-) on aspects wider than 16:9. Returning `16/9` for aspects
+    /// wider than 16:9 keeps Hor+ framing.
+    pub fov_aspect_call: CallSite,
+    pub fov_aspect_target: usize,
+    /// `call 0x4163180` inside camera projection setup (`0x41621D8`): applies
+    /// the user's live `fov_scale` multiplier to `[camera + camera_fov_at]`
+    /// and clamps to `[1.0, 130.0]`.
+    pub fov_apply_call: CallSite,
+    pub fov_apply_target: usize,
+    /// Offset of the vertical FOV float (degrees) in the camera struct.
+    pub camera_fov_at: usize,
+    /// Offset in `g_devcfg` of the boot output size (`[u32; 2]`).
+    pub devcfg_output: usize,
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1270,6 +1316,7 @@ pub struct Hooks {
     pub wcheap: Option<WcHeapWrites>,
     pub upscaler_mode: Option<UpscalerMode>,
     pub capacities: Option<Capacities>,
+    pub widescreen: Option<Widescreen>,
     pub range_allocator: Option<RangeAllocator>,
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
@@ -1708,6 +1755,38 @@ const HOOKS: &[Hooks] = &[Hooks {
             (0x247_40EC, [0x4C, 0x8D, 0x1D]),
             (0x5EB_278D, [0x4C, 0x8D, 0x05]),
         ],
+        backbuffer_pool_create: CallSite {
+            rva: 0x247_AD64,
+            bytes: [0xE8, 0x27, 0x4C, 0x81, 0x03],
+        },
+        backbuffer_pool_create_target: 0x5C8_F990,
+        devcfg_output: 0xA94_38CC,
+        devcfg_ui: 0xA94_38EC,
+        devcfg_ui_overlay: 0xA94_38F4,
+    }),
+    widescreen: Some(Widescreen {
+        boot_mode_lookup: CallSite {
+            rva: 0x1E0_FD1E,
+            bytes: [0xE8, 0x6D, 0x71, 0xE3, 0x03],
+        },
+        boot_mode_lookup_target: 0x5C4_6E90,
+        aspect_update_call: CallSite {
+            rva: 0x73_C774,
+            bytes: [0xE8, 0x17, 0x00, 0x00, 0x00],
+        },
+        aspect_update_target: 0x73_C790,
+        fov_aspect_call: CallSite {
+            rva: 0x416_323B,
+            bytes: [0xE8, 0x10, 0x91, 0xC7, 0xFF],
+        },
+        fov_aspect_target: 0x3DD_C350,
+        fov_apply_call: CallSite {
+            rva: 0x416_21D8,
+            bytes: [0xE8, 0xA3, 0x0F, 0x00, 0x00],
+        },
+        fov_apply_target: 0x416_3180,
+        camera_fov_at: 0x70,
+        devcfg_output: 0xA94_38CC,
     }),
     range_allocator: Some(RangeAllocator {
         // push rsi; push rdi; push rbp; push rbx; sub rsp, 28h.

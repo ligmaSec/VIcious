@@ -41,7 +41,9 @@ Optional environment variables:
                                        UMA patch (vkd3d-proton-strix-halo/) and turn the patch on.
                                        Experimental: that build has not been run in the game
   CONSOLE=series-x|series-s            Target console profile (default: series-x)
-  RESOLUTION=3840x2160|2560x1440|...   Override output resolution (LARP_RESOLUTION)
+  RESOLUTION=auto|3440x1440|...        Override output resolution (LARP_RESOLUTION; auto or even WxH, 4:3..32:9)
+  FOV_SCALE=1.0                        Override camera FOV multiplier 0.5-2.0 (LARP_FOV_SCALE)
+  UPSCALER=off|dlss|fsr                Override upscaler selection (LARP_UPSCALER)
   FRAME_RATE=30|40|60                  Override options.ini frame_rate cap
   STREAM_BUDGET=default|<MB>           Override options.ini stream_budget
   LICENSES=ultimate,vice_city         Named offline add-ons from options.ini licenses (also LARP_LICENSES)
@@ -1090,6 +1092,8 @@ fi
 # Save supported user overrides before cleaning inherited LARP_* variables
 NO_NETNS="${LARP_NO_NETNS:-0}"
 USER_RESOLUTION="${RESOLUTION:-${LARP_RESOLUTION:-}}"
+USER_FOV_SCALE="${FOV_SCALE:-${LARP_FOV_SCALE:-}}"
+USER_UPSCALER="${UPSCALER:-${LARP_UPSCALER:-}}"
 USER_HDR="${HDR:-${LARP_HDR:-}}"
 USER_HDR_PEAK="${HDR_PEAK:-${LARP_HDR_PEAK:-}}"
 USER_HDR_PAPER_WHITE="${HDR_PAPER_WHITE:-${LARP_HDR_PAPER_WHITE:-}}"
@@ -1149,6 +1153,8 @@ elif [ -d "$BIN/fsr" ]; then LARP_FSR_PATH="$(win_path "$BIN/fsr")"; export LARP
 if [ -n "$USER_SDL_PATH" ]; then LARP_SDL_PATH="$(win_path "$USER_SDL_PATH")"; export LARP_SDL_PATH;
 elif [ -f "$BIN/SDL3.dll" ]; then LARP_SDL_PATH="$(win_path "$BIN")"; export LARP_SDL_PATH; fi
 if [ -n "$USER_RESOLUTION" ]; then export LARP_RESOLUTION="$USER_RESOLUTION"; fi
+if [ -n "$USER_FOV_SCALE" ]; then export LARP_FOV_SCALE="$USER_FOV_SCALE"; fi
+if [ -n "$USER_UPSCALER" ]; then export LARP_UPSCALER="$USER_UPSCALER"; fi
 if [ -n "$OPT_FRAME_RATE" ]; then export LARP_FRAME_RATE="$OPT_FRAME_RATE"; fi
 export LARP_OWNED_DURABLES="$OPT_OWNED_DURABLES"
 if [ -n "${SHADER_OPT:-}" ]; then export LARP_SHADER_OPT="$SHADER_OPT"; fi

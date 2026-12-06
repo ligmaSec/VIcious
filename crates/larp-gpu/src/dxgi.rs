@@ -219,15 +219,30 @@ struct Mode {
 }
 const _: () = assert!(size_of::<Mode>() == 32);
 
-/// The size of the display the console reports: 3840x2160 (a console
-/// reports the television it is plugged into: a Series X on a 1080p set
-/// lists a 1080p mode).
-/// shortcut: not yet the host display's own size; make it so once a title
-/// is seen to render for the mode it is given.
+/// Optional custom (non-stock) output resolution requested for this run,
+/// packed as `(width << 32) | height` (0 = unset).
+static CUSTOM_OUTPUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Sets a custom output resolution before the title queries DXGI modes or
+/// creates its swap chain.
+pub fn set_custom_output(width: u32, height: u32) {
+    let packed = (u64::from(width) << 32) | u64::from(height);
+    CUSTOM_OUTPUT.store(packed, std::sync::atomic::Ordering::Release);
+}
+
+/// Returns the custom output resolution set for this run, if any.
+pub fn custom_output() -> Option<(u32, u32)> {
+    let packed = CUSTOM_OUTPUT.load(std::sync::atomic::Ordering::Acquire);
+    (packed != 0).then_some(((packed >> 32) as u32, packed as u32))
+}
+
+/// The size of the display the console reports: the configured custom output
+/// when set, otherwise 3840x2160 (a console reports the television it is
+/// plugged into: a Series X on a 1080p set lists a 1080p mode).
 fn display_size() -> (u32, u32) {
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
-        let size = (3840, 2160);
+        let size = custom_output().unwrap_or((3840, 2160));
         tracing::info!(width = size.0, height = size.1, "display: the mode reported to the title");
         size
     })

@@ -12703,7 +12703,15 @@ impl Host {
             })
             .collect();
         let own = (desc.Width as u32, desc.Height);
-        let (width, height) = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
+        // For custom/ultrawide outputs, keep the swap chain at the scene's own
+        // dimensions rather than scaling it up to a supersampled UI overlay
+        // plane (avoids double-resampling the 3D scene and running frame
+        // generation at 5160x2160+ for a 3440x1440 output).
+        let (width, height) = if crate::dxgi::custom_output().is_some() {
+            own
+        } else {
+            over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)))
+        };
         // Under HDR output (`crate::hdr`) the swap chain is HDR10 whatever
         // the title's format, and every plane is drawn by the HDR pass.
         let hdr = crate::hdr::active();
