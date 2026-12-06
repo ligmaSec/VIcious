@@ -1315,6 +1315,9 @@ fi
 cd "$HERE"
 echo "Launching larp.exe (console=$CONSOLE, frame_rate=${OPT_FRAME_RATE:-settings.ini}, stream_budget=$OPT_STREAM_BUDGET, licenses=${LICENSES:-none}, owned_durables=$OPT_OWNED_DURABLES, proton=$(basename "$PROTON"), wave32=$WAVE32_SHOWN, netns=$NETNS_MODE, display=$WAYLAND_MODE, hdr=${USER_HDR:-auto}, ps_icons=$USER_DUALSENSE_ICONS, fsr4_fg=$FSR4_FG_SHOWN, gamescope=${GAMESCOPE_GAME_SIZE:-off})" | tee -a "$LOG"
 echo "Log: $LOG (symlink: $HERE/logs/play.log)"
+if [ -n "${GAMESCOPE_GAME_SIZE:-}" ]; then
+  echo "gamescope: quit with F10 > Quit; Alt+F4 closes gamescope, which kills the game without its clean shutdown"
+fi
 {
   echo "[launcher] larp.exe=$EXE_PATH build=$EXE_BUILD"
   echo "[launcher] options_file=$OPTIONS_INI"

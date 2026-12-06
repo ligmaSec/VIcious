@@ -129,6 +129,11 @@ ignored with a warning. For HDR, add `--hdr-enabled` to `gamescope_args` and set
 `HDR=on`. `--check-config` prints the gamescope command it would run as
 `GAMESCOPE_COMMAND`.
 
+Quit with the F10 menu's **Quit** page (Enter twice) under gamescope. The
+desktop's Alt+F4 or close button goes to gamescope's window, not the game's:
+gamescope ends and takes its display with it, so the game is killed without
+the clean shutdown that closing its own window runs.
+
 `LARP_PERF_OVERLAY` (alias `perf_overlay`) accepts a boolean and shows the
 layer performance panel at startup. F9 toggles it while playing. The value
 is preserved through the launcher environment cleanup.
