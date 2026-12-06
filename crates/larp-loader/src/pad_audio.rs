@@ -114,6 +114,134 @@ pub(crate) fn to_i16(sample: f32) -> i16 {
     (sample.clamp(-1.0, 1.0) * 32767.0) as i16
 }
 
+/// Mixer frames in one Bluetooth audio report, at the title's 48 kHz.
+pub(crate) const BT_FRAMES: usize = 512;
+
+/// Frames of the Opus packet the controller's speaker takes, resampled from
+/// [`BT_FRAMES`] (its own clock runs 48000/512 reports a second).
+pub(crate) const BT_OPUS_FRAMES: usize = 480;
+
+/// Signed samples in the controller's actuator sub-packet: 64 at 6 kHz, so one
+/// every [`BT_FRAMES`]/64 = 8 mixer frames.
+pub(crate) const BT_ACTUATORS: usize = 64;
+
+/// The decimation from mixer frames to actuator samples.
+const BT_ACTUATOR_STEP: usize = BT_FRAMES / BT_ACTUATORS;
+
+/// The speaker channel of `mixed` (an interleaved buffer of 4 channels in
+/// [`interleave`]'s layout, `frames` frames) as the mono samples of one Opus
+/// frame, resampled linearly from [`BT_FRAMES`] to [`BT_OPUS_FRAMES`].
+pub(crate) fn bt_speaker_frames(mixed: &[f32], out: &mut [f32]) {
+    let step = (BT_FRAMES - 1) as f64 / (BT_OPUS_FRAMES - 1) as f64;
+    for (i, o) in out.iter_mut().enumerate() {
+        let src = i as f64 * step;
+        let a = src as usize;
+        let b = (a + 1).min(BT_FRAMES - 1);
+        let f = (src - a as f64) as f32;
+        *o = mixed[a * 4] + (mixed[b * 4] - mixed[a * 4]) * f;
+    }
+}
+
+/// A biquad low pass (RBJ, Q = 1/sqrt(2), a Butterworth corner) at the title's
+/// rate.
+struct LowPass {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    x1: f32,
+    x2: f32,
+    y1: f32,
+    y2: f32,
+}
+
+impl LowPass {
+    fn new(cutoff: f64) -> LowPass {
+        let w0 = 2.0 * std::f64::consts::PI * cutoff / 48_000.0;
+        let (sin, cos) = (w0.sin(), w0.cos());
+        let alpha = sin / (2.0 * std::f64::consts::FRAC_1_SQRT_2);
+        let a0 = 1.0 + alpha;
+        LowPass {
+            b0: ((1.0 - cos) / 2.0 / a0) as f32,
+            b1: ((1.0 - cos) / a0) as f32,
+            b2: ((1.0 - cos) / 2.0 / a0) as f32,
+            a1: (-2.0 * cos / a0) as f32,
+            a2: ((1.0 - alpha) / a0) as f32,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+        }
+    }
+
+    fn run(&mut self, x: f32) -> f32 {
+        let y = self.b0 * x
+            + self.b1 * self.x1
+            + self.b2 * self.x2
+            - self.a1 * self.y1
+            - self.a2 * self.y2;
+        self.x2 = self.x1;
+        self.x1 = x;
+        self.y2 = self.y1;
+        self.y1 = y;
+        y
+    }
+}
+
+/// Builds the controller's 64-sample actuator sub-packet from the mixed frames:
+/// the title's own actuator waveform (channels 3 and 4, downmixed to mono), plus
+/// `bass_gain` times a low-passed copy of the speaker channel when the
+/// subwoofer route is on, then a DC blocker at about 5 Hz and a symmetric cap.
+/// The cap is half of the sample's range: the voice coils are not linear past
+/// it, and the title's own waveform is expected to fill most of it.
+pub(crate) struct ActuatorFrames {
+    low: Option<LowPass>,
+    bass_gain: f32,
+    dc_x1: f32,
+    dc_y1: f32,
+    cap: i32,
+}
+
+impl ActuatorFrames {
+    /// `cutoff` 0 turns the subwoofer route off; another value is clamped to
+    /// the range the biquad survives (its corner approaches Nyquist at
+    /// 24 kHz and the filter turns unstable past it). `cap` is clamped to what
+    /// a signed sample holds.
+    pub(crate) fn new(cutoff: f64, bass_gain: f32, cap: i32) -> Self {
+        Self {
+            low: if cutoff > 0.0 {
+                Some(LowPass::new(cutoff.clamp(20.0, 2_000.0)))
+            } else {
+                None
+            },
+            bass_gain,
+            dc_x1: 0.0,
+            dc_y1: 0.0,
+            cap: cap.clamp(1, 127),
+        }
+    }
+
+    pub(crate) fn frame(&mut self, mixed: &[f32], out: &mut [u8; BT_ACTUATORS]) {
+        for (i, o) in out.iter_mut().enumerate() {
+            let mut sample = 0.0f32;
+            for j in 0..BT_ACTUATOR_STEP {
+                let c = (i * BT_ACTUATOR_STEP + j) * 4;
+                let actuator = (mixed[c + 2] + mixed[c + 3]) * 0.5;
+                match &mut self.low {
+                    Some(lp) => sample = actuator + lp.run(mixed[c]) * self.bass_gain,
+                    None => sample = actuator,
+                }
+            }
+            let dc = sample - self.dc_x1 + 0.995 * self.dc_y1;
+            self.dc_x1 = sample;
+            self.dc_y1 = dc;
+            let v = (dc.clamp(-1.0, 1.0) * self.cap as f32).round() as i32;
+            *o = v.clamp(-self.cap, self.cap) as u8;
+        }
+    }
+}
+
 /// DualSense output report fields for the internal speaker, in the 47-byte
 /// common part of the report (the same fields Linux's hid-playstation driver
 /// sets when no headphones are plugged in): `valid_flag0` (0), `valid_flag1`
@@ -317,6 +445,85 @@ mod tests {
         assert_eq!(to_i16(-1.0), -32767);
         assert_eq!(to_i16(2.0), 32767);
         assert_eq!(to_i16(0.0), 0);
+    }
+
+    /// `BT_FRAMES` frames of `channels` channels, each channel `f(index)`.
+    fn mixed(channels: usize, f: &dyn Fn(usize, usize) -> f32) -> Vec<f32> {
+        (0..BT_FRAMES)
+            .flat_map(|i| (0..channels).map(move |c| f(i, c)))
+            .collect()
+    }
+
+    #[test]
+    fn bt_speaker_frames_resample_the_speaker_channel() {
+        // Channel 1 and 2 hold the frame index: the resampled ramp is linear.
+        let m = mixed(4, &|i, c| if c == 0 || c == 1 { i as f32 } else { 99.0 });
+        let mut out = [0.0f32; BT_OPUS_FRAMES];
+        bt_speaker_frames(&m, &mut out);
+        assert_eq!(out[0], 0.0);
+        assert_eq!(out[BT_OPUS_FRAMES - 1], (BT_FRAMES - 1) as f32);
+        for (i, &v) in out.iter().enumerate() {
+            let want = i as f64 * (BT_FRAMES - 1) as f64 / (BT_OPUS_FRAMES - 1) as f64;
+            assert!((v as f64 - want).abs() < 1.0, "frame {i}: {v} != {want}");
+        }
+    }
+
+    #[test]
+    fn actuator_frames_downmix_and_cap() {
+        let mut out = [0u8; BT_ACTUATORS];
+        // A constant actuator wave is DC: the blocker leaves silence.
+        let m = mixed(4, &|_, c| if c == 2 || c == 3 { 0.5 } else { 0.0 });
+        let mut p = ActuatorFrames::new(0.0, 0.0, 64);
+        // The blocker's pole is about 5 Hz at the 6 kHz sample rate, so it
+        // takes a few frames to settle.
+        for _ in 0..20 {
+            p.frame(&m, &mut out);
+        }
+        assert!(out.iter().all(|&b| (b as i8).abs() < 3), "{out:?}");
+        // Full scale reaches the cap and stays inside it. Both coils carry the
+        // same wave, which alternates once per sampled frame: only every eighth
+        // mixer frame is taken.
+        let m = mixed(4, &|i, c| {
+            if c == 2 || c == 3 {
+                if (i / 8) % 2 == 0 {
+                    1.0
+                } else {
+                    -1.0
+                }
+            } else {
+                0.0
+            }
+        });
+        let mut p = ActuatorFrames::new(0.0, 0.0, 64);
+        p.frame(&m, &mut out);
+        assert!(out.iter().any(|&b| (b as i8) == -64 || (b as i8) == 64));
+        assert!(out.iter().all(|&b| (-64..=64).contains(&(b as i8))));
+    }
+
+    #[test]
+    fn the_subwoofer_route_keeps_bass_and_throws_away_treble() {
+        let energy = |freq: f64| {
+            let m = mixed(4, &|i, c| {
+                if c == 0 {
+                    (2.0 * std::f64::consts::PI * freq * (i as f64 / 48_000.0)).sin() as f32
+                } else {
+                    0.0
+                }
+            });
+            let mut p = ActuatorFrames::new(200.0, 2.6, 64);
+            let mut out = [0u8; BT_ACTUATORS];
+            for _ in 0..8 {
+                p.frame(&m, &mut out);
+            }
+            out.iter()
+                .map(|&b| (b as i8).abs() as f64)
+                .sum::<f64>()
+                / BT_ACTUATORS as f64
+        };
+        let bass = energy(60.0);
+        let treble = energy(3_000.0);
+        assert!(bass > 8.0, "the 60 Hz tone is not carried: {bass}");
+        assert!(treble < bass / 4.0, "3 kHz is not attenuated: {treble} vs {bass}");
     }
 
     #[test]

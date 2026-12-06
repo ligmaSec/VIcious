@@ -292,6 +292,7 @@ dependencies = [
  "larp-core",
  "larp-pe",
  "larp-tracy",
+ "opus-pure",
  "thiserror",
  "tracing",
  "windows",

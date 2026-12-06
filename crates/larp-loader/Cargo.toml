@@ -15,6 +15,7 @@ thiserror.workspace = true
 tracing.workspace = true
 larp-tracy.workspace = true
 blake3.workspace = true
+opus-pure.workspace = true
 iced-x86.workspace = true
 windows-sys = { workspace = true, features = [
     "Wdk_System_Threading",

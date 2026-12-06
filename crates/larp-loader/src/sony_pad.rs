@@ -17,11 +17,16 @@
 //!   on DualSense; disables motor rumble on DualShock 4 as well).
 //! - `LARP_RUMBLE_GAIN`: motor level multiplier, 0.5 to 8 (default 1; VIctory-xmem's
 //!   `VICTORY_RUMBLE_GAIN` defaults to 2).
+//! - `LARP_SUBWOOFER=0` (off switch), `LARP_SUBWOOFER_GAIN`,
+//!   `LARP_SUBWOOFER_CUTOFF`: the bass route of [`crate::bt_audio`], Bluetooth
+//!   only and on unless switched off.
 //!
 //! Once [`crate::haptics`] has the controller-speaker path in place
-//! (`LARP_SPEAKER`), every USB output report to a DualSense also carries the
-//! audio routing that unmutes its internal speaker, so no later light bar or
-//! trigger report can leave the speaker muted. Bluetooth carries no audio.
+//! (`LARP_SPEAKER`), every output report to a DualSense also carries the audio
+//! routing that unmutes its internal speaker, so no later light bar or trigger
+//! report can leave the speaker muted. Over USB that speaker and the actuator
+//! coils are played from a 4-channel audio endpoint; over Bluetooth, which has
+//! no such endpoint, [`crate::bt_audio`] writes them into HID reports.
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
@@ -320,7 +325,8 @@ pub fn active_kind() -> Option<PadKind> {
 
 /// Whether a DualSense is attached over USB. Only a USB DualSense exposes the
 /// 4-channel audio endpoint the controller-speaker path plays on; Bluetooth
-/// carries no audio.
+/// carries no such endpoint, and its audio goes out over HID reports instead
+/// (see [`crate::bt_audio`]).
 pub fn dualsense_usb_present() -> bool {
     enabled()
         && find_sony_pads()
@@ -340,6 +346,44 @@ pub fn set_feedback(on: bool) {
 
 pub fn feedback() -> bool {
     FEEDBACK.load(Ordering::Relaxed)
+}
+
+/// Whether any attached DualSense can be given the controller-speaker and
+/// actuator audio at all: over USB through its audio endpoint, over Bluetooth
+/// through its HID audio reports. Either one keeps route 6 off the TV.
+pub fn dualsense_audio_present() -> bool {
+    enabled()
+        && find_sony_pads()
+            .iter()
+            .any(|dev| dev.kind == PadKind::DualSense)
+}
+
+/// The hidraw node of the DualSense attached over Bluetooth, whose audio has to
+/// be written into reports rather than into an audio endpoint. The pad the
+/// writer thread drives when it has one: audio and effects belong to one pad.
+pub(crate) fn bt_audio_path() -> Option<String> {
+    if !enabled() {
+        return None;
+    }
+    let active = OUT
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .active
+        .clone();
+    if let Some(dev) = active {
+        return (dev.kind == PadKind::DualSense && dev.bluetooth).then_some(dev.path);
+    }
+    find_sony_pads()
+        .into_iter()
+        .find(|dev| dev.kind == PadKind::DualSense && dev.bluetooth)
+        .map(|dev| dev.path)
+}
+
+/// The pad generation, which changes whenever the active pad's node is reopened.
+/// A pump that writes reports of its own uses it to notice a reconnect.
+pub(crate) fn pad_generation() -> u64 {
+    PAD_GEN.load(Ordering::Relaxed)
 }
 
 pub fn set_haptics_active(active: bool) {
@@ -666,6 +710,31 @@ fn build_dualsense_common(
     c
 }
 
+/// The state block the writer thread would put in the DualSense report it sends
+/// next, from the same live state: the title's trigger effects, the light bar,
+/// the motor levels, the speaker routing.
+///
+/// A second writer of pad reports - [`crate::bt_audio`]'s audio pump - has to
+/// carry this block rather than a fixed one. Its reports arrive ~94 times a
+/// second while the writer is event-driven, so a block that declares the L2/R2
+/// effect slots valid with nothing in them wipes an effect the title set a
+/// moment earlier and never re-sends it: the resistive triggers and the
+/// adaptive throttle die.
+pub(crate) fn dualsense_state_block() -> [u8; 47] {
+    let s = OUT.0.lock().unwrap_or_else(|e| e.into_inner());
+    let r = RUMBLE.load(Ordering::Relaxed);
+    let low = if s.stopping { 0 } else { ((r >> 8) & 0xFF) as u8 };
+    let high = if s.stopping { 0 } else { (r & 0xFF) as u8 };
+    build_dualsense_common(
+        &s.wanted,
+        low,
+        high,
+        true,
+        HAPTICS_ACTIVE.load(Ordering::Relaxed),
+        SPEAKER_ROUTING.load(Ordering::Relaxed),
+    )
+}
+
 pub fn build_ds4_usb_report(out: &Output, low: u8, high: u8, send_rumble: bool) -> Option<[u8; 32]> {
     let mut flags = 0u8;
     if send_rumble {
@@ -721,7 +790,7 @@ pub fn build_ds4_bt_report(out: &Output, low: u8, high: u8, send_rumble: bool) -
     Some(r)
 }
 
-fn write_all(h: HANDLE, data: &[u8]) -> bool {
+pub(crate) fn write_all(h: HANDLE, data: &[u8]) -> bool {
     let mut written = 0u32;
     // SAFETY: valid handle and slice buffer.
     let ok = unsafe {
@@ -767,8 +836,7 @@ fn write_hid_report(
             }
         }
         PadKind::DualSense => {
-            let common =
-                build_dualsense_common(out, low, high, send_rumble, audio_haptics, speaker && !bluetooth);
+            let common = build_dualsense_common(out, low, high, send_rumble, audio_haptics, speaker);
             if bluetooth {
                 let mut r = [0u8; 78];
                 *seq = (*seq + 1) & 0x0F;
@@ -969,7 +1037,7 @@ fn verify_hidraw_identity(dev: &DeviceIdentity) -> bool {
         .is_some_and(|(bus, vid, pid)| vid == SONY_VID && pid == dev.pid && (bus == 0x0005) == dev.bluetooth)
 }
 
-fn open_hidraw(path: &str, write: bool) -> Option<HANDLE> {
+pub(crate) fn open_hidraw(path: &str, write: bool) -> Option<HANDLE> {
     let wide: Vec<u16> = OsStr::new(path).encode_wide().chain([0]).collect();
     let access = if write { GENERIC_READ | GENERIC_WRITE } else { GENERIC_READ };
     // SAFETY: NUL-terminated wide path.
@@ -1235,12 +1303,9 @@ fn writer_thread() {
                     ..out
                 }
             };
-            let audio_haptics = dev.kind == PadKind::DualSense
-                && !dev.bluetooth
-                && HAPTICS_ACTIVE.load(Ordering::Relaxed);
-            let speaker = dev.kind == PadKind::DualSense
-                && !dev.bluetooth
-                && SPEAKER_ROUTING.load(Ordering::Relaxed);
+            let audio_haptics =
+                dev.kind == PadKind::DualSense && HAPTICS_ACTIVE.load(Ordering::Relaxed);
+            let speaker = dev.kind == PadKind::DualSense && SPEAKER_ROUTING.load(Ordering::Relaxed);
             let now = Instant::now();
             let wanted = [((r >> 8) & 0xFF) as u8, (r & 0xFF) as u8];
             let hold = rumble_hold();
