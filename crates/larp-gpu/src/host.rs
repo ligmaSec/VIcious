@@ -737,7 +737,9 @@ fn sweep() {
         return;
     }
     crate::pipeline::save_lists_soon();
+    crate::memory::sweep();
     crate::shadow::let_go_idle();
+    crate::rt::sweep();
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -6269,9 +6271,11 @@ impl Host {
         let finished = FINISHED.load(Ordering::Acquire);
         let kept = {
             let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-            // Those whose submission has finished give their allocators back.
-            for (_, lease, ..) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
+            // Those whose submission has finished give their allocators and
+            // held copies back.
+            for (_, lease, _, held) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
                 *lease = None;
+                held.clear();
             }
             pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
         };
@@ -9847,6 +9851,8 @@ impl HostList {
         self.pass_state.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.repeat.store(0, Ordering::Relaxed);
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // Every submission of the list has run: the buffer is free, and
@@ -10720,6 +10726,20 @@ impl HostList {
         scratch.chunks.iter().map(|c| c.1).sum()
     }
 
+    /// The bytes of device-local per-list buffers the list keeps across resets
+    /// (`card_constants`, `indirect_args`, `card_budget`), so `crate::list`
+    /// bounds its idle list cache by the card memory each idle list holds.
+    pub(crate) fn card_kept(&self) -> u64 {
+        let constants = if self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            1 << 20
+        } else {
+            0
+        };
+        let indirect = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |(_, cap)| *cap);
+        let budget = if self.card_budget.get().is_some_and(Option::is_some) { 64 << 10 } else { 0 };
+        constants + indirect + budget
+    }
+
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
     pub(crate) fn budget(&self) -> Option<u64> {
@@ -10870,7 +10890,7 @@ impl HostList {
         let host = host()?;
         let buffer = crate::heaps::buffer(
             &host.device,
-            crate::heaps::Kind::Card,
+            crate::heaps::Kind::CardSmall,
             Pool::Bind,
             alloc,
             D3D12_RESOURCE_STATE_COMMON,
@@ -12812,12 +12832,38 @@ impl Host {
             let slot = if late() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
                 air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
-                p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
+                let chosen = p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;
                     list.close();
                     p.ahead.push((list, 0));
                     Some(p.ahead.len() - 1)
-                })
+                });
+                // Release finished idle entries' allocator leases and drop
+                // excess spike entries beyond a small steady-state pool.
+                const AHEAD_KEEP: usize = 4;
+                if let Some(mut new_chosen) = chosen {
+                    let mut idle_kept = 0usize;
+                    let mut i = 0;
+                    while i < p.ahead.len() {
+                        if i != new_chosen && p.ahead[i].1 <= finished {
+                            if idle_kept < AHEAD_KEEP {
+                                p.ahead[i].0.release();
+                                idle_kept += 1;
+                                i += 1;
+                            } else {
+                                p.ahead.remove(i);
+                                if i < new_chosen {
+                                    new_chosen -= 1;
+                                }
+                            }
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    Some(new_chosen)
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -13168,9 +13214,7 @@ impl Host {
             adapter
                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own)
                 .ok()?;
-            adapter
-                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
-                .ok()?;
+            let _ = adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared);
         }
         // The card's budget moved by 256 MB or more since the last look:
         // said at once, with what was in use at the last look, so the log
@@ -13209,9 +13253,7 @@ impl Host {
             adapter
                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own)
                 .ok()?;
-            adapter
-                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
-                .ok()?;
+            let _ = adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared);
         }
         let all = |m: &DXGI_QUERY_VIDEO_MEMORY_INFO| {
             [m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation]

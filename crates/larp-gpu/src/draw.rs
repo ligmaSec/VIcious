@@ -1697,6 +1697,18 @@ struct Picked {
     entry: Option<u32>,
 }
 
+/// Per host view heap: cached buffer-view picks (`Picks`), keyed by `HostHeap`
+/// address; removed on `crate::descriptor::Heap::drop` via [`forget_heap`].
+static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> = std::sync::Mutex::new(None);
+
+/// Drops the per-heap buffer-view cache when a title descriptor heap's
+/// `HostHeap` is destroyed (`crate::descriptor::Heap::drop`).
+pub(crate) fn forget_heap(host_ptr: usize) {
+    if let Some(kept) = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        kept.remove(&host_ptr);
+    }
+}
+
 /// The pass's slots of one host heap, with what names the ones to look at
 /// again: a release by the entry of the view it ends, a change of host
 /// copies by the memory it is told for.
@@ -3549,8 +3561,7 @@ impl State {
         // copies of its memory changed (`descriptor::stage::changes_in`).
         // At a heap's first pass, and after more releases or changes than
         // their logs keep, it looks at all of them.
-        static KEPT: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> = std::sync::Mutex::new(None);
-        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
         let picks = kept
             .get_or_insert_with(Default::default)
             .entry(std::ptr::from_ref(host) as usize)

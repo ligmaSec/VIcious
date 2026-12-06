@@ -148,6 +148,9 @@ const W_IDLE: usize = 3;
 unsafe impl Send for Memory {}
 
 static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
+/// Whether [`MEMORY`] has been created, so release/sweep paths avoid locking
+/// when no shader uses title memory by address.
+static ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// What a draw binds.
 pub(crate) struct Ready {
@@ -203,6 +206,7 @@ impl Memory {
         // bus).
         let fault_dwords = u64::from(MEMORY_FAULTS);
         let faults = make(fault_dwords, "faults")?;
+        ACTIVE.store(true, std::sync::atomic::Ordering::Release);
         Some(Memory {
             directory,
             entries: vec![0; dwords as usize],
@@ -401,6 +405,10 @@ impl Memory {
         }
         self.by_shadow.remove(&c.key());
         self.free.push(n as u32);
+        // Bump `handed` so `HeapRun` slots for number `n` are nulled on the
+        // next `ready()` even before `n` is handed out to a new copy.
+        self.handed += 1;
+        crate::host::retire(c.shadow);
         GIVEN_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -451,6 +459,64 @@ fn c_used(c: &Numbered, now: u64) {
 
 fn memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
     MEMORY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Removes any numbered copies backed by `shadow` (when `crate::shadow` drops a
+/// buffer or window copy), clearing its directory pages and marking its heap
+/// slots to be nulled so stale copies are neither pinned nor refreshed by
+/// address reuse. Caller must NOT hold `crate::shadow`'s `BUFFERS` or `LOOSE`
+/// locks.
+pub(crate) fn forget_shadow(shadow: &Arc<Shadow>) {
+    if !ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let mut guard = memory();
+    let Some(m) = guard.as_mut() else { return };
+    let indices: Vec<usize> = m
+        .copies
+        .iter()
+        .enumerate()
+        .filter_map(|(n, c)| c.as_ref().is_some_and(|c| Arc::ptr_eq(&c.shadow, shadow)).then_some(n))
+        .collect();
+    for n in indices {
+        m.give_back(n);
+    }
+}
+
+/// Drops the per-heap run record when a title descriptor heap (`HostHeap`) is
+/// destroyed (`crate::descriptor::Heap::drop`).
+pub(crate) fn forget_heap(host_ptr: usize) {
+    if !ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    if let Some(m) = memory().as_mut() {
+        m.heaps.remove(&host_ptr);
+    }
+}
+
+/// Once a second (`crate::host::sweep`, before `crate::shadow::let_go_idle`):
+/// gives back numbered copies unused for [`SWEEP_IDLE_FRAMES`] frames so idle
+/// 4 MiB windows can be reclaimed even before all [`COPIES`] numbers are full.
+pub(crate) fn sweep() {
+    const SWEEP_IDLE_FRAMES: u64 = 600;
+    if !ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let now = crate::frame::current();
+    let mut guard = memory();
+    let Some(m) = guard.as_mut() else { return };
+    let idle: Vec<usize> = m
+        .copies
+        .iter()
+        .enumerate()
+        .filter_map(|(n, c)| {
+            let c = c.as_ref()?;
+            (now.saturating_sub(c.used.get()) >= SWEEP_IDLE_FRAMES).then_some(n)
+        })
+        .collect();
+    for n in idle {
+        m.give_back(n);
+    }
 }
 
 /// Where the directory is (diagnostics): 0 not made yet, 1 the PC's

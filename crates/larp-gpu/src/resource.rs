@@ -2506,12 +2506,14 @@ impl Drop for Resource {
         if self.desc.dimension != BUFFER {
             textures().remove(&(std::ptr::from_ref::<Resource>(self) as usize));
             crate::texevents::object_released(std::ptr::from_ref::<Resource>(self).cast());
+            let mut removed_at: Option<u64> = None;
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
                 if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
                     targets.remove(&at);
                     object_changed(at);
+                    removed_at = Some(at);
                 }
             }
             // One the title created at an address ([`ADDRESSED`]; those
@@ -2527,7 +2529,35 @@ impl Drop for Resource {
                     if objects.is_empty() {
                         addressed.remove(&(at as u64));
                         object_changed(at as u64);
+                        removed_at = Some(at as u64);
                     }
+                }
+            }
+            // If no title texture object remains at `at`, release the GPU host
+            // copies and alias copy buffers of any placed textures cached at
+            // `at` (keeping their CPU `Resource` entries alive in
+            // `PLACED_TEXTURES` so raw `This` pointers stay valid).
+            if let Some(at) = removed_at
+                && object_at(at).is_none()
+            {
+                let placed: Vec<usize> = PLACED_TEXTURES
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .range((at, [0; 14])..=(at, [u32::MAX; 14]))
+                    .map(|(_, &p)| p)
+                    .collect();
+                for p in placed {
+                    let r = resource(p as This);
+                    if let Some((host, twin)) = r.host.made.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                        crate::host::retire(host);
+                        if let Some(twin) = twin {
+                            crate::host::retire(twin);
+                        }
+                    }
+                    r.host.host_written.store(false, std::sync::atomic::Ordering::Relaxed);
+                    r.host.evented.store(false, std::sync::atomic::Ordering::Relaxed);
+                    crate::texevents::object_released(p as This);
+                    crate::texture::forget(p);
                 }
             }
         }

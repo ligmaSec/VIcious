@@ -1472,6 +1472,7 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    let vram_pressure = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() > f.target());
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -1479,7 +1480,10 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        if vram_pressure {
+            idle_ms = idle_ms.min(1_000);
+        }
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
@@ -3444,6 +3448,31 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
             .collect()
     };
     for shadow in gone {
+        crate::memory::forget_shadow(&shadow);
+        crate::host::retire(shadow);
+    }
+}
+
+/// Releases GPU-owned loose windows overlapping `[start, end)` when the title
+/// gives back an alias pool reservation (`crate::regions::own`).
+pub(crate) fn let_go_owned(start: u64, end: u64) {
+    let gone: Vec<Arc<Shadow>> = {
+        let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<(u64, u64)> = map
+            .iter()
+            .filter(|&(&(s, len), shadow)| shadow.owned && s < end && s.saturating_add(len) > start)
+            .map(|(&k, _)| k)
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| {
+                let s = map.remove(&k)?;
+                crate::descriptor::stage::changed(k.0, k.0.saturating_add(k.1));
+                Some(s)
+            })
+            .collect()
+    };
+    for shadow in gone {
+        crate::memory::forget_shadow(&shadow);
         crate::host::retire(shadow);
     }
 }
@@ -3541,6 +3570,7 @@ pub(crate) fn let_go_taken(start: u64) -> bool {
     };
     let any = !gone.is_empty();
     for shadow in gone.into_iter().flatten() {
+        crate::memory::forget_shadow(&shadow);
         crate::host::retire(shadow);
     }
     any
@@ -3772,11 +3802,18 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    let mut map = buffers_mut();
-    // Another buffer or a window answers for its range from now on (told
-    // under the lock).
-    if let Some(entry) = map.remove(&(start, resource)) {
-        crate::descriptor::stage::changed(start, entry.end);
+    let shadow = {
+        let mut map = buffers_mut();
+        // Another buffer or a window answers for its range from now on (told
+        // under the lock).
+        map.remove(&(start, resource)).and_then(|entry| {
+            crate::descriptor::stage::changed(start, entry.end);
+            entry.shadow
+        })
+    };
+    if let Some(shadow) = shadow {
+        crate::memory::forget_shadow(&shadow);
+        crate::host::retire(shadow);
     }
 }
 

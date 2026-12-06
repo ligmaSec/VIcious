@@ -1694,7 +1694,11 @@ impl Store {
             return;
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-        let mut free = heaps.saturating_sub(taken) + going;
+        // Cap existing heap slack at `f.reserve()` so that when `f.used` is
+        // already over `f.target()` (e.g. fragmented pools forcing a new
+        // 64 MiB heap past the target), the new heap's slack does not cancel
+        // the matching rise in `f.used` and stall eviction.
+        let mut free = heaps.saturating_sub(taken).min(f.reserve()) + going;
         while free < asked {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
