@@ -16,8 +16,10 @@ Or write the game directory path into game-dir.txt next to this script.
 Optional environment variables:
   PROTON=/path/to/Proton               Override Proton directory (auto-detected by default)
   CONSOLE=series-x|series-s            Target console profile (default: series-x)
+  RESOLUTION=3840x2160|2560x1440|...   Override output resolution (LARP_RESOLUTION)
   FRAME_RATE=30|40|60                  Override options.ini frame_rate cap
   STREAM_BUDGET=default|<MB>           Override options.ini stream_budget
+  OWNED_DURABLES=none|ID1,ID2          Override options.ini owned_durables (Xbox Store durable IDs; also LARP_OWNED)
   INTRO=1                              Play intro instead of -skipToIIS
   VKD3D_FORCE_WAVE32=1|0               Force Wave32 on AMD RADV (default: 1)
   VKD3D_CONFIG=...                     Default: dxr11,no_descriptor_heap
@@ -176,11 +178,44 @@ for vc_dll in msvcp140.dll vcruntime140.dll; do
   fi
 done
 
+normalize_owned_durables() {
+  local LC_ALL=C
+  local raw="$1"
+  raw="${raw#"${raw%%[![:space:]]*}"}"
+  raw="${raw%"${raw##*[![:space:]]}"}"
+  local low="${raw,,}"
+  case "$low" in
+    ""|none|off|false|0)
+      printf 'none'
+      return 0
+      ;;
+  esac
+  local words="${raw//[,[:space:]]/ }"
+  local -a tokens=()
+  read -r -a tokens <<< "$words"
+  if [ "${#tokens[@]}" -eq 0 ]; then
+    return 1
+  fi
+  local out="" tok up
+  for tok in "${tokens[@]}"; do
+    if ! [[ "$tok" =~ ^[A-Za-z0-9]+$ ]]; then
+      return 1
+    fi
+    up="${tok^^}"
+    case ",$out," in
+      *",$up,"*) ;;
+      *) out="${out:+$out,}$up" ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
 # Parse options.ini (matches bin/launch.ps1: key = value, ';' or '#' starts a comment).
 # If frame_rate is commented out / omitted in options.ini, LARP_FRAME_RATE is left unset so
 # changes in the in-game F10 menu (data/<title>/settings.ini) persist.
 OPT_FRAME_RATE=""
 OPT_STREAM_BUDGET="default"
+OPT_OWNED_DURABLES="none"
 SAW_FRAME_RATE=0
 OPTIONS_INI="$HERE/options.ini"
 if [ -f "$OPTIONS_INI" ]; then
@@ -205,14 +240,17 @@ if [ -f "$OPTIONS_INI" ]; then
     val="${val#"${val%%[![:space:]]*}"}"
     val="${val%"${val##*[![:space:]]}"}"
     key="${key,,}"
-    val="${val,,}"
+    val_low="${val,,}"
     case "$key" in
       frame_rate)
-        OPT_FRAME_RATE="$val"
+        OPT_FRAME_RATE="$val_low"
         SAW_FRAME_RATE=1
         ;;
       stream_budget)
-        OPT_STREAM_BUDGET="$val"
+        OPT_STREAM_BUDGET="$val_low"
+        ;;
+      owned_durables)
+        OPT_OWNED_DURABLES="$val"
         ;;
       *)
         echo "error: $OPTIONS_INI:$ini_lineno: unknown option '$key': $raw_line" >&2
@@ -234,6 +272,12 @@ if [ "$SAW_FRAME_RATE" -eq 1 ]; then
 fi
 if ! [[ "$OPT_STREAM_BUDGET" =~ ^(default|[1-9][0-9]{0,6})$ ]]; then
   echo "error: $OPTIONS_INI: stream_budget must be 'default' or a number of MB like 2000 (got '$OPT_STREAM_BUDGET')" >&2
+  exit 1
+fi
+if OPT_OWNED_DURABLES_NORM="$(normalize_owned_durables "$OPT_OWNED_DURABLES")"; then
+  OPT_OWNED_DURABLES="$OPT_OWNED_DURABLES_NORM"
+else
+  echo "error: $OPTIONS_INI: owned_durables must be 'none' or comma-separated alphanumeric Store IDs (got '$OPT_OWNED_DURABLES')" >&2
   exit 1
 fi
 
@@ -258,6 +302,22 @@ if [ -n "${STREAM_BUDGET:-}" ]; then
   OPT_STREAM_BUDGET="${STREAM_BUDGET,,}"
   if ! [[ "$OPT_STREAM_BUDGET" =~ ^(default|[1-9][0-9]{0,6})$ ]]; then
     echo "error: STREAM_BUDGET must be 'default' or a number of MB like 2000 (got '$OPT_STREAM_BUDGET')" >&2
+    exit 1
+  fi
+fi
+if [ -n "${OWNED_DURABLES+x}" ] || [ -n "${LARP_OWNED_DURABLES+x}" ] || [ -n "${LARP_OWNED+x}" ]; then
+  OD_SRC="OWNED_DURABLES"
+  if [ -n "${OWNED_DURABLES+x}" ]; then
+    OD_RAW="$OWNED_DURABLES"
+  elif [ -n "${LARP_OWNED_DURABLES+x}" ]; then
+    OD_SRC="LARP_OWNED_DURABLES"
+    OD_RAW="$LARP_OWNED_DURABLES"
+  else
+    OD_SRC="LARP_OWNED"
+    OD_RAW="$LARP_OWNED"
+  fi
+  if ! OPT_OWNED_DURABLES="$(normalize_owned_durables "$OD_RAW")"; then
+    echo "error: $OD_SRC must be 'none' or comma-separated alphanumeric Store IDs (got '$OD_RAW')" >&2
     exit 1
   fi
 fi
@@ -1039,6 +1099,7 @@ fi
 
 # Save supported user overrides before cleaning inherited LARP_* variables
 NO_NETNS="${LARP_NO_NETNS:-0}"
+USER_RESOLUTION="${RESOLUTION:-${LARP_RESOLUTION:-}}"
 USER_HDR="${HDR:-${LARP_HDR:-}}"
 USER_HDR_PEAK="${HDR_PEAK:-${LARP_HDR_PEAK:-}}"
 USER_HDR_PAPER_WHITE="${HDR_PAPER_WHITE:-${LARP_HDR_PAPER_WHITE:-}}"
@@ -1087,7 +1148,9 @@ if [ -n "$USER_SDL_PATH" ]; then
 elif [ -f "$BIN/SDL3.dll" ]; then
   export LARP_SDL_PATH="$(win_path "$BIN")"
 fi
+if [ -n "$USER_RESOLUTION" ]; then export LARP_RESOLUTION="$USER_RESOLUTION"; fi
 if [ -n "$OPT_FRAME_RATE" ]; then export LARP_FRAME_RATE="$OPT_FRAME_RATE"; fi
+export LARP_OWNED_DURABLES="$OPT_OWNED_DURABLES"
 if [ -n "${SHADER_OPT:-}" ]; then export LARP_SHADER_OPT="$SHADER_OPT"; fi
 if [ -n "${MESH_EDGE_FLAGS:-}" ]; then export LARP_MESH_EDGE_FLAGS="$MESH_EDGE_FLAGS"; fi
 if [ -n "$USER_SONY_PAD" ]; then export LARP_SONY_PAD="$USER_SONY_PAD"; fi
@@ -1184,12 +1247,12 @@ else
 fi
 
 cd "$HERE"
-echo "Launching larp.exe (console=$CONSOLE, frame_rate=${OPT_FRAME_RATE:-settings.ini}, stream_budget=$OPT_STREAM_BUDGET, proton=$(basename "$PROTON"), wave32=$WAVE32_SHOWN, netns=$NETNS_MODE, display=$WAYLAND_MODE, hdr=${USER_HDR:-auto}, ps_icons=$USER_DUALSENSE_ICONS)" | tee -a "$LOG"
+echo "Launching larp.exe (console=$CONSOLE, frame_rate=${OPT_FRAME_RATE:-settings.ini}, stream_budget=$OPT_STREAM_BUDGET, owned_durables=$OPT_OWNED_DURABLES, proton=$(basename "$PROTON"), wave32=$WAVE32_SHOWN, netns=$NETNS_MODE, display=$WAYLAND_MODE, hdr=${USER_HDR:-auto}, ps_icons=$USER_DUALSENSE_ICONS)" | tee -a "$LOG"
 echo "Log: $LOG (symlink: $HERE/logs/play.log)"
 {
   echo "[launcher] larp.exe=$EXE_PATH build=$EXE_BUILD"
   echo "[launcher] proton=$PROTON"
-  echo "[launcher] options frame_rate=${OPT_FRAME_RATE:-settings.ini} stream_budget=$OPT_STREAM_BUDGET"
+  echo "[launcher] options frame_rate=${OPT_FRAME_RATE:-settings.ini} stream_budget=$OPT_STREAM_BUDGET owned_durables=$OPT_OWNED_DURABLES"
   echo "[launcher] vkd3d-proton=$VKD3D_PROTON_USED"
   echo "[launcher] dxgi=$DXGI_SRC"
   echo "[launcher] display=$WAYLAND_MODE hdr=${USER_HDR:-auto} peak=${USER_HDR_PEAK:-1000} paper_white=${USER_HDR_PAPER_WHITE:-203} tonemap=${USER_HDR_TONEMAP:-title} DXVK_HDR=${DXVK_HDR:-unset}"
