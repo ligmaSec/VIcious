@@ -27,7 +27,7 @@
 //! of its presenting side.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT};
@@ -195,6 +195,107 @@ fn transfer(picture: DXGI_FORMAT, space: u32) -> (bool, u32, [f32; 2]) {
     }
 }
 
+/// What a context is made with, besides its description.
+#[derive(Debug, Clone)]
+struct Attempt {
+    /// The version to make it with (its id and name, from
+    /// [`ffx::versions`]); `None`: the newest, which the runtime picks.
+    version: Option<(u64, String)>,
+    /// The headers' version told in `ffxCreateContextDescFrameGenerationVersion`;
+    /// `None`: that description is left out.
+    declared: Option<u32>,
+}
+
+impl std::fmt::Display for Attempt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.version {
+            Some((_, name)) => write!(f, "version {name}")?,
+            None => write!(f, "the newest version")?,
+        }
+        match self.declared {
+            Some(v) => write!(f, ", telling headers {}.{}.{}", v >> 22, (v >> 12) & 0x3ff, v & 0xfff),
+            None => write!(f, ", telling no headers' version"),
+        }
+    }
+}
+
+/// The index in [`attempts`] of the way that last made a context
+/// (`usize::MAX`: none yet).
+static WORKED: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// A version's name as the runtime gives it ("4.0.1 *") as the SDK's
+/// version number (`FFX_SDK_MAKE_VERSION`).
+fn version_number(name: &str) -> Option<u32> {
+    let mut parts = name.split_whitespace().next()?.split('.').map(|p| p.parse::<u32>().ok());
+    let (major, minor, patch) = (parts.next()??, parts.next()??, parts.next()??);
+    Some((major << 22) | (minor << 12) | patch)
+}
+
+/// The ways a context is tried, in order. First the newest version the
+/// runtime offers, as the headers these descriptions are from are told
+/// to it; then the same without telling the headers' version, and telling
+/// the version it runs instead, in case it refuses headers newer than
+/// itself; then each older version it offers, as the first.
+fn attempts() -> Vec<Attempt> {
+    let offered = ffx::versions(ffx::CREATE_FRAMEGENERATION);
+    let mut attempts = vec![
+        Attempt { version: None, declared: Some(HEADERS_VERSION) },
+        Attempt { version: None, declared: None },
+    ];
+    if let Some(own) = offered.first().and_then(|(_, name)| version_number(name)).filter(|&v| v != HEADERS_VERSION) {
+        attempts.push(Attempt { version: None, declared: Some(own) });
+    }
+    for (id, name) in offered.iter().skip(1) {
+        attempts.push(Attempt { version: Some((*id, name.clone())), declared: Some(HEADERS_VERSION) });
+    }
+    attempts
+}
+
+/// Makes a context the way `attempt` says. Err: the runtime's code.
+fn create(
+    api: &ffx::Api,
+    mut backend: ffx::BackendDx12,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    render: [u32; 2],
+    flags: u32,
+    attempt: &Attempt,
+) -> Result<ffx::Context, u32> {
+    let mut next: *mut Header = std::ptr::addr_of_mut!(backend.header);
+    let mut version = CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next }, version: 0 };
+    if let Some(declared) = attempt.declared {
+        version.version = declared;
+        next = std::ptr::addr_of_mut!(version.header);
+    }
+    let mut chosen = ffx::OverrideVersion { header: Header { kind: ffx::OVERRIDE_VERSION, next }, id: 0 };
+    if let Some((id, _)) = &attempt.version {
+        chosen.id = *id;
+        next = std::ptr::addr_of_mut!(chosen.header);
+    }
+    let mut desc = CreateDesc {
+        header: Header { kind: ffx::CREATE_FRAMEGENERATION, next },
+        flags,
+        display: size,
+        max_render: render,
+        format: ffx::surface_format(format),
+    };
+    let mut handle: ffx::Context = std::ptr::null_mut();
+    // The runtime may make its pipelines here: the watchdog is fed.
+    let fed = crate::pipeline::Feeding::new();
+    // SAFETY: a chain of descriptions that live until the call returns;
+    // no allocation callbacks.
+    let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
+    drop(fed);
+    if result == OK && !handle.is_null() {
+        return Ok(handle);
+    }
+    if !handle.is_null() {
+        // SAFETY: what the runtime handed back from a failed creation.
+        unsafe { (api.destroy)(&mut handle, std::ptr::null()) };
+    }
+    Err(if result == OK { ffx::ERROR } else { result })
+}
+
 /// A frame generation context of the runtime's.
 pub(crate) struct Context {
     handle: ffx::Context,
@@ -263,25 +364,38 @@ pub(crate) struct Frame<'a> {
 impl Context {
     /// A context for pictures of `size` and `format`, from inputs of
     /// `render` at most, with creation `flags` ([`flags`]).
+    ///
+    /// The ways of [`attempts`] are tried in turn, the one that last worked
+    /// first, until one makes it: each that fails is logged with the
+    /// runtime's code.
     pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2], flags: u32) -> Result<Context, String> {
         let api = ffx::api().ok_or("no FidelityFX runtime")?;
-        let mut backend = ffx::backend().ok_or("no host device")?;
-        let mut version =
-            CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut backend.header }, version: HEADERS_VERSION };
-        let mut desc = CreateDesc {
-            header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version.header },
-            flags,
-            display: size,
-            max_render: render,
-            format: ffx::surface_format(format),
-        };
-        let mut handle: ffx::Context = std::ptr::null_mut();
-        // SAFETY: a chain of descriptions that live until the call returns;
-        // no allocation callbacks.
-        let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
-        if result != OK || handle.is_null() {
-            return Err(format!("the context could not be made (FidelityFX {result}; requested API 4.0.1)"));
+        let backend = ffx::backend().ok_or("no host device")?;
+        let attempts = attempts();
+        let last = WORKED.load(Relaxed);
+        let order = (last < attempts.len()).then_some(last).into_iter().chain((0..attempts.len()).filter(|&i| i != last));
+        let mut failed = Vec::new();
+        let mut made = None;
+        for i in order {
+            let attempt = &attempts[i];
+            match create(api, backend, size, format, render, flags, attempt) {
+                Ok(handle) => {
+                    if !failed.is_empty() {
+                        tracing::warn!(way = %attempt, "FSR frame generation: the context was made another way");
+                    }
+                    WORKED.store(i, Relaxed);
+                    made = Some(handle);
+                    break;
+                }
+                Err(result) => {
+                    tracing::warn!(way = %attempt, result, "FSR frame generation: the context could not be made this way");
+                    failed.push(format!("{attempt}: FidelityFX {result}"));
+                }
+            }
         }
+        let Some(mut handle) = made else {
+            return Err(format!("the context could not be made ({})", failed.join("; ")));
+        };
         let provider = ffx::provider(&mut handle).unwrap_or_else(|| "?".to_owned());
         let mut usage = MemoryUsage::default();
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
@@ -294,6 +408,9 @@ impl Context {
     /// Err: the call that failed and its code.
     pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
         let api = ffx::api().ok_or("no FidelityFX runtime")?;
+        // The runtime makes its pipelines at the first generation: the
+        // watchdog is fed.
+        let _fed = crate::pipeline::Feeding::new();
         let frame = self.next.fetch_add(1, Relaxed);
         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
         let mut handle = self.handle;

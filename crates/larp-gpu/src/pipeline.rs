@@ -939,6 +939,8 @@ pub fn feed_watchdog_at(at: usize) {
     make::feed_watchdog_at(at);
 }
 
+pub(crate) use make::Feeding;
+
 /// Whether the title is kept at its menu while its pipelines are made
 /// (`make::holding_input`).
 pub fn holding_input() -> bool {

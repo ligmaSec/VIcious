@@ -77,6 +77,14 @@ It runs `build.sh` with the environment it was given, replaces `bin/larp.exe` wh
 
 Run from the repo, the launcher keeps what it writes out of git: its `cache/`, `data/`, `logs/` and `prefix/` each get a `.gitignore` holding only `*`, and a game directory placed inside the checkout is added to the clone's own `.git/info/exclude`. `larp.exe` refuses to write game-derived data into any other existing directory of the checkout; point `LARP_CACHE_DIR` or `LARP_DATA_DIR` outside it, at a directory that does not exist yet (it is created with that `.gitignore`), or at one that already holds it.
 
+### FSR 4 frame generation
+
+```bash
+./launch-linux.sh --fsr4-fg
+```
+
+(or `FSR4_FG=1`) turns on what FSR 4 frame generation needs under Proton: `FSR4_UPGRADE=1`, so Proton's `amdxc64.dll` passes every FidelityFX request to the FSR 4 driver DLL, and `DXIL_SPIRV_CONFIG=wmma_rdna3_workaround`, so FP8 matrix work is emulated on RDNA3. It needs a 64-bit `amdxcffx64.dll` in `fsr4/` or `bin/fsr/`; the launcher installs it into the prefix and stops if there is none. Choose FSR as the frame generator in the layer's settings or menu. On RDNA3 the first frame generation of a run compiles the FP8 model, emulated, which freezes the picture for some seconds (the title's watchdog is fed meanwhile); FSR 4's upscaler keeps its INT8 model.
+
 ### Started from Steam (non-Steam shortcut, Game Mode)
 
 Steam exports its own `WINEDLLOVERRIDES` (for example `dxgi=n`) into a non-Steam shortcut's environment. An inherited `d3d12=b` or `dxgi=b` would put Wine's builtin D3D12 back in charge: no host device (`0x80004002`) and a nearly black picture. `launch-linux.sh` therefore drops inherited entries for `d3d12`, `d3d12core`, `dxgi`, `d3d11`, `d3dcompiler_47`, `mmdevapi` and `winemenubuilder.exe`, and keeps the rest. With NVIDIA setup on and dxvk-nvapi in the prefix, inherited `nvapi64` and `nvofapi64` entries are dropped too.
@@ -113,10 +121,13 @@ The Linux launcher also reads console, Proton, Mesa/vkd3d, FSR and optional Game
 - `patches/vkd3d-proton-wave32.patch` — Caps `WaveLaneCountMax` to 32 when `VKD3D_FORCE_WAVE32=1` so `larp.exe` uses Wave32 compute paths instead of dropping compute shaders.
 - `patches/dxil-spirv-typed-uav-coherence.patch` — Marks typed UAV buffers coherent to avoid RADV face-network / skinning corruption.
 
+The DLLs are built with `-Denable_extended_emulation=true`. Without it, vkd3d-proton turns off WMMA on cards without FP8 matrix support (RDNA3), and FSR 4 frame generation produces black frames (`Missing sufficient features to expose WMMA.`). With it, and with `DXIL_SPIRV_CONFIG=wmma_rdna3_workaround` set, RDNA3 runs FSR 4 frame generation's FP8 shaders emulated in FP16. FSR 4's upscaler keeps its INT8 model: larp hides that variable from Proton's `amdxc64.dll` while the upscaler is made.
+
 vkd3d-proton is under the LGPL 2.1 (`vkd3d-proton/LICENSE`). To build the two DLLs yourself, check out that commit with its submodules, apply `patches/vkd3d-proton-wave32.patch` at the top and `patches/dxil-spirv-typed-uav-coherence.patch` in `subprojects/dxil-spirv`, then:
 
 ```bash
 meson setup --cross-file build-win64.txt --buildtype release --strip \
+  -Denable_extended_emulation=true \
   --prefix "$PWD/inst" --bindir x64 --libdir x64 build-x64
 ninja -C build-x64 install
 cp inst/x64/d3d12.dll inst/x64/d3d12core.dll /path/to/larp-linux/vkd3d-proton/

@@ -25,6 +25,7 @@ pub const PARAMETER: u32 = 6;
 
 /// Description types (`ffx_api.h`, `ffx_api_dx12.h`, `ffx_upscale.h`,
 /// `ffx_framegeneration.h`).
+pub const OVERRIDE_VERSION: u64 = 3;
 pub const QUERY_GET_VERSIONS: u64 = 4;
 pub const QUERY_GET_PROVIDER_VERSION: u64 = 6;
 pub const CREATE_BACKEND_DX12: u64 = 0x0000_0002;
@@ -200,6 +201,15 @@ pub struct BackendDx12 {
     pub device: *mut c_void,
 }
 
+/// `ffxOverrideVersion`: chained to an effect's creation, the version (an
+/// id [`versions`] gives) to make it with instead of the newest.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct OverrideVersion {
+    pub header: Header,
+    pub id: u64,
+}
+
 /// `ffxQueryDescGetVersions`.
 #[repr(C)]
 struct GetVersions {
@@ -301,6 +311,72 @@ pub fn versions(create_desc_type: u64) -> Vec<(u64, String)> {
             (id, text)
         })
         .collect()
+}
+
+/// The setting that has Proton's AMD driver shim (`amdxc64.dll`) report
+/// FP8 matrix work on RDNA3, emulated: `DXIL_SPIRV_CONFIG=wmma_rdna3_workaround`.
+const FP8_EMULATION: (&std::ffi::CStr, &std::ffi::CStr) = (c"DXIL_SPIRV_CONFIG", c"wmma_rdna3_workaround");
+
+/// While one lives, [`FP8_EMULATION`] is out of the environment the shim
+/// reads (ucrtbase's: it asks `getenv` at each support check), so FSR 4's
+/// upscaler made meanwhile takes its INT8 model, as without the setting.
+/// With the setting its FP8 model, emulated, took over a minute to compile
+/// at the first dispatch in one run, and AMD's shim itself warns against
+/// it. FSR 4's frame generation has only the FP8 model and is made with
+/// the setting. vkd3d-proton's shader translator reads it once, at the
+/// first shader it translates, and keeps it.
+pub(crate) struct WithoutFp8Emulation {
+    putenv: Option<unsafe extern "C" fn(*const u8, *const u8) -> i32>,
+}
+
+impl WithoutFp8Emulation {
+    pub(crate) fn new() -> Self {
+        type Getenv = unsafe extern "C" fn(*const u8) -> *const u8;
+        type Putenv = unsafe extern "C" fn(*const u8, *const u8) -> i32;
+        let none = WithoutFp8Emulation { putenv: None };
+        let ucrt = wide("ucrtbase.dll");
+        // SAFETY: a terminated name; the module is loaded in every process
+        // under Wine (the shim imports it).
+        let module = unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(ucrt.as_ptr()) };
+        if module.is_null() {
+            return none;
+        }
+        let (Ok(getenv), Ok(putenv)) = (export(module as usize, c"getenv"), export(module as usize, c"_putenv_s")) else {
+            return none;
+        };
+        // SAFETY: ucrtbase's exports, of these signatures.
+        let (getenv, putenv) =
+            unsafe { (std::mem::transmute::<usize, Getenv>(getenv), std::mem::transmute::<usize, Putenv>(putenv)) };
+        let (name, value) = FP8_EMULATION;
+        // SAFETY: a terminated name; the value is read at once.
+        let now = unsafe { getenv(name.as_ptr().cast()) };
+        // SAFETY: a terminated string of the environment's.
+        if now.is_null() || unsafe { std::ffi::CStr::from_ptr(now.cast()) } != value {
+            return none;
+        }
+        // SAFETY: terminated strings; an empty value takes the name out.
+        if unsafe { putenv(name.as_ptr().cast(), c"".as_ptr().cast()) } != 0 {
+            return none;
+        }
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!(
+                "FSR: DXIL_SPIRV_CONFIG is out of the AMD shim's sight while the upscaler is made, so it takes FSR 4's \
+                 INT8 model, not the FP8 one emulated (said once)"
+            );
+        }
+        WithoutFp8Emulation { putenv: Some(putenv) }
+    }
+}
+
+impl Drop for WithoutFp8Emulation {
+    fn drop(&mut self) {
+        if let Some(putenv) = self.putenv {
+            let (name, value) = FP8_EMULATION;
+            // SAFETY: terminated strings.
+            unsafe { putenv(name.as_ptr().cast(), value.as_ptr().cast()) };
+        }
+    }
 }
 
 /// The version a made context runs, as the runtime names it.
