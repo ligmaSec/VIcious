@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""Launcher configuration regression tests. No Wine or game is started."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+class OptionsTests(unittest.TestCase):
+    def run_options(self, content, env=None):
+        with tempfile.TemporaryDirectory(dir=ROOT / 'cache/build-work', prefix='options-test-') as folder:
+            cfg=Path(folder)/'options.ini';cfg.write_text(content.replace('__MARKER__', str(Path(folder)/'should-not-exist')))
+            marker=Path(folder)/'should-not-exist'
+            context={'PATH':os.environ['PATH'],'HOME':os.environ['HOME'],'LANG':'C.UTF-8'}
+            context.update(env or {})
+            command='source "$1/launcher-options.sh"; HERE="$1"; larp_read_options "$2"; larp_validate_options; larp_print_options'
+            result=subprocess.run(['bash','-euo','pipefail','-c',command,'test',str(ROOT),str(cfg)],env=context,text=True,capture_output=True)
+            return result, marker.exists()
+    def test_console_case_paths_and_flags_preserved(self):
+        r,_=self.run_options('console=Series-S\nproton="/Games/Proton - Experimental"\nRADV_PERFTEST=cswave32,sam\nVKD3D_CONFIG=dxr11,no_descriptor_heap\n')
+        self.assertEqual(r.returncode,0,r.stderr)
+        for expected in ['CONSOLE=series-s','PROTON=/Games/Proton - Experimental','RADV_PERFTEST=cswave32,sam','VKD3D_CONFIG=dxr11,no_descriptor_heap']:self.assertIn(expected,r.stdout)
+    def test_environment_has_priority(self):
+        r,_=self.run_options('console=series-s\nframe_rate=30\n',{'CONSOLE':'series-x','FRAME_RATE':'40'})
+        self.assertEqual(r.returncode,0,r.stderr);self.assertIn('CONSOLE=series-x',r.stdout);self.assertIn('FRAME_RATE=40',r.stdout)
+    def test_invalid_values_are_rejected(self):
+        for text in ['console=ps5','frame_rate=45','gamemode=perhaps','unknown_option=1','[unexpected]\nconsole=series-x','stream_budget=-1','FSR4_MODEL=bad']:
+            with self.subTest(text=text):
+                r,_=self.run_options(text+'\n');self.assertNotEqual(r.returncode,0)
+    def test_sections_comments_quotes_and_equals(self):
+        r,_=self.run_options('[launcher]\nconsole=series-x ; note\n[mesa]\nRADV_DEBUG="A;B#C" # note\n[environment]\nMANGOHUD_CONFIG=toggle_hud=Shift_R+F12\n')
+        self.assertEqual(r.returncode,0,r.stderr);self.assertIn('RADV_DEBUG=A;B#C',r.stdout);self.assertIn('MANGOHUD_CONFIG=toggle_hud=Shift_R+F12',r.stdout)
+    def test_duplicate_keys_and_unmatched_quotes_are_rejected(self):
+        for text in ['console=series-x\nCONSOLE=series-s\n','proton="unterminated\n']:
+            r,_=self.run_options(text);self.assertNotEqual(r.returncode,0)
+    def test_values_are_not_executed(self):
+        r,exists=self.run_options('RADV_DEBUG=$(touch __MARKER__)\n')
+        self.assertEqual(r.returncode,0,r.stderr);self.assertIn('RADV_DEBUG=$(touch ',r.stdout);self.assertFalse(exists)
+    def test_boolean_names_and_model_alias(self):
+        r,_=self.run_options('gamemode=yes\nmangohud=off\nfsr4_model=INT8_LITE\nmlfg_upgrade=true\n')
+        self.assertEqual(r.returncode,0,r.stderr)
+        for expected in ['GAMEMODE=1','MANGOHUD=0','FSR4_MODEL=int8_lite','MLFG_UPGRADE=1']:self.assertIn(expected,r.stdout)
+    def test_no_frame_cap_is_forced_when_omitted(self):
+        r,_=self.run_options('console=series-x\n');self.assertEqual(r.returncode,0,r.stderr);self.assertIn('FRAME_RATE=(game settings)',r.stdout)
+
+    def test_empty_configuration_and_first_comment(self):
+        r,_=self.run_options('');self.assertEqual(r.returncode,0,r.stderr)
+        r,_=self.run_options('RADV_DEBUG=one # first ; later\n');self.assertEqual(r.returncode,0,r.stderr);self.assertIn('RADV_DEBUG=one\n',r.stdout)
+    def test_disallowed_environment_namespace(self):
+        r,_=self.run_options('LD_PRELOAD=/unknown.so\n');self.assertNotEqual(r.returncode,0)
+    def test_cli_overrides_ini_before_any_wine_start(self):
+        with tempfile.TemporaryDirectory(dir=ROOT/'cache/build-work') as folder:
+            cfg=Path(folder)/'options.ini';cfg.write_text('game_dir=/ini\nconsole=series-s\n')
+            r=subprocess.run(['bash',str(ROOT/'launch-linux.sh'),'--options',str(cfg),'--game-dir','/cli','--check-config'],env={'PATH':os.environ['PATH'],'HOME':os.environ['HOME']},capture_output=True,text=True)
+            self.assertEqual(r.returncode,0,r.stderr);self.assertIn('GAME_DIR=/cli',r.stdout);self.assertIn('CONSOLE=series-s',r.stdout)
+
+    def test_vkd3d_and_fsr_sections(self):
+        r,_=self.run_options('[vkd3d]\nVKD3D_FORCE_WAVE32=1\n[fsr]\nFSR4_MODEL=int8_lite\n')
+        self.assertEqual(r.returncode,0,r.stderr);self.assertIn('VKD3D_FORCE_WAVE32=1',r.stdout)
+
+    def test_explicit_missing_options_is_an_error(self):
+        r=subprocess.run(['bash',str(ROOT/'launch-linux.sh'),'--options','/nonexistent-larp-test/options.ini','--check-config'],env={'PATH':os.environ['PATH'],'HOME':os.environ['HOME']},capture_output=True,text=True)
+        self.assertNotEqual(r.returncode,0)
+
+    def test_runtime_wrappers_preserve_arguments(self):
+        with tempfile.TemporaryDirectory(dir=ROOT/'cache/build-work') as folder:
+            for name in ['gamemoderun','mangohud']:
+                p=Path(folder)/name;p.write_text('#!/bin/bash\nprintf "%s\\n" '+name+'\nexec "$@"\n');p.chmod(0o755)
+            script='source "$1/launcher-options.sh"; GAMEMODE=1; MANGOHUD=1; larp_runtime_wrappers; "${RUNTIME_WRAPPERS[@]}" /usr/bin/printf "ARG:<%s>\\n" "with spaces"'
+            r=subprocess.run(['/bin/bash','-euo','pipefail','-c',script,'test',str(ROOT)],env={'PATH':folder,'HOME':os.environ['HOME']},capture_output=True,text=True)
+            self.assertEqual(r.returncode,0,r.stderr);self.assertEqual(r.stdout,'gamemoderun\nmangohud\nARG:<with spaces>\n')
+    def test_missing_runtime_wrapper_fails(self):
+        script='source "$1/launcher-options.sh"; GAMEMODE=1; MANGOHUD=0; larp_runtime_wrappers'
+        r=subprocess.run(['/bin/bash','-euo','pipefail','-c',script,'test',str(ROOT)],env={'PATH':'/nonexistent','HOME':os.environ['HOME']},capture_output=True,text=True)
+        self.assertNotEqual(r.returncode,0);self.assertIn('requires gamemoderun',r.stderr)
+    def test_transfer_stats_survives_launcher_environment_cleanup(self):
+        source = (ROOT / 'launch-linux.sh').read_text()
+        start = source.index('# Save supported user overrides before cleaning inherited LARP_* variables')
+        end = source.index('if [ -n "$USER_DLSS_PATH" ]', start)
+        cleanup = source[start:end]
+        script = 'win_path() { printf "%s" "$1"; }; HERE=/example; ' + cleanup + '\nprintf "TRANSFER=<%s> OTHER=<%s>\n" "${LARP_TRANSFER_STATS-unset}" "${LARP_OTHER-unset}"'
+        for value in ('1', '0', None):
+            with self.subTest(value=value):
+                env = {'PATH': os.environ['PATH'], 'LARP_OTHER': 'remove'}
+                if value is not None:
+                    env['LARP_TRANSFER_STATS'] = value
+                result = subprocess.run(['bash', '-euo', 'pipefail', '-c', script], env=env, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), f'TRANSFER=<{value if value is not None else "unset"}> OTHER=<unset>')
+
+    def test_disabled_wrappers_need_no_helpers(self):
+        script='source "$1/launcher-options.sh"; GAMEMODE=0; MANGOHUD=0; larp_runtime_wrappers; printf "%s" "${#RUNTIME_WRAPPERS[@]}"'
+        r=subprocess.run(['/bin/bash','-euo','pipefail','-c',script,'test',str(ROOT)],env={'PATH':'/nonexistent','HOME':os.environ['HOME']},capture_output=True,text=True)
+        self.assertEqual(r.returncode,0,r.stderr);self.assertEqual(r.stdout,'0')
+
+if __name__=='__main__': unittest.main()

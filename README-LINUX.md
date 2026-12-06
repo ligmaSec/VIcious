@@ -57,7 +57,7 @@ Build and install directly into an extracted `larp` folder's `bin/` directory:
 
 ## Launching on Linux (Proton / Wine)
 
-Copy `launch-linux.sh` (and your freshly built `larp.exe` into `bin/larp.exe`) into your extracted `larp` directory, or run directly from the repo with `GAME_DIR`:
+Copy `launch-linux.sh` and `launcher-options.sh` (and your freshly built `larp.exe` into `bin/larp.exe`) into your extracted `larp` directory, or run directly from the repo with `GAME_DIR`:
 
 ```bash
 GAME_DIR="/path/to/GTA6-Xbox-v1.0.2.1" ./launch-linux.sh
@@ -101,6 +101,10 @@ cp /mnt/windows/Windows/System32/D3DCompiler_47.dll bin/d3dcompiler_47.dll
 The package is under the [Windows SDK licence](https://aka.ms/WinSDKLicenseURL), which `build.sh` does not accept for you: nothing is downloaded without `D3DCOMPILER_ACCEPT_LICENSE=1`, and if no DLL is found, the build stops until you either accept it or set `D3DCOMPILER_FETCH=0`. Read it first; its grant is worded for programs that run on a Microsoft operating system, so whether it covers use under Wine, or passing the DLL on with a deployed build, is for you to judge.
 
 `build.sh --deploy /path/to/larp/bin` also copies the DLL next to the deployed `larp.exe`. At launch, `launch-linux.sh` uses the path in `D3DCOMPILER_47=...` if set (and stops if that is not a 64-bit DLL), else the first 64-bit copy in `bin/`, the directory containing `larp.exe`, or `deps/`, and installs it into the prefix's `system32`, where the existing `d3dcompiler_47=n,b` override loads it ahead of Wine's builtin. What the prefix had before (a native copy of your own, or Wine's builtin) is set aside and comes back when the launcher no longer finds one to install. If the prefix ends up with only Wine's builtin, the launcher warns that host ray tracing may be disabled.
+
+### Launcher configuration
+
+The Linux launcher also reads console, Proton, Mesa/vkd3d, FSR and optional GameMode/MangoHud settings from `options.ini`. See [the configuration reference](docs/LAUNCHER-OPTIONS.md) and `options.ini.example`. Use `./launch-linux.sh --check-config` to check effective values without starting Wine.
 
 ### AMD RADV `vkd3d-proton` Patches
 

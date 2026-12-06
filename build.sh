@@ -290,9 +290,11 @@ EOF
   mv "$tmp" "$out"
 }
 
-# Whether an earlier run left the pinned DXC in $DXC_DIR.
-dxc_ready() {
-  installed "$DXC_DIR" "$DXC_SHA256" && [ -x "$DXC_DIR/bin/dxc" ] && [ -f "$DXC_DIR/lib/libdxcompiler.so" ]
+# A manually installed compiler can be reused without claiming ownership of
+# its directory or treating it as a verified download of the pinned archive.
+dxc_usable() {
+  [ -x "$DXC_DIR/bin/dxc" ] && [ -f "$DXC_DIR/lib/libdxcompiler.so" ] &&
+    "$DXC_DIR/bin/dxc" --version >/dev/null 2>&1
 }
 
 fetch_dxc() {
@@ -442,8 +444,7 @@ SHADER_OUT="$HERE/target/shader-replace"
 
 # A DXC that an earlier run downloaded serves like an installed one, unless
 # precompiled shaders were asked for.
-if [ -z "${DXC:-}" ] && [ -z "${SHADER_REPLACE_DIR:-}" ] && ! command -v dxc >/dev/null 2>&1 && dxc_ready \
-  && "$DXC_DIR/bin/dxc" --version >/dev/null 2>&1; then
+if [ -z "${DXC:-}" ] && [ -z "${SHADER_REPLACE_DIR:-}" ] && ! command -v dxc >/dev/null 2>&1 && dxc_usable; then
   DXC="$DXC_DIR/bin/dxc"
   export DXC
 fi
@@ -511,7 +512,7 @@ fi
 # build (a compiler named in DXC fails the build if it does not work); without one the build
 # goes on as it did before there was an HDR pass.
 if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
-  if { dxc_ready || fetch_dxc; } && "$DXC_DIR/bin/dxc" --version >/dev/null 2>&1; then
+  if { dxc_usable || fetch_dxc; } && "$DXC_DIR/bin/dxc" --version >/dev/null 2>&1; then
     DXC="$DXC_DIR/bin/dxc"
     export DXC
     echo "Using DXC for the HDR present pass: $DXC" >&2

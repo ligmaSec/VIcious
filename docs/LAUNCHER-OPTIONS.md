@@ -1,0 +1,103 @@
+# Linux launcher options
+
+`launch-linux.sh` reads `options.ini` itself. `start.sh` is a convenience entry
+that forwards arguments to it; it does not read another environment file.
+These extensions apply to the Linux launcher, not an external Windows launcher.
+
+```
+./launch-linux.sh --check-config
+./start.sh --options /absolute/path/custom.ini --check-config
+./start.sh
+```
+
+`--check-config` parses and validates configuration only. It does not initialize
+Wine, copy runtime DLLs, request GameMode, validate GPU execution, or run the game.
+Missing game/Proton paths are checked by normal startup, after configuration.
+
+Priority: command-line arguments (such as `--game-dir`) > inherited environment >
+INI > defaults. For example `GAMEMODE=1 ./start.sh` overrides `gamemode=0`.
+`FRAME_RATE` and the legacy `LARP_FRAME_RATE` environment alias remain supported.
+An omitted/empty frame rate leaves the in-game setting in charge.
+
+Keys are case-insensitive. Values preserve case except booleans, console and FSR
+model names. Optional sections organize keys but do not rename them. Valid
+sections: launcher, environment, mesa, proton, vkd3d, fsr, controller, overlay,
+gamemode. A key must occur only once, even across sections or aliases.
+
+Values may be unquoted or surrounded by single/double quotes. Full-line comments
+start with `#` or `;`; inline comments start after whitespace outside quotes.
+Quotes have no shell meaning: `$HOME`, `$(...)`, backticks and escape sequences
+are not executed/expanded. Use absolute Linux paths, `~/...`, or project-relative
+paths for launcher files/directories. Quote a value that contains a comment marker.
+
+## Launcher keys
+
+| Key | Meaning |
+|---|---|
+| `game_dir` | Game directory containing `game_scarlett_master.exe`; fallback `game-dir.txt`. |
+| `proton` | Proton root, including paths with spaces; otherwise auto-detect. |
+| `console` | `series-x` (default) or `series-s`. |
+| `frame_rate` | `30`, `40`, `60`, or empty for in-game settings. |
+| `stream_budget` | `default` or a positive MB count. |
+| `intro` | `0` skips the intro; `1` plays it. |
+| `gamemode` / `gamemoderun` | `0` by default; `1` wraps Wine in `gamemoderun`. |
+| `mangohud` | `0` by default; `1` wraps Wine in `mangohud`. |
+| `mesa_icd` | Alias for `VK_DRIVER_FILES`; selects an installed Vulkan ICD. |
+| `vkd3d_dir` | Folder with x64 `d3d12.dll` and `d3d12core.dll`; default project `vkd3d-proton/`. `proton` explicitly selects the runner's stock DLLs. |
+| `fsr_path` | Alias for `LARP_FSR_PATH`; default `bin/fsr/` when present. |
+| `dlss_path` | Alias for `LARP_DLSS_PATH`; default `bin/dlss/` when present. |
+| `sdl_path` | Alias for `LARP_SDL_PATH`; otherwise SDL is loaded beside larp.exe. |
+| `d3dcompiler_47` | Path to the native x64 shader compiler DLL. |
+| `larp_exe` | Alternate executable, useful for diagnostic probes. |
+| `no_netns` | Alias for `LARP_NO_NETNS`; `1` disables the launcher's network namespace. |
+
+Booleans accept `0/1`, `false/true`, `no/yes`, `off/on`. Requesting GameMode or
+MangoHud with its helper absent fails before prefix setup. The wrapper order is
+`gamemoderun mangohud wine` when both are on. A successful wrapper launch does
+not demonstrate a performance improvement. 32-bit Wine helper processes may
+also need the distribution's 32-bit GameMode/MangoHud libraries.
+
+## Driver and runtime variables
+
+INI keys in these namespaces are exported literally to the runtime:
+`MESA_*`, `RADV_*`, `ACO_*`, `VKD3D_*`, `DXVK_*`, `DXIL_SPIRV_*`, `FSR4_*`,
+`PROTON_FSR4_*`, `LOW_LATENCY_LAYER_*`, and `SDL_*`.
+
+Also accepted: `VK_DRIVER_FILES`, `VK_ICD_FILENAMES`, `VK_LAYER_PATH`,
+`VK_INSTANCE_LAYERS`, `VK_LOADER_DEBUG`, `MLFG_UPGRADE`, `LOW_LATENCY_LAYER`,
+`ENABLE_VKBASALT`, `MANGOHUD_CONFIG`, `MANGOHUD_CONFIGFILE`, `WINEDEBUG`,
+`WINEFSYNC`, `WINEDLLOVERRIDES`, `WINEDLLPATH`.
+
+Known model names are validated: `fp8`, `int8`, `int8_lite`, `int8_rdna2`.
+Other driver flags are passed through; the driver decides whether they exist
+and apply. Selecting a Mesa ICD does not build or install Mesa. This launcher
+calls the selected runner's Wine binary directly: passing `PROTON_FSR4_UPGRADE`
+does not run Proton's DLL downloader. Existing local FSR libraries, model and
+shim must still be installed. Model selection is a request, not proof of inference.
+
+The existing controller/DSP aliases are also accepted: `sony_pad`,
+`dualsense_rumble`, `haptics_gain_db`, `haptics_log`, `pad_effects_log`,
+`dualsense_icons`, `dualsense_icons_path`, `phone_photo_back`, `dsp_pass`,
+`dsp_pass_gain`, `dsp_pass_max_ir`, `dsp_phone`, `dsp_log`, `shader_opt`,
+`mesh_edge_flags`.
+
+Personal `options.ini` is ignored by Git. Keep changes to the launcher/parser
+in a separate commit when rebasing upstream. Do not copy a Linux launch script
+without its adjacent `launcher-options.sh` helper.
+
+When GameMode and network isolation are both enabled, `gamemode-session.sh`
+keeps GameMode's registered client outside `unshare -rn` for the child's lifetime.
+The helper removes only libgamemodeauto from the child's LD_PRELOAD, preserving
+other preload libraries. MangoHud and Wine run inside the isolated namespace.
+Keep gamemode-session.sh beside launch-linux.sh when copying the launcher.
+
+`LARP_PERF_OVERLAY` (alias `perf_overlay`) accepts a boolean and shows the
+layer performance panel at startup. F9 toggles it while playing. The value
+is preserved through the launcher environment cleanup.
+
+Steam's inherited gameoverlayrenderer preload entries are removed at the
+start of start.sh and launch-linux.sh. This disables Steam Overlay injection
+for this launch to avoid mixed-architecture errors in Wine helper processes;
+unrelated preload entries are preserved. Keep launcher-preload.sh beside the
+scripts when copying them. An already-started parent process can have printed
+its own loader warning before any shell code gets a chance to run.

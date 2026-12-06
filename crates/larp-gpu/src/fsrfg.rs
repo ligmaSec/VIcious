@@ -44,9 +44,12 @@ const HIGH_DYNAMIC_RANGE: u32 = 1 << 5;
 /// `FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY`.
 const NO_SWAP_CHAIN: u32 = 1 << 3;
 
-/// `FFX_FRAMEGENERATION_VERSION`: the headers these descriptions are from
-/// (4.0.2).
-const HEADERS_VERSION: u32 = (4 << 22) | 2;
+/// The frame-generation API level used by these descriptions (4.0.1).
+/// PrepareV2 and the direct-generation descriptions used here are available
+/// at this level. Requesting 4.0.2 makes the 4.0.1 ML provider reject context
+/// creation with FFX_API_RETURN_ERROR_PARAMETER, even with valid inputs.
+/// This selects the API contract, not a provider or an upscaler model.
+const HEADERS_VERSION: u32 = (4 << 22) | 1;
 
 /// `FfxApiBackbufferTransferFunction`.
 const TRANSFER_SRGB: u32 = 0;
@@ -277,7 +280,7 @@ impl Context {
         // no allocation callbacks.
         let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
         if result != OK || handle.is_null() {
-            return Err(format!("the context could not be made (FidelityFX {result})"));
+            return Err(format!("the context could not be made (FidelityFX {result}; requested API 4.0.1)"));
         }
         let provider = ffx::provider(&mut handle).unwrap_or_else(|| "?".to_owned());
         let mut usage = MemoryUsage::default();

@@ -1,4 +1,13 @@
 #!/usr/bin/env bash
+# Clean inherited preloads before spawning external setup commands.
+case "${BASH_SOURCE[0]}" in
+  */*) PRELOAD_HELPER_DIR=${BASH_SOURCE[0]%/*} ;;
+  *) PRELOAD_HELPER_DIR=. ;;
+esac
+source "$PRELOAD_HELPER_DIR/launcher-preload.sh"
+larp_strip_steam_overlay
+unset PRELOAD_HELPER_DIR
+
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -10,11 +19,21 @@ Usage:
   GAME_DIR="/path/to/GTA6-Xbox-v1.0.2.1" ./launch-linux.sh
   ./launch-linux.sh --game-dir "/path/to/GTA6-Xbox-v1.0.2.1"
   ./launch-linux.sh --rebuild          Build larp.exe from the source first (build.sh), then run that build
+  ./launch-linux.sh --options /path/to/options.ini --check-config
+  ./start.sh probe [help|env|dxgi|wave|copy|copy-queue|fsr|fg|controller] [args...]
 
-Or write the game directory path into game-dir.txt next to this script.
+options.ini supports launcher settings and Mesa/RADV/ACO/vkd3d/FSR environment
+variables. Values are literal; shell expansion is not performed.
+Priority: command line > environment > options.ini > defaults.
+--check-config prints effective settings without launching Wine or the game.
+
+Alternatively write the game directory into game-dir.txt next to this script.
 
 Optional environment variables:
   PROTON=/path/to/Proton               Override Proton directory (auto-detected by default)
+  GAMEMODE=1                          Wrap Wine in gamemoderun (0 by default)
+  MANGOHUD=1                          Wrap Wine in mangohud (0 by default)
+  VKD3D_DIR=/path/to/dlls|proton       Project DLL folder, or Proton stock DLLs
   CONSOLE=series-x|series-s            Target console profile (default: series-x)
   RESOLUTION=3840x2160|2560x1440|...   Override output resolution (LARP_RESOLUTION)
   FRAME_RATE=30|40|60                  Override options.ini frame_rate cap
@@ -85,8 +104,21 @@ EOF
 }
 
 REBUILD=0
+source "$HERE/launcher-options.sh"
+OPTIONS_INI="$HERE/options.ini"
+CHECK_CONFIG=0
+OPTIONS_EXPLICIT=0
+PROBE_MODE=0
+PROBE_ARGS=()
+
 while [ $# -gt 0 ]; do
   case "$1" in
+    probe) PROBE_MODE=1; shift; PROBE_ARGS=("$@"); break ;;
+    --options)
+      [ $# -ge 2 ] || { echo "error: --options requires a path" >&2; exit 1; }
+      OPTIONS_INI="$2"; OPTIONS_EXPLICIT=1; shift 2
+      ;;
+    --check-config) CHECK_CONFIG=1; shift ;;
     --game-dir)
       [ $# -ge 2 ] || { echo "error: --game-dir requires a path" >&2; exit 1; }
       GAME_DIR="$2"
@@ -107,6 +139,19 @@ while [ $# -gt 0 ]; do
       ;;
   esac
 done
+
+if [ "$OPTIONS_EXPLICIT" = 1 ] && [ ! -f "$OPTIONS_INI" ]; then
+  echo "error: options file not found: $OPTIONS_INI" >&2
+  exit 1
+fi
+larp_read_options "$OPTIONS_INI"
+larp_validate_options
+if [ "$CHECK_CONFIG" = 1 ]; then
+  larp_print_options
+  exit 0
+fi
+larp_runtime_wrappers
+VKD3D_DIR="${VKD3D_DIR:-$HERE/vkd3d-proton}"
 
 if [ -z "${GAME_DIR:-}" ] && [ -f "$HERE/game-dir.txt" ]; then
   GAME_DIR="$(awk 'NF { sub(/\r$/, ""); print; exit }' "$HERE/game-dir.txt")"
@@ -172,11 +217,15 @@ fi
 EXE_PATH="$(cd "$(dirname "$EXE_PATH")" && pwd)/$(basename "$EXE_PATH")"
 
 HAS_PATCHED_VKD3D=0
-if [ -f "$HERE/vkd3d-proton/d3d12.dll" ] && [ -f "$HERE/vkd3d-proton/d3d12core.dll" ]; then
+if [ "$VKD3D_DIR" = proton ]; then
+  : # Explicitly use the selected Proton runner's stock DLLs.
+elif [ -f "$VKD3D_DIR/d3d12.dll" ] && [ -f "$VKD3D_DIR/d3d12core.dll" ]; then
   HAS_PATCHED_VKD3D=1
-elif [ -f "$HERE/vkd3d-proton/d3d12.dll" ] || [ -f "$HERE/vkd3d-proton/d3d12core.dll" ]; then
-  echo "error: incomplete $HERE/vkd3d-proton/ directory (need both d3d12.dll and d3d12core.dll)" >&2
+elif [ -f "$VKD3D_DIR/d3d12.dll" ] || [ -f "$VKD3D_DIR/d3d12core.dll" ]; then
+  echo "error: incomplete $VKD3D_DIR/ directory (need both d3d12.dll and d3d12core.dll)" >&2
   exit 1
+else
+  echo "warning: $VKD3D_DIR/{d3d12,d3d12core}.dll not present; using Proton's stock vkd3d-proton (AMD RADV users should apply patches/vkd3d-proton-wave32.patch + patches/dxil-spirv-typed-uav-coherence.patch)" >&2
 fi
 
 for vc_dll in msvcp140.dll vcruntime140.dll; do
@@ -185,151 +234,9 @@ for vc_dll in msvcp140.dll vcruntime140.dll; do
   fi
 done
 
-normalize_owned_durables() {
-  local LC_ALL=C
-  local raw="$1"
-  raw="${raw#"${raw%%[![:space:]]*}"}"
-  raw="${raw%"${raw##*[![:space:]]}"}"
-  local low="${raw,,}"
-  case "$low" in
-    ""|none|off|false|0)
-      printf 'none'
-      return 0
-      ;;
-  esac
-  local words="${raw//[,[:space:]]/ }"
-  local -a tokens=()
-  read -r -a tokens <<< "$words"
-  if [ "${#tokens[@]}" -eq 0 ]; then
-    return 1
-  fi
-  local out="" tok up
-  for tok in "${tokens[@]}"; do
-    if ! [[ "$tok" =~ ^[A-Za-z0-9]+$ ]]; then
-      return 1
-    fi
-    up="${tok^^}"
-    case ",$out," in
-      *",$up,"*) ;;
-      *) out="${out:+$out,}$up" ;;
-    esac
-  done
-  printf '%s' "$out"
+win_path() {
+  if [[ $1 =~ ^[A-Za-z]: ]]; then printf '%s' "$1"; else printf 'Z:%s' "${1//\//\\}"; fi
 }
-
-# Parse options.ini (matches bin/launch.ps1: key = value, ';' or '#' starts a comment).
-# If frame_rate is commented out / omitted in options.ini, LARP_FRAME_RATE is left unset so
-# changes in the in-game F10 menu (data/<title>/settings.ini) persist.
-OPT_FRAME_RATE=""
-OPT_STREAM_BUDGET="default"
-OPT_OWNED_DURABLES="none"
-SAW_FRAME_RATE=0
-OPTIONS_INI="$HERE/options.ini"
-if [ -f "$OPTIONS_INI" ]; then
-  ini_lineno=0
-  while IFS= read -r raw_line || [ -n "$raw_line" ]; do
-    ini_lineno=$((ini_lineno + 1))
-    line="${raw_line%$'\r'}"
-    [ "$ini_lineno" -eq 1 ] && line="${line#$'\xef\xbb\xbf'}"
-    line="${line%%[;#]*}"
-    # Trim leading & trailing whitespace
-    line="${line#"${line%%[![:space:]]*}"}"
-    line="${line%"${line##*[![:space:]]}"}"
-    [ -z "$line" ] && continue
-    if [[ "$line" != *=* ]]; then
-      echo "error: $OPTIONS_INI:$ini_lineno: not an option: $raw_line" >&2
-      exit 1
-    fi
-    key="${line%%=*}"
-    val="${line#*=}"
-    key="${key#"${key%%[![:space:]]*}"}"
-    key="${key%"${key##*[![:space:]]}"}"
-    val="${val#"${val%%[![:space:]]*}"}"
-    val="${val%"${val##*[![:space:]]}"}"
-    key="${key,,}"
-    val_low="${val,,}"
-    case "$key" in
-      frame_rate)
-        OPT_FRAME_RATE="$val_low"
-        SAW_FRAME_RATE=1
-        ;;
-      stream_budget)
-        OPT_STREAM_BUDGET="$val_low"
-        ;;
-      owned_durables)
-        OPT_OWNED_DURABLES="$val"
-        ;;
-      *)
-        echo "error: $OPTIONS_INI:$ini_lineno: unknown option '$key': $raw_line" >&2
-        exit 1
-        ;;
-    esac
-  done < "$OPTIONS_INI"
-fi
-
-# Validate options.ini values before applying shell overrides
-if [ "$SAW_FRAME_RATE" -eq 1 ]; then
-  case "$OPT_FRAME_RATE" in
-    30|40|60) ;;
-    *)
-      echo "error: $OPTIONS_INI: frame_rate must be 30, 40 or 60 (got '$OPT_FRAME_RATE')" >&2
-      exit 1
-      ;;
-  esac
-fi
-if ! [[ "$OPT_STREAM_BUDGET" =~ ^(default|[1-9][0-9]{0,6})$ ]]; then
-  echo "error: $OPTIONS_INI: stream_budget must be 'default' or a number of MB like 2000 (got '$OPT_STREAM_BUDGET')" >&2
-  exit 1
-fi
-if OPT_OWNED_DURABLES_NORM="$(normalize_owned_durables "$OPT_OWNED_DURABLES")"; then
-  OPT_OWNED_DURABLES="$OPT_OWNED_DURABLES_NORM"
-else
-  echo "error: $OPTIONS_INI: owned_durables must be 'none' or comma-separated alphanumeric Store IDs (got '$OPT_OWNED_DURABLES')" >&2
-  exit 1
-fi
-
-# Allow explicit shell overrides (saved before LARP_* cleanup below)
-if [ -n "${FRAME_RATE:-}" ] || [ -n "${LARP_FRAME_RATE:-}" ]; then
-  FR_SRC="FRAME_RATE"
-  if [ -n "${FRAME_RATE:-}" ]; then
-    OPT_FRAME_RATE="${FRAME_RATE,,}"
-  else
-    FR_SRC="LARP_FRAME_RATE"
-    OPT_FRAME_RATE="${LARP_FRAME_RATE,,}"
-  fi
-  case "$OPT_FRAME_RATE" in
-    30|40|60) ;;
-    *)
-      echo "error: $FR_SRC must be 30, 40 or 60 (got '$OPT_FRAME_RATE')" >&2
-      exit 1
-      ;;
-  esac
-fi
-if [ -n "${STREAM_BUDGET:-}" ]; then
-  OPT_STREAM_BUDGET="${STREAM_BUDGET,,}"
-  if ! [[ "$OPT_STREAM_BUDGET" =~ ^(default|[1-9][0-9]{0,6})$ ]]; then
-    echo "error: STREAM_BUDGET must be 'default' or a number of MB like 2000 (got '$OPT_STREAM_BUDGET')" >&2
-    exit 1
-  fi
-fi
-if [ -n "${OWNED_DURABLES+x}" ] || [ -n "${LARP_OWNED_DURABLES+x}" ] || [ -n "${LARP_OWNED+x}" ]; then
-  OD_SRC="OWNED_DURABLES"
-  if [ -n "${OWNED_DURABLES+x}" ]; then
-    OD_RAW="$OWNED_DURABLES"
-  elif [ -n "${LARP_OWNED_DURABLES+x}" ]; then
-    OD_SRC="LARP_OWNED_DURABLES"
-    OD_RAW="$LARP_OWNED_DURABLES"
-  else
-    OD_SRC="LARP_OWNED"
-    OD_RAW="$LARP_OWNED"
-  fi
-  if ! OPT_OWNED_DURABLES="$(normalize_owned_durables "$OD_RAW")"; then
-    echo "error: $OD_SRC must be 'none' or comma-separated alphanumeric Store IDs (got '$OD_RAW')" >&2
-    exit 1
-  fi
-fi
-
-win_path() { printf 'Z:%s' "${1//\//\\}"; }
 
 # Verify a file is a 64-bit Windows PE (COFF machine 0x8664)
 is_pe64() {
@@ -555,16 +462,21 @@ fi
 
 CONSOLE="${CONSOLE:-series-x}"
 STAMP="$(date +%Y%m%d-%H%M%S)"
-if [ -f "$HERE/logs/play.log" ] && [ ! -L "$HERE/logs/play.log" ]; then
-  mv "$HERE/logs/play.log" "$HERE/logs/play-prev-$STAMP.log"
-fi
-LOG="$HERE/logs/play-$STAMP.log"
-if [ -e "$LOG" ]; then
-  LOG="$(mktemp "$HERE/logs/play-$STAMP.XXXXXX.log")"
+if [ "$PROBE_MODE" = 1 ]; then
+  LOG="$HERE/logs/probe-$STAMP.log"
+  if [ -e "$LOG" ]; then LOG="$(mktemp "$HERE/logs/probe-$STAMP.XXXXXX.log")"; else : > "$LOG"; fi
 else
-  : > "$LOG"
+  if [ -f "$HERE/logs/play.log" ] && [ ! -L "$HERE/logs/play.log" ]; then
+    mv "$HERE/logs/play.log" "$HERE/logs/play-prev-$STAMP.log"
+  fi
+  LOG="$HERE/logs/play-$STAMP.log"
+  if [ -e "$LOG" ]; then
+    LOG="$(mktemp "$HERE/logs/play-$STAMP.XXXXXX.log")"
+  else
+    : > "$LOG"
+  fi
+  ln -sfn "$(basename "$LOG")" "$HERE/logs/play.log"
 fi
-ln -sfn "$(basename "$LOG")" "$HERE/logs/play.log"
 
 # Which build runs. larp.exe carries the commit it was built from, with -dirty after it when
 # the source differed from that commit (apps/larp/src/stamp.rs), and the launcher reads that
@@ -737,7 +649,7 @@ fi
 # prefix, its two DLLs are owned as well.
 larp_dll_overrides() {
   local own="d3d12=n,b;d3d12core=n,b;dxgi=n,b;d3d11=n,b;d3dcompiler_47=n,b;${NVAPI_OVERRIDES}mmdevapi=b;winemenubuilder.exe=d"
-  local kept="" entry name entries=()
+  local kept_dlls="" entry name entries=()
   # Split into an array, not by an unquoted expansion: Wine takes entries such as
   # '*dxgi=n', which the shell would otherwise match against the files in this directory.
   IFS=';' read -r -a entries <<< "${1:-}"
@@ -745,13 +657,13 @@ larp_dll_overrides() {
     name=${entry%%=*}
     case "$name" in
       d3d12|d3d12core|dxgi|d3d11|d3dcompiler_47|mmdevapi|winemenubuilder.exe|'') ;;
-      nvapi64|nvofapi64) [ -n "$NVAPI_OVERRIDES" ] || kept="${kept:+$kept;}$entry" ;;
-      *) kept="${kept:+$kept;}$entry" ;;
+      nvapi64|nvofapi64) [ -n "$NVAPI_OVERRIDES" ] || kept_dlls="${kept_dlls:+$kept_dlls;}$entry" ;;
+      *) kept_dlls="${kept_dlls:+$kept_dlls;}$entry" ;;
     esac
   done
-  printf '%s\n' "${kept:+$kept;}$own"
+  printf '%s\n' "${kept_dlls:+$kept_dlls;}$own"
 }
-export WINEDLLOVERRIDES="$(larp_dll_overrides "${WINEDLLOVERRIDES:-}")"
+WINEDLLOVERRIDES="$(larp_dll_overrides "${WINEDLLOVERRIDES:-}")"; export WINEDLLOVERRIDES
 export DISABLE_LSFGVK=1
 
 DLLPATHS=()
@@ -759,7 +671,8 @@ for d in lib/vkd3d lib64/vkd3d lib/wine lib64/wine; do
   [ -d "$PROTON_LIB/$d" ] && DLLPATHS+=("$PROTON_LIB/$d")
 done
 if [ ${#DLLPATHS[@]} -gt 0 ]; then
-  export WINEDLLPATH="$(IFS=:; printf '%s' "${DLLPATHS[*]}")${WINEDLLPATH:+:$WINEDLLPATH}"
+  WINEDLLPATH="$(IFS=:; printf '%s' "${DLLPATHS[*]}")${WINEDLLPATH:+:$WINEDLLPATH}"
+  export WINEDLLPATH
 fi
 
 # Serialize prefix initialization & DLL syncing so concurrent launches cannot race
@@ -801,13 +714,13 @@ fi
 # VKD3D_PROTON_USED says which build went into the prefix; the log records it.
 if [ "$HAS_PATCHED_VKD3D" -eq 1 ]; then
   for vkd_dll in d3d12.dll d3d12core.dll; do
-    if ! is_pe64 "$HERE/vkd3d-proton/$vkd_dll"; then
-      echo "error: $HERE/vkd3d-proton/$vkd_dll is missing or not a 64-bit PE DLL" >&2
+    if ! is_pe64 "$VKD3D_DIR/$vkd_dll"; then
+      echo "error: $VKD3D_DIR/$vkd_dll is missing or not a 64-bit PE DLL" >&2
       exit 1
     fi
-    install_if_changed "$HERE/vkd3d-proton/$vkd_dll" "$SYS32/$vkd_dll" 1
+    install_if_changed "$VKD3D_DIR/$vkd_dll" "$SYS32/$vkd_dll" 1
   done
-  VKD3D_PROTON_USED="patched ($HERE/vkd3d-proton)"
+  VKD3D_PROTON_USED="patched ($VKD3D_DIR)"
 else
   VKD3D_PROTON_USED="none (the prefix's own d3d12)"
   # Fall back to Proton's 64-bit vkd3d-proton DLLs if available
@@ -1143,21 +1056,22 @@ USER_PROMPTS="${PROMPTS:-${LARP_PROMPTS:-}}"
 USER_BINDINGS="${BINDINGS:-${LARP_BINDINGS:-}}"
 USER_BINDINGS_ONLY="${BINDINGS_ONLY:-${LARP_BINDINGS_ONLY:-}}"
 USER_SDL_PATH="${SDL_PATH:-${LARP_SDL_PATH:-}}"
+USER_FSR_PATH="${LARP_FSR_PATH:-}"
+USER_DLSS_PATH="${LARP_DLSS_PATH:-}"
+USER_PERF_OVERLAY="${LARP_PERF_OVERLAY:-}"
+USER_TRANSFER_STATS="${LARP_TRANSFER_STATS:-}"
 
 for k in $(env | grep -o '^LARP_[A-Z0-9_]*' || true); do unset "$k"; done
-export LARP_CACHE_DIR="$(win_path "$HERE/cache")"
-export LARP_DATA_DIR="$(win_path "$HERE/data")"
-if [ -d "$BIN/dlss" ]; then export LARP_DLSS_PATH="$(win_path "$BIN/dlss")"; fi
-if [ -d "$BIN/fsr" ]; then export LARP_FSR_PATH="$(win_path "$BIN/fsr")"; fi
-if [ -n "$USER_SDL_PATH" ]; then
-  if [[ "$USER_SDL_PATH" =~ ^[A-Za-z]:\\ ]]; then
-    export LARP_SDL_PATH="$USER_SDL_PATH"
-  else
-    export LARP_SDL_PATH="$(win_path "$(realpath -m "$USER_SDL_PATH")")"
-  fi
-elif [ -f "$BIN/SDL3.dll" ]; then
-  export LARP_SDL_PATH="$(win_path "$BIN")"
-fi
+LARP_CACHE_DIR="$(win_path "$HERE/cache")"; export LARP_CACHE_DIR
+LARP_DATA_DIR="$(win_path "$HERE/data")"; export LARP_DATA_DIR
+if [ -n "$USER_PERF_OVERLAY" ]; then export LARP_PERF_OVERLAY="$USER_PERF_OVERLAY"; fi
+if [ -n "$USER_TRANSFER_STATS" ]; then export LARP_TRANSFER_STATS="$USER_TRANSFER_STATS"; fi
+if [ -n "$USER_DLSS_PATH" ]; then LARP_DLSS_PATH="$(win_path "$USER_DLSS_PATH")"; export LARP_DLSS_PATH;
+elif [ -d "$BIN/dlss" ]; then LARP_DLSS_PATH="$(win_path "$BIN/dlss")"; export LARP_DLSS_PATH; fi
+if [ -n "$USER_FSR_PATH" ]; then LARP_FSR_PATH="$(win_path "$USER_FSR_PATH")"; export LARP_FSR_PATH;
+elif [ -d "$BIN/fsr" ]; then LARP_FSR_PATH="$(win_path "$BIN/fsr")"; export LARP_FSR_PATH; fi
+if [ -n "$USER_SDL_PATH" ]; then LARP_SDL_PATH="$(win_path "$USER_SDL_PATH")"; export LARP_SDL_PATH;
+elif [ -f "$BIN/SDL3.dll" ]; then LARP_SDL_PATH="$(win_path "$BIN")"; export LARP_SDL_PATH; fi
 if [ -n "$USER_RESOLUTION" ]; then export LARP_RESOLUTION="$USER_RESOLUTION"; fi
 if [ -n "$OPT_FRAME_RATE" ]; then export LARP_FRAME_RATE="$OPT_FRAME_RATE"; fi
 export LARP_OWNED_DURABLES="$OPT_OWNED_DURABLES"
@@ -1199,7 +1113,7 @@ if [ -n "$USER_BINDINGS" ]; then
     export LARP_BINDINGS="$USER_BINDINGS"
   else
     BINDINGS_ABS="$(realpath -m "$USER_BINDINGS")"
-    export LARP_BINDINGS="$(win_path "$BINDINGS_ABS")"
+    LARP_BINDINGS="$(win_path "$BINDINGS_ABS")"; export LARP_BINDINGS
   fi
 fi
 if [ -n "$USER_BINDINGS_ONLY" ]; then export LARP_BINDINGS_ONLY="$USER_BINDINGS_ONLY"; fi
@@ -1221,12 +1135,12 @@ if [ "$USER_DUALSENSE_ICONS" != "0" ]; then
   if [ -n "$USER_DUALSENSE_ICONS_PATH" ]; then
     if [ -d "$USER_DUALSENSE_ICONS_PATH" ]; then
       ICONS_DIR="$(cd "$USER_DUALSENSE_ICONS_PATH" && pwd)"
-      export LARP_DUALSENSE_ICONS_PATH="$(win_path "$ICONS_DIR")"
+      LARP_DUALSENSE_ICONS_PATH="$(win_path "$ICONS_DIR")"; export LARP_DUALSENSE_ICONS_PATH
     else
       echo "warning: DUALSENSE_ICONS_PATH='$USER_DUALSENSE_ICONS_PATH' does not exist; keeping Xbox icons" >&2
     fi
   elif [ -d "$HERE/data/dualsense-icons" ]; then
-    export LARP_DUALSENSE_ICONS_PATH="$(win_path "$HERE/data/dualsense-icons")"
+    LARP_DUALSENSE_ICONS_PATH="$(win_path "$HERE/data/dualsense-icons")"; export LARP_DUALSENSE_ICONS_PATH
   fi
 fi
 
@@ -1259,11 +1173,37 @@ else
   NETNS_MODE="host (unshare unavailable)"
 fi
 
+# Keep GameMode's D-Bus client on the host side of unshare -rn. Its
+# preload must not propagate into Wine's isolated child processes.
+if [ "${GAMEMODE:-0}" = 1 ] && [ "$NETNS_MODE" = isolated ]; then
+  RUNTIME_WRAPPERS=("${RUNTIME_WRAPPERS[@]:1}")
+  LAUNCH_CMD=(gamemoderun bash "$HERE/gamemode-session.sh" "${LAUNCH_CMD[@]}")
+fi
+
+if [ "$PROBE_MODE" = 1 ]; then
+  if [ ! -f "$BIN/larp-probe.exe" ]; then
+    echo "error: $BIN/larp-probe.exe not found; run bash tools/probe/build.sh" >&2
+    exit 1
+  fi
+  CONTROLLER_SDL_DLL="$(win_path "$BIN/SDL3.dll")"; export CONTROLLER_SDL_DLL
+  echo "Probe: ${PROBE_ARGS[*]:-help}; Proton=$(basename "$PROTON"); netns=$NETNS_MODE; log=$LOG" >&2
+  set +e
+  "${LAUNCH_CMD[@]}" "${RUNTIME_WRAPPERS[@]}" "$WINE" "$BIN/larp-probe.exe" "${PROBE_ARGS[@]}" 2>&1 | tee -a "$LOG"
+  probe_rc=${PIPESTATUS[0]}
+  set -e
+  exit "$probe_rc"
+fi
+
 cd "$HERE"
 echo "Launching larp.exe (console=$CONSOLE, frame_rate=${OPT_FRAME_RATE:-settings.ini}, stream_budget=$OPT_STREAM_BUDGET, owned_durables=$OPT_OWNED_DURABLES, proton=$(basename "$PROTON"), wave32=$WAVE32_SHOWN, netns=$NETNS_MODE, display=$WAYLAND_MODE, hdr=${USER_HDR:-auto}, ps_icons=$USER_DUALSENSE_ICONS)" | tee -a "$LOG"
 echo "Log: $LOG (symlink: $HERE/logs/play.log)"
 {
   echo "[launcher] larp.exe=$EXE_PATH build=$EXE_BUILD"
+  echo "[launcher] options_file=$OPTIONS_INI"
+  echo "[launcher] wrappers=${RUNTIME_WRAPPERS[*]:-none}"
+  echo "[launcher] gamemode=${GAMEMODE:-0} (host session when netns=isolated)"
+  echo "[launcher] mesa_icd=${VK_DRIVER_FILES:-system default}"
+  echo "[launcher] vkd3d_source=$VKD3D_DIR"
   echo "[launcher] proton=$PROTON"
   echo "[launcher] options frame_rate=${OPT_FRAME_RATE:-settings.ini} stream_budget=$OPT_STREAM_BUDGET owned_durables=$OPT_OWNED_DURABLES"
   echo "[launcher] vkd3d-proton=$VKD3D_PROTON_USED"
@@ -1278,7 +1218,7 @@ LAUNCH_LOG_LINE="$(wc -l < "$LOG")"
 START_TS="$(date +%s)"
 
 set +e
-"${LAUNCH_CMD[@]}" "$WINE" "$EXE_PATH" "${ARGS[@]}" >> "$LOG" 2>&1
+"${LAUNCH_CMD[@]}" "${RUNTIME_WRAPPERS[@]}" "$WINE" "$EXE_PATH" "${ARGS[@]}" >> "$LOG" 2>&1
 rc=$?
 set -e
 
