@@ -38,8 +38,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use super::blobs;
 
-/// The manifest's format, part of its key.
-const MANIFEST_FORMAT: &str = "larp-pipeline-cache-manifest-v1";
+/// The manifest's format, part of its key. Bumped when the sweep's own
+/// rules change, so a manifest a broken or older sweep marked `.cleaned`
+/// is not trusted again.
+const MANIFEST_FORMAT: &str = "larp-pipeline-cache-manifest-v2";
 /// The folder of the manifests, under the pipelines' folder.
 const MANIFESTS: &str = "manifests";
 /// A blob name is 32 lower-case hex digits (`super::blobs::name`).
@@ -249,7 +251,7 @@ fn run_after_warmup() {
         return;
     }
     let before = names.len();
-    let Some((deleted, bytes)) = collect_at(
+    let Some((scanned, deleted, bytes)) = collect_at(
         &entries,
         &names,
         *START.get_or_init(SystemTime::now),
@@ -265,6 +267,7 @@ fn run_after_warmup() {
     tracing::info!(
         key,
         names = before,
+        scanned,
         deleted,
         deleted_mb = format_args!("{:.1}", bytes as f64 / 1e6),
         hosts,
@@ -422,10 +425,10 @@ fn collect_at(
     names: &HashSet<String>,
     start: SystemTime,
     queued: &dyn Fn(&str) -> bool,
-) -> Option<(u64, u64)> {
+) -> Option<(u64, u64, u64)> {
     let dirs = std::fs::read_dir(entries).ok()?;
     let now = SystemTime::now();
-    let (mut deleted, mut bytes) = (0, 0);
+    let (mut scanned, mut deleted, mut bytes) = (0, 0, 0);
     for dir in dirs.flatten() {
         let path = dir.path();
         let Ok(kind) = dir.file_type() else { continue };
@@ -441,20 +444,27 @@ fn collect_at(
             continue;
         };
         for file in files.flatten() {
-            let name = file.file_name();
-            let Some(name) = name.to_str() else { continue };
+            let rest = file.file_name();
+            let Some(rest) = rest.to_str() else { continue };
             let path = file.path();
             let Ok(kind) = file.file_type() else { continue };
             if kind.is_symlink() || !kind.is_file() {
                 continue;
             }
-            if let Some(stem) = name.strip_suffix(".tmp") {
+            if let Some(stem) = rest.strip_suffix(".tmp") {
                 if is_hex(stem, NAME_LEN - 2) && is_older_than(&path, now, STALE_TMP) {
                     let _ = std::fs::remove_file(&path);
                 }
                 continue;
             }
-            if !is_name(name) || names.contains(name) || queued(name) {
+            // The file name is the name without its first two digits, which
+            // are the name of the folder it is in (`super::blobs::path_of`).
+            if !is_hex(rest, NAME_LEN - 2) {
+                continue;
+            }
+            let name = format!("{short}{rest}");
+            scanned += 1;
+            if names.contains(&name) || queued(&name) {
                 continue;
             }
             let Ok(meta) = file.metadata() else { continue };
@@ -472,7 +482,7 @@ fn collect_at(
         // A two-hex folder that is empty now.
         let _ = std::fs::remove_dir(&path);
     }
-    Some((deleted, bytes))
+    Some((scanned, deleted, bytes))
 }
 
 fn is_older_than(path: &Path, now: SystemTime, age: Duration) -> bool {
@@ -625,17 +635,20 @@ mod tests {
         let entries = root.join("blobs");
         let short = entries.join("ab");
         fs::create_dir_all(&short).unwrap();
-        let named = short.join("0123456789abcdef0123456789abcdef");
-        let dead = short.join("fedcba9876543210fedcba9876543210");
-        let fresh = short.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let named_rest = "a".repeat(30);
+        let dead_rest = "b".repeat(30);
+        let fresh_rest = "c".repeat(30);
+        let named = short.join(&named_rest);
+        let dead = short.join(&dead_rest);
+        let fresh = short.join(&fresh_rest);
         for path in [&named, &dead, &fresh] {
             fs::write(path, b"blob").unwrap();
         }
         age(&named, Duration::from_secs(60));
         age(&dead, Duration::from_secs(60));
         let start = SystemTime::now() - Duration::from_secs(5);
-        let names = HashSet::from(["0123456789abcdef0123456789abcdef".to_owned()]);
-        let (deleted, _) = collect_at(&entries, &names, start, &|_| false).unwrap();
+        let names = HashSet::from([format!("ab{named_rest}")]);
+        let (_, deleted, _) = collect_at(&entries, &names, start, &|_| false).unwrap();
         assert_eq!(deleted, 1);
         assert!(named.is_file());
         assert!(!dead.exists());
@@ -649,12 +662,13 @@ mod tests {
         let entries = root.join("blobs");
         let short = entries.join("cd");
         fs::create_dir_all(&short).unwrap();
-        let path = short.join("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        let rest = "b".repeat(30);
+        let path = short.join(&rest);
         fs::write(&path, b"blob").unwrap();
         age(&path, Duration::from_secs(60));
         let start = SystemTime::now();
-        let queued_name = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-        let (deleted, _) = collect_at(&entries, &HashSet::new(), start, &|name| {
+        let queued_name = format!("cd{rest}");
+        let (_, deleted, _) = collect_at(&entries, &HashSet::new(), start, &|name| {
             name == queued_name
         })
         .unwrap();
@@ -672,7 +686,7 @@ mod tests {
         let path = short.join(format!("{}.tmp", "c".repeat(30)));
         fs::write(&path, b"half").unwrap();
         let start = SystemTime::now();
-        let (deleted, _) = collect_at(&entries, &HashSet::new(), start, &|_| false).unwrap();
+        let (_, deleted, _) = collect_at(&entries, &HashSet::new(), start, &|_| false).unwrap();
         assert_eq!(deleted, 0);
         assert!(
             path.is_file(),
