@@ -60,6 +60,13 @@ class OptionsTests(unittest.TestCase):
         r,_=self.run_options('[vkd3d]\nVKD3D_FORCE_WAVE32=1\n[fsr]\nFSR4_MODEL=int8_lite\n')
         self.assertEqual(r.returncode,0,r.stderr);self.assertIn('VKD3D_FORCE_WAVE32=1',r.stdout)
 
+    def test_dualsense_icons_has_three_states(self):
+        for given, shown in [('auto','auto'),('Auto','auto'),('1','1'),('off','0')]:
+            with self.subTest(given=given):
+                r,_=self.run_options(f'dualsense_icons={given}\n');self.assertEqual(r.returncode,0,r.stderr);self.assertIn(f'DUALSENSE_ICONS={shown}\n',r.stdout)
+                r,_=self.run_options('dualsense_icons=0\n',{'DUALSENSE_ICONS':given});self.assertEqual(r.returncode,0,r.stderr);self.assertIn(f'DUALSENSE_ICONS={shown}\n',r.stdout)
+        r,_=self.run_options('dualsense_icons=sometimes\n');self.assertNotEqual(r.returncode,0);self.assertIn('auto, 0 or 1',r.stderr)
+
     def test_explicit_missing_options_is_an_error(self):
         r=subprocess.run(['bash',str(ROOT/'launch-linux.sh'),'--options','/nonexistent-larp-test/options.ini','--check-config'],env={'PATH':os.environ['PATH'],'HOME':os.environ['HOME']},capture_output=True,text=True)
         self.assertNotEqual(r.returncode,0)

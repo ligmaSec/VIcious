@@ -114,11 +114,19 @@ larp_validate_options() {
   case "${FRAME_RATE:-}" in ''|30|40|60) ;; *) larp_option_error 'frame_rate must be 30, 40 or 60 (or unset)'; return 1;; esac
   STREAM_BUDGET=${STREAM_BUDGET:-default}
   [[ $STREAM_BUDGET == default || $STREAM_BUDGET =~ ^[1-9][0-9]{0,6}$ ]] || { larp_option_error 'stream_budget must be default or a positive MB count'; return 1; }
-  for variable in GAMEMODE MANGOHUD INTRO LARP_PERF_OVERLAY LARP_TRANSFER_STATS LARP_NO_NETNS VKD3D_FORCE_WAVE32 WINEFSYNC FSR_WATERMARK FSR_FG_WATERMARK FSR4_UPGRADE MLFG_UPGRADE LOW_LATENCY_LAYER LOW_LATENCY_LAYER_REFLEX LOW_LATENCY_LAYER_FORCE_DECOUPLED LOW_LATENCY_LAYER_SPOOF_NVIDIA SDL_JOYSTICK_DISABLE_UDEV SONY_PAD DUALSENSE_RUMBLE DUALSENSE_ICONS PHONE_PHOTO_BACK HAPTICS_LOG PAD_EFFECTS_LOG DSP_LOG; do
+  for variable in GAMEMODE MANGOHUD INTRO LARP_PERF_OVERLAY LARP_TRANSFER_STATS LARP_NO_NETNS VKD3D_FORCE_WAVE32 WINEFSYNC FSR_WATERMARK FSR_FG_WATERMARK FSR4_UPGRADE MLFG_UPGRADE LOW_LATENCY_LAYER LOW_LATENCY_LAYER_REFLEX LOW_LATENCY_LAYER_FORCE_DECOUPLED LOW_LATENCY_LAYER_SPOOF_NVIDIA SDL_JOYSTICK_DISABLE_UDEV SONY_PAD DUALSENSE_RUMBLE PHONE_PHOTO_BACK HAPTICS_LOG PAD_EFFECTS_LOG DSP_LOG; do
     value=${!variable-}; [[ -n $value ]] || continue
     case "${value,,}" in 1|true|yes|on) printf -v "$variable" '%s' 1;; 0|false|no|off) printf -v "$variable" '%s' 0;; *) larp_option_error "$variable must be 0 or 1 (or true/false)"; return 1;; esac
     export "${variable?}"
   done
+  # Three states: auto swaps the prompts with the pad in use, 1 and 0 force them on or off.
+  if [[ -n ${DUALSENSE_ICONS-} ]]; then
+    case "${DUALSENSE_ICONS,,}" in
+      auto) DUALSENSE_ICONS=auto;; 1|true|yes|on) DUALSENSE_ICONS=1;; 0|false|no|off) DUALSENSE_ICONS=0;;
+      *) larp_option_error 'DUALSENSE_ICONS must be auto, 0 or 1 (or true/false)'; return 1;;
+    esac
+    export DUALSENSE_ICONS
+  fi
   for variable in FSR4_MODEL PROTON_FSR4_MODEL; do
     value=${!variable-}; [[ -n $value ]] || continue; value=${value,,}
     case "$value" in fp8|int8|int8_lite|int8_rdna2) printf -v "$variable" '%s' "$value"; export "${variable?}";; *) larp_option_error "$variable must be fp8, int8, int8_lite or int8_rdna2"; return 1;; esac
