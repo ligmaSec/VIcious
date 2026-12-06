@@ -9877,6 +9877,7 @@ impl HostList {
             return;
         };
         crate::copyback::buffers::note_phone_photo(resource, &copy);
+        crate::copyback::buffers::note_photo_write(resource as usize);
         self.deferred().wrote.entry(resource as usize).or_insert(copy);
     }
 
@@ -9905,12 +9906,20 @@ impl HostList {
         // the texture's bind flags do not name render-target use: its shape
         // identifies it, as on the console.
         const RENDER_TARGET: u32 = 0x4;
-        let phone_photo =
-            wanted & RENDER_TARGET != 0 && crate::copyback::render_target_wanted(resource);
+        let target = wanted & RENDER_TARGET != 0;
+        let written = crate::copyback::writes(legal);
+        let photo = (target || written) && crate::copyback::render_target_wanted(resource);
+        let phone_photo = target && photo;
         if phone_photo {
             crate::copyback::buffers::note_phone_photo(resource, copy);
         }
-        if crate::copyback::writes(legal) || phone_photo {
+        if written || phone_photo {
+            // A write of the photo target is said by its address while the
+            // resource is live: the submission that carries it is found by
+            // that address later (`crate::copyback::photo_written`).
+            if photo {
+                crate::copyback::buffers::note_photo_write(resource as usize);
+            }
             self.deferred().wrote.entry(resource as usize).or_insert_with(|| copy.clone());
             // Diagnostics: a GPU writer of a texture whose lock writes go
             // into its host copy (`crate::texevents` `lock_written`).

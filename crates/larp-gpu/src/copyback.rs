@@ -71,21 +71,34 @@ pub(crate) fn writes(state: u32) -> bool {
 /// The phone camera draws its photo into a single-sample, one-level, linear
 /// 960x536 RGBA8 render target before the title's CPU encodes it from title
 /// memory. A draw into, or a clear of, that target is a write the CPU reads.
+///
+/// `resource` is an object the title is using in the call being handled:
+/// its description is read, so this is not for an address kept from an
+/// earlier call, whose resource the title may have released since (those
+/// are looked up by address, [`buffers::phone_photos`]). False with the
+/// photo copy-back turned off (`LARP_PHONE_PHOTO_BACK=0`).
 pub(crate) fn render_target_wanted(resource: crate::object::This) -> bool {
     const PHOTO: (u64, u32, u32) = (960, 536, 28);
-    crate::resource::linear_render_target_kind(resource) == Some(PHOTO)
+    buffers::phone_photo_enabled()
+        && crate::resource::is_resource(resource)
+        && crate::resource::linear_render_target_kind(resource) == Some(PHOTO)
 }
 
 /// Whether `runs` wrote the phone camera's photo target. Such a submission
 /// is run and waited for (`crate::queue`), not sent ahead: the title's CPU
 /// reads the target's memory as soon as its submission returns, so the copy
 /// into it must have landed by then.
+///
+/// The lists name what they wrote by address, and the title may have
+/// released a resource since it recorded the write: the addresses are
+/// looked up among the photo targets whose writes were noted with the
+/// resource live ([`buffers::note_photo_write`]), never read.
 pub(crate) fn photo_written(runs: &[&HostList]) -> bool {
-    runs.iter().any(|run| {
-        run.wrote()
-            .into_iter()
-            .any(|(resource, _)| render_target_wanted(resource as crate::object::This))
-    })
+    let photos = buffers::phone_photos();
+    !photos.is_empty()
+        && runs
+            .iter()
+            .any(|run| run.wrote().into_iter().any(|(resource, _)| photos.contains(&resource)))
 }
 
 /// A copy into a texture's readback buffer recorded behind a submission,

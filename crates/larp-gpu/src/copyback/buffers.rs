@@ -116,7 +116,7 @@ const PHONE_PHOTO_WIDTH: u64 = 960;
 const PHONE_PHOTO_HEIGHT: u32 = 536;
 const PHONE_PHOTO_FORMAT: u32 = 28; // DXGI_FORMAT_R8G8B8A8_UNORM
 
-fn phone_photo_enabled() -> bool {
+pub(super) fn phone_photo_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("LARP_PHONE_PHOTO_BACK")
@@ -309,6 +309,11 @@ struct ItemBlock {
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     /// The footprint's rows (of blocks, for a block format).
     rows: u32,
+    /// Whether the item is over the phone camera's photo target
+    /// (`super::render_target_wanted`), asked when the item was made, with
+    /// its resource live: the resource may be gone when the item is copied
+    /// or freed, and is not read then.
+    photo: bool,
 }
 
 #[derive(Default)]
@@ -324,6 +329,11 @@ struct Kepts {
     first: Vec<(Arc<Kept>, Arc<HostTexture>)>,
     /// The blocks of live items, by address.
     items: HashMap<usize, ItemBlock>,
+    /// The phone-camera photo targets a list recorded a write of
+    /// ([`note_photo_write`]), by address, until the title releases them
+    /// ([`forget`]): what an address kept from an earlier call is looked up
+    /// in, where its resource may be gone and cannot be read.
+    photos: std::collections::HashSet<usize>,
 }
 
 static KEPT: LazyLock<RwLock<Kepts>> = LazyLock::new(RwLock::default);
@@ -409,6 +419,22 @@ pub fn texture_buffer(resource: usize, case: Case) -> Result<usize, &'static str
         add(REFUSED, 1);
     }
     made
+}
+
+/// A list records a write of phone-camera photo target `resource`
+/// (`super::render_target_wanted`, asked with the resource live): its
+/// address is kept until the title releases it ([`forget`]).
+pub(crate) fn note_photo_write(resource: usize) {
+    if kept().photos.contains(&resource) {
+        return;
+    }
+    kept_mut().photos.insert(resource);
+}
+
+/// The phone-camera photo targets written ([`note_photo_write`]) and not
+/// released since, by address; none with the photo copy-back turned off.
+pub(super) fn phone_photos() -> Vec<usize> {
+    kept().photos.iter().copied().collect()
 }
 
 /// Called from `HostList::uses()` while `this` is live: if `this` is the
@@ -652,11 +678,15 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
 
 /// The title released `resource`: its buffer goes ([`release`]).
 pub(crate) fn forget(resource: usize) {
-    if !kept().by_resource.contains_key(&resource) {
-        return;
+    {
+        let kepts = kept();
+        if !kepts.by_resource.contains_key(&resource) && !kepts.photos.contains(&resource) {
+            return;
+        }
     }
     let k = {
         let mut kepts = kept_mut();
+        kepts.photos.remove(&resource);
         let Some(k) = kepts.by_resource.remove(&resource) else {
             return;
         };
@@ -904,7 +934,8 @@ pub fn card_written(resource: usize) -> bool {
 /// `Err` says why there is none.
 pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32) -> Result<usize, &'static str> {
     let this = resource as crate::object::This;
-    if crate::copyback::render_target_wanted(this) {
+    let photo = crate::copyback::render_target_wanted(this);
+    if photo {
         tracing::info!(
             resource,
             level,
@@ -944,7 +975,7 @@ pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32
     add(MADE_BY + Case::Item as usize, 1);
     add(MADE_BYTES_BY + Case::Item as usize, block.size);
     add(ITEMS, 1);
-    kept_mut().items.insert(data, ItemBlock { block, resource, subresource, footprint, rows });
+    kept_mut().items.insert(data, ItemBlock { block, resource, subresource, footprint, rows, photo });
     Ok(data)
 }
 
@@ -954,12 +985,11 @@ pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32
 /// False if `block` is no block of ours.
 pub fn item_copy(list: usize, block: usize) -> bool {
     let found = kept().items.get(&block).map(|b| {
-        (b.block.buffer.clone(), b.block.data, b.resource, b.subresource, b.footprint, b.rows)
+        (b.block.buffer.clone(), b.block.data, b.resource, b.subresource, b.footprint, b.rows, b.photo)
     });
-    let Some((buffer, data, resource, subresource, footprint, rows)) = found else {
+    let Some((buffer, data, resource, subresource, footprint, rows, photo)) = found else {
         return false;
     };
-    let photo = crate::copyback::render_target_wanted(resource as crate::object::This);
     let mut filled = false;
     if photo {
         // A landing may already hold the drawn target (the item is often
@@ -1022,14 +1052,15 @@ pub fn item_free(block: usize) -> bool {
     let Some(b) = kept_mut().items.remove(&block) else {
         return false;
     };
-    if crate::copyback::render_target_wanted(b.resource as crate::object::This) {
+    if b.photo {
         let data = b.block.data as *const u8;
         let size = b.block.size as usize;
         // SAFETY: the block is mapped for its life and holds `size` bytes.
         let bytes = unsafe { std::slice::from_raw_parts(data, size) };
         let nonzero = bytes.iter().filter(|&&byte| byte != 0).count();
         let mut first = [0u8; 16];
-        first.copy_from_slice(&bytes[..bytes.len().min(16)]);
+        let shown = bytes.len().min(16);
+        first[..shown].copy_from_slice(&bytes[..shown]);
         static FREED: AtomicU64 = AtomicU64::new(0);
         let n = FREED.fetch_add(1, Relaxed) + 1;
         if n <= 8 || n.is_power_of_two() {
