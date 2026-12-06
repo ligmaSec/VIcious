@@ -133,6 +133,11 @@ larp_read_options() {
   declare -gA LARP_CONFIG_KEYS=() LARP_INI_VALUES=()
   if [[ ! -v FRAME_RATE && -v LARP_FRAME_RATE ]]; then export FRAME_RATE="$LARP_FRAME_RATE"; fi
   if [[ ! -v LICENSES && -v LARP_LICENSES ]]; then export LICENSES="$LARP_LICENSES"; fi
+  # Same order as the game reads them: LARP_OWNED_DURABLES, then the upstream LARP_OWNED.
+  if [[ ! -v OWNED_DURABLES ]]; then
+    if [[ -v LARP_OWNED_DURABLES ]]; then export OWNED_DURABLES="$LARP_OWNED_DURABLES"
+    elif [[ -v LARP_OWNED ]]; then export OWNED_DURABLES="$LARP_OWNED"; fi
+  fi
   [[ -f $file ]] || return 0
   while IFS= read -r line || [[ -n $line ]]; do
     number=$((number+1)); line=${line%$'\r'}
