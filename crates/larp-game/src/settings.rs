@@ -75,9 +75,12 @@ pub enum Target {
     DlcUltimateEdition,
     /// The Vintage Vice City Pack in the offline Xbox Store allowlist.
     DlcViceCityPack,
+    /// Camera field-of-view multiplier (0.5 to 2.0, applied on top of the
+    /// title's calculated vertical FOV, clamped to the title's 1..130 deg).
+    FovScale,
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
-    /// [`size`]'s.
+    /// [`size`]'s (`size(0, 0)` stands for `auto`, resolved at startup).
     OutputSize { width_at: usize, height_at: usize },
 }
 
@@ -107,6 +110,7 @@ impl Target {
             Target::Prompts => Some("auto"),
             // `default` follows the launcher's `licenses`/`owned_durables`.
             Target::DlcUltimateEdition | Target::DlcViceCityPack => Some("launcher"),
+            Target::FovScale => Some("1"),
         }
     }
 
@@ -133,9 +137,92 @@ impl Target {
             | Target::VehicleAutoCentre
             | Target::Prompts
             | Target::DlcUltimateEdition
-            | Target::DlcViceCityPack => false,
+            | Target::DlcViceCityPack
+            | Target::FovScale => false,
         }
     }
+}
+
+/// Sentinel [`size`] value representing `auto` (the primary monitor's native
+/// resolution, resolved once at startup).
+pub const AUTO_OUTPUT_SIZE: f64 = size(0, 0);
+
+/// The five fixed 16:9 modes in the title's own display mode list.
+pub const STOCK_OUTPUT_SIZES: [(u32, u32); 5] = [
+    (3840, 2160),
+    (2560, 1440),
+    (1920, 1080),
+    (1664, 936),
+    (1280, 720),
+];
+
+/// Bounds for arbitrary output resolutions supported without exceeding the
+/// title's 4096 px lighting-tile width limit or the host's indirect dispatch
+/// budget (`3840 * 2160` pixels).
+pub const MIN_OUTPUT_WIDTH: u32 = 640;
+pub const MAX_OUTPUT_WIDTH: u32 = 4096;
+pub const MIN_OUTPUT_HEIGHT: u32 = 360;
+pub const MAX_OUTPUT_HEIGHT: u32 = 2160;
+pub const MAX_OUTPUT_PIXELS: u64 = 3840 * 2160;
+
+/// Returns whether `(width, height)` is one of the title's five stock 16:9 modes.
+pub fn is_stock_output_size(width: u32, height: u32) -> bool {
+    STOCK_OUTPUT_SIZES.contains(&(width, height))
+}
+
+/// Validates a custom or auto-detected output size `(width, height)`: even
+/// dimensions within `[640..=4096] x [360..=2160]`, aspect ratio from `4:3`
+/// through `32:9`, and at most 4K total pixels (keeping lighting tiles within
+/// 8-bit X, indirect dispatches within their split budget, and aspect-matched
+/// UI overlays within the back-buffer pool cap).
+pub fn validate_output_size(width: u32, height: u32) -> Option<(u32, u32)> {
+    let w = u64::from(width);
+    let h = u64::from(height);
+    if !(MIN_OUTPUT_WIDTH..=MAX_OUTPUT_WIDTH).contains(&width)
+        || !(MIN_OUTPUT_HEIGHT..=MAX_OUTPUT_HEIGHT).contains(&height)
+        || !width.is_multiple_of(2)
+        || !height.is_multiple_of(2)
+        || w * h > MAX_OUTPUT_PIXELS
+        || w * 3 < h * 4
+        || w * 9 > h * 32
+    {
+        return None;
+    }
+    Some((width, height))
+}
+
+/// Parses a `WxH` resolution string (ASCII `x` or `X` separator) and validates
+/// its dimensions via [`validate_output_size`].
+pub fn parse_output_size(text: &str) -> Option<(u32, u32)> {
+    let trimmed = text.trim();
+    let (w, h) = trimmed.split_once(['x', 'X'])?;
+    let width = w.trim().parse::<u32>().ok()?;
+    let height = h.trim().parse::<u32>().ok()?;
+    validate_output_size(width, height)
+}
+
+/// Computes the aspect-matched UI overlay plane dimensions for output `(w, h)`.
+///
+/// Returns `None` for zero dimensions or `3840x2160` (overlay off),
+/// `Some((3840, 2160))` for 16:9 outputs below 4K or any out-of-range saved
+/// output (keeping stock 4K overlay bounds so invalid saved sizes such as
+/// `640x2160`, `4096x720`, or `4096x2160` match the previous overlay policy),
+/// and an aspect-matched size with at least 2160 px height and 3840 px width
+/// (even dimensions, capped at 16384 px) for validated non-16:9 outputs so HUD
+/// and menus preserve 4K proportions without stretching.
+pub fn ui_overlay_size(width: u32, height: u32) -> Option<(u32, u32)> {
+    if width == 0 || height == 0 || (width == 3840 && height == 2160) {
+        return None;
+    }
+    if validate_output_size(width, height).is_none() {
+        return Some((3840, 2160));
+    }
+    let scale = (2160.0 / f64::from(height))
+        .max(3840.0 / f64::from(width))
+        .max(1.0)
+        .min(16384.0 / f64::from(width.max(height)));
+    let even = |v: f64| -> u32 { (((v.round() as u32) + 1) & !1).clamp(2, 16384) };
+    Some((even(f64::from(width) * scale), even(f64::from(height) * scale)))
 }
 
 /// A size as one number, a [`Choice`]'s value for [`Target::OutputSize`]:
@@ -252,24 +339,48 @@ pub const SETTINGS: &[Setting] = &[
         key: "resolution",
         page: Page::Picture,
         label: "Resolution",
-        about: "Output size the title renders at: its window, its back buffers and the targets sized from the output (the render size is a part of it).",
+        about: "Output size the title renders at (stock presets, auto for the primary monitor, or an even WxH in 4:3 to 32:9 up to 4096x2160 within 4K pixels in settings.ini / LARP_RESOLUTION).",
         // video.resolutionFullscreen: frame_settings_fill_device_cfg copies
-        // it into the device config and takes the mode of that size from
-        // the title's own fixed list (these five sizes; one not in it
-        // becomes a listed one there, while the frame resets take the
-        // setting as it is). rdev_init makes the window and the back
-        // buffers at the config's size, once; nothing makes the back
-        // buffers again for a changed size.
+        // it into the device config and looks it up in the title's own fixed
+        // list (five 16:9 modes); for custom sizes the layer's boot mode
+        // lookup hook (`apps/larp/src/widescreen.rs`) preserves the requested
+        // dimensions and aspect. rdev_init makes the window and the back
+        // buffers at the config's size, once.
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
+            c("auto", AUTO_OUTPUT_SIZE),
             c("3840x2160", size(3840, 2160)),
+            c("3840x1600", size(3840, 1600)),
+            c("3440x1440", size(3440, 1440)),
             c("2560x1440", size(2560, 1440)),
+            c("2560x1080", size(2560, 1080)),
             c("1920x1080", size(1920, 1080)),
             c("1664x936", size(1664, 936)),
             c("1280x720", size(1280, 720)),
         ],
         when: When::Start("the title makes its window and back buffers at this size once, at start"),
         env: Some("LARP_RESOLUTION"),
+    },
+    Setting {
+        key: "fov_scale",
+        page: Page::Picture,
+        label: "Field of view scale",
+        about: "Multiplier on the camera's vertical field of view (0.5 to 2.0, clamped to the title's 1 to 130 degree bounds).",
+        target: Target::FovScale,
+        choices: &[
+            c("0.8", 0.8),
+            c("0.9", 0.9),
+            c("1", 1.0),
+            c("1.1", 1.1),
+            c("1.2", 1.2),
+            c("1.3", 1.3),
+            c("1.4", 1.4),
+            c("1.5", 1.5),
+            c("1.75", 1.75),
+            c("2", 2.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_FOV_SCALE"),
     },
     Setting {
         key: "frame_rate",
@@ -703,3 +814,59 @@ pub const SETTINGS: &[Setting] = &[
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
     untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_and_validate_output_sizes() {
+        assert_eq!(parse_output_size("3440x1440"), Some((3440, 1440)));
+        assert_eq!(parse_output_size(" 2560X1080 "), Some((2560, 1080)));
+        assert_eq!(parse_output_size("3840x1600"), Some((3840, 1600)));
+        assert_eq!(parse_output_size("3840x2160"), Some((3840, 2160)));
+        assert_eq!(parse_output_size("1440x1080"), Some((1440, 1080)));
+        assert_eq!(parse_output_size("3840x1080"), Some((3840, 1080)));
+        assert_eq!(parse_output_size("4096x1152"), Some((4096, 1152)));
+        assert_eq!(parse_output_size("640x360"), Some((640, 360)));
+        // Rejects odd dimensions, >4096 width, >4K total pixels, below minimum,
+        // and extreme aspects outside 4:3..=32:9.
+        assert_eq!(parse_output_size("3441x1440"), None);
+        assert_eq!(parse_output_size("5120x1440"), None);
+        assert_eq!(parse_output_size("4096x2160"), None);
+        assert_eq!(parse_output_size("640x2160"), None);
+        assert_eq!(parse_output_size("4096x720"), None);
+        assert_eq!(parse_output_size("320x240"), None);
+        assert_eq!(parse_output_size("auto"), None);
+    }
+
+    #[test]
+    fn ui_overlay_sizes_preserve_aspect_and_4k_proportions() {
+        assert_eq!(ui_overlay_size(3840, 2160), None);
+        assert_eq!(ui_overlay_size(2560, 1440), Some((3840, 2160)));
+        assert_eq!(ui_overlay_size(1920, 1080), Some((3840, 2160)));
+        assert_eq!(ui_overlay_size(1664, 936), Some((3840, 2160)));
+        assert_eq!(ui_overlay_size(1280, 720), Some((3840, 2160)));
+        assert_eq!(ui_overlay_size(3440, 1440), Some((5160, 2160)));
+        assert_eq!(ui_overlay_size(2560, 1080), Some((5120, 2160)));
+        assert_eq!(ui_overlay_size(3840, 1600), Some((5184, 2160)));
+        assert_eq!(ui_overlay_size(2560, 1600), Some((3840, 2400)));
+        assert_eq!(ui_overlay_size(1440, 1080), Some((3840, 2880)));
+        assert_eq!(ui_overlay_size(3840, 1080), Some((7680, 2160)));
+        // Out-of-range saved title sizes fall back to the stock 4K overlay policy.
+        assert_eq!(ui_overlay_size(640, 2160), Some((3840, 2160)));
+        assert_eq!(ui_overlay_size(4096, 720), Some((3840, 2160)));
+        assert_eq!(ui_overlay_size(4096, 2160), Some((3840, 2160)));
+        // Every accepted aspect boundary keeps output + UI overlay well within
+        // the 512 MiB back-buffer pool cap (20 B/px + 16 MiB).
+        for &(w, h) in &[(4096, 1152), (3840, 1080), (2880, 2160), (1440, 1080), (3840, 1600)] {
+            assert_eq!(validate_output_size(w, h), Some((w, h)));
+            let ui_px = ui_overlay_size(w, h).map_or(0, |(uw, uh)| u64::from(uw) * u64::from(uh));
+            let total_bytes = (u64::from(w) * u64::from(h) + ui_px) * 20 + (16 << 20);
+            assert!(
+                total_bytes <= 0x2000_0000,
+                "{w}x{h} pool budget {total_bytes} exceeds 512 MiB"
+            );
+        }
+    }
+}

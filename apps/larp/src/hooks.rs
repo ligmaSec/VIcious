@@ -2,7 +2,7 @@
 //! the build is `larp_game::hooks`, the detours are the loader's, and
 //! what a hook learns goes to the graphics side.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Patches the title's constant buffer uploads in the image at `base` to
 /// allocate on 256 bytes of the transient pool, if it is a build we have
@@ -43,13 +43,104 @@ pub fn constant_uploads(blake3_hex: &str, base: usize) {
 /// console's: the most its allocator's u32 offsets hold, on the heap's
 /// 2 MiB pages.
 const WC_HEAP: u64 = 0xF000_0000;
-/// The back-buffer bump pool's size given to the title in place of the
+/// The back-buffer bump pool's floor size given to the title in place of the
 /// console's (192 MiB): fits two 4K planes (double- or triple-buffered),
 /// while the waste break is NOPped so smaller resolutions do not trip it.
 const BACKBUFFER_POOL: u32 = 0x0C00_0000;
+/// Upper cap for dynamic back-buffer bump pool sizing (512 MiB).
+const BACKBUFFER_POOL_MAX: u64 = 0x2000_0000;
 /// The alias pool's pages given to the title in place of the console's
 /// (2 GiB): the title turns the count into bytes in 32 bits.
 const ALIAS_PAGES: u32 = 0x8000;
+
+/// Call-site target and `g_devcfg` addresses for dynamic back-buffer pool sizing.
+static BACKBUFFER_POOL_CREATE: AtomicUsize = AtomicUsize::new(0);
+static BACKBUFFER_DEVCFG_OUTPUT: AtomicUsize = AtomicUsize::new(0);
+static BACKBUFFER_DEVCFG_UI: AtomicUsize = AtomicUsize::new(0);
+static BACKBUFFER_DEVCFG_UI_OVERLAY: AtomicUsize = AtomicUsize::new(0);
+
+/// Computes the back-buffer pool byte size required for boot output `(out_w, out_h)`
+/// and optional UI overlay plane `(ui_w, ui_h)`, 64 KiB aligned and clamped to
+/// `[BACKBUFFER_POOL, BACKBUFFER_POOL_MAX]`. Returns `(bytes, clamped)`.
+///
+/// Stock 16:9 console modes keep the 192 MiB floor unchanged. For custom
+/// outputs, the console allocates ~16.2 B/px across the active planes (triple-
+/// buffered 4 B/px targets plus alignment padding); budgeting 20 B/px + 16 MiB
+/// leaves headroom and stays below 512 MiB for every resolution accepted by
+/// `validate_output_size` (4:3..=32:9, max ~442 MiB at 4096x1152 + 7680x2160).
+fn dynamic_backbuffer_pool_bytes(out_w: u32, out_h: u32, ui_on: bool, ui_w: u32, ui_h: u32) -> (u64, bool) {
+    if larp_game::settings::is_stock_output_size(out_w, out_h) {
+        return (u64::from(BACKBUFFER_POOL), false);
+    }
+    let out_px = u64::from(out_w).saturating_mul(u64::from(out_h));
+    let ui_px = if ui_on {
+        u64::from(ui_w).saturating_mul(u64::from(ui_h))
+    } else {
+        0
+    };
+    let raw = out_px
+        .saturating_add(ui_px)
+        .saturating_mul(20)
+        .saturating_add(16 << 20);
+    let aligned = (raw.saturating_add(0xFFFF)) & !0xFFFF;
+    let clamped = aligned > BACKBUFFER_POOL_MAX;
+    (aligned.clamp(u64::from(BACKBUFFER_POOL), BACKBUFFER_POOL_MAX), clamped)
+}
+
+/// Call-site wrapper for `0x5C8F990(mgr, callback, desc)` at `0x247AD64`.
+/// Raises `[desc + 8]` (pool byte size) when ultrawide output + aspect-matched
+/// UI overlay planes need more than the 192 MiB floor.
+extern "system" fn backbuffer_pool_creating(mgr: u64, cb: u64, desc: *mut u8) -> u64 {
+    if !desc.is_null() {
+        let out_addr = BACKBUFFER_DEVCFG_OUTPUT.load(Ordering::Acquire);
+        let ui_addr = BACKBUFFER_DEVCFG_UI.load(Ordering::Acquire);
+        let ui_flag_addr = BACKBUFFER_DEVCFG_UI_OVERLAY.load(Ordering::Acquire);
+        if out_addr != 0 && ui_addr != 0 && ui_flag_addr != 0 {
+            // SAFETY: `g_devcfg` globals in the mapped title image, populated
+            // during `rdev_init` before back-buffer pool creation, and `desc`
+            // is the live pool descriptor whose `+0x8` field was just written.
+            unsafe {
+                let out_p = out_addr as *const u32;
+                let ui_p = ui_addr as *const u32;
+                let out_w = out_p.read_volatile();
+                let out_h = out_p.add(1).read_volatile();
+                let ui_w = ui_p.read_volatile();
+                let ui_h = ui_p.add(1).read_volatile();
+                let ui_on = (ui_flag_addr as *const u8).read_volatile() != 0;
+                let size_ptr = desc.add(8).cast::<u64>();
+                let cur = size_ptr.read_unaligned();
+                let (needed, clamped) = dynamic_backbuffer_pool_bytes(out_w, out_h, ui_on, ui_w, ui_h);
+                let final_size = cur.max(needed);
+                if final_size != cur {
+                    size_ptr.write_unaligned(final_size);
+                }
+                static LOGGED: AtomicBool = AtomicBool::new(false);
+                if !LOGGED.swap(true, Ordering::Relaxed) {
+                    if clamped {
+                        tracing::warn!(
+                            out_w,
+                            out_h,
+                            ui_on,
+                            ui_w,
+                            ui_h,
+                            cap_mib = BACKBUFFER_POOL_MAX >> 20,
+                            "backbuffer: requested pool exceeded cap and was clamped"
+                        );
+                    }
+                    println!(
+                        "backbuffer     devcfg output {out_w}x{out_h}, UI overlay {} ({ui_w}x{ui_h}), pool {} MiB",
+                        if ui_on { "on" } else { "off" },
+                        final_size >> 20,
+                    );
+                }
+            }
+        }
+    }
+    // SAFETY: target stored before `call_site` patched the call instruction.
+    let original: extern "system" fn(u64, u64, *mut u8) -> u64 =
+        unsafe { std::mem::transmute(BACKBUFFER_POOL_CREATE.load(Ordering::Acquire)) };
+    original(mgr, cb, desc)
+}
 
 /// `xmem_extheap_alloc_vfn` and `xmem_extheap_free_vfn` as they were.
 static WC_HEAP_ALLOC: AtomicUsize = AtomicUsize::new(0);
@@ -183,6 +274,30 @@ pub fn capacities(blake3_hex: &str, base: usize) {
                 BACKBUFFER_POOL >> 20,
                 c.backbuffer_pool.len()
             );
+            BACKBUFFER_POOL_CREATE.store(base + c.backbuffer_pool_create_target, Ordering::Release);
+            BACKBUFFER_DEVCFG_OUTPUT.store(base + c.devcfg_output, Ordering::Release);
+            BACKBUFFER_DEVCFG_UI.store(base + c.devcfg_ui, Ordering::Release);
+            BACKBUFFER_DEVCFG_UI_OVERLAY.store(base + c.devcfg_ui_overlay, Ordering::Release);
+            // SAFETY: verified call site for this build hash; waste break was
+            // already NOPped above, and no title code runs yet.
+            match unsafe {
+                larp_loader::call_site(
+                    base + c.backbuffer_pool_create.rva,
+                    &c.backbuffer_pool_create.bytes,
+                    backbuffer_pool_creating as *const () as usize,
+                )
+            } {
+                Ok(()) => tracing::debug!(
+                    "hook: back-buffer pool creation at title+{:#x} (dynamic sizing up to {} MiB)",
+                    c.backbuffer_pool_create.rva,
+                    BACKBUFFER_POOL_MAX >> 20,
+                ),
+                Err(e) => tracing::warn!(
+                    "hook: back-buffer pool creation at title+{:#x} not placed: {e}; pool stays at {} MiB",
+                    c.backbuffer_pool_create.rva,
+                    BACKBUFFER_POOL >> 20,
+                ),
+            }
         }
         Err(e) => tracing::warn!(
             "hook: back-buffer waste break at title+{:#x} not patched: {e}; back-buffer pool left at the console's size",
@@ -1426,6 +1541,21 @@ pub fn wcheap_final(blake3_hex: &str, base: usize) {
 /// The title's upscaler pick as it was, and where its caps are.
 static PICK_MODE: AtomicUsize = AtomicUsize::new(0);
 static UPSCALER_CAPS: AtomicUsize = AtomicUsize::new(0);
+/// True only after `frame_upscaler_pick_mode`'s detour actually succeeded.
+static PICK_MODE_HOOKED: AtomicBool = AtomicBool::new(false);
+/// True when host DLSS/FSR imports and `fsr_render_size` were hooked by `upscaler_mode`.
+static HOST_UPSCALER_HOOKED: AtomicBool = AtomicBool::new(false);
+
+/// Whether this run uses the Series S profile at a non-1080p output size.
+/// Console FSR4 (mode 7) asserts 1920x1080 and divides by zero otherwise, so
+/// without host DLSS/FSR we must fall back to the title's own upscaler (6).
+fn series_s_non_1080p() -> bool {
+    if larp_hle::console::current() != larp_hle::console::Console::SeriesS {
+        return false;
+    }
+    let out = larp_hle::settings::run_output().or_else(larp_hle::settings::requested_output);
+    matches!(out, Some((w, h)) if (w, h) != (1920, 1080))
+}
 
 /// In place of `frame_upscaler_pick_mode() -> u32`: the function itself,
 /// then where it picked the title's own upscaler (6) on a device that is
@@ -1433,6 +1563,11 @@ static UPSCALER_CAPS: AtomicUsize = AtomicUsize::new(0);
 /// its Series S branch (0x40), read after the call (it fills them on first
 /// use), while the settings have DLSS or FSR as the title last took them
 /// (`larp_gpu::dlss` `answers`). FidelityFX is then answered by that.
+/// On Series S when host DLSS/FSR is not active: maps FidelityFX (7) back
+/// to the title's own upscaler (6) whenever host FidelityFX imports are
+/// hooked (so F10 "Off" takes effect even at 1920x1080) or when running at a
+/// non-1080p output without host imports (avoiding console FSR4's 1080p
+/// assertion while preserving native mode 7 at 1920x1080).
 extern "system" fn upscaler_mode_picked() -> u32 {
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was, which takes nothing and returns the mode in eax.
@@ -1440,9 +1575,80 @@ extern "system" fn upscaler_mode_picked() -> u32 {
     let picked = original();
     // SAFETY: the title's global, a byte in its mapped image.
     let caps = unsafe { (UPSCALER_CAPS.load(Ordering::Relaxed) as *const u8).read_volatile() };
-    let answered = if picked == 6 && caps & 0x40 != 0 && larp_hle::dlss::answers() { 7 } else { picked };
-    larp_hle::dlss::mode_picked(picked, answered);
+    let host_hooked = HOST_UPSCALER_HOOKED.load(Ordering::Acquire);
+    let host_answers = host_hooked && larp_hle::dlss::answers();
+    if picked == 7 && !host_answers && (host_hooked || series_s_non_1080p()) {
+        static SAID_GUARD: AtomicBool = AtomicBool::new(false);
+        if !SAID_GUARD.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                host_hooked,
+                "upscaler: Series S without host DLSS/FSR active; returning title upscaler (6) instead of FidelityFX (7)"
+            );
+        }
+        return 6;
+    }
+    let answered = if picked == 6 && caps & 0x40 != 0 && host_answers { 7 } else { picked };
+    if host_hooked {
+        larp_hle::dlss::mode_picked(picked, answered);
+    }
     answered
+}
+
+/// On Series S, if host DLSS/FSR did not detour `frame_upscaler_pick_mode`
+/// (e.g. `LARP_UPSCALER=off` or neither runtime is available), installs the
+/// lightweight `mode.pick` detour so non-1080p resolutions do not enter the
+/// console FSR4 path that asserts 1920x1080. Returns `Err` if a non-1080p
+/// output was requested on Series S and the guard could not be installed.
+/// Call right after `dlss()`.
+pub fn upscaler_series_s_guard(blake3_hex: &str, base: usize) -> Result<(), String> {
+    if larp_hle::console::current() != larp_hle::console::Console::SeriesS {
+        return Ok(());
+    }
+    if PICK_MODE_HOOKED.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let needs_guard = matches!(
+        larp_hle::settings::requested_output(),
+        Some((w, h)) if (w, h) != (1920, 1080)
+    );
+    let Some(mode) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.upscaler_mode) else {
+        if needs_guard {
+            return Err(
+                "Series S non-1080p output requires the upscaler mode hook (console FSR4 asserts 1920x1080), \
+                 which is unavailable for this build"
+                    .to_owned(),
+            );
+        }
+        return Ok(());
+    };
+    UPSCALER_CAPS.store(base + mode.caps, Ordering::Relaxed);
+    let f = &mode.pick;
+    let entry = upscaler_mode_picked as *const () as usize;
+    // SAFETY: verified for this build hash, mapped at `base`, no title code runs yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &PICK_MODE) } {
+        Ok(()) => {
+            PICK_MODE_HOOKED.store(true, Ordering::Release);
+            tracing::debug!(
+                "hook: frame_upscaler_pick_mode at title+{:#x} (Series S non-1080p FSR guard)",
+                f.rva
+            );
+            Ok(())
+        }
+        Err(e) => {
+            if needs_guard {
+                return Err(format!(
+                    "Series S non-1080p output requires the upscaler mode hook at title+{:#x} \
+                     (console FSR4 asserts 1920x1080), but installing it failed: {e}",
+                    f.rva
+                ));
+            }
+            tracing::warn!(
+                "hook: frame_upscaler_pick_mode at title+{:#x} not placed for Series S guard: {e}",
+                f.rva
+            );
+            Ok(())
+        }
+    }
 }
 
 /// The title's viewport records, as addresses ([`camera_source`]).
@@ -1545,7 +1751,10 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was.
     let original: Original = unsafe { std::mem::transmute(FSR_RENDER_SIZE.load(Ordering::Acquire)) };
-    original(fsr, width, height, out_width, out_height);
+    let result = original(fsr, width, height, out_width, out_height);
+    if !HOST_UPSCALER_HOOKED.load(Ordering::Acquire) {
+        return result;
+    }
     let (w, h) = larp_hle::dlss::render_size(out_width, out_height);
     // SAFETY: the two results the title's function has just written.
     unsafe {
@@ -1583,6 +1792,8 @@ pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool
     // `base`, and no title code runs yet.
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &PICK_MODE) } {
         Ok(()) => {
+            PICK_MODE_HOOKED.store(true, Ordering::Release);
+            HOST_UPSCALER_HOOKED.store(true, Ordering::Release);
             tracing::debug!(
                 "hook: frame_upscaler_pick_mode at title+{:#x} (LARP_UPSCALER): the FidelityFX path, answered by DLSS or FSR",
                 f.rva

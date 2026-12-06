@@ -127,15 +127,19 @@ fn ptr_ok_u16(at: u64) -> bool {
 
 unsafe fn static_pause_flags(base: usize, hud: &HudWheel) -> bool {
     // SAFETY: static .data fields inside the mapped title image; volatile reads
-    // prevent torn/hoisted caching across threads.
+    // prevent torn/hoisted caching across threads. `local_player` is checked
+    // only for validity (never dereferenced here) so the landing/main menu is
+    // recognized even while `look_pull` is not running.
     unsafe {
         let byte = |off: usize| std::ptr::read_volatile((base + off) as *const u8);
         let extra = std::ptr::read_volatile((base + hud.extra_pause) as *const u32);
+        let player = std::ptr::read_volatile((base + hud.local_player) as *const u64);
         byte(hud.ui_frontend_active) != 0
             || byte(hud.user_pause) != 0
             || byte(hud.menu_pause) != 0
             || byte(hud.sys_pause) != 0
             || extra != 0
+            || !ptr_ok(player)
     }
 }
 

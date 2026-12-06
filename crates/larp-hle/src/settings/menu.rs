@@ -240,14 +240,23 @@ fn act_on(s: &mut State, act: u32) {
     let Some(&o) = list.get(at) else { return };
     s.menu.note = None;
     if let Some(e) = s.menu.edit {
-        let n = s.opts[o].def.choices.len() + 1;
+        let has_custom = s.opts[o].custom_wanted.is_some();
+        let n = s.opts[o].def.choices.len() + 1 + usize::from(has_custom);
         if act & (UP | LEFT) != 0 {
             s.menu.edit = Some((e + n - 1) % n);
         } else if act & (DOWN | RIGHT) != 0 {
             s.menu.edit = Some((e + 1) % n);
         } else if act & CONFIRM != 0 {
             s.menu.edit = None;
-            change(s, o, pick(e));
+            if has_custom {
+                // Slot 0 keeps the current custom value untouched; slots >= 1
+                // explicitly replace it with `default` or a listed preset.
+                if let Some(idx) = e.checked_sub(1) {
+                    change(s, o, pick(idx));
+                }
+            } else {
+                change(s, o, pick(e));
+            }
         } else if act & BACK != 0 {
             s.menu.edit = None;
         }
@@ -268,7 +277,14 @@ fn act_on(s: &mut State, act: u32) {
                     "Fixed by {var} in the environment: not changed here."
                 ))
             }
-            None => s.menu.edit = Some(index(s.opts[o].wanted)),
+            None => {
+                let start = if s.opts[o].custom_wanted.is_some() {
+                    0
+                } else {
+                    index(s.opts[o].wanted)
+                };
+                s.menu.edit = Some(start);
+            }
         }
     } else if act & BACK != 0 {
         close(s);
@@ -300,26 +316,28 @@ fn keep_row_in_view(menu: &mut Menu, page: usize, at: usize) {
 /// once, and given to the title at once or at the next start.
 fn change(s: &mut State, o: usize, to: Pick) {
     let opt = &mut s.opts[o];
-    if opt.wanted == to {
+    if opt.wanted == to && opt.custom_wanted.is_none() {
         return;
     }
-    let (was, def) = (opt.text(opt.wanted), opt.def);
+    let (was, def) = (opt.wanted_text(), opt.def);
     // The two DLC entries are file-only even if their declared timing is
     // ever changed to a live one: the title reads durable licences once,
     // at content start, and a live change would only confuse the run.
     let start_only = matches!(def.target, Target::DlcUltimateEdition | Target::DlcViceCityPack);
     // A DLC entry does nothing in this run, so one the file did not take
     // did not change at all: keep the old value to let the next try write.
-    let before = start_only.then(|| (opt.wanted, s.file.clone()));
+    let before = start_only.then(|| (opt.wanted, opt.custom_wanted.clone(), s.file.clone()));
     opt.wanted = to;
+    opt.custom_wanted = None;
     let text = to.map_or("default", |i| def.choices[i].text);
     s.file.set(def.key, text, def.page);
     let saved = match save(&s.path, &s.file.text()) {
         Ok(()) => format!("written to {}", s.path.display()),
         Err(e) => {
             let saved = format!("not written to {} ({e})", s.path.display());
-            if let Some((wanted, file)) = before {
+            if let Some((wanted, custom_wanted, file)) = before {
                 s.opts[o].wanted = wanted;
+                s.opts[o].custom_wanted = custom_wanted;
                 s.file = file;
                 println!(
                     "settings       menu: {} {was} -> {} not saved, {saved}; it stays {was}",
@@ -340,6 +358,7 @@ fn change(s: &mut State, o: usize, to: Pick) {
     let when = match when {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
+            opt.custom_running = None;
             super::ours(def.target, to.map(|i| def.choices[i].value));
             if w == When::Now { "at once, by the layer" } else { "at the title's frame reset, which the layer asks for" }
                 .to_owned()
@@ -542,16 +561,24 @@ fn show(s: &State) {
                 spans.push(span(WHEN_AT, "environment", Tone::Fixed));
             }
             (None, Some(e)) => {
+                let edit_text = if opt.custom_wanted.is_some() {
+                    match e.checked_sub(1) {
+                        None => opt.wanted_text(),
+                        Some(idx) => opt.text(pick(idx)),
+                    }
+                } else {
+                    opt.text(pick(e))
+                };
                 spans.push(span(
                     VALUE_AT,
-                    format!("< {} >", opt.text(pick(e))),
+                    format!("< {edit_text} >"),
                     Tone::Value,
                 ));
                 let (w, t) = when_text(opt.when(s.live));
                 spans.push(span(WHEN_AT, w, t));
             }
             (None, None) => {
-                spans.push(span(VALUE_AT, opt.text(opt.wanted), Tone::Value));
+                spans.push(span(VALUE_AT, opt.wanted_text(), Tone::Value));
                 let (w, t) = when_text(opt.when(s.live));
                 spans.push(span(WHEN_AT, w, t));
             }
@@ -587,8 +614,8 @@ fn show(s: &State) {
                 } else {
                     Tone::Later
                 };
-                let running = if o.wanted != o.running && !matches!(when, When::Now | When::Reset) {
-                    format!("This run: {}.", o.text(o.running))
+                let running = if o.differs_from_running() && !matches!(when, When::Now | When::Reset) {
+                    format!("This run: {}.", o.running_text())
                 } else {
                     super::ours_status(o.def.target)
                 };
@@ -651,7 +678,16 @@ mod tests {
     fn a_dlc_entry_the_file_did_not_take_stays_as_it_was() {
         let opts = larp_game::settings::SETTINGS
             .iter()
-            .map(|def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
+            .map(|def| super::super::Opt {
+                def,
+                wanted: None,
+                custom_wanted: None,
+                running: None,
+                custom_running: None,
+                queued: None,
+                title: None,
+                env: None,
+            })
             .collect();
         // A file where the folder should be: the save cannot succeed.
         let blocker = std::env::temp_dir().join(format!("larp-dlc-save-test-{}", std::process::id()));
@@ -679,7 +715,16 @@ mod tests {
         for def in larp_game::settings::SETTINGS.iter().filter(|d| d.page == Page::Dlc) {
             let lines = wrap(def.about, usize::from(COLUMNS - 2));
             assert!(lines.len() <= ABOUT_ROWS, "{}: about takes {} lines", def.key, lines.len());
-            let opt = super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None };
+            let opt = super::super::Opt {
+                def,
+                wanted: None,
+                custom_wanted: None,
+                running: None,
+                custom_running: None,
+                queued: None,
+                title: None,
+                env: None,
+            };
             let editing = format!("< {} >", opt.text(None));
             assert!(VALUE_AT as usize + editing.len() < WHEN_AT as usize, "{}: {editing:?} runs into the timing", def.key);
         }
@@ -700,5 +745,50 @@ mod tests {
         menu.page = 2; // Back to Bindings
         sync_scroll_for_active_page(&mut menu);
         assert_eq!(menu.top[2], 7);
+    }
+
+    #[test]
+    fn confirming_custom_value_without_moving_keeps_it() {
+        use larp_game::settings::{SETTINGS, size};
+        let res_def = SETTINGS.iter().find(|d| d.key == "resolution").unwrap();
+        let mut s = State {
+            path: std::env::temp_dir().join("larp-menu-test-settings.ini"),
+            file: file::File::parse("[picture]\nresolution = 2560x1600\n"),
+            opts: vec![super::super::Opt {
+                def: res_def,
+                wanted: None,
+                custom_wanted: Some(("2560x1600".to_owned(), size(2560, 1600))),
+                running: None,
+                custom_running: Some(("2560x1600".to_owned(), size(2560, 1600))),
+                queued: None,
+                title: None,
+                env: None,
+            }],
+            menu: Menu {
+                open: true,
+                page: 0,
+                ..Default::default()
+            },
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        // Open edit picker on the custom value (slot 0) and confirm immediately.
+        act_on(&mut s, CONFIRM);
+        assert_eq!(s.menu.edit, Some(0));
+        act_on(&mut s, CONFIRM);
+        assert_eq!(s.menu.edit, None);
+        assert_eq!(s.opts[0].wanted_text(), "2560x1600");
+        assert!(s.opts[0].custom_wanted.is_some());
+
+        // Open edit picker, move right to slot 1 (`default`), and confirm to replace.
+        act_on(&mut s, CONFIRM);
+        act_on(&mut s, RIGHT);
+        assert_eq!(s.menu.edit, Some(1));
+        act_on(&mut s, CONFIRM);
+        assert_eq!(s.menu.edit, None);
+        assert_eq!(s.opts[0].wanted, None);
+        assert!(s.opts[0].custom_wanted.is_none());
+        let _ = std::fs::remove_file(&s.path);
     }
 }

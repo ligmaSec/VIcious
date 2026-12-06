@@ -23,10 +23,13 @@ mod menu;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use larp_game::hooks::SettingsManager;
-use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
+use larp_game::settings::{
+    AUTO_OUTPUT_SIZE, BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, is_stock_output_size,
+    parse_output_size, size, size_of, ui_overlay_size, validate_output_size,
+};
 
 pub use menu::{BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input};
 
@@ -36,12 +39,18 @@ type Pick = Option<usize>;
 
 struct Opt {
     def: &'static Setting,
-    /// The file's value.
+    /// The file's value (an index into `def.choices`).
     wanted: Pick,
+    /// A valid value from `settings.ini` not listed in `def.choices` (such as
+    /// a custom `WxH` resolution or arbitrary `fov_scale`), kept verbatim.
+    custom_wanted: Option<(String, f64)>,
     /// What this run puts into the title: the file's value at the start for
     /// an option that takes effect at the next start, the last one given to
     /// the title for one that takes effect at once.
     running: Pick,
+    /// The custom value active for this run (mirrors `custom_wanted` at start,
+    /// or updated live for `When::Now` options).
+    custom_running: Option<(String, f64)>,
     /// A change of an option that takes effect at once, waiting for the
     /// manager's next update.
     queued: Option<Pick>,
@@ -59,6 +68,7 @@ impl Opt {
         self.env
             .as_ref()
             .map(|e| e.1)
+            .or_else(|| self.custom_running.as_ref().map(|c| c.1))
             .or_else(|| self.running.map(|i| self.def.choices[i].value))
     }
 
@@ -85,6 +95,29 @@ impl Opt {
                 None => "title".to_owned(),
             },
         }
+    }
+
+    /// The file's configured value as text (including a custom un-listed value).
+    fn wanted_text(&self) -> String {
+        if let Some((text, _)) = &self.custom_wanted {
+            return text.clone();
+        }
+        self.text(self.wanted)
+    }
+
+    /// This run's active value as text (including a custom un-listed value).
+    fn running_text(&self) -> String {
+        if let Some((text, _)) = &self.custom_running {
+            return text.clone();
+        }
+        self.text(self.running)
+    }
+
+    /// Whether the desired value differs from what this run is using.
+    fn differs_from_running(&self) -> bool {
+        self.wanted != self.running
+            || self.custom_wanted.as_ref().map(|c| c.0.as_str())
+                != self.custom_running.as_ref().map(|c| c.0.as_str())
     }
 
     /// A number as its choice's text if one has it.
@@ -123,6 +156,11 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 /// True while the F10 overlay is open OR swallowing held inputs right after closing.
 static MENU_SUPPRESSED: AtomicBool = AtomicBool::new(false);
+/// The concrete output resolution requested by the user (after resolving
+/// `auto`), packed as `(width << 32) | height`, or `0` if left to the title.
+static REQUESTED_OUTPUT: AtomicU64 = AtomicU64::new(0);
+/// The live camera FOV multiplier (`f32::to_bits`), defaulting to `1.0`.
+static FOV_SCALE: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 
 /// Whether the F10 settings overlay is currently open.
 pub fn menu_open() -> bool {
@@ -132,6 +170,68 @@ pub fn menu_open() -> bool {
 /// Whether the F10 overlay is currently open or swallowing post-close inputs.
 pub fn menu_suppressed() -> bool {
     MENU_SUPPRESSED.load(Ordering::Relaxed)
+}
+
+/// The concrete output resolution requested by the user (after resolving
+/// `auto`), or `None` if left to the title's own setting.
+pub fn requested_output() -> Option<(u32, u32)> {
+    let packed = REQUESTED_OUTPUT.load(Ordering::Relaxed);
+    (packed != 0).then_some(((packed >> 32) as u32, packed as u32))
+}
+
+/// The output resolution made current by the title's first settings apply,
+/// or `None` before the first apply has run.
+pub fn run_output() -> Option<(u32, u32)> {
+    let (w, h) = *RUN_OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+/// The live camera FOV multiplier (`1.0` = title default).
+pub fn fov_scale() -> f32 {
+    f32::from_bits(FOV_SCALE.load(Ordering::Relaxed))
+}
+
+fn set_fov_scale(scale: f32) {
+    let clamped = if scale.is_finite() { scale.clamp(0.5, 2.0) } else { 1.0 };
+    FOV_SCALE.store(clamped.to_bits(), Ordering::Relaxed);
+}
+
+/// Width and height of the primary desktop monitor in physical pixels.
+/// Switches the thread temporarily to per-monitor DPI awareness v2 so
+/// desktop scaling (125%, 150%, ...) does not report logical coordinates.
+fn primary_monitor_size() -> Option<(u32, u32)> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    };
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+    }
+    const PER_MONITOR_V2: isize = -4;
+    // SAFETY: Win32 read-only queries; the thread's DPI context is restored
+    // immediately after reading the monitor rect.
+    unsafe {
+        let prev_dpi = SetThreadDpiAwarenessContext(PER_MONITOR_V2);
+        let result = (|| {
+            let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            if monitor.is_null() {
+                return None;
+            }
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(monitor, &mut info) == 0 {
+                return None;
+            }
+            let w = u32::try_from(info.rcMonitor.right - info.rcMonitor.left).ok()?;
+            let h = u32::try_from(info.rcMonitor.bottom - info.rcMonitor.top).ok()?;
+            (w > 0 && h > 0).then_some((w, h))
+        })();
+        if prev_dpi != 0 {
+            SetThreadDpiAwarenessContext(prev_dpi);
+        }
+        result
+    }
 }
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
@@ -199,8 +299,21 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "4" => Some(3.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        // One of the title's sizes, by its text (`2560x1440`).
-        Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        // `auto` (primary monitor) or any validated `WxH` size (`3440x1440`, `2560x1440`).
+        Target::OutputSize { .. } => {
+            let trimmed = text.trim();
+            if trimmed.eq_ignore_ascii_case("auto") {
+                Some(AUTO_OUTPUT_SIZE)
+            } else {
+                parse_output_size(trimmed).map(|(w, h)| size(w, h))
+            }
+        }
+        // Camera FOV multiplier (`0.5` to `2.0`).
+        Target::FovScale => text
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && (0.5..=2.0).contains(v)),
         // A gain in dB.
         Target::SpeakerGain => text.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
         // auto, on or off, or the launcher's words for them.
@@ -331,6 +444,7 @@ fn ours(target: Target, value: Option<f64>) {
             crate::modules::xstore::Dlc::ViceCityPack,
             value.map(|v| v != 0.0),
         ),
+        Target::FovScale => set_fov_scale(value.unwrap_or(1.0) as f32),
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
@@ -354,6 +468,7 @@ fn ours_status(target: Target) -> String {
         | Target::MouseInvertY
         | Target::WheelSensitivity
         | Target::VehicleAutoCentre
+        | Target::FovScale
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -400,7 +515,9 @@ pub fn load(path: PathBuf) {
         .map(|def| Opt {
             def,
             wanted: None,
+            custom_wanted: None,
             running: None,
+            custom_running: None,
             queued: None,
             title: None,
             env: env(def),
@@ -423,15 +540,34 @@ pub fn load(path: PathBuf) {
             continue;
         };
         match parse(o.def, e.value) {
-            Some(pick) => o.wanted = pick,
-            None => tracing::warn!(
-                "settings: {} line {}: `{}` is not a value of {} ({}), ignored",
-                path.display(),
-                e.line,
-                e.value,
-                e.key,
-                file::values(o.def)
-            ),
+            Some(pick) => {
+                o.wanted = pick;
+                o.custom_wanted = None;
+            }
+            None => match o.def.target {
+                Target::OutputSize { .. } if let Some((w, h)) = parse_output_size(e.value) => {
+                    o.wanted = None;
+                    o.custom_wanted = Some((format!("{w}x{h}"), size(w, h)));
+                }
+                Target::FovScale
+                    if let Some(v) = e
+                        .value
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite() && (0.5..=2.0).contains(v)) =>
+                {
+                    o.wanted = None;
+                    o.custom_wanted = Some((e.value.to_owned(), v));
+                }
+                _ => tracing::warn!(
+                    "settings: {} line {}: `{}` is not a value of {} ({}), ignored",
+                    path.display(),
+                    e.line,
+                    e.value,
+                    e.key,
+                    file::values(o.def)
+                ),
+            },
         }
     }
     for o in &mut opts {
@@ -439,12 +575,69 @@ pub fn load(path: PathBuf) {
         // launcher's allowlist (`options.ini` `licenses`/`owned_durables`)
         // and an `on` chosen from the menu is still written to the file.
         o.running = o.wanted;
+        o.custom_running = o.custom_wanted.clone();
+        if matches!(o.def.target, Target::OutputSize { .. }) {
+            // Resolve `auto` once at startup so `0x0` is never written into the
+            // title's settings block.
+            if o.env.as_ref().is_some_and(|e| e.1 == AUTO_OUTPUT_SIZE) {
+                match primary_monitor_size() {
+                    Some((mw, mh)) if validate_output_size(mw, mh).is_some() => {
+                        o.env = Some((format!("auto ({mw}x{mh})"), size(mw, mh)));
+                    }
+                    Some((mw, mh)) => {
+                        tracing::warn!(
+                            "resolution: {}=auto detected primary monitor {mw}x{mh}, outside supported range (640..=4096 x 360..=2160, 4:3..=32:9, even, <= 3840x2160 pixels); not used",
+                            o.def.env.unwrap_or("LARP_RESOLUTION")
+                        );
+                        o.env = None;
+                    }
+                    None => {
+                        tracing::warn!(
+                            "resolution: {}=auto could not query primary monitor size; not used",
+                            o.def.env.unwrap_or("LARP_RESOLUTION")
+                        );
+                        o.env = None;
+                    }
+                }
+            }
+            if o.env.is_none()
+                && o.custom_running.is_none()
+                && o.running.is_some_and(|i| o.def.choices[i].value == AUTO_OUTPUT_SIZE)
+            {
+                match primary_monitor_size() {
+                    Some((mw, mh)) if validate_output_size(mw, mh).is_some() => {
+                        o.custom_running = Some((format!("auto ({mw}x{mh})"), size(mw, mh)));
+                    }
+                    Some((mw, mh)) => {
+                        tracing::warn!(
+                            "resolution: resolution = auto detected primary monitor {mw}x{mh}, outside supported range (640..=4096 x 360..=2160, 4:3..=32:9, even, <= 3840x2160 pixels); leaving the title's own setting"
+                        );
+                        o.running = None;
+                    }
+                    None => {
+                        tracing::warn!(
+                            "resolution: resolution = auto could not query primary monitor size; leaving the title's own setting"
+                        );
+                        o.running = None;
+                    }
+                }
+            }
+            if let Some(v) = o.written() {
+                let (w, h) = size_of(v);
+                if w > 0 && h > 0 {
+                    REQUESTED_OUTPUT.store((u64::from(w) << 32) | u64::from(h), Ordering::Relaxed);
+                    if !is_stock_output_size(w, h) {
+                        larp_gpu::dxgi::set_custom_output(w, h);
+                    }
+                }
+            }
+        }
         ours(o.def.target, o.written());
     }
     let set: Vec<String> = opts
         .iter()
-        .filter(|o| o.wanted.is_some())
-        .map(|o| format!("{}={}", o.def.key, o.text(o.wanted)))
+        .filter(|o| o.wanted.is_some() || o.custom_wanted.is_some())
+        .map(|o| format!("{}={}", o.def.key, o.wanted_text()))
         .collect();
     let fixed: Vec<String> = opts
         .iter()
@@ -474,10 +667,18 @@ pub fn load(path: PathBuf) {
         }
     );
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
-        let given = match (&o.env, o.running) {
-            (Some((_, v)), _) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
-            (None, Some(i)) => format!("{} from {}", o.def.choices[i].text, path.display()),
-            (None, None) => "the title's own, its saved setting".to_owned(),
+        let given = match (&o.env, &o.custom_running, o.running) {
+            (Some((text, v)), _, _) => {
+                let size_text = o.number(*v);
+                if text == &size_text {
+                    format!("{size_text} from {}", o.def.env.unwrap_or_default())
+                } else {
+                    format!("{text} from {}", o.def.env.unwrap_or_default())
+                }
+            }
+            (None, Some((text, _)), _) => format!("{text} from {}", path.display()),
+            (None, None, Some(i)) => format!("{} from {}", o.def.choices[i].text, path.display()),
+            (None, None, None) => "the title's own, its saved setting".to_owned(),
         };
         println!("resolution     the title's output size this run: {given}");
     }
@@ -655,7 +856,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::VehicleAutoCentre
             | Target::Prompts
             | Target::DlcUltimateEdition
-            | Target::DlcViceCityPack => None,
+            | Target::DlcViceCityPack
+            | Target::FovScale => None,
         }
     }
 }
@@ -693,7 +895,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::VehicleAutoCentre
             | Target::Prompts
             | Target::DlcUltimateEdition
-            | Target::DlcViceCityPack => {}
+            | Target::DlcViceCityPack
+            | Target::FovScale => {}
         }
     }
 }
@@ -852,10 +1055,11 @@ static RUN_OUTPUT: Mutex<(u32, u32)> = Mutex::new((0, 0));
 /// `uiResolution` +0x63C, +0x640). With it on, the title makes a second set
 /// of back buffers at that size, draws its interface into it and hands both
 /// planes over (`larp_gpu` planes / `hdr` composites each over the window).
-/// With an output other than 4K it is on at 4K so the UI stays crisp; at 4K
-/// it is off (a flag the title saved from a run at another size would
-/// otherwise stay on). The size is the run's, from its first apply: the
-/// title makes its back buffers once.
+/// With an output below 4K it is on at an aspect-matched 2160p-proportional
+/// size (`ui_overlay_size`) so the UI stays crisp and unstretched across
+/// 16:9 and ultrawide outputs; at 4K it is off (a flag the title saved from
+/// a run at another size would otherwise stay on). The size is the run's,
+/// from its first apply: the title makes its back buffers once.
 ///
 /// # Safety
 /// `block` must be the title's settings block, writable.
@@ -871,8 +1075,12 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
     unsafe {
         if first {
             *run = (read(block, width_at, Kind::U32) as u32, read(block, height_at, Kind::U32) as u32);
+            let target_desc = match ui_overlay_size(run.0, run.1) {
+                Some((uw, uh)) => format!("on, {uw}x{uh}"),
+                None => "off".to_owned(),
+            };
             println!(
-                "ui layout      output {}x{}; the title's UI plane as it came: on {}, {}x{}",
+                "ui layout      output {}x{}; the title's UI plane as it came: on {}, {}x{} -> {target_desc}",
                 run.0,
                 run.1,
                 read(block, 0x638, Kind::Bool),
@@ -880,13 +1088,15 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
                 read(block, 0x640, Kind::U32)
             );
         }
-        match *run {
-            (0, _) | (_, 0) => {}
-            (3840, 2160) => write(block, 0x638, Kind::Bool, 0.0),
-            _ => {
+        if run.0 == 0 || run.1 == 0 {
+            return;
+        }
+        match ui_overlay_size(run.0, run.1) {
+            None => write(block, 0x638, Kind::Bool, 0.0),
+            Some((uw, uh)) => {
                 write(block, 0x638, Kind::Bool, 1.0);
-                write(block, 0x63C, Kind::U32, 3840.0);
-                write(block, 0x640, Kind::U32, 2160.0);
+                write(block, 0x63C, Kind::U32, f64::from(uw));
+                write(block, 0x640, Kind::U32, f64::from(uh));
             }
         }
     }

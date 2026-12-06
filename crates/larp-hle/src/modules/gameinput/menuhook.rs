@@ -49,17 +49,62 @@ const MAP_MARK_PANNED: usize = 0x0232_4120;
 const MAP_MARK_PANNED_PROLOGUE: [u8; 8] = [0x38, 0x91, 0x5b, 0x01, 0x00, 0x00, 0x75, 0x01];
 const MAP_MGR_RESET_IDLE: usize = 0x022d_dfc0;
 const MAP_MGR_RESET_IDLE_PROLOGUE: [u8; 8] = [0xc7, 0x81, 0xb8, 0x04, 0x00, 0x00, 0x00, 0x00];
+const MAP_NORM_TO_VP_SITE: usize = 0x0232_46fc;
+const MAP_NORM_TO_VP_BYTES: [u8; 5] = [0xe8, 0x6f, 0x00, 0x00, 0x00];
+const MAP_NORM_TO_VP_TARGET: usize = 0x0232_4770;
+const MAP_CAM_CURSOR_SITE: usize = 0x0232_4757;
+const MAP_CAM_CURSOR_BYTES: [u8; 5] = [0xe8, 0x84, 0xa4, 0x75, 0x00];
+const MAP_CAM_CURSOR_TARGET: usize = 0x02a7_ebe0;
+const MAP_BLIP_HOVER_SITE: usize = 0x0232_3009;
+const MAP_BLIP_HOVER_BYTES: [u8; 5] = [0xe8, 0x42, 0x1d, 0x00, 0x00];
+const MAP_BLIP_HOVER_TARGET: usize = 0x0232_4d50;
+const MAP_WAYPOINT_SITE: usize = 0x0232_4f38;
+const MAP_WAYPOINT_BYTES: [u8; 5] = [0xe8, 0x23, 0x9c, 0x75, 0x00];
+const MAP_WAYPOINT_TARGET: usize = 0x02a7_eb60;
+const MAP_HIT_INDEX_SITE: usize = 0x0232_4198;
+const MAP_HIT_INDEX_BYTES: [u8; 5] = [0xe8, 0xf3, 0x66, 0xfb, 0xff];
+const MAP_HIT_INDEX_TARGET: usize = 0x022d_a890;
+const MAP_GET_PX_SITE_A: usize = 0x0232_37d2;
+const MAP_GET_PX_BYTES_A: [u8; 5] = [0xe8, 0xf9, 0x08, 0x00, 0x00];
+const MAP_GET_PX_SITE_B: usize = 0x0232_39fa;
+const MAP_GET_PX_BYTES_B: [u8; 5] = [0xe8, 0xd1, 0x06, 0x00, 0x00];
+const MAP_GET_PX_TARGET: usize = 0x0232_40d0;
+const MAP_GET_NORM_SITE: usize = 0x0232_3bc6;
+const MAP_GET_NORM_BYTES: [u8; 5] = [0xe8, 0x65, 0x07, 0x00, 0x00];
+const MAP_GET_NORM_TARGET: usize = 0x0232_4330;
 const MAP_UPDATE_STALE_US: u64 = 250_000;
 const MAP_DRAG_SENS: f32 = 2.5;
 
 const UI_SCREENS_LOOP: usize = 0x022b_f310;
 const UI_SCREENS_LOOP_PROLOGUE: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20];
+const UI_THREAD_UPDATE: usize = 0x0129_0700;
+const UI_THREAD_UPDATE_PROLOGUE: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
+const FOCUS_MGR_VTABLE: usize = 0x0619_e180;
+const FOCUS_CTRL_VTABLE: usize = 0x061b_9f10;
+const FOCUS_MGR_COMP_VTABLE: usize = 0x0631_4eb0;
+const FOCUS_MGR_ON_EVENT: usize = 0x0583_f9b0;
+const FOCUS_MGR_ON_EVENT_PROLOGUE: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
+const FOCUS_MGR_ON_ACTIVATE: usize = 0x0583_f320;
+const FOCUS_MGR_ON_ACTIVATE_PROLOGUE: [u8; 5] = [0x56, 0x48, 0x83, 0xec, 0x20];
+const FOCUS_MGR_ON_RESUME: usize = 0x022b_d7d0;
+const FOCUS_MGR_ON_RESUME_PROLOGUE: [u8; 5] = [0x56, 0x48, 0x83, 0xec, 0x20];
+const FOCUS_MGR_ON_INPUT: usize = 0x022b_eda0;
+const FOCUS_MGR_ON_INPUT_PROLOGUE: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20];
+// Complete-object destructor (`~fwuiFocusStackManager`), called by both the
+// deleting destructor (`0x22bd6c0`) and direct teardown sites (`0x23bf6f8`,
+// `0x22bc0d9`, `0x22c9e63`).
+const FOCUS_MGR_DTOR: usize = 0x022b_c100;
+const FOCUS_MGR_DTOR_PROLOGUE: [u8; 9] = [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28];
 const FWUI_GET_BOUNDS: usize = 0x0108_abf0;
 const FWUI_GET_BOUNDS_PROLOGUE: [u8; 8] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x40, 0x48];
-const FWUI_IS_FOCUSABLE_1: usize = 0x0232_f250;
-const FWUI_IS_FOCUSABLE_1_PROLOGUE: [u8; 8] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x8d];
-const FWUI_IS_FOCUSABLE_2: usize = 0x02a2_95f0;
-const FWUI_IS_FOCUSABLE_2_PROLOGUE: [u8; 8] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x8d];
+const FWUI_IS_FOCUSABLE_WIDGET: usize = 0x00c8_0b90;
+const FWUI_IS_FOCUSABLE_WIDGET_PROLOGUE: [u8; 8] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x30, 0x48];
+const FWUI_WIDGET_FOCUS_SLOT: usize = 0x02a2_94d0;
+const FWUI_WIDGET_FOCUS_SLOT_PROLOGUE: [u8; 8] = [0x48, 0x8b, 0x01, 0x48, 0x8b, 0x80, 0xd0, 0x02];
+const FWUI_CTRL_SET_ACTIVE_CHILD: usize = 0x0232_e720;
+const FWUI_CTRL_SET_ACTIVE_CHILD_PROLOGUE: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
+const FWUI_DYN_CONTAINER_WIDGET: usize = 0x0059_1360;
+const FWUI_DYN_CONTAINER_WIDGET_PROLOGUE: [u8; 8] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x85];
 const FWUI_DYN_LIST_WIDGET: usize = 0x008e_84e0;
 const FWUI_DYN_LIST_WIDGET_PROLOGUE: [u8; 8] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x8d];
 const FWUI_LIST_ITEM_ID0: usize = 0x02a2_bc50;
@@ -83,7 +128,14 @@ static MAP_ZOOM_HOOKED: AtomicBool = AtomicBool::new(false);
 static MAP_HELPERS_OK: AtomicBool = AtomicBool::new(false);
 static MAP_RAYCAST_OK: AtomicBool = AtomicBool::new(false);
 static LOGGED_MAP: AtomicBool = AtomicBool::new(false);
+static LOGGED_MENU: AtomicBool = AtomicBool::new(false);
 static MENUS_ON: AtomicBool = AtomicBool::new(false);
+static UI_TICK_HOOKED: AtomicBool = AtomicBool::new(false);
+/// Live `fwuiFocusStackManager` instances (vtable `FOCUS_MGR_VTABLE`), updated on
+/// stack events/activate/resume/input and cleared on destruction.
+static LIVE_FOCUS_MGRS: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
+/// True once all 8 map cursor stage-offset call sites are installed together.
+static MAP_RETICLE_STAGE_SHIFTED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static MAP_CAM_CALLS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
@@ -554,6 +606,8 @@ enum Hover {
     Widget {
         mgr: bool,
         root: u64,
+        ctrl: u64,
+        ctrl_widget: u64,
         widget: u64,
     },
     ListItem {
@@ -581,6 +635,13 @@ unsafe fn hovered_list_item(
     // SAFETY: live widget tree; prologues verified.
     unsafe {
         if depth > 5 || !widget_visible(root) {
+            return None;
+        }
+        // Only `fwuiContainerWidget` subclasses carry the child array at `+0x16c/+0x170`;
+        // leaf widgets (text, image, etc.) store unrelated subclass data at those offsets.
+        let dyn_container: unsafe extern "C" fn(u64) -> u64 =
+            std::mem::transmute(base + FWUI_DYN_CONTAINER_WIDGET);
+        if dyn_container(root) == 0 {
             return None;
         }
         let count = ((root + 0x16c) as *const i32).read_unaligned();
@@ -619,6 +680,49 @@ unsafe fn hovered_list_item(
     }
 }
 
+unsafe fn hovered_focusable_widget(
+    base: usize,
+    cur: u64,
+    px: f32,
+    py: f32,
+    depth: usize,
+) -> Option<(u64, f32)> {
+    // SAFETY: live widget tree; prologues verified.
+    unsafe {
+        if depth > 6 || !widget_visible(cur) {
+            return None;
+        }
+        let is_focusable: unsafe extern "C" fn(u64) -> u8 =
+            std::mem::transmute(base + FWUI_IS_FOCUSABLE_WIDGET);
+        let mut best: Option<(u64, f32)> = None;
+        if is_focusable(cur) != 0
+            && let Some(bounds) = widget_bounds(base, cur)
+            && let Some(area) = rect_area_at(bounds, px, py)
+        {
+            best = Some((cur, area));
+        }
+        let dyn_container: unsafe extern "C" fn(u64) -> u64 =
+            std::mem::transmute(base + FWUI_DYN_CONTAINER_WIDGET);
+        if dyn_container(cur) == 0 {
+            return best;
+        }
+        let count = ((cur + 0x16c) as *const i32).read_unaligned();
+        let children = ((cur + 0x170) as *const u64).read_unaligned();
+        if !(1..=512).contains(&count) || !ptr_ok(children) {
+            return best;
+        }
+        for i in 0..count as usize {
+            let child = ((children + (i * 8) as u64) as *const u64).read_unaligned();
+            if let Some((w, area)) = hovered_focusable_widget(base, child, px, py, depth + 1)
+                && best.is_none_or(|(_, a)| area < a)
+            {
+                best = Some((w, area));
+            }
+        }
+        best
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn walk_focus(
     base: usize,
@@ -630,17 +734,19 @@ unsafe fn walk_focus(
     depth: usize,
     best: &mut Option<(f32, Hover)>,
 ) {
-    let (children_at, count_at, list_at, focusable) = if mgr {
-        (0x58, 0x60, 0x198, base + FWUI_IS_FOCUSABLE_2)
+    let (children_at, count_at, list_at, expected_vtable) = if mgr {
+        (0x58, 0x60, 0x198, (base + FOCUS_MGR_COMP_VTABLE) as u64)
     } else {
-        (0x60, 0x68, 0x1a8, base + FWUI_IS_FOCUSABLE_1)
+        (0x60, 0x68, 0x1a8, (base + FOCUS_CTRL_VTABLE) as u64)
     };
-    // SAFETY: live focus tree; prologues verified.
+    // SAFETY: live focus tree; prologues and vtable verified.
     unsafe {
-        if depth > 6 || !focus_input_active(node) {
+        if depth > 6
+            || !focus_input_active(node)
+            || (node as *const u64).read_unaligned() != expected_vtable
+        {
             return;
         }
-        let focusable: unsafe extern "C" fn(u64) -> u8 = std::mem::transmute(focusable);
         let count = ((node + count_at) as *const u16).read_unaligned() as usize;
         let children = ((node + children_at) as *const u64).read_unaligned();
         if (1..=256).contains(&count) && ptr_ok(children) {
@@ -656,45 +762,17 @@ unsafe fn walk_focus(
                 if !widget_visible(w) {
                     continue;
                 }
-                let sub = ((child + count_at) as *const u16).read_unaligned();
-                if sub > 0 {
-                    walk_focus(base, mgr, root, child, px, py, depth + 1, best);
-                }
-                if focusable(child) == 0 {
-                    continue;
-                }
-                if ((child + list_at) as *const u32).read_unaligned() != 0 {
-                    if let Some((id0, area)) = hovered_list_item(base, w, px, py, 0) {
-                        consider(
-                            best,
-                            area,
-                            Hover::ListItem {
-                                mgr,
-                                root,
-                                list: child,
-                                list_widget: w,
-                                id0,
-                            },
-                        );
-                    }
-                } else if sub == 0
-                    && let Some(bounds) = widget_bounds(base, w)
-                    && let Some(area) = rect_area_at(bounds, px, py)
-                {
-                    consider(
-                        best,
-                        area,
-                        Hover::Widget {
-                            mgr,
-                            root,
-                            widget: w,
-                        },
-                    );
-                }
+                walk_focus(base, mgr, root, child, px, py, depth + 1, best);
             }
-        } else if ((node + list_at) as *const u32).read_unaligned() != 0
-            && focusable(node) != 0
-            && let Some(w) = widget_from_holder(((node + 0x30) as *const u64).read_unaligned())
+            return;
+        }
+        let Some(w) = widget_from_holder(((node + 0x30) as *const u64).read_unaligned()) else {
+            return;
+        };
+        if !widget_visible(w) {
+            return;
+        }
+        if ((node + list_at) as *const u32).read_unaligned() != 0
             && let Some((id0, area)) = hovered_list_item(base, w, px, py, 0)
         {
             consider(
@@ -709,11 +787,597 @@ unsafe fn walk_focus(
                 },
             );
         }
+        if let Some((widget, area)) = hovered_focusable_widget(base, w, px, py, 0) {
+            consider(
+                best,
+                area,
+                Hover::Widget {
+                    mgr,
+                    root,
+                    ctrl: node,
+                    ctrl_widget: w,
+                    widget,
+                },
+            );
+        }
     }
 }
 
-unsafe extern "C" fn ui_screens_before(regs: *mut Regs) {
+/// Returns `(ui_w, ui_h)` for the active run's UI plane (`3840x2160` on 16:9,
+/// e.g. `5160x2160` on `3440x1440`, `3840x2880` on `1440x1080`).
+fn ui_plane_size_for(out_w: u32, out_h: u32) -> (u32, u32) {
+    larp_game::settings::ui_overlay_size(out_w, out_h).unwrap_or((3840, 2160))
+}
+
+fn ui_plane_size() -> Option<(u32, u32)> {
+    let (w, h) = crate::settings::run_output()?;
+    Some(ui_plane_size_for(w, h))
+}
+
+/// UI-pixel margin around the centered `3840x2160` Scaleform `ShowAll` stage.
+/// Zero on all 16:9 outputs.
+fn stage_margin_for(out_w: u32, out_h: u32) -> (f32, f32) {
+    let (uw, uh) = ui_plane_size_for(out_w, out_h);
+    (((uw as f32) - 3840.0) * 0.5, ((uh as f32) - 2160.0) * 0.5)
+}
+
+fn active_stage_margin() -> (f32, f32) {
+    if !MAP_RETICLE_STAGE_SHIFTED.load(Ordering::Acquire) {
+        return (0.0, 0.0);
+    }
+    let Some((w, h)) = crate::settings::run_output() else {
+        return (0.0, 0.0);
+    };
+    stage_margin_for(w, h)
+}
+
+/// Maps normalized full-window cursor coordinates `(nx, ny)` into the `fwui`
+/// root widget's normalized coordinates, accounting for Scaleform `ShowAll`
+/// horizontal/vertical centering on non-16:9 aspect ratios.
+fn screen_norm_to_stage_norm_for(
+    nx: f32,
+    ny: f32,
+    root_w: f32,
+    root_h: f32,
+    out_w: u32,
+    out_h: u32,
+) -> (f32, f32) {
+    if out_w == 0 || out_h == 0 || root_w <= 1e-4 || root_h <= 1e-4 {
+        return (nx, ny);
+    }
+    let out_aspect = out_w as f32 / out_h as f32;
+    let root_aspect = if root_w <= 1.5 && root_h <= 1.5 {
+        16.0 / 9.0
+    } else {
+        root_w / root_h
+    };
+    let ratio = out_aspect / root_aspect;
+    if (ratio - 1.0).abs() < 0.005 {
+        (nx, ny)
+    } else if ratio > 1.0 {
+        (0.5 + (nx - 0.5) * ratio, ny)
+    } else {
+        (nx, 0.5 + (ny - 0.5) / ratio)
+    }
+}
+
+fn screen_norm_to_stage_norm(nx: f32, ny: f32, root_w: f32, root_h: f32) -> (f32, f32) {
+    let Some((out_w, out_h)) = crate::settings::run_output() else {
+        return (nx, ny);
+    };
+    screen_norm_to_stage_norm_for(nx, ny, root_w, root_h, out_w, out_h)
+}
+
+/// Call-site hook at `MAP_NORM_TO_VP_SITE` (`0x23246fc` -> `0x2324770`):
+/// converts normalized map cursor coords to Scaleform stage coordinates so the
+/// Scaleform free reticle (which binds to `[handler + 0x140..0x144]` inside the
+/// centered 16:9 stage) aligns with the viewport cursor on non-16:9 outputs.
+extern "system" fn map_norm_to_stage_hook(ctx: usize, out: *mut [f32; 2], norm: *const [f32; 2]) {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return;
+    }
+    // SAFETY: verified target in retail 1.0.2.1; identical ABI.
+    unsafe {
+        let orig: extern "system" fn(usize, *mut [f32; 2], *const [f32; 2]) =
+            std::mem::transmute(base + MAP_NORM_TO_VP_TARGET);
+        orig(ctx, out, norm);
+        let (mx, my) = active_stage_margin();
+        if (mx != 0.0 || my != 0.0) && ptr_ok(out as u64) {
+            let mut p = out.read_unaligned();
+            p[0] -= mx;
+            p[1] -= my;
+            out.write_unaligned(p);
+        }
+    }
+}
+
+/// Call-site hook at `MAP_CAM_CURSOR_SITE` (`0x2324757` -> `0x2a7ebe0`):
+/// restores full-viewport coordinates for the map camera cursor state.
+extern "system" fn map_cam_cursor_hook(cam_inner: usize, pos: *const [f32; 4]) {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return;
+    }
+    // SAFETY: verified target in retail 1.0.2.1; 16-byte aligned Vec4 copy.
+    unsafe {
+        let orig: extern "system" fn(usize, *const [f32; 4]) =
+            std::mem::transmute(base + MAP_CAM_CURSOR_TARGET);
+        let (mx, my) = active_stage_margin();
+        if (mx != 0.0 || my != 0.0) && ptr_ok(pos as u64) {
+            let mut adj = Vec4(pos.read_unaligned());
+            adj.0[0] += mx;
+            adj.0[1] += my;
+            orig(cam_inner, &adj.0);
+        } else {
+            orig(cam_inner, pos);
+        }
+    }
+}
+
+/// Call-site hook at `MAP_BLIP_HOVER_SITE` (`0x2323009` -> `0x2324d50`):
+/// restores full-viewport coordinates for blip hover hit-testing.
+extern "system" fn map_blip_hover_hook(handler: usize, out: usize, pos: *const [f32; 2]) {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return;
+    }
+    // SAFETY: verified target in retail 1.0.2.1; identical ABI.
+    unsafe {
+        let orig: extern "system" fn(usize, usize, *const [f32; 2]) =
+            std::mem::transmute(base + MAP_BLIP_HOVER_TARGET);
+        let (mx, my) = active_stage_margin();
+        if (mx != 0.0 || my != 0.0) && ptr_ok(pos as u64) {
+            let mut adj = pos.read_unaligned();
+            adj[0] += mx;
+            adj[1] += my;
+            orig(handler, out, &adj);
+        } else {
+            orig(handler, out, pos);
+        }
+    }
+}
+
+/// Call-site hook at `MAP_WAYPOINT_SITE` (`0x2324f38` -> `0x2a7eb60`):
+/// restores full-viewport coordinates for map world-position / waypoint queries.
+extern "system" fn map_waypoint_hook(
+    cam_inner: usize,
+    pos: *const [f32; 4],
+    plane_z: f32,
+    out: usize,
+) {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return;
+    }
+    // SAFETY: verified target in retail 1.0.2.1; 16-byte aligned Vec4 copy.
+    unsafe {
+        let orig: extern "system" fn(usize, *const [f32; 4], f32, usize) =
+            std::mem::transmute(base + MAP_WAYPOINT_TARGET);
+        let (mx, my) = active_stage_margin();
+        if (mx != 0.0 || my != 0.0) && ptr_ok(pos as u64) {
+            let mut adj = Vec4(pos.read_unaligned());
+            adj.0[0] += mx;
+            adj.0[1] += my;
+            orig(cam_inner, &adj.0, plane_z, out);
+        } else {
+            orig(cam_inner, pos, plane_z, out);
+        }
+    }
+}
+
+/// Call-site hook at `MAP_HIT_INDEX_SITE` (`0x2324198` -> `0x22da890`):
+/// restores full-viewport coordinates for map cursor region hit checks.
+extern "system" fn map_hit_index_hook(cam_inner: usize, pos: *const [f32; 4]) -> u32 {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return u32::MAX;
+    }
+    // SAFETY: verified target in retail 1.0.2.1; 16-byte aligned Vec4 copy.
+    unsafe {
+        let orig: extern "system" fn(usize, *const [f32; 4]) -> u32 =
+            std::mem::transmute(base + MAP_HIT_INDEX_TARGET);
+        let (mx, my) = active_stage_margin();
+        if (mx != 0.0 || my != 0.0) && ptr_ok(pos as u64) {
+            let mut adj = Vec4(pos.read_unaligned());
+            adj.0[0] += mx;
+            adj.0[1] += my;
+            orig(cam_inner, &adj.0)
+        } else {
+            orig(cam_inner, pos)
+        }
+    }
+}
+
+/// Call-site hook at `MAP_GET_PX_SITE_A/B` (`0x23237d2`, `0x23239fa` -> `0x23240d0`):
+/// restores full-viewport coordinates when callers query the map cursor position.
+extern "system" fn map_get_px_hook(handler: usize, out: *mut [f32; 2]) {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return;
+    }
+    // SAFETY: verified target in retail 1.0.2.1; identical ABI.
+    unsafe {
+        let orig: extern "system" fn(usize, *mut [f32; 2]) =
+            std::mem::transmute(base + MAP_GET_PX_TARGET);
+        orig(handler, out);
+        let (mx, my) = active_stage_margin();
+        if (mx != 0.0 || my != 0.0) && ptr_ok(out as u64) {
+            let mut p = out.read_unaligned();
+            p[0] += mx;
+            p[1] += my;
+            out.write_unaligned(p);
+        }
+    }
+}
+
+/// Call-site hook at `MAP_GET_NORM_SITE` (`0x2323bc6` -> `0x2324330`):
+/// restores full-viewport normalized coordinates when callers query cursor norm.
+extern "system" fn map_get_norm_hook(handler: usize, out: *mut [f32; 2]) {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return;
+    }
+    // SAFETY: verified target in retail 1.0.2.1; identical ABI.
+    unsafe {
+        let orig: extern "system" fn(usize, *mut [f32; 2]) =
+            std::mem::transmute(base + MAP_GET_NORM_TARGET);
+        orig(handler, out);
+        let (mx, my) = active_stage_margin();
+        if (mx != 0.0 || my != 0.0)
+            && ptr_ok(out as u64)
+            && let Some((uw, uh)) = ui_plane_size()
+            && uw > 0
+            && uh > 0
+        {
+            let mut p = out.read_unaligned();
+            p[0] += mx / uw as f32;
+            p[1] += my / uh as f32;
+            out.write_unaligned(p);
+        }
+    }
+}
+
+/// Installs the 8 map cursor stage-offset call sites atomically so the Scaleform
+/// free reticle matches viewport coordinates on non-16:9 aspect ratios for both
+/// mouse and gamepad. Leaves `MAP_RETICLE_STAGE_SHIFTED = false` (pass-through)
+/// unless every site matches and patches cleanly.
+///
+/// # Safety
+/// `base` is the mapped retail 1.0.2.1 title image before title threads run.
+unsafe fn install_map_reticle_stage_hooks(base: usize) {
+    let sites: [(usize, [u8; 5], usize); 8] = [
+        (MAP_NORM_TO_VP_SITE, MAP_NORM_TO_VP_BYTES, map_norm_to_stage_hook as *const () as usize),
+        (MAP_CAM_CURSOR_SITE, MAP_CAM_CURSOR_BYTES, map_cam_cursor_hook as *const () as usize),
+        (MAP_BLIP_HOVER_SITE, MAP_BLIP_HOVER_BYTES, map_blip_hover_hook as *const () as usize),
+        (MAP_WAYPOINT_SITE, MAP_WAYPOINT_BYTES, map_waypoint_hook as *const () as usize),
+        (MAP_HIT_INDEX_SITE, MAP_HIT_INDEX_BYTES, map_hit_index_hook as *const () as usize),
+        (MAP_GET_PX_SITE_A, MAP_GET_PX_BYTES_A, map_get_px_hook as *const () as usize),
+        (MAP_GET_PX_SITE_B, MAP_GET_PX_BYTES_B, map_get_px_hook as *const () as usize),
+        (MAP_GET_NORM_SITE, MAP_GET_NORM_BYTES, map_get_norm_hook as *const () as usize),
+    ];
+    if !sites.iter().all(|(rva, bytes, _)| image_bytes(base, *rva, bytes.len()) == bytes) {
+        tracing::warn!("widescreen: map reticle call-site signatures did not match");
+        return;
+    }
+    let mut patched: Vec<(usize, [u8; 5])> = Vec::with_capacity(sites.len());
+    for (rva, bytes, target) in sites {
+        let site = base + rva;
+        // SAFETY: verified 5-byte `E8` call site before title threads run.
+        if let Err(e) = unsafe { larp_loader::call_site(site, &bytes, target) } {
+            for &(prev_site, prev_bytes) in patched.iter().rev() {
+                // SAFETY: `prev_site` was just patched by `call_site` before title threads run.
+                let mut current = [0u8; 5];
+                current.copy_from_slice(unsafe { std::slice::from_raw_parts(prev_site as *const u8, 5) });
+                if let Err(re) = unsafe { larp_loader::patch(prev_site, &current, &prev_bytes) } {
+                    tracing::warn!(
+                        site = format_args!("{prev_site:#x}"),
+                        "widescreen: map reticle rollback failed ({re})"
+                    );
+                }
+            }
+            tracing::warn!(site = format_args!("{site:#x}"), "widescreen: map reticle hook skipped ({e})");
+            return;
+        }
+        patched.push((site, bytes));
+    }
+    MAP_RETICLE_STAGE_SHIFTED.store(true, Ordering::Release);
+    tracing::info!("widescreen: map free reticle stage alignment hooked");
+}
+
+fn track_focus_mgr(base: usize, mgr: u64) {
+    if base == 0 || !ptr_ok(mgr) {
+        return;
+    }
+    // SAFETY: validated pointer; checks `fwuiFocusStackManager` vtable.
+    if unsafe { (mgr as *const u64).read_unaligned() } != (base + FOCUS_MGR_VTABLE) as u64 {
+        return;
+    }
+    let addr = mgr as usize;
+    for slot in &LIVE_FOCUS_MGRS {
+        if slot.load(Ordering::Relaxed) == addr {
+            return;
+        }
+    }
+    for slot in &LIVE_FOCUS_MGRS {
+        if slot
+            .compare_exchange(0, addr, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            return;
+        }
+    }
+}
+
+fn forget_focus_mgr(mgr: u64) {
+    let addr = mgr as usize;
+    if addr == 0 {
+        return;
+    }
+    for slot in &LIVE_FOCUS_MGRS {
+        let _ = slot.compare_exchange(addr, 0, Ordering::AcqRel, Ordering::Relaxed);
+    }
+}
+
+unsafe extern "C" fn focus_mgr_seen(regs: *mut Regs) {
+    // SAFETY: `callhook`'s saved registers.
+    let mgr = unsafe { (*regs).rcx };
+    let base = BASE.load(Ordering::Acquire);
+    track_focus_mgr(base, mgr);
+}
+
+unsafe extern "C" fn focus_mgr_dtor(regs: *mut Regs) {
+    // SAFETY: `callhook`'s saved registers.
+    let mgr = unsafe { (*regs).rcx };
+    forget_focus_mgr(mgr);
+}
+
+unsafe fn hit_test_wrapper(
+    base: usize,
+    wrapper: u64,
+    nx: f32,
+    ny: f32,
+    best: &mut Option<(f32, Hover)>,
+) {
+    if !ptr_ok(wrapper) {
+        return;
+    }
+    // SAFETY: live focus wrapper (`+0` object, `+8` kind: 0=controller, 1=manager).
+    unsafe {
+        let kind = ((wrapper + 8) as *const u8).read();
+        let obj = (wrapper as *const u64).read_unaligned();
+        if kind > 1 || !focus_input_active(obj) {
+            return;
+        }
+        // Only `fwuiFocusController` (`0x61b9f10`) and `fwuiFocusManager` (`0x6314eb0`)
+        // have focus-tree layout. The inline `+0x0c/+0x1c` lists also hold generic
+        // `fwuiInputHandler` subclasses whose fields after `+0x3c` are unrelated.
+        let vtbl = (obj as *const u64).read_unaligned();
+        let is_mgr = if vtbl == (base + FOCUS_CTRL_VTABLE) as u64 {
+            false
+        } else if vtbl == (base + FOCUS_MGR_COMP_VTABLE) as u64 {
+            true
+        } else {
+            return;
+        };
+        let Some(root_w) = widget_from_holder(((obj + 0x30) as *const u64).read_unaligned()) else {
+            return;
+        };
+        if !widget_visible(root_w) {
+            return;
+        }
+        let root_bounds = widget_bounds(base, top_root_widget(root_w));
+        let (px, py) = match root_bounds {
+            Some([rx, ry, rw, rh]) => {
+                let (sx, sy) = screen_norm_to_stage_norm(nx, ny, rw, rh);
+                if !LOGGED_MENU.swap(true, Ordering::Relaxed) {
+                    tracing::info!(
+                        mgr = is_mgr,
+                        root = ?[rx, ry, rw, rh],
+                        out = ?crate::settings::run_output(),
+                        norm = ?[nx, ny],
+                        stage = ?[sx, sy],
+                        "menu mouse: active fwui screen coordinates"
+                    );
+                }
+                (rx + sx * rw, ry + sy * rh)
+            }
+            None => (nx, ny),
+        };
+        walk_focus(base, is_mgr, obj, obj, px, py, 0, best);
+    }
+}
+
+unsafe fn apply_hover(base: usize, hover: Hover) {
+    // SAFETY: live focus objects on the title's UI thread; prologues verified at install.
+    unsafe {
+        let set_target = |mgr: bool, dest: u64, target: &HitTarget| {
+            let (at, how) = if mgr {
+                (FWUI_MGR_SET_TARGET, 2)
+            } else {
+                (FWUI_CTRL_SET_TARGET, 3)
+            };
+            let f: unsafe extern "C" fn(u64, *const HitTarget, u32) =
+                std::mem::transmute(base + at);
+            f(dest, target, how);
+        };
+        match hover {
+            Hover::Widget {
+                mgr,
+                root,
+                ctrl,
+                ctrl_widget,
+                widget,
+            } => {
+                let mut target = HitTarget::widget(widget);
+                let get_slot: unsafe extern "C" fn(
+                    u64,
+                    u64,
+                    *mut i32,
+                    *mut i32,
+                    *mut i32,
+                    *mut i32,
+                ) = std::mem::transmute(base + FWUI_WIDGET_FOCUS_SLOT);
+                get_slot(
+                    ctrl_widget,
+                    widget,
+                    &mut target.slot_idx,
+                    &mut target.sub_idx,
+                    &mut target.item_id0,
+                    &mut target.item_id1,
+                );
+                if !mgr && ctrl != root {
+                    let set_active_child: unsafe extern "C" fn(u64, u64) =
+                        std::mem::transmute(base + FWUI_CTRL_SET_ACTIVE_CHILD);
+                    let mut cur = ctrl;
+                    for _ in 0..8 {
+                        if cur == root {
+                            break;
+                        }
+                        let parent = ((cur + 0x70) as *const u64).read_unaligned();
+                        if !ptr_ok(parent)
+                            || (parent as *const u64).read_unaligned()
+                                != (base + FOCUS_CTRL_VTABLE) as u64
+                        {
+                            break;
+                        }
+                        set_active_child(parent, cur);
+                        cur = parent;
+                    }
+                } else if ctrl != root {
+                    set_target(mgr, root, &HitTarget::widget(ctrl_widget));
+                }
+                set_target(mgr, ctrl, &target);
+            }
+            Hover::ListItem {
+                mgr,
+                root,
+                list,
+                list_widget,
+                id0,
+            } => {
+                if list != root {
+                    set_target(mgr, root, &HitTarget::widget(list_widget));
+                }
+                let (current, wanted, how, process) = if mgr {
+                    (0x190, 0x178, 2, FWUI_MGR_PROCESS_FOCUS)
+                } else {
+                    (0x19c, 0x180, 3, FWUI_CTRL_PROCESS_FOCUS)
+                };
+                if ((list + current) as *const i32).read_unaligned() != id0 {
+                    ((list + wanted) as *mut u32).write_unaligned(id0 as u32);
+                    ((list + wanted + 4) as *mut u32).write_unaligned(u32::MAX);
+                    let f: unsafe extern "C" fn(u64, u32, u8) =
+                        std::mem::transmute(base + process);
+                    f(list, how, 1);
+                }
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn ui_thread_update_before(_regs: *mut Regs) {
     if ui_mode() != UiMode::Menu {
+        return;
+    }
+    let Some([nx, ny]) = mm::take_hover_if_moved() else {
+        return;
+    };
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return;
+    }
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: runs on the title's UI thread (`fwuiDataModel::Update`); every
+        // focus stack manager is validated against `FOCUS_MGR_VTABLE`.
+        unsafe {
+            let mut best = None;
+            for slot in &LIVE_FOCUS_MGRS {
+                let mgr = slot.load(Ordering::Acquire) as u64;
+                if !ptr_ok(mgr) {
+                    continue;
+                }
+                if (mgr as *const u64).read_unaligned() != (base + FOCUS_MGR_VTABLE) as u64 {
+                    let _ = slot.compare_exchange(
+                        mgr as usize,
+                        0,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    );
+                    continue;
+                }
+                let depth = ((mgr + 0x5c) as *const u32).read_unaligned() as usize;
+                let entries = ((mgr + 0x60) as *const u64).read_unaligned();
+                if !(1..=32).contains(&depth) || !ptr_ok(entries) {
+                    continue;
+                }
+                let top = ((entries + ((depth - 1) * 8) as u64) as *const u64).read_unaligned();
+                if !ptr_ok(top) {
+                    continue;
+                }
+                // `fwuiFocusStackEntry` holds two inline arrays of 16-byte `Wrapper`
+                // variants (`+0x1c/+0x20` and `+0x0c/+0x10`, matching `0x22bf000`) and
+                // one array of 8-byte `Wrapper*` pointers (`+0x2c/+0x30`, matching
+                // `UI_SCREENS_LOOP`). Match native input dispatch (`0x22bee30`) by
+                // stopping at the first group that yields a hit so overlapping lower-
+                // priority controls cannot steal focus from the group that handles A.
+                let mut mgr_best = None;
+                for (count_off, ptr_off) in [(0x1c_u64, 0x20_u64), (0x0c_u64, 0x10_u64)] {
+                    let count = ((top + count_off) as *const u32).read_unaligned() as usize;
+                    let ptr = ((top + ptr_off) as *const u64).read_unaligned();
+                    if (1..=64).contains(&count) && ptr_ok(ptr) {
+                        for i in 0..count {
+                            hit_test_wrapper(base, ptr + (i * 16) as u64, nx, ny, &mut mgr_best);
+                        }
+                    }
+                    if mgr_best.is_some() {
+                        break;
+                    }
+                }
+                if mgr_best.is_none() {
+                    let count = ((top + 0x2c) as *const u32).read_unaligned() as usize;
+                    let ptr = ((top + 0x30) as *const u64).read_unaligned();
+                    if (1..=64).contains(&count) && ptr_ok(ptr) {
+                        for i in 0..count {
+                            let wrapper = ((ptr + (i * 8) as u64) as *const u64).read_unaligned();
+                            hit_test_wrapper(base, wrapper, nx, ny, &mut mgr_best);
+                        }
+                    }
+                }
+                // Lower stack entries can still accept fallback input via `+0x0c/+0x10`
+                // (`FOCUS_MGR_ON_INPUT` loop at `0x22bee08`).
+                if mgr_best.is_none() && depth >= 2 {
+                    for layer in (0..depth - 1).rev() {
+                        let entry =
+                            ((entries + (layer * 8) as u64) as *const u64).read_unaligned();
+                        if !ptr_ok(entry) {
+                            continue;
+                        }
+                        let count = ((entry + 0x0c) as *const u32).read_unaligned() as usize;
+                        let ptr = ((entry + 0x10) as *const u64).read_unaligned();
+                        if (1..=64).contains(&count) && ptr_ok(ptr) {
+                            for i in 0..count {
+                                hit_test_wrapper(base, ptr + (i * 16) as u64, nx, ny, &mut mgr_best);
+                            }
+                        }
+                        if mgr_best.is_some() {
+                            break;
+                        }
+                    }
+                }
+                if let Some((area, hover)) = mgr_best {
+                    consider(&mut best, area, hover);
+                }
+            }
+            if let Some((_, hover)) = best {
+                apply_hover(base, hover);
+            }
+        }
+    });
+}
+
+unsafe extern "C" fn ui_screens_before(regs: *mut Regs) {
+    if UI_TICK_HOOKED.load(Ordering::Relaxed) || ui_mode() != UiMode::Menu {
         return;
     }
     let Some([nx, ny]) = mm::take_hover_if_moved() else {
@@ -733,65 +1397,10 @@ unsafe extern "C" fn ui_screens_before(regs: *mut Regs) {
             let mut best = None;
             for i in 0..count {
                 let wrapper = ((screens + (i * 8) as u64) as *const u64).read_unaligned();
-                if !ptr_ok(wrapper) {
-                    continue;
-                }
-                let kind = ((wrapper + 8) as *const u8).read();
-                let obj = (wrapper as *const u64).read_unaligned();
-                if kind > 1 || !focus_input_active(obj) {
-                    continue;
-                }
-                let Some(root_w) =
-                    widget_from_holder(((obj + 0x30) as *const u64).read_unaligned())
-                else {
-                    continue;
-                };
-                if !widget_visible(root_w) {
-                    continue;
-                }
-                let (px, py) = match widget_bounds(base, top_root_widget(root_w)) {
-                    Some([rx, ry, rw, rh]) => (rx + nx * rw, ry + ny * rh),
-                    None => (nx, ny),
-                };
-                walk_focus(base, kind == 1, obj, obj, px, py, 0, &mut best);
+                hit_test_wrapper(base, wrapper, nx, ny, &mut best);
             }
-            let Some((_, hover)) = best else { return };
-            let set_target = |mgr: bool, root: u64, widget: u64| {
-                let (at, how) = if mgr {
-                    (FWUI_MGR_SET_TARGET, 2)
-                } else {
-                    (FWUI_CTRL_SET_TARGET, 3)
-                };
-                let f: unsafe extern "C" fn(u64, *const HitTarget, u32) =
-                    std::mem::transmute(base + at);
-                let target = HitTarget::widget(widget);
-                f(root, &target, how);
-            };
-            match hover {
-                Hover::Widget { mgr, root, widget } => set_target(mgr, root, widget),
-                Hover::ListItem {
-                    mgr,
-                    root,
-                    list,
-                    list_widget,
-                    id0,
-                } => {
-                    if list != root {
-                        set_target(mgr, root, list_widget);
-                    }
-                    let (current, wanted, how, process) = if mgr {
-                        (0x190, 0x178, 2, FWUI_MGR_PROCESS_FOCUS)
-                    } else {
-                        (0x19c, 0x180, 3, FWUI_CTRL_PROCESS_FOCUS)
-                    };
-                    if ((list + current) as *const i32).read_unaligned() != id0 {
-                        ((list + wanted) as *mut u32).write_unaligned(id0 as u32);
-                        ((list + wanted + 4) as *mut u32).write_unaligned(u32::MAX);
-                        let f: unsafe extern "C" fn(u64, u32, u8) =
-                            std::mem::transmute(base + process);
-                        f(list, how, 1);
-                    }
-                }
+            if let Some((_, hover)) = best {
+                apply_hover(base, hover);
             }
         }
     });
@@ -806,6 +1415,12 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     if blake3_hex != RETAIL_BUILD {
         return;
     }
+    BASE.store(base, Ordering::Release);
+    // Always align the map free reticle for non-16:9 aspect ratios (benefits both
+    // gamepad and mouse; zero-op on 16:9).
+    // SAFETY: verified retail image before title threads run.
+    unsafe { install_map_reticle_stage_hooks(base) };
+
     if std::env::var("LARP_MENU_MOUSE")
         .ok()
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
@@ -814,7 +1429,6 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
         return;
     }
 
-    BASE.store(base, Ordering::Release);
     MENUS_ON.store(true, Ordering::Release);
     let same = |rva: usize, bytes: &[u8]| image_bytes(base, rva, bytes.len()) == bytes;
 
@@ -900,8 +1514,10 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     }
 
     let fwui = same(FWUI_GET_BOUNDS, &FWUI_GET_BOUNDS_PROLOGUE)
-        && same(FWUI_IS_FOCUSABLE_1, &FWUI_IS_FOCUSABLE_1_PROLOGUE)
-        && same(FWUI_IS_FOCUSABLE_2, &FWUI_IS_FOCUSABLE_2_PROLOGUE)
+        && same(FWUI_IS_FOCUSABLE_WIDGET, &FWUI_IS_FOCUSABLE_WIDGET_PROLOGUE)
+        && same(FWUI_WIDGET_FOCUS_SLOT, &FWUI_WIDGET_FOCUS_SLOT_PROLOGUE)
+        && same(FWUI_CTRL_SET_ACTIVE_CHILD, &FWUI_CTRL_SET_ACTIVE_CHILD_PROLOGUE)
+        && same(FWUI_DYN_CONTAINER_WIDGET, &FWUI_DYN_CONTAINER_WIDGET_PROLOGUE)
         && same(FWUI_DYN_LIST_WIDGET, &FWUI_DYN_LIST_WIDGET_PROLOGUE)
         && same(FWUI_LIST_ITEM_ID0, &FWUI_LIST_ITEM_ID0_PROLOGUE)
         && same(FWUI_CTRL_PROCESS_FOCUS, &FWUI_CTRL_PROCESS_FOCUS_PROLOGUE)
@@ -911,6 +1527,64 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     if !fwui {
         tracing::warn!("menu mouse: fwui hover-to-select signatures did not match");
     } else {
+        let tick_ready = same(UI_THREAD_UPDATE, &UI_THREAD_UPDATE_PROLOGUE)
+            && same(FOCUS_MGR_ON_EVENT, &FOCUS_MGR_ON_EVENT_PROLOGUE)
+            && same(FOCUS_MGR_ON_ACTIVATE, &FOCUS_MGR_ON_ACTIVATE_PROLOGUE)
+            && same(FOCUS_MGR_ON_RESUME, &FOCUS_MGR_ON_RESUME_PROLOGUE)
+            && same(FOCUS_MGR_ON_INPUT, &FOCUS_MGR_ON_INPUT_PROLOGUE)
+            && same(FOCUS_MGR_DTOR, &FOCUS_MGR_DTOR_PROLOGUE);
+        if tick_ready {
+            // SAFETY: verified retail prologues before title threads run.
+            let ok = unsafe {
+                callhook::hook_entry(
+                    base + FOCUS_MGR_ON_EVENT,
+                    &FOCUS_MGR_ON_EVENT_PROLOGUE,
+                    focus_mgr_seen,
+                )
+                .and_then(|()| {
+                    callhook::hook_entry(
+                        base + FOCUS_MGR_ON_ACTIVATE,
+                        &FOCUS_MGR_ON_ACTIVATE_PROLOGUE,
+                        focus_mgr_seen,
+                    )
+                })
+                .and_then(|()| {
+                    callhook::hook_entry(
+                        base + FOCUS_MGR_ON_RESUME,
+                        &FOCUS_MGR_ON_RESUME_PROLOGUE,
+                        focus_mgr_seen,
+                    )
+                })
+                .and_then(|()| {
+                    callhook::hook_entry(
+                        base + FOCUS_MGR_ON_INPUT,
+                        &FOCUS_MGR_ON_INPUT_PROLOGUE,
+                        focus_mgr_seen,
+                    )
+                })
+                .and_then(|()| {
+                    callhook::hook_entry(
+                        base + FOCUS_MGR_DTOR,
+                        &FOCUS_MGR_DTOR_PROLOGUE,
+                        focus_mgr_dtor,
+                    )
+                })
+                .and_then(|()| {
+                    callhook::hook_entry(
+                        base + UI_THREAD_UPDATE,
+                        &UI_THREAD_UPDATE_PROLOGUE,
+                        ui_thread_update_before,
+                    )
+                })
+            };
+            match ok {
+                Ok(()) => {
+                    UI_TICK_HOOKED.store(true, Ordering::Release);
+                    tracing::info!("menu mouse: per-frame fwui hover-to-select hooked");
+                }
+                Err(e) => tracing::warn!("menu mouse: per-frame fwui tick hook skipped ({e})"),
+            }
+        }
         match unsafe {
             callhook::hook_entry(
                 base + UI_SCREENS_LOOP,
@@ -921,5 +1595,53 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
             Ok(()) => tracing::info!("menu mouse: hover-to-select on title menus hooked"),
             Err(e) => tracing::warn!("menu mouse: hover-to-select hook skipped ({e})"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{screen_norm_to_stage_norm_for, stage_margin_for};
+
+    #[test]
+    fn stage_margin_matches_centered_16_9_ui_plane() {
+        assert_eq!(stage_margin_for(3840, 2160), (0.0, 0.0));
+        assert_eq!(stage_margin_for(2560, 1440), (0.0, 0.0));
+        assert_eq!(stage_margin_for(1920, 1080), (0.0, 0.0));
+        assert_eq!(stage_margin_for(3440, 1440), (660.0, 0.0));
+        assert_eq!(stage_margin_for(3840, 1080), (1920.0, 0.0));
+        assert_eq!(stage_margin_for(1440, 1080), (0.0, 360.0));
+        assert_eq!(stage_margin_for(2560, 1600), (0.0, 120.0));
+    }
+
+    #[test]
+    fn screen_norm_to_stage_norm_handles_ultrawide_narrow_and_expanded_roots() {
+        // 16:9 stays identity.
+        let (sx, sy) = screen_norm_to_stage_norm_for(0.25, 0.75, 3840.0, 2160.0, 2560, 1440);
+        assert!((sx - 0.25).abs() < 1e-5 && (sy - 0.75).abs() < 1e-5);
+
+        // 3440x1440 with 16:9 stage: screen x=440..3000 maps to stage 0.0..1.0.
+        let (sx_left, sy_left) =
+            screen_norm_to_stage_norm_for(440.0 / 3440.0, 0.5, 3840.0, 2160.0, 3440, 1440);
+        let (sx_right, _) =
+            screen_norm_to_stage_norm_for(3000.0 / 3440.0, 0.5, 3840.0, 2160.0, 3440, 1440);
+        assert!(sx_left.abs() < 1e-4 && (sy_left - 0.5).abs() < 1e-5);
+        assert!((sx_right - 1.0).abs() < 1e-4);
+
+        // Normalized 1x1 root treats stage aspect as 16:9.
+        let (sx_norm, _) =
+            screen_norm_to_stage_norm_for(440.0 / 3440.0, 0.5, 1.0, 1.0, 3440, 1440);
+        assert!(sx_norm.abs() < 1e-4);
+
+        // If root already expanded to 5160x2160, no double-scaling.
+        let (sx_exp, sy_exp) =
+            screen_norm_to_stage_norm_for(0.2, 0.8, 5160.0, 2160.0, 3440, 1440);
+        assert!((sx_exp - 0.2).abs() < 1e-5 && (sy_exp - 0.8).abs() < 1e-5);
+
+        // 4:3 (1440x1080) with 16:9 stage: screen y=135..945 maps to stage 0.0..1.0.
+        let (sx_43, sy_top) =
+            screen_norm_to_stage_norm_for(0.3, 135.0 / 1080.0, 3840.0, 2160.0, 1440, 1080);
+        let (_, sy_bot) =
+            screen_norm_to_stage_norm_for(0.3, 945.0 / 1080.0, 3840.0, 2160.0, 1440, 1080);
+        assert!((sx_43 - 0.3).abs() < 1e-5 && sy_top.abs() < 1e-4 && (sy_bot - 1.0).abs() < 1e-4);
     }
 }

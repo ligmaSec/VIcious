@@ -133,6 +133,15 @@ pub(super) fn values(setting: &Setting) -> String {
         out.push_str(", ");
         out.push_str(c.text);
     }
+    match setting.target {
+        larp_game::settings::Target::OutputSize { .. } => {
+            out.push_str(", or an even WxH (640..=4096 x 360..=2160, 4:3..=32:9, <= 3840x2160 pixels)");
+        }
+        larp_game::settings::Target::FovScale => {
+            out.push_str(", or any number 0.5 to 2.0");
+        }
+        _ => {}
+    }
     out
 }
 

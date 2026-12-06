@@ -140,6 +140,7 @@ pub fn run(
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
+    crate::widescreen::install(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
@@ -152,6 +153,7 @@ pub fn run(
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
     dlss(&hash, &image)?;
+    crate::hooks::upscaler_series_s_guard(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
@@ -293,10 +295,13 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         return Ok(());
     }
     // The imports first: only the FidelityFX path calls them, and it is not
-    // taken until the pick is detoured. The console's FidelityFX code is
-    // never called.
-    for (symbol, entry) in imports {
-        image.hook_import(DLL, symbol, entry)?;
+    // taken until the pick is detoured. If placing the upscaler detours fails,
+    // restore the original imports so a subsequent Series S guard does not
+    // route native mode 7 into partially hooked host imports.
+    let mut originals = [("", 0usize); 4];
+    for ((symbol, entry), slot) in imports.into_iter().zip(&mut originals) {
+        let orig = image.hook_import(DLL, symbol, entry)?.unwrap_or(0);
+        *slot = (symbol, orig);
         tracing::debug!("hook: {symbol} (LARP_UPSCALER)");
     }
     if crate::hooks::upscaler_mode(image.base(), &mode) {
@@ -306,6 +311,12 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         // AMD's where its runtime loads (`larp_hle::ffx::prepare`).
         for line in larp_hle::dlssfg::prepare() {
             println!("dlss           {line}");
+        }
+    } else {
+        for (symbol, orig) in originals {
+            if orig != 0 {
+                image.hook_import(DLL, symbol, orig)?;
+            }
         }
     }
     Ok(())
