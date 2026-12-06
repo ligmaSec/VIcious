@@ -571,6 +571,7 @@ fn feeder() {
                 if at != 0
                     && (WAITING.load(Ordering::Relaxed) != 0
                         || IN_WAIT.load(Ordering::Relaxed) != 0
+                        || OUTSIDE.load(Ordering::Relaxed) != 0
                         || AT_PHASES.load(Ordering::Relaxed)
                         || feeds_always())
                 {
@@ -597,6 +598,31 @@ fn feeder() {
             tracing::warn!(error = %e, "title's watchdog: no thread to feed it");
         }
     });
+}
+
+/// Calls under way into another runtime that may compile for a long time
+/// out of our sight ([`Feeding`]).
+static OUTSIDE: AtomicU64 = AtomicU64::new(0);
+
+/// While one lives, the title's watchdog is fed ([`feeder`]): held around
+/// calls into AMD's FidelityFX runtime, which makes its pipelines on the
+/// calling thread at a context's making or its first dispatch. With the
+/// card's FP8 matrix work emulated (RDNA3) one such compile outlasted the
+/// watchdog's 30 seconds, and the title ended itself.
+pub(crate) struct Feeding(());
+
+impl Feeding {
+    pub(crate) fn new() -> Self {
+        OUTSIDE.fetch_add(1, Ordering::Relaxed);
+        feeder();
+        Feeding(())
+    }
+}
+
+impl Drop for Feeding {
+    fn drop(&mut self) {
+        OUTSIDE.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Times the watchdog was fed ([`feeder`]).
