@@ -133,6 +133,11 @@ larp_read_options() {
   declare -gA LARP_CONFIG_KEYS=() LARP_INI_VALUES=()
   if [[ ! -v FRAME_RATE && -v LARP_FRAME_RATE ]]; then export FRAME_RATE="$LARP_FRAME_RATE"; fi
   if [[ ! -v LICENSES && -v LARP_LICENSES ]]; then export LICENSES="$LARP_LICENSES"; fi
+  # Same order as the game reads them: LARP_OWNED_DURABLES, then the upstream LARP_OWNED.
+  if [[ ! -v OWNED_DURABLES ]]; then
+    if [[ -v LARP_OWNED_DURABLES ]]; then export OWNED_DURABLES="$LARP_OWNED_DURABLES"
+    elif [[ -v LARP_OWNED ]]; then export OWNED_DURABLES="$LARP_OWNED"; fi
+  fi
   [[ -f $file ]] || return 0
   while IFS= read -r line || [[ -n $line ]]; do
     number=$((number+1)); line=${line%$'\r'}
@@ -181,7 +186,8 @@ larp_validate_options() {
     value=${!variable-}; [[ -n $value ]] || continue; value=${value,,}
     case "$value" in fp8|int8|int8_lite|int8_rdna2) printf -v "$variable" '%s' "$value"; export "${variable?}";; *) larp_option_error "$variable must be fp8, int8, int8_lite or int8_rdna2"; return 1;; esac
   done
-  local raw_owned="${OWNED_DURABLES:-${LARP_OWNED_DURABLES:-${LARP_OWNED:-none}}}"
+  # Match xstore.rs presence precedence even if larp_validate_options is called directly.
+  local raw_owned="${OWNED_DURABLES-${LARP_OWNED_DURABLES-${LARP_OWNED-none}}}"
   # larp_read_options has copied LARP_LICENSES into LICENSES when only it was set.
   local raw_licenses="${LICENSES:-none}"
   local license_ids
