@@ -109,10 +109,13 @@ The package is under the [Windows SDK licence](https://aka.ms/WinSDKLicenseURL),
 - `patches/vkd3d-proton-wave32.patch` — Caps `WaveLaneCountMax` to 32 when `VKD3D_FORCE_WAVE32=1` so `larp.exe` uses Wave32 compute paths instead of dropping compute shaders.
 - `patches/dxil-spirv-typed-uav-coherence.patch` — Marks typed UAV buffers coherent to avoid RADV face-network / skinning corruption.
 
+The DLLs are built with `-Denable_extended_emulation=true`. Without it, vkd3d-proton turns off WMMA on cards without FP8 matrix support (RDNA3), and FSR 4 frame generation produces black frames (`Missing sufficient features to expose WMMA.`). With it, and with `DXIL_SPIRV_CONFIG=wmma_rdna3_workaround` set, RDNA3 runs FSR 4 frame generation's FP8 shaders emulated in FP16. FSR 4's upscaler keeps its INT8 model: larp hides that variable from Proton's `amdxc64.dll` while the upscaler is made.
+
 vkd3d-proton is under the LGPL 2.1 (`vkd3d-proton/LICENSE`). To build the two DLLs yourself, check out that commit with its submodules, apply `patches/vkd3d-proton-wave32.patch` at the top and `patches/dxil-spirv-typed-uav-coherence.patch` in `subprojects/dxil-spirv`, then:
 
 ```bash
 meson setup --cross-file build-win64.txt --buildtype release --strip \
+  -Denable_extended_emulation=true \
   --prefix "$PWD/inst" --bindir x64 --libdir x64 build-x64
 ninja -C build-x64 install
 cp inst/x64/d3d12.dll inst/x64/d3d12core.dll /path/to/larp-linux/vkd3d-proton/
