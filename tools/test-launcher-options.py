@@ -29,11 +29,25 @@ class OptionsTests(unittest.TestCase):
         for env,expected in [({'OWNED_DURABLES':'none'},'none'),({'LARP_OWNED_DURABLES':'none'},'none'),({'LARP_OWNED':'none'},'none'),
                              ({'LARP_OWNED_DURABLES':'def456'},'DEF456'),({'LARP_OWNED':'def456'},'DEF456'),
                              ({'OWNED_DURABLES':'AAA1','LARP_OWNED_DURABLES':'BBB2','LARP_OWNED':'CCC3'},'AAA1'),
-                             ({'LARP_OWNED_DURABLES':'BBB2','LARP_OWNED':'CCC3'},'BBB2'),({},'ABC123')]:
+                             ({'LARP_OWNED_DURABLES':'BBB2','LARP_OWNED':'CCC3'},'BBB2'),
+                             ({'OWNED_DURABLES':'','LARP_OWNED_DURABLES':'BBB2','LARP_OWNED':'CCC3'},'none'),
+                             ({'LARP_OWNED_DURABLES':'','LARP_OWNED':'CCC3'},'none'),
+                             ({'LARP_OWNED':''},'none'),({},'ABC123')]:
             with self.subTest(env=env):
                 r,_=self.run_options('owned_durables = ABC123\n',env)
                 self.assertEqual(r.returncode,0,r.stderr);self.assertIn(f'OWNED_DURABLES={expected}\n',r.stdout)
-    def test_owned_durables_alias_reaches_the_game(self):
+        for env,expected in [({'LARP_OWNED':'def456'},'DEF456,9PN4LLBR8RCH'),
+                             ({'LARP_OWNED_DURABLES':'','LARP_OWNED':'def456'},'9PN4LLBR8RCH')]:
+            with self.subTest(licenses_with_env=env):
+                r,_=self.run_options('owned_durables = ABC123\nlicenses = ultimate\n',env)
+                self.assertEqual(r.returncode,0,r.stderr);self.assertIn(f'OWNED_DURABLES={expected}\n',r.stdout)
+        # Direct larp_validate_options calls (without larp_read_options) preserve presence precedence.
+        for env,expected in [({'LARP_OWNED':'abc123'},'ABC123'),({'LARP_OWNED_DURABLES':'','LARP_OWNED':'abc123'},'none')]:
+            with self.subTest(direct_validate=env):
+                script='source "$1/launcher-options.sh"; HERE="$1"; larp_validate_options; printf "%s\n" "$OPT_OWNED_DURABLES"'
+                r=subprocess.run(['bash','-euo','pipefail','-c',script,'test',str(ROOT)],env={'PATH':os.environ['PATH'],'HOME':os.environ['HOME'],**env},capture_output=True,text=True)
+                self.assertEqual(r.returncode,0,r.stderr);self.assertEqual(r.stdout,f'{expected}\n')
+    def test_owned_durables_alias_through_launch_linux_check_config(self):
         with tempfile.TemporaryDirectory(dir=ROOT/'cache/build-work') as folder:
             cfg=Path(folder)/'options.ini';cfg.write_text('owned_durables = ABC123\n')
             for name in ['LARP_OWNED_DURABLES','LARP_OWNED']:

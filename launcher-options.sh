@@ -186,7 +186,8 @@ larp_validate_options() {
     value=${!variable-}; [[ -n $value ]] || continue; value=${value,,}
     case "$value" in fp8|int8|int8_lite|int8_rdna2) printf -v "$variable" '%s' "$value"; export "${variable?}";; *) larp_option_error "$variable must be fp8, int8, int8_lite or int8_rdna2"; return 1;; esac
   done
-  local raw_owned="${OWNED_DURABLES:-${LARP_OWNED_DURABLES:-${LARP_OWNED:-none}}}"
+  # Match xstore.rs presence precedence even if larp_validate_options is called directly.
+  local raw_owned="${OWNED_DURABLES-${LARP_OWNED_DURABLES-${LARP_OWNED-none}}}"
   # larp_read_options has copied LARP_LICENSES into LICENSES when only it was set.
   local raw_licenses="${LICENSES:-none}"
   local license_ids
