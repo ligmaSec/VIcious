@@ -603,6 +603,7 @@ mod gpu {
     /// A normalized format's ends load as exactly 1.0 and -1.0, the signed
     /// formats' two lowest codes both -1.0.
     #[test]
+    #[ignore = "requires a D3D12 device with Shader Model 6.6"]
     fn normalized_buffer_formats_load_their_ends_exactly() {
         // tbuffer_load_format_x; (format, dword stored, value loaded).
         let cases: &[(u8, u32, f32)] = &[
@@ -628,6 +629,7 @@ mod gpu {
     /// unsigned and signed, 8, 10 (the x channel of 2_10_10_10) and 16
     /// bits, the signed formats' two lowest codes -1.0.
     #[test]
+    #[ignore = "requires a D3D12 device with Shader Model 6.6"]
     fn normalized_buffer_formats_load_correctly_rounded_quotients() {
         // (format, bits, signed): 8_UNORM, 16_UNORM, 8_SNORM, 16_SNORM,
         // 2_10_10_10_UNORM and _SNORM.
@@ -657,6 +659,7 @@ mod gpu {
     /// `v_mul_legacy_f32` by 255.0 then `v_cvt_u32_f32`): every code comes
     /// back as itself, which a quotient one ulp low breaks.
     #[test]
+    #[ignore = "requires a D3D12 device with Shader Model 6.6"]
     fn normalized_codes_truncate_back_to_themselves() {
         for (format, bits) in [(1u8, 8u32), (7, 16)] {
             let scale = (((1u32 << bits) - 1) as f32).to_bits();
@@ -682,6 +685,7 @@ mod gpu {
     /// they are; through a float view (`R16G16B16A16_FLOAT`) halves, as
     /// before.
     #[test]
+    #[ignore = "requires a D3D12 device with Shader Model 6.6"]
     fn d16_data_of_integer_views_picked_from_the_heap_keeps_its_bits() {
         use super::super::{VIEW_INTEGER, VIEW_SIGNED};
         // s7 = 0, the heap address's high half; v_mov_b32 v5, 0: element 0;
