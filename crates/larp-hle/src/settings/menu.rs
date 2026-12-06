@@ -304,18 +304,35 @@ fn change(s: &mut State, o: usize, to: Pick) {
         return;
     }
     let (was, def) = (opt.text(opt.wanted), opt.def);
+    // The two DLC entries are file-only even if their declared timing is
+    // ever changed to a live one: the title reads durable licences once,
+    // at content start, and a live change would only confuse the run.
+    let start_only = matches!(def.target, Target::DlcUltimateEdition | Target::DlcViceCityPack);
+    // A DLC entry does nothing in this run, so one the file did not take
+    // did not change at all: keep the old value to let the next try write.
+    let before = start_only.then(|| (opt.wanted, s.file.clone()));
     opt.wanted = to;
     let text = to.map_or("default", |i| def.choices[i].text);
     s.file.set(def.key, text, def.page);
     let saved = match save(&s.path, &s.file.text()) {
         Ok(()) => format!("written to {}", s.path.display()),
-        Err(e) => format!("not written to {} ({e})", s.path.display()),
+        Err(e) => {
+            let saved = format!("not written to {} ({e})", s.path.display());
+            if let Some((wanted, file)) = before {
+                s.opts[o].wanted = wanted;
+                s.file = file;
+                println!(
+                    "settings       menu: {} {was} -> {} not saved, {saved}; it stays {was}",
+                    def.key,
+                    s.opts[o].text(to)
+                );
+                s.menu.note = Some(format!("Not saved ({e}); {} stays {was}.", def.label));
+                return;
+            }
+            saved
+        }
     };
     let opt = &mut s.opts[o];
-    // The two DLC entries are file-only even if their declared timing is
-    // ever changed to a live one: the title reads durable licences once,
-    // at content start, and a live change would only confuse the run.
-    let start_only = matches!(def.target, Target::DlcUltimateEdition | Target::DlcViceCityPack);
     let when = match (start_only, opt.when(s.live)) {
         (true, _) => When::Start("the title asks for durable licences once, when its content starts"),
         (false, when) => when,
@@ -628,6 +645,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_dlc_entry_the_file_did_not_take_stays_as_it_was() {
+        let opts = larp_game::settings::SETTINGS
+            .iter()
+            .map(|def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
+            .collect();
+        let mut s = State {
+            path: std::env::temp_dir().join("larp-no-such-folder-0b6d1c").join("settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts,
+            menu: Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let o = s.opts.iter().position(|o| o.def.key == "ultimate_edition").unwrap();
+        change(&mut s, o, Some(1));
+        assert_eq!(s.opts[o].wanted, None);
+        assert!(!s.file.text().contains("ultimate_edition"));
+        assert!(s.menu.note.as_deref().is_some_and(|n| n.starts_with("Not saved")), "{:?}", s.menu.note);
     }
 
     #[test]

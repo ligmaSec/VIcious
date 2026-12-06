@@ -132,6 +132,7 @@ larp_read_options() {
   local file=$1 line key value target section=launcher number=0
   declare -gA LARP_CONFIG_KEYS=() LARP_INI_VALUES=()
   if [[ ! -v FRAME_RATE && -v LARP_FRAME_RATE ]]; then export FRAME_RATE="$LARP_FRAME_RATE"; fi
+  if [[ ! -v LICENSES && -v LARP_LICENSES ]]; then export LICENSES="$LARP_LICENSES"; fi
   [[ -f $file ]] || return 0
   while IFS= read -r line || [[ -n $line ]]; do
     number=$((number+1)); line=${line%$'\r'}
@@ -188,16 +189,19 @@ larp_validate_options() {
     larp_option_error 'licenses must be none or a comma-separated list of: ultimate, vice_city'
     return 1
   fi
-  local combined_owned="$raw_owned"
-  if [[ $license_ids != none && -n $license_ids ]]; then
-    case "$combined_owned" in
-      ""|none) combined_owned="$license_ids" ;;
-      *) combined_owned="$combined_owned,$license_ids" ;;
-    esac
+  # Each list is checked on its own (so `none`, `0`, `,,,` mean the same with
+  # or without the other), then the two are merged without duplicates.
+  local owned_ids
+  if owned_ids="$(normalize_owned_durables "$raw_owned")"; then :
+  else larp_option_error 'owned_durables must be none or alphanumeric Store IDs'; return 1; fi
+  local combined_owned=none
+  [[ $owned_ids == none ]] || combined_owned="$owned_ids"
+  if [[ $license_ids != none ]]; then
+    if [[ $combined_owned == none ]]; then combined_owned="$license_ids"
+    else combined_owned="$combined_owned,$license_ids"; fi
   fi
   # shellcheck disable=SC2034 # Consumed by the sourcing launcher.
-  if OPT_OWNED_DURABLES="$(normalize_owned_durables "$combined_owned")"; then :
-  else larp_option_error 'owned_durables must be none or alphanumeric Store IDs'; return 1; fi
+  OPT_OWNED_DURABLES="$(normalize_owned_durables "$combined_owned")"
   # Expand paths only as data. $HOME, $() and backticks are never evaluated. A relative path
   # from options.ini is relative to the launcher's folder; one from the command line or the
   # environment is relative to the folder the launcher was started in, as a shell reads it.

@@ -61,8 +61,10 @@ contains a comment marker.
 `licenses` just maps the two names to their store IDs. The `DLC` page in the F10 menu
 writes the two named entries to `settings.ini`; the title asks for durable licences
 once, when its content starts, so a change takes effect at the next start. Restart
-before loading a save that uses either add-on. Set `licenses=` in `options.ini`
-before launching to have it from the first check.
+before loading a save that uses either add-on. An `on` or `off` saved from that page
+wins over `licenses` and `owned_durables` for its add-on; `default` (or no entry)
+follows them. Set `licenses=` in `options.ini` before launching to have it from the
+first check.
 
 Booleans accept `0/1`, `false/true`, `no/yes`, `off/on`. Requesting GameMode or
 MangoHud with its helper absent fails before prefix setup. The wrapper order is

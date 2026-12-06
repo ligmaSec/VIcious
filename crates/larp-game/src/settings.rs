@@ -105,7 +105,8 @@ impl Target {
             Target::WheelSensitivity => Some("0.008"),
             Target::VehicleAutoCentre => Some("auto"),
             Target::Prompts => Some("auto"),
-            Target::DlcUltimateEdition | Target::DlcViceCityPack => Some("off"),
+            // `default` follows the launcher's `licenses`/`owned_durables`.
+            Target::DlcUltimateEdition | Target::DlcViceCityPack => Some("the launcher's list"),
         }
     }
 
