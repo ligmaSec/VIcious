@@ -632,6 +632,12 @@ pub fn load(path: PathBuf) {
                 }
             }
         }
+        // A 40 fps cap paces only on a 120 Hz mode (three 8.333 ms intervals);
+        // the mode is reported once, so a cap changed to 40 later in the run
+        // paces right from the next start.
+        if o.def.key == "frame_rate" && o.written().is_some_and(|v| (v - 40.0).abs() < 0.5) {
+            larp_gpu::dxgi::set_report_120hz(true);
+        }
         ours(o.def.target, o.written());
     }
     let set: Vec<String> = opts
