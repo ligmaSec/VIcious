@@ -21,6 +21,7 @@ pub mod lifecycle;
 pub mod media;
 pub mod net;
 pub mod placement;
+pub mod prompts;
 pub mod ps5_icons;
 pub mod speech;
 pub mod storage;

@@ -9,6 +9,7 @@
 //! Windows, or when `LARP_SONY_PAD=0` — everything transparently delegates to
 //! the inner host source (SDL3 or XInput).
 
+use super::arbiter::PadFamily;
 use super::{KeyState, Packets, PadState, Rumbler, Source, host};
 
 struct SonyHid {
@@ -18,7 +19,7 @@ struct SonyHid {
 }
 
 impl Source for SonyHid {
-    fn pad(&mut self, slot: usize) -> Option<PadState> {
+    fn pad(&mut self, slot: usize) -> Option<(PadState, PadFamily)> {
         if slot == 0 {
             if let Some(st) = larp_loader::sony_pad::read_state() {
                 let pad = PadState {
@@ -35,7 +36,7 @@ impl Source for SonyHid {
                     | (u32::from(pad.right_trigger >= 0.5) << 17);
                 self.packets.read(0, st.packet, down, &pad);
                 self.was_live = true;
-                return Some(pad);
+                return Some((pad, PadFamily::PlayStation));
             }
             if self.was_live {
                 self.packets.gone(0);

@@ -118,6 +118,21 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// A change waits for the manager's update: the one thing the update's
 /// hook reads while none does.
 static QUEUED: AtomicBool = AtomicBool::new(false);
+/// Whether the F10 settings overlay is currently open (lock-free read for
+/// window proc and mouse look/capture threads).
+static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+/// True while the F10 overlay is open OR swallowing held inputs right after closing.
+static MENU_SUPPRESSED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the F10 settings overlay is currently open.
+pub fn menu_open() -> bool {
+    MENU_OPEN.load(Ordering::Relaxed)
+}
+
+/// Whether the F10 overlay is currently open or swallowing post-close inputs.
+pub fn menu_suppressed() -> bool {
+    MENU_SUPPRESSED.load(Ordering::Relaxed)
+}
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -210,6 +225,34 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        Target::MouseSensitivity => text
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && (0.0001..=0.05).contains(v)),
+        Target::MouseInvertY => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" => Some(0.0),
+            "1" | "on" | "true" => Some(1.0),
+            _ => None,
+        },
+        Target::WheelSensitivity => text
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && (0.0005..=0.1).contains(v)),
+        Target::VehicleAutoCentre => match text.trim().to_ascii_lowercase().as_str() {
+            "auto" | "" => Some(0.0),
+            "0" | "off" | "false" => Some(1.0),
+            "1" | "on" | "true" => Some(2.0),
+            _ => None,
+        },
+        Target::Prompts => match text.trim().to_ascii_lowercase().as_str() {
+            "auto" | "" => Some(0.0),
+            "xbox" | "xb" | "off" | "0" => Some(1.0),
+            "playstation" | "ps" | "ps4" | "ps5" | "dualsense" => Some(2.0),
+            "keys" | "kbm" | "keyboard" | "pc" => Some(3.0),
+            _ => None,
+        },
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -250,6 +293,32 @@ fn ours(target: Target, value: Option<f64>) {
             // manager ([`asking`]).
             QUEUED.store(true, Ordering::Release);
         }
+        Target::MouseSensitivity => {
+            crate::modules::gameinput::mouse::set_sensitivity(value.unwrap_or(0.0015) as f32);
+        }
+        Target::MouseInvertY => {
+            crate::modules::gameinput::mouse::set_invert_y(value.unwrap_or(0.0) != 0.0);
+        }
+        Target::WheelSensitivity => {
+            crate::modules::gameinput::radial::set_sensitivity(value.unwrap_or(0.008) as f32);
+        }
+        Target::VehicleAutoCentre => {
+            use crate::modules::gameinput::mouse::{AutoCentre, set_auto_centre};
+            set_auto_centre(match value.map(|v| v.round() as u32) {
+                Some(1) => AutoCentre::Off,
+                Some(2) => AutoCentre::On,
+                _ => AutoCentre::Auto,
+            });
+        }
+        Target::Prompts => {
+            use crate::modules::prompts::{Choice, set_choice};
+            set_choice(match value.map(|v| v.round() as u32) {
+                Some(1) => Choice::Xbox,
+                Some(2) => Choice::PlayStation,
+                Some(3) => Choice::Keys,
+                _ => Choice::Auto,
+            });
+        }
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
@@ -266,7 +335,13 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::SpeakerGain => larp_loader::haptics::speaker_status(),
         Target::HdrMode | Target::HdrTonemapper | Target::HdrPeak | Target::HdrPaperWhite => larp_gpu::hdr::status(),
-        Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+        Target::Prompts => crate::modules::prompts::status(),
+        Target::MouseSensitivity
+        | Target::MouseInvertY
+        | Target::WheelSensitivity
+        | Target::VehicleAutoCentre
+        | Target::Field { .. }
+        | Target::OutputSize { .. } => String::new(),
     }
 }
 
@@ -556,7 +631,12 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::HdrMode
             | Target::HdrTonemapper
             | Target::HdrPeak
-            | Target::HdrPaperWhite => None,
+            | Target::HdrPaperWhite
+            | Target::MouseSensitivity
+            | Target::MouseInvertY
+            | Target::WheelSensitivity
+            | Target::VehicleAutoCentre
+            | Target::Prompts => None,
         }
     }
 }
@@ -587,7 +667,12 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::HdrMode
             | Target::HdrTonemapper
             | Target::HdrPeak
-            | Target::HdrPaperWhite => {}
+            | Target::HdrPaperWhite
+            | Target::MouseSensitivity
+            | Target::MouseInvertY
+            | Target::WheelSensitivity
+            | Target::VehicleAutoCentre
+            | Target::Prompts => {}
         }
     }
 }
