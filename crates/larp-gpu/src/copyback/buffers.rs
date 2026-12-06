@@ -127,33 +127,22 @@ fn phone_photo_enabled() -> bool {
 }
 
 /// Whether a live title `Resource` is the phone-camera photo render target:
-/// 960x536, 1 mip, 1 slice, single-sample, ALLOW_RENDER_TARGET, linear RGBA8
-/// texture backed by title memory that the CPU reads to encode gallery JPEGs.
+/// 960x536, 1 mip, 1 slice, single-sample, linear RGBA8 texture backed by
+/// title memory that the CPU reads to encode gallery JPEGs. The shape alone
+/// identifies it, as on the console: the title may create the target with
+/// bind flags that do not name render-target use.
 fn phone_photo_desc(this: crate::object::This) -> Option<(*const u8, crate::resource::ResourceDesc)> {
-    const TEXTURE_2D: u32 = 3;
-    const RENDER_TARGET: u32 = 0x1;
-    const DEPTH: u32 = 0x2;
     if !phone_photo_enabled() || !crate::resource::is_resource(this) {
         return None;
     }
     let (ptr, desc) = crate::resource::texture_memory(this)?;
     if ptr.is_null()
-        || desc.dimension() != TEXTURE_2D
-        || desc.width() != PHONE_PHOTO_WIDTH
-        || desc.height() != PHONE_PHOTO_HEIGHT
-        || desc.format() != PHONE_PHOTO_FORMAT
-        || desc.mip_levels() != 1
-        || desc.depth_or_array() != 1
-        || desc.samples() > 1
-        || desc.flags() & RENDER_TARGET == 0
-        || desc.flags() & DEPTH != 0
+        || crate::resource::linear_render_target_kind(this)
+            != Some((PHONE_PHOTO_WIDTH, PHONE_PHOTO_HEIGHT, PHONE_PHOTO_FORMAT))
     {
         return None;
     }
-    let linear = crate::resource::texture_layout(&desc)
-        .and_then(|t| t.planes.first().map(|p| p.layout.desc.swizzle.0 == 0))
-        .unwrap_or(false);
-    linear.then_some((ptr, desc))
+    Some((ptr, desc))
 }
 
 const MAX_PHOTO_POOL: usize = 4;
@@ -172,6 +161,9 @@ struct TitleLand {
     alive: AtomicBool,
     writing: Mutex<()>,
     pool: Mutex<Vec<Block>>,
+    /// The last landed rows (at [`TitleLand::host_pitch`]): a readback item
+    /// made after the landing is filled from them at once.
+    last: Mutex<Option<Vec<u8>>>,
 }
 
 impl TitleLand {
@@ -277,6 +269,9 @@ fn release(block: Block) {
 /// A texture's buffer.
 pub(crate) struct Kept {
     case: Case,
+    /// The resource object this was made for, for the item blocks that
+    /// read the same texture.
+    resource: usize,
     /// Permanent readback buffer for cases whose title CPU reads it directly
     /// (`RegionMap`, `QueryTarget`, `WaterTarget`, `ReadMap`). `None` for
     /// `PhonePhoto`, which checks out a dedicated [`Block`] per submission
@@ -461,6 +456,7 @@ pub(crate) fn note_phone_photo(this: crate::object::This, copy: &Arc<HostTexture
     };
     let k = Arc::new(Kept {
         case: Case::PhonePhoto,
+        resource,
         buffer: None,
         data: 0,
         size: total,
@@ -480,12 +476,14 @@ pub(crate) fn note_phone_photo(this: crate::object::This, copy: &Arc<HostTexture
     add(ASKED + Case::PhonePhoto as usize, 1);
     add(MADE_BY + Case::PhonePhoto as usize, 1);
     add(MADE_BYTES_BY + Case::PhonePhoto as usize, total);
-    tracing::debug!(
+    tracing::info!(
         resource,
         ?desc,
+        title = format_args!("{title_ptr:p}"),
         bytes = total,
         row_pitch = footprint.Footprint.RowPitch,
-        "readback buffers: registered phone-camera photo target for title-memory copy-back"
+        rows,
+        "phone photo target: copy-back into title memory enabled"
     );
 }
 
@@ -524,6 +522,7 @@ fn build_title_land(
         alive: AtomicBool::new(true),
         writing: Mutex::new(()),
         pool: Mutex::new(Vec::new()),
+        last: Mutex::new(None),
     })
 }
 
@@ -605,6 +604,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     let block = Block::make(total).ok_or("no read-back buffer")?;
     let k = Arc::new(Kept {
         case,
+        resource,
         buffer: Some(block.buffer),
         data: block.data,
         size: block.size,
@@ -781,12 +781,48 @@ pub(super) fn not_recorded(work: Vec<CopyItem>) {
     }
 }
 
+/// The readback items of `resource` get the landed photo: their blocks may
+/// have been copied from the texture before the draw ran (the title makes
+/// the item as the target is set up), so the landing fills every block of
+/// the target, rows in order at the item's pitch.
+fn fill_item_blocks(resource: usize, source: usize, host_pitch: usize, rows: usize, row_bytes: usize) {
+    let kepts = kept();
+    let mut filled = 0;
+    for item in kepts.items.values() {
+        if item.resource != resource {
+            continue;
+        }
+        let pitch = item.footprint.Footprint.RowPitch as usize;
+        if pitch == 0 {
+            continue;
+        }
+        let rows = rows.min(item.rows as usize);
+        let bytes = row_bytes.min(pitch);
+        for row in 0..rows {
+            // SAFETY: the readback buffer holds the source rows at its
+            // pitch; the item's block is at least its footprint's bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (source + row * host_pitch) as *const u8,
+                    (item.block.data + row * pitch) as *mut u8,
+                    bytes,
+                );
+            }
+        }
+        filled += 1;
+    }
+    if filled > 0 {
+        tracing::info!(resource, filled, "phone photo target: readback item blocks filled from the landed copy");
+    }
+}
+
 /// A copy sent in `frame` has run (its submission's lists have): counted,
 /// and for phone-camera photo targets landed into title memory so the
 /// title's CPU JPEG encoder sees the drawn image.
 pub(super) fn ran(k: &Kept, frame: u64, slot: Option<Block>) {
     k.in_air.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
     if let Some(land) = &k.land {
+        let mut landed = false;
         if let Some(src_data) = slot.as_ref().map(|b| b.data).or((k.data != 0).then_some(k.data)) {
             let _guard = land.writing.lock().unwrap_or_else(|e| e.into_inner());
             if land.alive.load(Ordering::Acquire) {
@@ -801,7 +837,25 @@ pub(super) fn ran(k: &Kept, frame: u64, slot: Option<Block>) {
                         }
                     }
                 });
+                let rows = land.host_pitch.saturating_mul(land.rows);
+                // SAFETY: the read-back block holds `host_pitch * rows`
+                // bytes of the target.
+                let bytes = unsafe { std::slice::from_raw_parts(src_data as *const u8, rows) };
+                *land.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes.to_vec());
+                landed = true;
+                fill_item_blocks(k.resource, src_data, land.host_pitch, land.rows, land.row_bytes);
             }
+        }
+        static LANDED: AtomicU64 = AtomicU64::new(0);
+        let n = LANDED.fetch_add(1, Relaxed) + 1;
+        if landed && (n <= 8 || n.is_power_of_two()) {
+            tracing::info!(
+                n,
+                frame,
+                title = format_args!("{:#x}", land.memory),
+                bytes = land.len,
+                "phone photo target: copy landed in title memory"
+            );
         }
         if let Some(block) = slot {
             land.return_slot(block);
@@ -834,9 +888,13 @@ pub fn card_written(resource: usize) -> bool {
         return false;
     };
     const DEPTH: u32 = 0x2;
+    // The phone camera's photo target is drawn, not filled by the title,
+    // even where its bind flags do not name render-target use: it is read
+    // by the CPU through an item's block, which must copy the host texture.
+    let photo = crate::copyback::render_target_wanted(this);
     desc.flags() & DEPTH == 0
         && desc.samples() <= 1
-        && (!crate::resource::title_fills(this) || crate::resource::host_wrote(this))
+        && (photo || !crate::resource::title_fills(this) || crate::resource::host_wrote(this))
         && crate::resource::host_copy(this).is_some()
 }
 
@@ -846,6 +904,16 @@ pub fn card_written(resource: usize) -> bool {
 /// `Err` says why there is none.
 pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32) -> Result<usize, &'static str> {
     let this = resource as crate::object::This;
+    if crate::copyback::render_target_wanted(this) {
+        tracing::info!(
+            resource,
+            level,
+            slice,
+            pitch,
+            size,
+            "phone photo target: readback item reads its host texture"
+        );
+    }
     let copy = crate::resource::host_copy(this).ok_or("no host copy of the texture")?;
     let host = crate::host::host().ok_or("no host")?;
     // SAFETY: a live texture.
@@ -885,16 +953,63 @@ pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32
 /// level into the block, recorded there (`crate::list::copy_into_block`).
 /// False if `block` is no block of ours.
 pub fn item_copy(list: usize, block: usize) -> bool {
-    let found =
-        kept().items.get(&block).map(|b| (b.block.buffer.clone(), b.resource, b.subresource, b.footprint, b.rows));
-    let Some((buffer, resource, subresource, footprint, rows)) = found else {
+    let found = kept().items.get(&block).map(|b| {
+        (b.block.buffer.clone(), b.block.data, b.resource, b.subresource, b.footprint, b.rows)
+    });
+    let Some((buffer, data, resource, subresource, footprint, rows)) = found else {
         return false;
     };
-    if crate::list::copy_into_block(list as crate::object::This, resource as crate::object::This, subresource, &buffer, footprint) {
+    let photo = crate::copyback::render_target_wanted(resource as crate::object::This);
+    let mut filled = false;
+    if photo {
+        // A landing may already hold the drawn target (the item is often
+        // made after the capture): fill the block from it now, where the
+        // title's copy point may be before the draw.
+        let cache = kept()
+            .by_resource
+            .get(&resource)
+            .and_then(|kept| kept.land.as_ref())
+            .and_then(|land| land.last.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        if let Some(cache) = cache {
+            let kepts = kept();
+            if let Some(kept) = kepts.by_resource.get(&resource)
+                && let Some(land) = &kept.land
+            {
+                let pitch = footprint.Footprint.RowPitch as usize;
+                let rows = (rows as usize).min(land.rows);
+                let bytes = land.row_bytes.min(pitch);
+                for row in 0..rows {
+                    // SAFETY: the cache holds the landed rows at the
+                    // target's pitch; the block holds the item's rows.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            cache.as_ptr().add(row * land.host_pitch),
+                            (data + row * pitch) as *mut u8,
+                            bytes,
+                        );
+                    }
+                }
+                filled = true;
+            }
+        }
+    }
+    if photo {
+        tracing::info!(
+            resource,
+            frame = crate::frame::current(),
+            list,
+            block,
+            filled,
+            "phone photo target: readback item copy recorded"
+        );
+    }
+    if !filled
+        && crate::list::copy_into_block(list as crate::object::This, resource as crate::object::This, subresource, &buffer, footprint)
+    {
         add(ITEM_COPIES, 1);
         add(COPIES_BY + Case::Item as usize, 1);
         add(COPY_BYTES_BY + Case::Item as usize, u64::from(footprint.Footprint.RowPitch) * u64::from(rows));
-    } else {
+    } else if !filled {
         add(ITEM_NOT_COPIED, 1);
         once!(resource, "a readback item's copy into its block was not recorded");
     }
@@ -907,6 +1022,28 @@ pub fn item_free(block: usize) -> bool {
     let Some(b) = kept_mut().items.remove(&block) else {
         return false;
     };
+    if crate::copyback::render_target_wanted(b.resource as crate::object::This) {
+        let data = b.block.data as *const u8;
+        let size = b.block.size as usize;
+        // SAFETY: the block is mapped for its life and holds `size` bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(data, size) };
+        let nonzero = bytes.iter().filter(|&&byte| byte != 0).count();
+        let mut first = [0u8; 16];
+        first.copy_from_slice(&bytes[..bytes.len().min(16)]);
+        static FREED: AtomicU64 = AtomicU64::new(0);
+        let n = FREED.fetch_add(1, Relaxed) + 1;
+        if n <= 8 || n.is_power_of_two() {
+            tracing::info!(
+                n,
+                resource = b.resource,
+                block,
+                bytes = size,
+                nonzero,
+                first = format_args!("{first:02x?}"),
+                "phone photo target: readback item block freed"
+            );
+        }
+    }
     add(ITEMS_FREED, 1);
     release(b.block);
     true
