@@ -83,7 +83,7 @@ The launcher runs `bin/larp.exe` when there is one, whatever was pulled or built
 
 It runs `build.sh` with the environment it was given, replaces `bin/larp.exe` when there is one, and starts that build. `LARP_EXE=/path/to/larp.exe` runs a build chosen on purpose, without the comparison.
 
-Run from the repo, the launcher keeps what it writes out of git: its `cache/`, `data/`, `logs/` and `prefix/` each get a `.gitignore` holding only `*`, and a game directory placed inside the checkout is added to the clone's own `.git/info/exclude`. `larp.exe` refuses to write game-derived data into any other existing directory of the checkout; point `LARP_CACHE_DIR` or `LARP_DATA_DIR` outside it, at a directory that does not exist yet (it is created with that `.gitignore`), or at one that already holds it.
+Run from the repo, the launcher keeps what it writes out of git: its `cache/`, `data/`, `logs/` and `prefix/` each get a `.gitignore` holding only `*`, and a game directory placed inside the checkout is added to the clone's own `.git/info/exclude`. `larp.exe` refuses to write game-derived data into any other existing directory of the checkout; point `LARP_CACHE_DIR` or `LARP_DATA_DIR` outside it, at a directory that does not exist yet (it is created with that `.gitignore`), or at one that already holds it. The pipeline cache under `cache/` cleans itself: after a menu warm-up, entries no current build names are removed, and only the current vkd3d-proton host's pipeline entries are kept (`LARP_CACHE_GC=0` turns the sweep off).
 
 ### FSR 4 frame generation
 
@@ -194,6 +194,7 @@ A bare `./build.sh` offers to download them (accepting AMD's FidelityFX SDK lice
 | `HEAP_FIRST_LANE` (`LARP_HEAP_FIRST_LANE`) | `1` on AMD RDNA2, else `0` | In pixel shaders, scalarize non-`NonUniform` descriptor heap indices via `WaveReadLaneFirst` before clamping. Auto-enabled on AMD RDNA2 (by PCI device ID or missing `D3D12_OPTIONS22` byte-offset views); keyed in the shader cache |
 | `HEAP_NONUNIFORM` (`LARP_HEAP_NONUNIFORM`) | `3e28ebd6128bd351` on AMD RDNA2, else empty | Compute shader hashes whose non-constant heap indices are marked `NonUniformResourceIndex` (`default`, `on`/`1`, `off`/`0`/`none`, or comma-separated 16-hex-digit hashes such as `default,3e7c51f5a390d0f0` for indirect light); keyed in the shader cache |
 | `MESH_COUNTS` (`LARP_MESH_COUNTS`) | unset | Opt-in: set `exact` so mesh shaders with `s_sendmsg GS_ALLOC_REQ` declare their requested output counts instead of maxima; keyed in the shader cache |
+| `CACHE_GC` (`LARP_CACHE_GC`) | unset (on) | Set `0` to keep entries the current translator build no longer names, and the pipeline folders of other vkd3d-proton builds/drivers. Otherwise, after the menu warm-up, `cache/pipelines` is reduced to the entries this build names |
 | `DSP_PASS` (`LARP_DSP_PASS`) | `4` | Phone-call DSP fix (`4` = short-IR phone streams, `0` = disabled) |
 | `DSP_PASS_GAIN` (`LARP_DSP_PASS_GAIN`) | `5.0` | Phone-call DSP gain multiplier |
 | `DSP_PHONE` (`LARP_DSP_PHONE`) | `300,3400` | Telephone band-pass `low,high` Hz (`0` = dry voice) |

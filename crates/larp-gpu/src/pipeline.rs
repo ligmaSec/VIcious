@@ -904,6 +904,7 @@ static FUNCTIONS: Table<24> = {
 };
 
 mod blobs;
+mod cache_gc;
 mod created;
 pub(crate) mod host;
 mod make;

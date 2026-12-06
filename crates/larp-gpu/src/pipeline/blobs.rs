@@ -55,6 +55,7 @@ static DIR: OnceLock<PathBuf> = OnceLock::new();
 /// `dir` from now on.
 pub fn use_pipeline_cache(dir: PathBuf) {
     let _ = DIR.set(dir);
+    super::cache_gc::init();
 }
 
 /// The folder they are kept in, if any.
@@ -82,6 +83,18 @@ fn entries() -> Option<PathBuf> {
             })
             .clone(),
     )
+}
+
+/// The entries' folder, for the sweep that removes what this build does
+/// not name (`super::cache_gc`).
+pub(crate) fn entries_dir() -> Option<PathBuf> {
+    entries()
+}
+
+/// Whether the writer still has an entry with this name: the sweep keeps
+/// it even if it is not on disk yet.
+pub(crate) fn queued(name: &str) -> bool {
+    QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|queued| queued.contains_key(name))
 }
 
 /// Under vkd3d-proton, what it takes a cached blob by, as 16 hex digits:
@@ -458,6 +471,7 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    super::cache_gc::note(name);
     if WARMING.get().0 && kind != "compute" && on_disk(name) {
         WARMING.set((true, true));
         PASSED_OVER.fetch_add(1, Relaxed);
@@ -671,11 +685,12 @@ pub(crate) fn save_soon() {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && WRITTEN.load(Relaxed) == written {
+    if !super::created::waiting() && WRITTEN.load(Relaxed) == written && !super::cache_gc::waiting() {
         return;
     }
     LAST.store(now, Relaxed);
     WRITTEN.store(written, Relaxed);
+    super::cache_gc::save_soon();
     send(Job::Created);
 }
 
@@ -686,6 +701,7 @@ pub(crate) fn end() {
     while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(10));
     }
+    super::cache_gc::end();
     say("the end");
 }
 

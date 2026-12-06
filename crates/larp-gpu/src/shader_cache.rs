@@ -36,6 +36,11 @@ pub fn use_shader_cache(dir: PathBuf) {
     }
 }
 
+/// What identifies this translator, by which the entries are kept apart.
+pub(crate) fn build_id() -> &'static [u8; 32] {
+    build()
+}
+
 /// Shaders found in the cache and translated since the start.
 pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
