@@ -23,7 +23,8 @@ Requirements:
   `./deps/msvc`. If none is found, `build.sh` can download it with
   [`xwin`](https://github.com/Jake-Shadle/xwin) into `./deps/msvc`. That needs you to
   accept the [Microsoft Software License Terms](https://go.microsoft.com/fwlink/?LinkId=2086102),
-  so it only happens when you run `XWIN_ACCEPT_LICENSE=1 ./build.sh`. To run xwin yourself, use
+  so `build.sh` asks first on an interactive run (or run `XWIN_ACCEPT_LICENSE=1 ./build.sh`).
+  A no is remembered in `deps/.licenses`; `--prompt-licenses` asks again. To run xwin yourself, use
   `xwin --accept-license splat --use-winsysroot-style --preserve-ms-arch-notation --output deps/msvc`:
   the build passes the sysroot as `/winsysroot`, which needs that layout, and `build.sh` stops
   on the `crt/` + `sdk/` layout that a plain `xwin splat` makes.
@@ -35,11 +36,18 @@ Requirements:
   HDR output (it says so, at build time and in the F10 menu).
 - A native x64 `d3dcompiler_47.dll` for host ray tracing under Wine, in `bin/`, `./deps/`,
   or the `--deploy` directory, or named with `D3DCOMPILER_47=/path/to/dll` as for the launcher.
-  If none is found, `build.sh` stops and asks you to choose:
-  `D3DCOMPILER_ACCEPT_LICENSE=1 ./build.sh` extracts it from the official
+  If none is found, `build.sh` asks before extracting it from the official
   `Microsoft.Windows.SDK.CPP` NuGet package into `./deps/d3dcompiler_47.dll`
-  (`D3DCOMPILER_DIR=/path/to/dir` changes the destination), and `D3DCOMPILER_FETCH=0 ./build.sh`
-  builds without it. See below for the licence.
+  (`D3DCOMPILER_DIR=/path/to/dir` changes the destination); `D3DCOMPILER_ACCEPT_LICENSE=1 ./build.sh`
+  answers without the prompt, and `D3DCOMPILER_FETCH=0 ./build.sh` builds without it.
+  A no is remembered in `deps/.licenses`; `--prompt-licenses` asks again. See below for the licence.
+- The optional F10-menu files: on a bare `./build.sh` it offers to fetch AMD's FidelityFX
+  SDK DLLs into `bin/fsr/`, NVIDIA's DLSS model into `bin/dlss/`, and NVIDIA Streamline
+  into `bin/streamline/`. Each prompt names its vendor licence; a no is remembered in
+  `deps/.licenses`. `--reinstall` installs them again, `--prompt-licenses` asks again
+  after a no, and `FSR_ACCEPT_LICENSE=1`, `DLSS_ACCEPT_LICENSE=1` or
+  `STREAMLINE_ACCEPT_LICENSE=1` answer without a prompt. `--deploy` copies the three
+  folders beside `larp.exe`.
 
 Build release binary:
 
@@ -83,7 +91,7 @@ Run from the repo, the launcher keeps what it writes out of git: its `cache/`, `
 ./launch-linux.sh --fsr4-fg
 ```
 
-(or `FSR4_FG=1`) turns on what FSR 4 frame generation needs under Proton: `FSR4_UPGRADE=1`, so Proton's `amdxc64.dll` passes every FidelityFX request to the FSR 4 driver DLL, and `DXIL_SPIRV_CONFIG=wmma_rdna3_workaround`, so FP8 matrix work is emulated on RDNA3. It needs a 64-bit `amdxcffx64.dll` in `fsr4/` or `bin/fsr/`; the launcher installs it into the prefix and stops if there is none. Choose FSR as the frame generator in the layer's settings or menu. On RDNA3 the first frame generation of a run compiles the FP8 model, emulated, which freezes the picture for some seconds (the title's watchdog is fed meanwhile); FSR 4's upscaler keeps its INT8 model.
+(or `FSR4_FG=1`) turns on what FSR 4 frame generation needs under Proton: `FSR4_UPGRADE=1`, so Proton's `amdxc64.dll` passes every FidelityFX request to the FSR 4 driver DLL, and `DXIL_SPIRV_CONFIG=wmma_rdna3_workaround`, so FP8 matrix work is emulated on RDNA3. It needs a 64-bit `amdxcffx64.dll` in `fsr4/` or `bin/fsr/`; the launcher installs it into the prefix and stops if there is none. That DLL comes from Proton's FSR 4 upgrade set, not from AMD's FidelityFX SDK, so `build.sh` does not download it with the `bin/fsr/` files. Choose FSR as the frame generator in the layer's settings or menu. On RDNA3 the first frame generation of a run compiles the FP8 model, emulated, which freezes the picture for some seconds (the title's watchdog is fed meanwhile); FSR 4's upscaler keeps its INT8 model.
 
 ### Started from Steam (non-Steam shortcut, Game Mode)
 
@@ -150,6 +158,18 @@ The launcher keeps track of its own copies: they follow the driver and Proton, a
 
 Without NVIDIA's kernel driver none of this runs. On a machine that has the driver but plays on another card, set `NVIDIA=0` (a `MESA_VK_DEVICE_SELECT` that names another vendor's card does the same); `NVIDIA=1` forces it on. The log's `[launcher] nvidia=` line says what was decided and which folders were used.
 
+The DLSS model (`nvngx_dlss.dll`) and Streamline's files are fetched by a bare `./build.sh` into `bin/dlss/` and `bin/streamline/` (see [Building `larp.exe` on Linux](#building-larpexe-on-linux)); the launcher still takes the driver's NGX core and Proton's dxvk-nvapi from the driver and the runner, and the log's `dlss` lines say which part is missing when one is.
+
+### AMD (FSR)
+
+`larp.exe` loads AMD's FidelityFX runtime from `LARP_FSR_PATH`, which `launch-linux.sh` sets to `bin/fsr/` when that folder exists (`fsr_path` in `options.ini`). The folder needs the 64-bit DX12 files from AMD's FidelityFX SDK:
+
+- `amd_fidelityfx_loader_dx12.dll`
+- `amd_fidelityfx_upscaler_dx12.dll`
+- `amd_fidelityfx_framegeneration_dx12.dll`
+
+A bare `./build.sh` offers to download them (accepting AMD's FidelityFX SDK licence), `--reinstall` installs them again, and `--deploy` copies them beside the deployed `larp.exe`. The loader picks FSR 4 on the AMD cards that have it, else FSR 3.1. `--fsr4-fg` additionally needs Proton's `amdxcffx64.dll` in `fsr4/` or `bin/fsr/` (see [FSR 4 frame generation](#fsr-4-frame-generation)); that driver DLL is not part of the FidelityFX SDK and `build.sh` does not fetch it.
+
 ---
 
 ## Runtime Switches
@@ -183,6 +203,9 @@ Without NVIDIA's kernel driver none of this runs. On a machine that has the driv
 | `HDR_TONEMAP` (`LARP_HDR_TONEMAP`) | `title` | `title`: the title tonemaps for the peak; `psychov`: RenoDX's PsychoV (test 17) replaces the final tone/output LUT in the main scene composite (experimental, see below) |
 | `NVIDIA` | `1` with NVIDIA's kernel driver loaded, else `0` | NVIDIA setup for DLSS and Reflex (NGX core and dxvk-nvapi in the prefix, `DXVK_ENABLE_NVAPI=1`) |
 | `NVIDIA_WINE_DLL_DIR` | `nvidia/wine` beside `libGLX_nvidia.so.0` | Folder of the NVIDIA driver's `nvngx.dll` |
+| `FSR_PATH` (`LARP_FSR_PATH`) | `bin/fsr/` when present | Folder of `amd_fidelityfx_loader_dx12.dll`, `amd_fidelityfx_upscaler_dx12.dll` and `amd_fidelityfx_framegeneration_dx12.dll` (`fsr_path` in `options.ini`) |
+| `DLSS_PATH` (`LARP_DLSS_PATH`) | `bin/dlss/` when present | Folder of the DLSS model `nvngx_dlss.dll` (`dlss_path` in `options.ini`) |
+| `STREAMLINE_DIR` (`LARP_STREAMLINE_DIR`) | `bin/streamline/` | Folder of Streamline's `sl.interposer.dll` and its plugins, for DLSS frame generation and Reflex through it |
 | `LARP_NO_NETNS` | `0` | Set `1` to disable `unshare -rn` network isolation |
 | `SDL_JOYSTICK_DISABLE_UDEV` | `1` (in netns) | Watch `/dev/input` so hotplugged/woken pads reach Wine inside `unshare -rn` |
 
