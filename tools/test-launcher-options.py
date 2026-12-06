@@ -111,6 +111,29 @@ class OptionsTests(unittest.TestCase):
             script='source "$1/launcher-options.sh"; GAMEMODE=1; MANGOHUD=1; larp_runtime_wrappers; "${RUNTIME_WRAPPERS[@]}" /usr/bin/printf "ARG:<%s>\\n" "with spaces"'
             r=subprocess.run(['/bin/bash','-euo','pipefail','-c',script,'test',str(ROOT)],env={'PATH':folder,'HOME':os.environ['HOME']},capture_output=True,text=True)
             self.assertEqual(r.returncode,0,r.stderr);self.assertEqual(r.stdout,'gamemoderun\nmangohud\nARG:<with spaces>\n')
+    def test_gamescope_options_are_validated(self):
+        r,_=self.run_options('gamescope=on\ngamescope_resolution=2560X1440\ngamescope_refresh=165\ngamescope_vrr=off\ngamescope_args=--force-grab-cursor -F fsr\n')
+        self.assertEqual(r.returncode,0,r.stderr)
+        for expected in ['GAMESCOPE=1','GAMESCOPE_RESOLUTION=2560x1440','GAMESCOPE_REFRESH=165','GAMESCOPE_VRR=0','GAMESCOPE_ARGS=--force-grab-cursor -F fsr']:self.assertIn(expected,r.stdout)
+        for text in ['gamescope=maybe','gamescope_resolution=wide','gamescope_output=3440','gamescope_refresh=60.5','gamescope_vrr=sometimes']:
+            with self.subTest(text=text):
+                r,_=self.run_options(text+'\n');self.assertNotEqual(r.returncode,0)
+    def test_gamescope_command_fits_game_into_monitor(self):
+        with tempfile.TemporaryDirectory(dir=ROOT/'cache/build-work') as folder:
+            fake=Path(folder)
+            (fake/'gamescope').write_text('#!/bin/sh\n');(fake/'gamescope').chmod(0o755)
+            (fake/'xrandr').write_text('#!/bin/sh\ncat <<EOF\nDP-2 connected 2560x1440+0+0 (normal) 597mm x 336mm\n   2560x1440    164.90*+\nDP-1 connected primary 3440x1440+2560+0 (normal) 800mm x 337mm\n   3440x1440    164.87*+  59.97\nEOF\n');(fake/'xrandr').chmod(0o755)
+            env={'PATH':f'{fake}:/usr/bin:/bin'}
+            def command(extra=''):
+                script='source "$1/launcher-options.sh"; GAMESCOPE=1; '+extra+' larp_gamescope_command; printf "%s|" "${GAMESCOPE_CMD[@]}"; printf "%s" "$GAMESCOPE_GAME_SIZE"'
+                r=subprocess.run(['bash','-euo','pipefail','-c',script,'test',str(ROOT)],env=env,capture_output=True,text=True)
+                self.assertEqual(r.returncode,0,r.stderr);return r.stdout
+            self.assertEqual(command(),'gamescope|-w|2560|-h|1440|-W|3440|-H|1440|-r|165|-S|fit|-f|--adaptive-sync|--|2560x1440')
+            self.assertEqual(command('RESOLUTION=1920x1080; GAMESCOPE_ARGS="--force-grab-cursor  -F fsr";'),'gamescope|-w|1920|-h|1080|-W|3440|-H|1440|-r|165|-S|fit|-f|--adaptive-sync|--force-grab-cursor|-F|fsr|--|1920x1080')
+            self.assertEqual(command('GAMESCOPE_RESOLUTION=1280x720; GAMESCOPE_OUTPUT=2560x1440; GAMESCOPE_REFRESH=120;'),'gamescope|-w|1280|-h|720|-W|2560|-H|1440|-r|120|-S|fit|-f|--adaptive-sync|--|1280x720')
+            self.assertEqual(command('GAMESCOPE_VRR=0;'),'gamescope|-w|2560|-h|1440|-W|3440|-H|1440|-r|165|-S|fit|-f|--|2560x1440')
+            r=subprocess.run(['/bin/bash','-c','source "$1/launcher-options.sh"; GAMESCOPE=1; larp_gamescope_command','test',str(ROOT)],env={'PATH':str(fake/'empty')},capture_output=True,text=True)
+            self.assertNotEqual(r.returncode,0)
     def test_missing_runtime_wrapper_fails(self):
         script='source "$1/launcher-options.sh"; GAMEMODE=1; MANGOHUD=0; larp_runtime_wrappers'
         r=subprocess.run(['/bin/bash','-euo','pipefail','-c',script,'test',str(ROOT)],env={'PATH':'/nonexistent','HOME':os.environ['HOME']},capture_output=True,text=True)

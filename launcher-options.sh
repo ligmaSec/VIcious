@@ -96,6 +96,7 @@ larp_option_target() {
     LARP_TRANSFER_STATS) REPLY=LARP_TRANSFER_STATS ;;
     GAME_DIR|PROTON|CONSOLE|FRAME_RATE|STREAM_BUDGET|INTRO|D3DCOMPILER_47|LARP_EXE|WINEDEBUG|WINEFSYNC|WINEDLLOVERRIDES|WINEDLLPATH|FSR_WATERMARK|FSR_FG_WATERMARK|MLFG_UPGRADE|LOW_LATENCY_LAYER|ENABLE_VKBASALT|MANGOHUD|MANGOHUD_CONFIG|MANGOHUD_CONFIGFILE) REPLY=$key ;;
     GAMEMODE|GAMEMODERUN) REPLY=GAMEMODE ;;
+    GAMESCOPE|GAMESCOPE_RESOLUTION|GAMESCOPE_OUTPUT|GAMESCOPE_REFRESH|GAMESCOPE_VRR|GAMESCOPE_ARGS) REPLY=$key ;;
     MESA_ICD) REPLY=VK_DRIVER_FILES ;;
     VK_DRIVER_FILES|VK_ICD_FILENAMES|VK_LAYER_PATH|VK_INSTANCE_LAYERS|VK_LOADER_DEBUG|VKD3D_DIR) REPLY=$key ;;
     NO_NETNS|LARP_NO_NETNS) REPLY=LARP_NO_NETNS ;;
@@ -164,7 +165,7 @@ larp_validate_options() {
   case "${FRAME_RATE:-}" in ''|30|40|60) ;; *) larp_option_error 'frame_rate must be 30, 40 or 60 (or unset)'; return 1;; esac
   STREAM_BUDGET=${STREAM_BUDGET:-default}
   [[ $STREAM_BUDGET == default || $STREAM_BUDGET =~ ^[1-9][0-9]{0,6}$ ]] || { larp_option_error 'stream_budget must be default or a positive MB count'; return 1; }
-  for variable in GAMEMODE MANGOHUD INTRO FSR4_FG LARP_PERF_OVERLAY LARP_TRANSFER_STATS LARP_NO_NETNS VKD3D_FORCE_WAVE32 VKD3D_STRIX_HALO_UMA WINEFSYNC FSR_WATERMARK FSR_FG_WATERMARK FSR4_UPGRADE MLFG_UPGRADE LOW_LATENCY_LAYER LOW_LATENCY_LAYER_REFLEX LOW_LATENCY_LAYER_FORCE_DECOUPLED LOW_LATENCY_LAYER_SPOOF_NVIDIA SDL_JOYSTICK_DISABLE_UDEV SONY_PAD DUALSENSE_RUMBLE PHONE_PHOTO_BACK HAPTICS_LOG PAD_EFFECTS_LOG DSP_LOG; do
+  for variable in GAMEMODE GAMESCOPE GAMESCOPE_VRR MANGOHUD INTRO FSR4_FG LARP_PERF_OVERLAY LARP_TRANSFER_STATS LARP_NO_NETNS VKD3D_FORCE_WAVE32 VKD3D_STRIX_HALO_UMA WINEFSYNC FSR_WATERMARK FSR_FG_WATERMARK FSR4_UPGRADE MLFG_UPGRADE LOW_LATENCY_LAYER LOW_LATENCY_LAYER_REFLEX LOW_LATENCY_LAYER_FORCE_DECOUPLED LOW_LATENCY_LAYER_SPOOF_NVIDIA SDL_JOYSTICK_DISABLE_UDEV SONY_PAD DUALSENSE_RUMBLE PHONE_PHOTO_BACK HAPTICS_LOG PAD_EFFECTS_LOG DSP_LOG; do
     value=${!variable-}; [[ -n $value ]] || continue
     case "${value,,}" in 1|true|yes|on) printf -v "$variable" '%s' 1;; 0|false|no|off) printf -v "$variable" '%s' 0;; *) larp_option_error "$variable must be 0 or 1 (or true/false)"; return 1;; esac
     export "${variable?}"
@@ -176,6 +177,14 @@ larp_validate_options() {
       *) larp_option_error 'DUALSENSE_ICONS must be auto, 0 or 1 (or true/false)'; return 1;;
     esac
     export DUALSENSE_ICONS
+  fi
+  for variable in GAMESCOPE_RESOLUTION GAMESCOPE_OUTPUT; do
+    value=${!variable-}; [[ -n $value ]] || continue
+    [[ $value =~ ^[1-9][0-9]{2,4}[xX][1-9][0-9]{2,4}$ ]] || { larp_option_error "$variable must be WxH, e.g. 2560x1440"; return 1; }
+    printf -v "$variable" '%s' "${value,,}"; export "${variable?}"
+  done
+  if [[ -n ${GAMESCOPE_REFRESH-} && ! $GAMESCOPE_REFRESH =~ ^[1-9][0-9]{1,2}$ ]]; then
+    larp_option_error 'GAMESCOPE_REFRESH must be a whole refresh rate in Hz, e.g. 165'; return 1
   fi
   for variable in FSR4_MODEL PROTON_FSR4_MODEL; do
     value=${!variable-}; [[ -n $value ]] || continue; value=${value,,}
@@ -236,10 +245,10 @@ larp_validate_options() {
 larp_print_options() {
   local variable
   printf 'Configuration: INI defaults < environment < command-line arguments\n'
-  printf 'GAME_DIR=%s\nPROTON=%s\nCONSOLE=%s\nFRAME_RATE=%s\nSTREAM_BUDGET=%s\nGAMEMODE=%s\nMANGOHUD=%s\nVKD3D_DIR=%s\nLICENSES=%s\nOWNED_DURABLES=%s\n' "${GAME_DIR:-(auto)}" "${PROTON:-(auto)}" "$CONSOLE" "${FRAME_RATE:-(game settings)}" "$STREAM_BUDGET" "${GAMEMODE:-0}" "${MANGOHUD:-0}" "${VKD3D_DIR:-$HERE/vkd3d-proton}" "${LICENSES:-none}" "${OPT_OWNED_DURABLES:-none}"
+  printf 'GAME_DIR=%s\nPROTON=%s\nCONSOLE=%s\nFRAME_RATE=%s\nSTREAM_BUDGET=%s\nGAMEMODE=%s\nGAMESCOPE=%s\nMANGOHUD=%s\nVKD3D_DIR=%s\nLICENSES=%s\nOWNED_DURABLES=%s\n' "${GAME_DIR:-(auto)}" "${PROTON:-(auto)}" "$CONSOLE" "${FRAME_RATE:-(game settings)}" "$STREAM_BUDGET" "${GAMEMODE:-0}" "${GAMESCOPE:-0}" "${MANGOHUD:-0}" "${VKD3D_DIR:-$HERE/vkd3d-proton}" "${LICENSES:-none}" "${OPT_OWNED_DURABLES:-none}"
   while IFS= read -r variable; do
     [[ -n $variable ]] || continue
-    case "$variable" in GAME_DIR|PROTON|CONSOLE|FRAME_RATE|STREAM_BUDGET|GAMEMODE|MANGOHUD|VKD3D_DIR|LICENSES|OWNED_DURABLES) continue;; esac
+    case "$variable" in GAME_DIR|PROTON|CONSOLE|FRAME_RATE|STREAM_BUDGET|GAMEMODE|GAMESCOPE|MANGOHUD|VKD3D_DIR|LICENSES|OWNED_DURABLES) continue;; esac
     printf '%s=%s\n' "$variable" "${!variable-}"
   done < <(printf '%s\n' "${!LARP_CONFIG_KEYS[@]}" | sort)
 }
@@ -253,4 +262,68 @@ larp_runtime_wrappers() {
     command -v mangohud >/dev/null || { larp_option_error 'mangohud=1 requires mangohud'; return 1; }
     RUNTIME_WRAPPERS+=(mangohud)
   fi
+}
+# The primary monitor's current size and whole refresh rate (the first
+# connected one when none is primary), as XWayland or X reports them:
+# REPLY="W H Hz", or empty when xrandr is absent or reports nothing.
+larp_primary_monitor() {
+  REPLY=
+  command -v xrandr >/dev/null || return 0
+  REPLY=$(xrandr --query 2>/dev/null | awk '
+    /^[^ ]/ { in_output = 0 }
+    / connected/ { in_output = 1; is_primary = ($3 == "primary"); next }
+    in_output && /\*/ {
+      split($1, size, "x")
+      for (i = 2; i <= NF; i++) if ($i ~ /\*/) { rate = $i; gsub(/[*+]/, "", rate); break }
+      line = size[1] " " size[2] " " int(rate + 0.5)
+      if (is_primary) primary = line; else if (first == "") first = line
+      in_output = 0
+    }
+    END { print (primary != "" ? primary : first) }') || REPLY=
+}
+# GAMESCOPE=1: fills GAMESCOPE_CMD with gamescope and its arguments, ending in
+# `--`, and GAMESCOPE_GAME_SIZE with the size the title renders at. The title
+# renders at gamescope_resolution (else RESOLUTION, else 16:9 at the output's
+# height) in a fullscreen gamescope window at gamescope_output (else the
+# primary monitor), which fits it there keeping its shape: black bars at the
+# sides on a wider screen, at the top and bottom on a taller one. With
+# variable refresh unless gamescope_vrr=0.
+larp_gamescope_command() {
+  GAMESCOPE_CMD=(); GAMESCOPE_GAME_SIZE=
+  [[ ${GAMESCOPE:-0} == 1 ]] || return 0
+  command -v gamescope >/dev/null || { larp_option_error 'gamescope=1 requires gamescope'; return 1; }
+  local out_w= out_h= rate=${GAMESCOPE_REFRESH:-} game=${GAMESCOPE_RESOLUTION:-} monitor_w monitor_h monitor_rate
+  larp_primary_monitor
+  if [[ -n $REPLY ]]; then
+    read -r monitor_w monitor_h monitor_rate <<< "$REPLY"
+    out_w=$monitor_w; out_h=$monitor_h; rate=${rate:-$monitor_rate}
+  fi
+  if [[ -n ${GAMESCOPE_OUTPUT:-} ]]; then out_w=${GAMESCOPE_OUTPUT%x*}; out_h=${GAMESCOPE_OUTPUT#*x}; fi
+  if [[ -z $game ]]; then
+    local resolution=${RESOLUTION:-${LARP_RESOLUTION:-}}
+    if [[ ${resolution,,} =~ ^[0-9]+x[0-9]+$ ]]; then game=${resolution,,}
+    elif [[ -n $out_h ]]; then
+      # 16:9 at the output's height, even and within the title's 4K pixel cap.
+      local h=$out_h
+      (( h <= 2160 )) || h=2160
+      game="$(( (h * 16 / 9) / 2 * 2 ))x$(( h / 2 * 2 ))"
+    else game=1920x1080
+    fi
+  fi
+  GAMESCOPE_GAME_SIZE=$game
+  GAMESCOPE_CMD=(gamescope -w "${game%x*}" -h "${game#*x}")
+  [[ -z $out_w ]] || GAMESCOPE_CMD+=(-W "$out_w" -H "$out_h")
+  [[ -z $rate ]] || GAMESCOPE_CMD+=(-r "$rate")
+  GAMESCOPE_CMD+=(-S fit -f)
+  # Variable refresh (on by default): gamescope asks for it, and the desktop
+  # gives it to the fullscreen window where the monitor and its settings allow
+  # (KDE: Adaptive sync = Automatic or Always).
+  [[ ${GAMESCOPE_VRR:-1} == 0 ]] || GAMESCOPE_CMD+=(--adaptive-sync)
+  if [[ -n ${GAMESCOPE_ARGS:-} ]]; then
+    # Split on whitespace only: no quotes, globs or expansions.
+    local -a extra=()
+    read -r -a extra <<< "$GAMESCOPE_ARGS"
+    GAMESCOPE_CMD+=("${extra[@]}")
+  fi
+  GAMESCOPE_CMD+=(--)
 }

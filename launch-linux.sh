@@ -21,6 +21,8 @@ Usage:
   ./launch-linux.sh --rebuild          Build larp.exe from the source first (build.sh), then run that build
   ./launch-linux.sh --options /path/to/options.ini --check-config
   ./start.sh probe [help|env|dxgi|wave|copy|copy-queue|fsr|fg|controller] [args...]
+  ./launch-linux.sh --gamescope        Run in gamescope with black bars (also GAMESCOPE=1, or gamescope=1 in options.ini)
+  ./launch-linux.sh --no-gamescope     Run without gamescope, whatever options.ini says
   ./launch-linux.sh --fsr4-fg          Enable FSR 4 frame generation (also FSR4_FG=1; needs amdxcffx64.dll
                                        in fsr4/ or bin/fsr/). Sets FSR4_UPGRADE=1 and
                                        DXIL_SPIRV_CONFIG=wmma_rdna3_workaround (FP8 emulated on RDNA3)
@@ -36,6 +38,12 @@ Optional environment variables:
   PROTON=/path/to/Proton               Override Proton directory (auto-detected by default)
   GAMEMODE=1                          Wrap Wine in gamemoderun (0 by default)
   MANGOHUD=1                          Wrap Wine in mangohud (0 by default)
+  GAMESCOPE=1                          Run the game in a fullscreen gamescope window that keeps its shape,
+                                       with black bars where the monitor is wider or taller (also --gamescope;
+                                       0 by default). GAMESCOPE_RESOLUTION=WxH (default: RESOLUTION, else 16:9
+                                       at the monitor's height), GAMESCOPE_OUTPUT=WxH and GAMESCOPE_REFRESH=Hz
+                                       (default: the primary monitor's), GAMESCOPE_VRR=1|0 (variable refresh, default 1),
+                                       GAMESCOPE_ARGS="extra arguments"
   VKD3D_DIR=/path/to/dlls|proton       Project DLL folder, or Proton stock DLLs
   VKD3D_STRIX_HALO_UMA=1               AMD Strix Halo graphics: use the vkd3d-proton build with the
                                        UMA patch (vkd3d-proton-strix-halo/) and turn the patch on.
@@ -143,6 +151,8 @@ while [ $# -gt 0 ]; do
       FSR4_FG=1
       shift
       ;;
+    --gamescope) GAMESCOPE=1; shift ;;
+    --no-gamescope) GAMESCOPE=0; shift ;;
     -h|--help)
       usage
       exit 0
@@ -164,9 +174,13 @@ larp_validate_options
 FSR4_FG="${FSR4_FG:-0}"
 if [ "$CHECK_CONFIG" = 1 ]; then
   larp_print_options
+  if [ "${GAMESCOPE:-0}" = 1 ] && larp_gamescope_command; then
+    printf 'GAMESCOPE_COMMAND=%s\n' "${GAMESCOPE_CMD[*]}"
+  fi
   exit 0
 fi
 larp_runtime_wrappers
+larp_gamescope_command
 VKD3D_DIR="${VKD3D_DIR:-$HERE/vkd3d-proton}"
 
 if [ -z "${GAME_DIR:-}" ] && [ -f "$HERE/game-dir.txt" ]; then
@@ -1068,7 +1082,11 @@ fi
 # SDR). The X11 driver is turned off, which every build obeys; WINE_GRAPHICS_DRIVER is only
 # read by some (GE-Proton), and with it alone the others stay on X11.
 WAYLAND_MODE="x11"
-if [ "${WAYLAND:-0}" = "1" ]; then
+if [ "${WAYLAND:-0}" = "1" ] && [ "${GAMESCOPE:-0}" = 1 ]; then
+  # Inside gamescope the title must draw into gamescope's own X server; a
+  # Wayland window would go to the desktop's compositor instead.
+  echo "warning: WAYLAND=1 is ignored with gamescope=1; for HDR add --hdr-enabled to gamescope_args and set HDR=on" >&2
+elif [ "${WAYLAND:-0}" = "1" ]; then
   if [ -z "${WAYLAND_DISPLAY:-}" ]; then
     echo "warning: WAYLAND=1 but WAYLAND_DISPLAY is not set; using X11" >&2
   elif [ ! -f "$PROTON_LIB/lib/wine/x86_64-unix/winewayland.so" ] && [ ! -f "$PROTON_LIB/lib64/wine/x86_64-unix/winewayland.so" ]; then
@@ -1092,6 +1110,9 @@ fi
 # Save supported user overrides before cleaning inherited LARP_* variables
 NO_NETNS="${LARP_NO_NETNS:-0}"
 USER_RESOLUTION="${RESOLUTION:-${LARP_RESOLUTION:-}}"
+# In gamescope the title renders at gamescope's game size, not at the size
+# saved in its settings, so gamescope adds bars rather than squeezing it.
+if [ -n "${GAMESCOPE_GAME_SIZE:-}" ]; then USER_RESOLUTION="$GAMESCOPE_GAME_SIZE"; fi
 USER_FOV_SCALE="${FOV_SCALE:-${LARP_FOV_SCALE:-}}"
 USER_UPSCALER="${UPSCALER:-${LARP_UPSCALER:-}}"
 USER_HDR="${HDR:-${LARP_HDR:-}}"
@@ -1292,12 +1313,13 @@ if [ "$PROBE_MODE" = 1 ]; then
 fi
 
 cd "$HERE"
-echo "Launching larp.exe (console=$CONSOLE, frame_rate=${OPT_FRAME_RATE:-settings.ini}, stream_budget=$OPT_STREAM_BUDGET, licenses=${LICENSES:-none}, owned_durables=$OPT_OWNED_DURABLES, proton=$(basename "$PROTON"), wave32=$WAVE32_SHOWN, netns=$NETNS_MODE, display=$WAYLAND_MODE, hdr=${USER_HDR:-auto}, ps_icons=$USER_DUALSENSE_ICONS, fsr4_fg=$FSR4_FG_SHOWN)" | tee -a "$LOG"
+echo "Launching larp.exe (console=$CONSOLE, frame_rate=${OPT_FRAME_RATE:-settings.ini}, stream_budget=$OPT_STREAM_BUDGET, licenses=${LICENSES:-none}, owned_durables=$OPT_OWNED_DURABLES, proton=$(basename "$PROTON"), wave32=$WAVE32_SHOWN, netns=$NETNS_MODE, display=$WAYLAND_MODE, hdr=${USER_HDR:-auto}, ps_icons=$USER_DUALSENSE_ICONS, fsr4_fg=$FSR4_FG_SHOWN, gamescope=${GAMESCOPE_GAME_SIZE:-off})" | tee -a "$LOG"
 echo "Log: $LOG (symlink: $HERE/logs/play.log)"
 {
   echo "[launcher] larp.exe=$EXE_PATH build=$EXE_BUILD"
   echo "[launcher] options_file=$OPTIONS_INI"
   echo "[launcher] wrappers=${RUNTIME_WRAPPERS[*]:-none}"
+  echo "[launcher] gamescope=${GAMESCOPE_CMD[*]:-off}"
   echo "[launcher] gamemode=${GAMEMODE:-0} (host session when netns=isolated)"
   echo "[launcher] mesa_icd=${VK_DRIVER_FILES:-system default}"
   echo "[launcher] vkd3d_source=$VKD3D_DIR"
@@ -1315,7 +1337,7 @@ LAUNCH_LOG_LINE="$(wc -l < "$LOG")"
 START_TS="$(date +%s)"
 
 set +e
-"${LAUNCH_CMD[@]}" "${RUNTIME_WRAPPERS[@]}" "$WINE" "$EXE_PATH" "${ARGS[@]}" >> "$LOG" 2>&1
+"${GAMESCOPE_CMD[@]}" "${LAUNCH_CMD[@]}" "${RUNTIME_WRAPPERS[@]}" "$WINE" "$EXE_PATH" "${ARGS[@]}" >> "$LOG" 2>&1
 rc=$?
 set -e
 

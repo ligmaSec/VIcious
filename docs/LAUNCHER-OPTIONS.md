@@ -46,6 +46,12 @@ contains a comment marker.
 | `intro` | `0` skips the intro; `1` plays it. |
 | `gamemode` / `gamemoderun` | `0` by default; `1` wraps Wine in `gamemoderun`. |
 | `mangohud` | `0` by default; `1` wraps Wine in `mangohud`. |
+| `gamescope` | `0` by default; `1` runs the game in a fullscreen [gamescope](https://github.com/ValveSoftware/gamescope) window (`-S fit -f`), which keeps the picture's shape: black bars at the sides on a wider monitor (pillarbox), at the top and bottom on a taller one. `--gamescope` / `--no-gamescope` override it for one launch. |
+| `gamescope_resolution` | `WxH` the game renders at inside gamescope. Default: `RESOLUTION` when that is a `WxH`, else 16:9 at the output's height (`2560x1440` on a `3440x1440` monitor). It replaces the resolution saved in the F10 menu for that launch and must be one the title accepts (even, 4:3 to 32:9, at most 4K pixels). |
+| `gamescope_output` | `WxH` of the gamescope window; default the primary monitor's size (from `xrandr`). |
+| `gamescope_refresh` | Refresh rate in Hz given to gamescope (`-r`); default the primary monitor's. |
+| `gamescope_vrr` | `1` by default: gamescope runs with `--adaptive-sync`, so the monitor follows the game's frame rate where it and the desktop allow (on KDE, Adaptive sync set to Automatic or Always for that display). `0` turns it off. |
+| `gamescope_args` | Extra gamescope arguments, split on whitespace (no quoting), e.g. `--force-grab-cursor -F fsr`. |
 | `mesa_icd` | Alias for `VK_DRIVER_FILES`; selects an installed Vulkan ICD. |
 | `vkd3d_dir` | Folder with x64 `d3d12.dll` and `d3d12core.dll`; default project `vkd3d-proton/`. `proton` explicitly selects the runner's stock DLLs. With `VKD3D_STRIX_HALO_UMA=1` and no other folder chosen, `vkd3d-proton-strix-halo/`. |
 | `fsr_path` | Alias for `LARP_FSR_PATH`; folder of `amd_fidelityfx_loader_dx12.dll`, `amd_fidelityfx_upscaler_dx12.dll` and `amd_fidelityfx_framegeneration_dx12.dll`; default `bin/fsr/` when present. A bare `./build.sh` offers to fetch these. |
@@ -115,6 +121,13 @@ keeps GameMode's registered client outside `unshare -rn` for the child's lifetim
 The helper removes only libgamemodeauto from the child's LD_PRELOAD, preserving
 other preload libraries. MangoHud and Wine run inside the isolated namespace.
 Keep gamemode-session.sh beside launch-linux.sh when copying the launcher.
+
+With `gamescope=1`, gamescope is the outermost command: `gamescope ... --
+[gamemoderun gamemode-session.sh] [unshare -rn] [mangohud] wine larp.exe`. The
+game uses Wine's X11 driver inside gamescope's own XWayland, so `WAYLAND=1` is
+ignored with a warning. For HDR, add `--hdr-enabled` to `gamescope_args` and set
+`HDR=on`. `--check-config` prints the gamescope command it would run as
+`GAMESCOPE_COMMAND`.
 
 `LARP_PERF_OVERLAY` (alias `perf_overlay`) accepts a boolean and shows the
 layer performance panel at startup. F9 toggles it while playing. The value
