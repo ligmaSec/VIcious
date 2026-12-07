@@ -163,6 +163,64 @@ class OptionsTests(unittest.TestCase):
             self.assertEqual(command('GAMESCOPE_VRR=0;'),'gamescope|-w|2560|-h|1440|-W|3440|-H|1440|-r|165|-S|fit|-f|--|2560x1440')
             r=subprocess.run(['/bin/bash','-c','source "$1/launcher-options.sh"; GAMESCOPE=1; larp_gamescope_command','test',str(ROOT)],env={'PATH':str(fake/'empty')},capture_output=True,text=True)
             self.assertNotEqual(r.returncode,0)
+    def launcher(self, args, content, env=None):
+        with tempfile.TemporaryDirectory(dir=ROOT / 'cache/build-work', prefix='options-test-') as folder:
+            cfg=Path(folder)/'options.ini';cfg.write_text(content)
+            context={'PATH':os.environ['PATH'],'HOME':os.environ['HOME'],'LANG':'C.UTF-8'}
+            context.update(env or {})
+            return subprocess.run(['bash',str(ROOT/'launch-linux.sh'),'--options',str(cfg),*args,'--check-config'],env=context,text=True,capture_output=True)
+    def test_safe_mode_keeps_paths_and_licences_and_leaves_out_the_rest(self):
+        content='game_dir=/games/title\nconsole=series-s\nmangohud=1\ngamescope=1\nintro=0\nlicenses=ultimate\nnot_an_option=1\nframe_rate=fast\na stray line\nbad key=1\n[no such section]\n[nosuchsection]\n[mesa]\nRADV_DEBUG=nocompute\n'
+        env={'RESOLUTION':'1280x720','LARP_UPSCALER':'fsr','PROTON':'/opt/proton','GAMESCOPE_OUTPUT':'bad'}
+        r=self.launcher(['--safe','--fsr4-fg'],content,env)
+        self.assertEqual(r.returncode,0,r.stderr)
+        lines=r.stdout.splitlines()
+        for expected in ['GAME_DIR=/games/title','PROTON=/opt/proton','CONSOLE=series-x','MANGOHUD=0','GAMESCOPE=0','LICENSES=ultimate','SAFE_MODE=1']:self.assertIn(expected,lines)
+        self.assertEqual([l.split('=',1)[1] for l in lines if l.startswith('SAFE_MODE_NOT_USED=')],
+                         ['console=series-s','mangohud=1','gamescope=1','frame_rate=fast','radv_debug=nocompute','GAMESCOPE_OUTPUT=bad','LARP_UPSCALER=fsr','RESOLUTION=1280x720','--fsr4-fg'])
+        self.assertNotIn('RADV_DEBUG=nocompute',lines)
+        # Without --safe the same file and environment are an error, and say so.
+        r=self.launcher([],content,env);self.assertNotEqual(r.returncode,0);self.assertNotIn('SAFE_MODE=1',r.stdout)
+        r=self.launcher([],'mangohud=0\n');self.assertEqual(r.returncode,0,r.stderr);self.assertNotIn('SAFE_MODE',r.stdout)
+    def bash(self, script, env=None, args=()):
+        context={'PATH':os.environ['PATH'],'HOME':os.environ['HOME'],'LANG':'C.UTF-8'};context.update(env or {})
+        r=subprocess.run(['bash','-euo','pipefail','-c','source "$1/launcher-options.sh"; HERE="$1"; shift; '+script,'test',str(ROOT),*args],env=context,text=True,capture_output=True)
+        self.assertEqual(r.returncode,0,r.stderr);return r.stdout
+    def test_custom_options_list_what_is_beyond_the_defaults_in_order(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / 'cache/build-work', prefix='options-test-') as folder:
+            cfg=Path(folder)/'options.ini';cfg.write_text('proton=/opt/proton\nconsole=series-x\nmangohud=on\ngamemode=0\n[vkd3d]\nVKD3D_CONFIG=dxr11,no_descriptor_heap\nvkd3d_dir=vkd3d-proton\n[mesa]\nRADV_PERFTEST=sam\n')
+            script='larp_capture_launch; LARP_CLI_OPTIONS=(--gamescope); larp_read_options "$1"; larp_validate_options; larp_custom_options; printf "%s\n" "${LARP_CUSTOM_OPTIONS[@]}"; larp_custom_options_line; printf "%s" "$REPLY"'
+            out=self.bash(script,{'WAYLAND':'1','HDR':'on\twith tab','GAME_DIR':'/games/title','TERM':'xterm','GAMEMODE':'1','VKD3D_FORCE_WAVE32':'1'},[str(cfg)])
+        self.assertEqual(out.splitlines()[:-1],['mangohud=1','radv_perftest=sam','GAMEMODE=1','HDR=on\twith tab','WAYLAND=1','--gamescope'])
+        self.assertEqual(out.splitlines()[-1],'mangohud=1\tradv_perftest=sam\tGAMEMODE=1\tHDR=on with tab\tWAYLAND=1\t--gamescope')
+        self.assertEqual(self.bash('larp_capture_launch; LARP_CLI_OPTIONS=(); larp_read_options /nonexistent; larp_validate_options; larp_custom_options; echo "${#LARP_CUSTOM_OPTIONS[@]}"'),'0\n')
+    def test_every_short_option_name_is_one_safe_mode_clears(self):
+        import re
+        source=(ROOT/'launch-linux.sh').read_text()
+        names=set(re.findall(r'^USER_[A-Z0-9_]+="\$\{([A-Z0-9_]+):-',source,re.M))|set(re.findall(r'^  ([A-Z][A-Z0-9_]+)=\S+ +\S',source[source.index('Optional environment variables:'):source.index('EOF\n}')],re.M))
+        self.assertGreater(len(names),60)
+        kept={'PROTON','LICENSES','OWNED_DURABLES','LARP_EXE','LARP_SRC','D3DCOMPILER_47'}
+        script='for name in "$@"; do if ! larp_is_option_variable "$name" && ! larp_safe_mode_keeps "$name"; then echo "$name"; fi; done; for name in PATH HOME DISPLAY WAYLAND_DISPLAY XDG_RUNTIME_DIR LD_PRELOAD WINEPREFIX STEAM_COMPAT_DATA_PATH; do if larp_is_option_variable "$name"; then echo "cleared $name"; fi; done; for name in PROTON LICENSES OWNED_DURABLES LARP_EXE LARP_SRC D3DCOMPILER_47 GAME_DIR; do if larp_is_option_variable "$name"; then echo "not kept $name"; fi; done'
+        self.assertEqual(self.bash(script,args=sorted(names)),'')
+        self.assertTrue(kept<=names)
+    def test_a_restart_starts_the_launcher_as_it_was_started(self):
+        script=('larp_capture_launch "$@"; export CHANGED=after ADDED=1 LARP_RESOLUTION=1x1; unset REMOVED; cd /; '
+                'larp_restart_args "$MODE" "${LARP_START_ARGS[@]}"; cd "$LARP_START_PWD"; '
+                'exec env -i "${LARP_START_ENV[@]}" bash -c \'printf "%s|" "$CHANGED" "${ADDED-unset}" "$REMOVED" "$MULTI" "${LARP_RESOLUTION-unset}" "$PWD" "$@"\' restart "${LARP_RESTART_ARGS[@]}"')
+        env={'CHANGED':'before','REMOVED':'still here','MULTI':'two\nlines = kept','PWD':os.getcwd()}
+        args=['--rebuild','--game-dir','/games/a title','--safe','--options','--safe','--gamescope']
+        out=self.bash(script,{**env,'MODE':'restart'},args)
+        self.assertEqual(out,'before|unset|still here|two\nlines = kept|unset|'+os.getcwd()+'|--game-dir|/games/a title|--options|--safe|--gamescope|')
+        out=self.bash(script,{**env,'MODE':'safe'},args)
+        self.assertTrue(out.endswith('|--safe|--game-dir|/games/a title|--options|--safe|--gamescope|'),out)
+    def test_restart_request_is_one_of_two_words(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / 'cache/build-work', prefix='options-test-') as folder:
+            for text,expected in [('restart\n','restart'),('safe\r\n','safe'),('safe','safe'),('',''),('rm -rf /\n',''),(None,'')]:
+                with self.subTest(text=text):
+                    path=Path(folder)/'request'
+                    if text is None: path.unlink()
+                    else: path.write_text(text)
+                    self.assertEqual(self.bash('larp_restart_request "$1"; printf "%s" "$REPLY"',args=[str(path)]),expected)
     def test_missing_runtime_wrapper_fails(self):
         script='source "$1/launcher-options.sh"; GAMEMODE=1; MANGOHUD=0; larp_runtime_wrappers'
         r=subprocess.run(['/bin/bash','-euo','pipefail','-c',script,'test',str(ROOT)],env={'PATH':'/nonexistent','HOME':os.environ['HOME']},capture_output=True,text=True)

@@ -133,10 +133,52 @@ ignored with a warning. For HDR, add `--hdr-enabled` to `gamescope_args` and set
 `HDR=on`. `--check-config` prints the gamescope command it would run as
 `GAMESCOPE_COMMAND`.
 
-Quit with the F10 menu's **Quit** page (Enter twice) under gamescope. The
+Quit with **Quit game** on the F10 menu's **Restart/Quit** page (Enter twice)
+under gamescope. The
 desktop's Alt+F4 or close button goes to gamescope's window, not the game's:
 gamescope ends and takes its display with it, so the game is killed without
 the clean shutdown that closing its own window runs.
+
+## Restart and safe mode
+
+The F10 menu's last page, **Restart/Quit**, restarts the game without going
+back to the shell, or quits it. Each of its rows asks for a second Enter, and
+a restart lists what it changes, in the menu's order: green for a value that
+comes into use or stays, red for one that is dropped.
+
+| Row | What it does |
+| --- | --- |
+| Restart | Ends the game cleanly and starts it again with the same launch options. What the menu changed stays, and a change that waits for the next start takes effect. |
+| Restart as started | Puts `settings.ini` and `bindings.ini` back as they were when this run started, then restarts: every change made in the menu since then is discarded. |
+| Restart in safe mode | Restarts with `--safe` (below). |
+| Quit game | Ends the game cleanly, as closing its window does. |
+
+The game leaves its request in `cache/restart-request` and ends; the launcher
+then starts itself again with the arguments, folder and environment it was
+started with, and reads `options.ini` anew. `--rebuild` is not repeated. Inside
+gamescope the gamescope window closes and opens again. Started without the
+launcher, `larp.exe` starts itself again with its own arguments, and safe mode
+is not there.
+
+`./launch-linux.sh --safe` (or `./start.sh --safe`) is safe mode, for when an
+option stops the game from starting or showing a picture:
+
+- `options.ini` is read only for `game_dir`, `proton`, `larp_exe`,
+  `d3dcompiler_47`, `licenses` and `owned_durables`; a line it does not read
+  cannot stop the launch.
+- Option variables of the environment (`RESOLUTION`, `HDR`, `WAYLAND`,
+  `MANGOHUD`, `GAMESCOPE`, every `LARP_*`, `VKD3D_*`, `MESA_*`, `RADV_*`,
+  `DXVK_*`, `FSR4_*` and `SDL_*` one, and the others the launcher names) are
+  cleared, but for `GAME_DIR`, `PROTON`, `LARP_EXE`, `LARP_SRC`,
+  `D3DCOMPILER_47`, `LICENSES` and `OWNED_DURABLES`.
+- `--fsr4-fg`, `--gamescope` and `--no-gamescope` are ignored.
+- The game reads `settings.ini` but puts none of its values into the title;
+  the F10 menu shows and changes them as usual, so the one at fault can be set
+  right. `bindings.ini` stays in use, unless `BINDINGS` named another file.
+
+No file is changed. The launcher says how many options it left out,
+`--safe --check-config` lists them as `SAFE_MODE_NOT_USED`, and the
+Restart/Quit page lists them in red. **Restart** on that page leaves safe mode.
 
 `LARP_PERF_OVERLAY` (alias `perf_overlay`) accepts a boolean and shows the
 layer performance panel at startup. F9 toggles it while playing.

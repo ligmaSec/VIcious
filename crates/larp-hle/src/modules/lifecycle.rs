@@ -382,6 +382,54 @@ pub fn wait_for_previous() {
     }
 }
 
+/// Set by the launcher: the file it looks for when the game has ended. With
+/// `restart` or `safe` in it, the launcher starts again the way it was
+/// started, or in its safe mode, instead of ending.
+const RESTART_FILE: &str = "LARP_RESTART_FILE";
+
+/// The launcher's restart file, when the game was started by a launcher
+/// that restarts it.
+fn restart_file() -> Option<std::path::PathBuf> {
+    std::env::var_os(RESTART_FILE)
+        .filter(|f| !f.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+/// Whether a restart goes through the launcher (which a restart in safe
+/// mode needs: the launcher's own options are among those left out).
+pub(crate) fn launcher_restarts() -> bool {
+    restart_file().is_some()
+}
+
+/// Ends the title as closing its window does, and has the game started
+/// again: by the launcher, which then reads its options anew (`safe`: in
+/// its safe mode), or, started without one, by this process with its own
+/// arguments. `before` runs once the restart is sure to be asked for; its
+/// error stops the restart. Returns at once.
+pub(crate) fn restart(safe: bool, before: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    match restart_file() {
+        Some(file) => {
+            std::fs::write(&file, if safe { "safe\n" } else { "restart\n" })
+                .map_err(|e| format!("{}: {e}", file.display()))?;
+            if let Err(e) = before() {
+                let _ = std::fs::remove_file(&file);
+                return Err(e);
+            }
+            tracing::info!(file = %file.display(), safe, "restart: asked of the launcher");
+            end_title("restart from the menu", Box::new(|| {}));
+        }
+        None if safe => {
+            return Err("safe mode needs the launcher: start with ./start.sh --safe".to_owned());
+        }
+        None => {
+            before()?;
+            let args: Vec<_> = std::env::args_os().skip(1).collect();
+            end_title("restart from the menu", Box::new(move || relaunch(args)));
+        }
+    }
+    Ok(())
+}
+
 fn end() {
     larp_loader::sony_pad::shutdown();
     // Compiled host pipelines kept for the next run.
