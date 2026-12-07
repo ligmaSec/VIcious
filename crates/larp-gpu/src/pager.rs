@@ -986,6 +986,9 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);
+    // The registry walk and allocator lock below are only for the debug
+    // line. Do not stop a title present or streaming worker for a hidden line.
+    if !tracing::enabled!(tracing::Level::DEBUG) { return; }
     let (counted, resting) = state().as_ref().map_or((0, 0), |s| (s.counted, s.resting.len()));
     let t = title();
     // SAFETY: the title's counters, eight bytes each in its image; read
