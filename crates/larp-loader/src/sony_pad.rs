@@ -105,6 +105,34 @@ pub enum Trigger {
     MultiVibration { frequency: u8, amplitudes: [u8; 10] },
 }
 
+impl Trigger {
+    /// Whether `scePadSetTriggerEffect` takes these parameters: positions
+    /// 0–9 (weapon start 2–7, end after start up to 8; slope start 0–8, end
+    /// after start up to 9), strengths and amplitudes 0–8 (slope strengths
+    /// 1–8), as the pad API checks them. The PS5 build hands the title's
+    /// bytes to it unchecked, so a value out of range there fails the call
+    /// instead of being clamped.
+    pub fn in_range(&self) -> bool {
+        match *self {
+            Trigger::Off => true,
+            Trigger::Feedback { position, strength } => position <= 9 && strength <= 8,
+            Trigger::Weapon { start, end, strength } => {
+                (2..=7).contains(&start) && end > start && end <= 8 && strength <= 8
+            }
+            Trigger::Vibration { position, amplitude, .. } => position <= 9 && amplitude <= 8,
+            Trigger::MultiFeedback(zones) => zones.iter().all(|&s| s <= 8),
+            Trigger::Slope { start, end, start_strength, end_strength } => {
+                start <= 8
+                    && end > start
+                    && end <= 9
+                    && (1..=8).contains(&start_strength)
+                    && (1..=8).contains(&end_strength)
+            }
+            Trigger::MultiVibration { amplitudes, .. } => amplitudes.iter().all(|&a| a <= 8),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Output {
     pub triggers: [Option<Trigger>; 2],
