@@ -1,7 +1,8 @@
 //! The settings menu over the game: toggled with F10, driven by a pad's
 //! d-pad or left stick, A and B and the shoulders, or by the keyboard's
-//! arrows, Enter, Escape, Tab and the page keys (`crate::modules::gameinput`
-//! gives the buttons held at each of its polls). While it is open, and
+//! arrows or W, A, S and D, Enter or Space, Escape, Tab and the page keys
+//! (`crate::modules::gameinput` gives the buttons held at each of its
+//! polls). While it is open, and
 //! until everything is let go after it closes, the title is given no pad
 //! or keyboard input. Drawn by `larp_gpu::overlay`, every page at the
 //! one size. Its last page ends the run: it quits the game cleanly, as

@@ -291,14 +291,20 @@ fn menu_input(
     keys: Vec<KeyState>,
 ) -> ([Option<PadState>; PADS], Vec<KeyState>, bool) {
     use crate::settings as menu;
-    // Virtual keys: F10, the arrows, Enter, Escape, Tab, Page Up, Page Down.
-    const KEYS: [(u8, u32); 10] = [
+    // Virtual keys: F10, the arrows and W, A, S, D, Enter and Space, Escape,
+    // Tab, Page Up, Page Down.
+    const KEYS: [(u8, u32); 15] = [
         (0x79, menu::TOGGLE),
         (0x26, menu::UP),
         (0x28, menu::DOWN),
         (0x25, menu::LEFT),
         (0x27, menu::RIGHT),
+        (0x57, menu::UP),
+        (0x53, menu::DOWN),
+        (0x41, menu::LEFT),
+        (0x44, menu::RIGHT),
         (0x0D, menu::CONFIRM),
+        (0x20, menu::CONFIRM),
         (0x1B, menu::BACK),
         (0x09, menu::NEXT_PAGE),
         (0x21, menu::PREV_PAGE),
