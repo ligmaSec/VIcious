@@ -701,10 +701,10 @@ pub(super) fn pad(keys: &[KeyState], base: impl FnOnce(&[u8]) -> PadState) -> Pa
             .iter()
             .filter(|&&(_, out)| out == bit)
             .any(|&(key, _)| {
-                // GTA V PC vehicle ergonomics: in the driver seat, Space pulls
-                // Handbrake (RB) instead of Jump (A/X) and E honks Horn (LS)
-                // instead of DpadRight.
-                if driving && (((bit == A || bit == X) && key == 32) || (bit == RIGHT && key == b'E')) {
+                // In the driver seat E honks Horn (LS) instead of DpadRight.
+                // Space keeps its own binding: the handbrake is A in this game,
+                // and RB in a vehicle is a gesture.
+                if driving && bit == RIGHT && key == b'E' {
                     return false;
                 }
                 held(key, keys, wheel, ui_owns_mouse)
@@ -713,13 +713,8 @@ pub(super) fn pad(keys: &[KeyState], base: impl FnOnce(&[u8]) -> PadState) -> Pa
             pad.buttons |= bit;
         }
     }
-    if driving {
-        if held(32, keys, wheel, ui_owns_mouse) {
-            pad.buttons |= RIGHT_SHOULDER;
-        }
-        if held(b'E', keys, wheel, ui_owns_mouse) {
-            pad.buttons |= LEFT_STICK;
-        }
+    if driving && held(b'E', keys, wheel, ui_owns_mouse) {
+        pad.buttons |= LEFT_STICK;
     }
     if title_menu && !ui_owns_mouse && !b.binds_wheel() {
         match wheel {
