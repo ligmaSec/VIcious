@@ -2369,7 +2369,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         };
         // SAFETY: an open list; both structures live while the list holds them.
         unsafe {
-            l4.ResourceBarrier(&[uav_barrier()]);
+            crate::barriers::resource_barrier_host(l, &[uav_barrier()]);
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
         }
         if let (Some(f), Some(r)) = (&from_range, &range) {
@@ -2395,7 +2395,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             POS[X_COPIED].fetch_add(1, Ordering::Relaxed);
         }
         // SAFETY: an open list.
-        unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
+        unsafe { crate::barriers::resource_barrier_host(l, &[uav_barrier()]) };
         l.keep(&from_resource);
         l.keep(&resource);
         keep_span(l, &from_span);
@@ -3124,7 +3124,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
             // The array may be written again in place: after any dispatch on this list that
             // read it.
-            l.list.ResourceBarrier(&[uav_barrier()]);
+            crate::barriers::resource_barrier_host(l, &[uav_barrier()]);
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
         l.keep(&ready.counts);
@@ -3139,7 +3139,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
         }));
         // SAFETY: an open list, live buffers in unordered access.
-        unsafe { l.list.ResourceBarrier(&barriers) };
+        unsafe { crate::barriers::resource_barrier_host(l, &barriers) };
         for w in &written {
             l.keep(w);
         }
@@ -3415,7 +3415,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
     }
     // SAFETY: an open list; the post-build buffer is new, in the common state.
-    unsafe { l4.ResourceBarrier(&before) };
+    unsafe { crate::barriers::resource_barrier_host(l, &before) };
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
@@ -3439,7 +3439,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
-        l4.ResourceBarrier(&[uav_barrier()]);
+        crate::barriers::resource_barrier_host(l, &[uav_barrier()]);
     }
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
@@ -3485,10 +3485,13 @@ fn give_sizes(
     if let Some(post) = post {
         // SAFETY: an open list; the buffer was written by this list's builds.
         unsafe {
-            l.list.ResourceBarrier(&[
-                transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                uav_barrier(),
-            ]);
+            crate::barriers::resource_barrier_host(
+                l,
+                &[
+                    transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    uav_barrier(),
+                ],
+            );
         }
         l.keep(&post.resource);
     }
@@ -3538,7 +3541,7 @@ fn give_sizes(
         }
     }
     // SAFETY: an open list.
-    unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    unsafe { crate::barriers::resource_barrier_host(l, &[uav_barrier()]) };
 }
 
 /// Thread groups a pass of ours dispatches at most in x; its threads step by the threads

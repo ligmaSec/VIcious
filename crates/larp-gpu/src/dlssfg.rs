@@ -572,16 +572,22 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // may (`crate::barriers`); our two, which every list leaves in their
     // state of rest.
     unsafe {
-        list.list.ResourceBarrier(&[
-            transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-            transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-        ]);
+        crate::barriers::resource_barrier_host(
+            list,
+            &[
+                transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+                transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+            ],
+        );
         list.list.CopyResource(&copies.depth, depth);
         list.list.CopyResource(&copies.vectors, vectors);
-        list.list.ResourceBarrier(&[
-            transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
-            transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
-        ]);
+        crate::barriers::resource_barrier_host(
+            list,
+            &[
+                transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
+                transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
+            ],
+        );
     }
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);
@@ -942,7 +948,7 @@ impl Presenting {
                 if *state != next {
                     // SAFETY: an open list of ours and the swap chain's
                     // current buffer, in the state the list left it in.
-                    unsafe { list.ResourceBarrier(&[transition(&back, *state, next)]) };
+                    unsafe { crate::barriers::resource_barrier(list, &[transition(&back, *state, next)]) };
                     *state = next;
                 }
             };
@@ -1375,26 +1381,38 @@ pub(crate) fn present(
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
-            list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            crate::barriers::resource_barrier(
+                list,
+                &[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)],
+            );
             list.CopyResource(&pictures.kept, &shown.texture);
             for ((ours, _), plane) in pictures.over.iter().zip(over) {
-                list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                crate::barriers::resource_barrier(
+                    list,
+                    &[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)],
+                );
                 list.CopyResource(ours, &plane.0.texture);
-                list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
+                crate::barriers::resource_barrier(
+                    list,
+                    &[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)],
+                );
             }
             crate::barriers::record_textures(list, &unread);
-            list.ResourceBarrier(&[transition(
-                &pictures.kept,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            )]);
+            crate::barriers::resource_barrier(
+                list,
+                &[transition(
+                    &pictures.kept,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )],
+            );
             if let Some(feature) = &feature {
                 let to_write: Vec<_> = pictures
                     .generated
                     .iter()
                     .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
                     .collect();
-                list.ResourceBarrier(&to_write);
+                crate::barriers::resource_barrier(list, &to_write);
                 let [right, up, forward, position] = view.axes();
                 let frame = crate::fsrfg::Frame {
                     swap_chain,
@@ -1423,9 +1441,12 @@ pub(crate) fn present(
                     .iter()
                     .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
                     .collect();
-                list.ResourceBarrier(&to_show);
+                crate::barriers::resource_barrier(list, &to_show);
             }
-            list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
+            crate::barriers::resource_barrier(
+                list,
+                &[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)],
+            );
         }
     });
     // What the list names, until it has run.
@@ -1661,16 +1682,28 @@ fn streamline_frame(
                 if stretch {
                     let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
                     crate::barriers::record_textures(list, &read);
-                    list.ResourceBarrier(&[transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                    crate::barriers::resource_barrier(
+                        list,
+                        &[transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)],
+                    );
                     crate::planes::record(host, list, kept, window, format, &shown.texture, format, false);
-                    list.ResourceBarrier(&[transition(kept, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)]);
+                    crate::barriers::resource_barrier(
+                        list,
+                        &[transition(kept, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)],
+                    );
                     crate::barriers::record_textures(list, &unread);
                 } else {
                     let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
                     crate::barriers::record_textures(list, &read);
-                    list.ResourceBarrier(&[transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    crate::barriers::resource_barrier(
+                        list,
+                        &[transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)],
+                    );
                     list.CopyResource(kept, &shown.texture);
-                    list.ResourceBarrier(&[transition(kept, D3D12_RESOURCE_STATE_COPY_DEST, PICTURE_REST)]);
+                    crate::barriers::resource_barrier(
+                        list,
+                        &[transition(kept, D3D12_RESOURCE_STATE_COPY_DEST, PICTURE_REST)],
+                    );
                     crate::barriers::record_textures(list, &unread);
                 }
             }

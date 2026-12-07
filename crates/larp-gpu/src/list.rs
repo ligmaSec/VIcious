@@ -997,7 +997,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 )
             };
             // SAFETY: an open list and live resources.
-            unsafe { list.list.ResourceBarrier(host) };
+            unsafe { crate::barriers::resource_barrier_host(list, host) };
         }
     }
     0
@@ -1106,11 +1106,14 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
                 return true;
             };
             list.list.CopyBufferRegion(&through, 0, &from.buffer, at, len);
-            list.list.ResourceBarrier(&[crate::host::transition(
-                &through,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
+            crate::barriers::resource_barrier_host(
+                list,
+                &[crate::host::transition(
+                    &through,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )],
+            );
             crate::barriers::wait(list, crate::barriers::Wait::CopyBetween);
             list.list.CopyBufferRegion(&to.buffer, into, &through, 0, len);
             list.keep(&through);
@@ -1402,11 +1405,14 @@ fn owned_footprint_source(
     // above); `through` is fresh, so in the common state until this copy.
     unsafe {
         list.list.CopyBufferRegion(&through, 0, &shadow.buffer, at, bytes);
-        list.list.ResourceBarrier(&[crate::host::transition(
-            &through,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_COPY_SOURCE,
-        )]);
+        crate::barriers::resource_barrier_host(
+            list,
+            &[crate::host::transition(
+                &through,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )],
+        );
     }
     list.keep(&through);
     Some((through, 0))

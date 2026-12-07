@@ -841,4 +841,61 @@ sys.exit(0)
                     has_warn = 'warning: FSR is off:' in r.stderr
                     self.assertEqual(has_warn, expect_warn, r.stderr)
 
+    def test_barrier_pfp_sync_forwarding_and_safe_mode(self):
+        source = (ROOT / 'launch-linux.sh').read_text()
+        start = source.index('# Save supported user overrides before cleaning inherited LARP_* variables')
+        end = source.index('if [ -n "$USER_HEAP_FIRST_LANE" ]', start)
+        snippet = (
+            'win_path() { printf "%s" "$1"; }; HERE=/example; BIN=/example/bin; '
+            'OPT_FRAME_RATE=""; OPT_OWNED_DURABLES=""; '
+            + source[start:end]
+            + '\nprintf "<%s>\n" "${LARP_BARRIER_PFP_SYNC-unset}"'
+        )
+        for env_in, expected in (
+            ({}, '<unset>'),
+            ({'BARRIER_PFP_SYNC': '1'}, '<1>'),
+            ({'LARP_BARRIER_PFP_SYNC': '1'}, '<1>'),
+            ({'BARRIER_PFP_SYNC': '0', 'LARP_BARRIER_PFP_SYNC': '1'}, '<0>'),
+        ):
+            with self.subTest(env_in=env_in):
+                env = {'PATH': os.environ['PATH'], **env_in}
+                r = subprocess.run(['bash', '-euo', 'pipefail', '-c', snippet], env=env, text=True, capture_output=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stdout.strip(), expected)
+        # Safe mode must clear both the short alias and the LARP_* override.
+        r = self.launcher(['--safe'], 'game_dir=/games/title\n', {'BARRIER_PFP_SYNC': '1', 'LARP_BARRIER_PFP_SYNC': '1'})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = r.stdout.splitlines()
+        self.assertIn('SAFE_MODE_NOT_USED=BARRIER_PFP_SYNC=1', lines)
+        self.assertIn('SAFE_MODE_NOT_USED=LARP_BARRIER_PFP_SYNC=1', lines)
+
+    def test_rdna2_launcher_note_merges_and_hides_independently(self):
+        source = (ROOT / 'launch-linux.sh').read_text()
+        start = source.index('# On an RDNA2 card with RT_COPY_SRV and/or BARRIER_PFP_SYNC')
+        end = source.index('# The Strix Halo UMA opt-in on another GPU', start)
+        block = source[start:end]
+        for rt_val, pfp_val, expect_rt, expect_pfp in (
+            ('', '', True, True),
+            ('0', '', False, True),
+            ('', '0', True, False),
+            ('0', '0', False, False),
+            ('1', '1', False, False),
+        ):
+            with self.subTest(rt=rt_val, pfp=pfp_val):
+                script = (
+                    'NVIDIA_ON=0; MESA_SELECT=""; LOG=/dev/null; '
+                    'has_rdna2_gpu() { return 0; }; '
+                    f'USER_RT_COPY_SRV="{rt_val}"; USER_BARRIER_PFP_SYNC="{pfp_val}";\n'
+                    + block
+                )
+                r = subprocess.run(['bash', '-euo', 'pipefail', '-c', script], text=True, capture_output=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                lines = [l for l in r.stderr.splitlines() if l.strip()]
+                if not expect_rt and not expect_pfp:
+                    self.assertEqual(lines, [])
+                else:
+                    self.assertEqual(len(lines), 1, lines)
+                    self.assertEqual('RT_COPY_SRV=1' in lines[0], expect_rt)
+                    self.assertEqual('BARRIER_PFP_SYNC=1' in lines[0], expect_pfp)
+
 if __name__=='__main__': unittest.main()

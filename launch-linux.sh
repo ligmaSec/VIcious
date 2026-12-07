@@ -107,6 +107,10 @@ Optional environment variables:
                                        (RX 6000) with RADV: read copies of positions through an SRV
                                        (default: 0; unset on such a card, the launcher names it
                                        in a note; 0 hides the note)
+  BARRIER_PFP_SYNC=1                   Experimental opt-in workaround for AMD RDNA2 (RX 6000) on
+                                       Mesa 26.3+ RADV: add SYNC_INDEX_INPUT to DIRECT barriers so
+                                       RADV emits PFP_SYNC_ME (LARP_BARRIER_PFP_SYNC=1; default: 0;
+                                       0 hides the RDNA2 launcher note)
   HEAP_FIRST_LANE=1|0                  RDNA2 pixel-shader heap index WaveReadLaneFirst override
                                        (default: on on AMD RDNA2, off elsewhere)
   HEAP_NONUNIFORM=default|off|<hashes> Compute shaders whose heap indices are marked non-uniform
@@ -1295,6 +1299,7 @@ USER_DUALSENSE_ICONS="${DUALSENSE_ICONS:-${LARP_DUALSENSE_ICONS:-auto}}"
 USER_DUALSENSE_ICONS_PATH="${DUALSENSE_ICONS_PATH:-${LARP_DUALSENSE_ICONS_PATH:-}}"
 USER_PHONE_PHOTO_BACK="${PHONE_PHOTO_BACK:-${LARP_PHONE_PHOTO_BACK:-}}"
 USER_RT_COPY_SRV="${RT_COPY_SRV:-${LARP_RT_COPY_SRV:-}}"
+USER_BARRIER_PFP_SYNC="${BARRIER_PFP_SYNC:-${LARP_BARRIER_PFP_SYNC:-}}"
 USER_HEAP_FIRST_LANE="${HEAP_FIRST_LANE:-${LARP_HEAP_FIRST_LANE:-}}"
 USER_HEAP_NONUNIFORM="${HEAP_NONUNIFORM:-${LARP_HEAP_NONUNIFORM:-}}"
 USER_MESH_COUNTS="${MESH_COUNTS:-${LARP_MESH_COUNTS:-}}"
@@ -1357,14 +1362,36 @@ if [ -n "$USER_SPEAKER_SCANNER" ]; then export LARP_SPEAKER_SCANNER="$USER_SPEAK
 if [ -n "$USER_PAD_EFFECTS_LOG" ]; then export LARP_PAD_EFFECTS_LOG="$USER_PAD_EFFECTS_LOG"; fi
 if [ -n "$USER_PHONE_PHOTO_BACK" ]; then export LARP_PHONE_PHOTO_BACK="$USER_PHONE_PHOTO_BACK"; fi
 if [ -n "$USER_RT_COPY_SRV" ]; then export LARP_RT_COPY_SRV="$USER_RT_COPY_SRV"; fi
+if [ -n "$USER_BARRIER_PFP_SYNC" ]; then export LARP_BARRIER_PFP_SYNC="$USER_BARRIER_PFP_SYNC"; fi
 if [ -n "$USER_HEAP_FIRST_LANE" ]; then export LARP_HEAP_FIRST_LANE="$USER_HEAP_FIRST_LANE"; fi
 if [ -n "$USER_HEAP_NONUNIFORM" ]; then export LARP_HEAP_NONUNIFORM="$USER_HEAP_NONUNIFORM"; fi
 if [ -n "$USER_MESH_COUNTS" ]; then export LARP_MESH_COUNTS="$USER_MESH_COUNTS"; fi
 if [ -n "$USER_CACHE_GC" ]; then export LARP_CACHE_GC="$USER_CACHE_GC"; fi
-# On an RDNA2 card with RT_COPY_SRV neither chosen nor declined: say that the workaround
-# exists. It is not turned on: whether it is needed is known from testers' reports alone.
-if [ -z "$USER_RT_COPY_SRV" ] && [ "$NVIDIA_ON" -eq 0 ] && has_rdna2_gpu "$MESA_SELECT"; then
-  echo "note: this is an AMD RDNA2 card (RX 6000 series). If ray tracing looks wrong or major graphical issues are encountered, start with RT_COPY_SRV=1, an experimental workaround for these cards under RADV (see docs/LINUX-GUIDE.md). RT_COPY_SRV=0 hides this note." | tee -a "$LOG" >&2
+# On an RDNA2 card with RT_COPY_SRV and/or BARRIER_PFP_SYNC neither chosen nor declined:
+# print a single concise note naming whichever opt-in workaround(s) remain un-hidden.
+# Neither is turned on automatically (setting either to 0 hides its part of the note).
+if [ "$NVIDIA_ON" -eq 0 ] && has_rdna2_gpu "$MESA_SELECT"; then
+  RDNA2_HINTS=()
+  RDNA2_HIDE=()
+  if [ -z "$USER_RT_COPY_SRV" ]; then
+    RDNA2_HINTS+=("for ray-tracing artifacts under RADV, try RT_COPY_SRV=1")
+    RDNA2_HIDE+=("RT_COPY_SRV=0")
+  fi
+  if [ -z "$USER_BARRIER_PFP_SYNC" ]; then
+    RDNA2_HINTS+=("for progressive screen-wide corruption on Mesa 26.3+ RADV (Mesa commit ed9f7acc), try BARRIER_PFP_SYNC=1 (experimental, not yet verified on RDNA2 hardware)")
+    RDNA2_HIDE+=("BARRIER_PFP_SYNC=0")
+  fi
+  if [ "${#RDNA2_HINTS[@]}" -gt 0 ]; then
+    RDNA2_HINT_TEXT="${RDNA2_HINTS[0]}"
+    if [ "${#RDNA2_HINTS[@]}" -gt 1 ]; then
+      RDNA2_HINT_TEXT="${RDNA2_HINTS[0]}; ${RDNA2_HINTS[1]}"
+    fi
+    RDNA2_HIDE_TEXT="${RDNA2_HIDE[0]}"
+    if [ "${#RDNA2_HIDE[@]}" -gt 1 ]; then
+      RDNA2_HIDE_TEXT="${RDNA2_HIDE[0]} / ${RDNA2_HIDE[1]}"
+    fi
+    echo "note: this is an AMD RDNA2 card (RX 6000 series): ${RDNA2_HINT_TEXT} (see docs/LINUX-GUIDE.md). ${RDNA2_HIDE_TEXT} hides this note." | tee -a "$LOG" >&2
+  fi
 fi
 # The Strix Halo UMA opt-in on another GPU, an NVIDIA card beside the Strix Halo chip
 # included: its patch does nothing there.

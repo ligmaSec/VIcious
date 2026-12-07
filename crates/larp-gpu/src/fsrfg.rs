@@ -538,7 +538,7 @@ unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut
     let to = |resource: &ID3D12Resource, from: D3D12_RESOURCE_STATES, to: D3D12_RESOURCE_STATES| {
         if from != to {
             // SAFETY: an open list the runtime gave and its resources.
-            unsafe { list.ResourceBarrier(&[crate::host::transition(resource, from, to)]) };
+            unsafe { crate::barriers::resource_barrier(list, &[crate::host::transition(resource, from, to)]) };
         }
     };
     to(current, current_state, D3D12_RESOURCE_STATE_COPY_SOURCE);

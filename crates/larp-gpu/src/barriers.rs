@@ -82,7 +82,12 @@
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
-    D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
+    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_GLOBAL_BARRIER, D3D12_RESOURCE_BARRIER,
+    D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_TYPE_UAV,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDEX_BUFFER,
+    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_STREAM_OUT, D3D12_TEXTURE_BARRIER,
+    ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -91,13 +96,17 @@ use crate::host::HostList;
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
+const SYNC_DRAW: u32 = 0x2;
+const SYNC_INDEX_INPUT: u32 = 0x4;
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
 const SYNC_COMPUTE_SHADING: u32 = 0x80;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
+const SYNC_SPLIT: u32 = 0x8000_0000;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
+const ACCESS_INDEX_BUFFER: u32 = 0x4;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
 pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
@@ -105,6 +114,39 @@ pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
 pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
 pub(crate) const ACCESS_COPY_SOURCE: u32 = 0x800;
 const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
+
+/// `SyncAfter` bits whose vkd3d-proton translation sets a stage in Mesa 26.3+
+/// RADV's `radv_stage_flush` PFP-sync mask (`ALL_COMMANDS`, `INDEX_INPUT`, or
+/// `DRAW_INDIRECT`). Note: Mesa 26.3.0+ also triggers `PFP_SYNC_ME` on
+/// `ACCELERATION_STRUCTURE_BUILD` and `ACCELERATION_STRUCTURE_COPY`, so legacy
+/// UAV barriers are already covered when DXR is active, but still need this
+/// workaround when DXR is disabled (`VKD3D_CONFIG=nodxr`).
+const SYNC_TRIGGERS_PFP: u32 = SYNC_ALL | SYNC_DRAW | SYNC_INDEX_INPUT | SYNC_EXECUTE_INDIRECT;
+
+/// Maximum image barriers vkd3d-proton packs into one `vkCmdPipelineBarrier2`
+/// batch before splitting (`VKD3D_MAX_IMAGE_BARRIERS_PER_BATCH` = 64).
+const VKD3D_IMAGE_BARRIER_BATCH_LIMIT: usize = 64;
+
+/// D3D12-valid global barrier that injects `VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT`
+/// into `dstStageMask` (causing Mesa 26.3+ RADV to set `PFP_SYNC_ME`).
+/// `VK_ACCESS_2_INDEX_READ_BIT` adds no cache flushes or invalidations in RADV,
+/// while `SyncBefore = SYNC_INDEX_INPUT` adds one `VS_PARTIAL_FLUSH`
+/// (`AC_BARRIER_SYNC_VS`); `SyncBefore = SYNC_NONE` cannot be used standalone
+/// because vkd3d-proton's `d3d12_command_list_barrier_is_noop` discards it.
+const PFP_SYNC_GLOBAL: Global =
+    Global { sync: [SYNC_INDEX_INPUT, SYNC_INDEX_INPUT], access: [ACCESS_INDEX_BUFFER, ACCESS_INDEX_BUFFER] };
+
+/// `LARP_BARRIER_PFP_SYNC=1`: experimental opt-in workaround for AMD RDNA2
+/// (GFX10.3) under Mesa 26.3+ RADV, where Mesa commit `ed9f7acc` removed
+/// unconditional `PFP_SYNC_ME` from GFX10 cache flushes and only dirties it
+/// when `dstStageMask` includes a PFP-consuming stage (`INDEX_INPUT`,
+/// `DRAW_INDIRECT`, `COPY_INDIRECT`, `CONDITIONAL_RENDERING`,
+/// `COMMAND_PREPROCESS`, or `ACCELERATION_STRUCTURE_BUILD`/`_COPY`). Off by
+/// default.
+pub(crate) fn pfp_sync() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_BARRIER_PFP_SYNC").is_ok_and(|v| v.trim() == "1"))
+}
 // D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
 // to the display.
 pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
@@ -367,7 +409,7 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
         return;
     }
     match list.cast::<ID3D12GraphicsCommandList7>() {
-        Ok(list7) => record(&list7, &[], barriers),
+        Ok(list7) => record(&list7, &mut [], barriers),
         Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
     }
 }
@@ -978,19 +1020,258 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
-    record(&list.list7, &[wait.global()], &[]);
+    record(&list.list7, &mut [wait.global()], &[]);
+}
+
+/// Whether a texture barrier performs an effective layout transition that can
+/// run internal RADV meta work (DCC decompress, fast-clear eliminate, HTILE
+/// init) inside `radv_handle_image_transition_separate`.
+fn texture_changes_layout(t: &Texture) -> bool {
+    t.sync[1] != SYNC_SPLIT && t.layout[0] != t.layout[1] && t.layout[1] != LAYOUT_UNDEFINED
+}
+
+/// Whether a texture barrier performs a flush or layout transition without
+/// carrying a `SyncAfter` bit that already sets `PFP_SYNC_ME` in RADV.
+fn texture_is_narrow_effective(t: &Texture) -> bool {
+    t.sync[1] != SYNC_SPLIT
+        && t.sync[1] & SYNC_TRIGGERS_PFP == 0
+        && (t.sync[0] != SYNC_NONE || texture_changes_layout(t))
+}
+
+/// Whether `textures` contains two effective barriers naming the same
+/// non-null host texture (which vkd3d-proton may split into separate
+/// `vkCmdPipelineBarrier2` batches if their subresource ranges overlap).
+fn textures_repeat_resource(textures: &[Texture]) -> bool {
+    for i in 0..textures.len() {
+        let r = textures[i].resource;
+        if r.is_null() || textures[i].sync[1] == SYNC_SPLIT {
+            continue;
+        }
+        if textures[i + 1..].iter().any(|t| t.sync[1] != SYNC_SPLIT && t.resource == r) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether an enhanced `Barrier` call needs `SYNC_INDEX_INPUT` injected into
+/// its main `Barrier` call when `LARP_BARRIER_PFP_SYNC=1` is active.
+///
+/// If all barriers in the call are guaranteed to land in one Vulkan dependency
+/// and any barrier already carries `SYNC_TRIGGERS_PFP`, returns `false`. When
+/// `textures` may be split across multiple Vulkan dependencies by vkd3d-proton
+/// (`> 64` entries or repeated resource pointers), a single `SYNC_ALL` texture
+/// is not allowed to suppress injection if another texture is narrow.
+fn enhanced_needs_in_call_pfp_sync(globals: &[Global], textures: &[Texture]) -> bool {
+    if globals.iter().any(|g| g.sync[1] & SYNC_TRIGGERS_PFP != 0) {
+        return false;
+    }
+    let may_split = textures.len() > VKD3D_IMAGE_BARRIER_BATCH_LIMIT || textures_repeat_resource(textures);
+    if !may_split && textures.iter().any(|t| t.sync[1] & SYNC_TRIGGERS_PFP != 0) {
+        return false;
+    }
+    let has_global = globals
+        .iter()
+        .any(|g| g.sync[0] != SYNC_NONE && g.sync[1] != SYNC_NONE && g.sync[1] != SYNC_SPLIT);
+    let has_narrow_texture = textures.iter().any(texture_is_narrow_effective);
+    has_global || has_narrow_texture
+}
+
+/// Whether an enhanced `Barrier` call needs a trailing [`PFP_SYNC_GLOBAL`]
+/// `Barrier` call after the main one under `LARP_BARRIER_PFP_SYNC=1`:
+/// - Any effective layout transition: in Mesa 26.3+ `radv_barrier`,
+///   `radv_stage_flush` sets `PFP_SYNC_ME` *before*
+///   `radv_handle_image_transition_separate`, whose internal meta draws (DCC
+///   decompress, fast-clear eliminate, HTILE init) flush and clear `PFP_SYNC_ME`
+///   before `dst_flush_bits` are applied. A trailing barrier re-dirties
+///   `PFP_SYNC_ME` for the post-transition flush.
+/// - Any narrow texture barrier in a batch vkd3d-proton may split (`> 64`
+///   textures or repeated resource pointers), since vkd3d-proton clears its
+///   global memory barrier between split Vulkan dependencies.
+fn enhanced_needs_trailing_pfp_sync(textures: &[Texture]) -> bool {
+    if textures.iter().any(texture_changes_layout) {
+        return true;
+    }
+    let may_split = textures.len() > VKD3D_IMAGE_BARRIER_BATCH_LIMIT || textures_repeat_resource(textures);
+    may_split && textures.iter().any(texture_is_narrow_effective)
+}
+
+/// Ensures the main `Barrier(globals, textures)` call carries
+/// `SYNC_INDEX_INPUT` in `dstStageMask` when needed: widens the first eligible
+/// global barrier in place (avoiding any extra `VS_PARTIAL_FLUSH` on
+/// compute-only barriers), or returns `true` to tell the caller to include
+/// [`PFP_SYNC_GLOBAL`] in the same `Barrier` call.
+fn apply_pfp_sync(globals: &mut [Global], textures: &[Texture]) -> bool {
+    if !enhanced_needs_in_call_pfp_sync(globals, textures) {
+        return false;
+    }
+    if let Some(g) = globals
+        .iter_mut()
+        .find(|g| g.sync[0] != SYNC_NONE && g.sync[1] != SYNC_NONE && g.sync[1] != SYNC_SPLIT)
+    {
+        g.sync[1] |= SYNC_INDEX_INPUT;
+        return false;
+    }
+    true
+}
+
+/// Whether `barriers` matches vkd3d-proton's
+/// `d3d12_command_list_check_resource_barrier_trivial_copy_resource` fast path,
+/// which emits no Vulkan barrier at `ResourceBarrier` time and defers it to
+/// `end_transfer_batch` at the next draw/dispatch. Emitting a trailing
+/// `Barrier` call after such a batch would flush the transfer batch early and
+/// still land before the deferred barrier.
+fn is_vkd3d_deferred_copy_batch(barriers: &[D3D12_RESOURCE_BARRIER]) -> bool {
+    if barriers.is_empty() {
+        return false;
+    }
+    let srv_states =
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0;
+    barriers.iter().all(|b| {
+        if b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION
+            || b.Flags.0 & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY.0 != 0
+        {
+            return false;
+        }
+        // SAFETY: `b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION`.
+        let t = unsafe { &b.Anonymous.Transition };
+        let before = t.StateBefore;
+        let after = t.StateAfter;
+        (before == D3D12_RESOURCE_STATE_COPY_DEST && (after.0 & srv_states) == after.0)
+            || (after == D3D12_RESOURCE_STATE_COPY_DEST && (before.0 & srv_states) == before.0)
+    })
+}
+
+/// Whether a legacy `ResourceBarrier` slice needs a trailing [`PFP_SYNC_GLOBAL`]
+/// barrier under `LARP_BARRIER_PFP_SYNC=1`:
+/// - `false` for empty slices or vkd3d-proton's deferred trivial copy->SRV
+///   batches ([`is_vkd3d_deferred_copy_batch`]).
+/// - `false` if all transitions fit in one unsplit batch and any transition
+///   already targets `COMMON`/`PRESENT`, `INDEX_BUFFER`,
+///   `INDIRECT_ARGUMENT`/`PREDICATION`, or `STREAM_OUT`.
+/// - `true` if any UAV barrier or non-`BEGIN_ONLY` transition is present.
+fn legacy_needs_pfp_sync(barriers: &[D3D12_RESOURCE_BARRIER]) -> bool {
+    if barriers.is_empty() || is_vkd3d_deferred_copy_batch(barriers) {
+        return false;
+    }
+    let pfp_states = D3D12_RESOURCE_STATE_INDEX_BUFFER.0
+        | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0
+        | D3D12_RESOURCE_STATE_STREAM_OUT.0;
+    let may_split = barriers.len() > VKD3D_IMAGE_BARRIER_BATCH_LIMIT || legacy_repeats_resource(barriers);
+    let mut has_flush = false;
+    let mut has_pfp_trigger = false;
+    for b in barriers {
+        if b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV {
+            has_flush = true;
+        } else if b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
+            if b.Flags.0 & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY.0 != 0 {
+                continue;
+            }
+            // SAFETY: `b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION`.
+            let t = unsafe { &b.Anonymous.Transition };
+            if t.StateAfter == D3D12_RESOURCE_STATE_COMMON || t.StateAfter.0 & pfp_states != 0 {
+                has_pfp_trigger = true;
+            } else {
+                has_flush = true;
+            }
+        }
+    }
+    has_flush && (may_split || !has_pfp_trigger)
+}
+
+/// Whether `barriers` has two non-`BEGIN_ONLY` transitions referencing the same
+/// non-null resource pointer (which vkd3d-proton may split across batches).
+fn legacy_repeats_resource(barriers: &[D3D12_RESOURCE_BARRIER]) -> bool {
+    let res_ptr = |b: &D3D12_RESOURCE_BARRIER| -> *mut core::ffi::c_void {
+        if b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION
+            || b.Flags.0 & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY.0 != 0
+        {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: `b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION`.
+        let t = unsafe { &b.Anonymous.Transition };
+        t.pResource.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw)
+    };
+    for i in 0..barriers.len() {
+        let r = res_ptr(&barriers[i]);
+        if r.is_null() {
+            continue;
+        }
+        if barriers[i + 1..].iter().any(|b| res_ptr(b) == r) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Emits a standalone [`PFP_SYNC_GLOBAL`] enhanced barrier on `list7`.
+unsafe fn emit_pfp_sync_global(list7: &ID3D12GraphicsCommandList7) {
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_GLOBAL,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: std::ptr::from_ref(&PFP_SYNC_GLOBAL).cast() },
+    };
+    unsafe { list7.Barrier(&[group]) };
+}
+
+/// Records legacy `ResourceBarrier`s into `list` and, when
+/// `LARP_BARRIER_PFP_SYNC=1` is active on a DIRECT list, appends
+/// [`PFP_SYNC_GLOBAL`] if `barriers` would not otherwise trigger `PFP_SYNC_ME`
+/// in Mesa 26.3+ RADV. Note: for legacy image transitions that trigger an
+/// internal RADV meta draw (e.g. DCC decompress) inside `ResourceBarrier`, the
+/// trailing barrier only covers the post-transition flush, not the flush
+/// emitted before the meta draw.
+pub(crate) unsafe fn resource_barrier(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESOURCE_BARRIER]) {
+    unsafe { list.ResourceBarrier(barriers) };
+    if !pfp_sync() || !legacy_needs_pfp_sync(barriers) {
+        return;
+    }
+    if unsafe { list.GetType() } != D3D12_COMMAND_LIST_TYPE_DIRECT {
+        return;
+    }
+    if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
+        unsafe { emit_pfp_sync_global(&list7) };
+    }
+}
+
+/// Like [`resource_barrier`], using `HostList`'s cached
+/// `ID3D12GraphicsCommandList7` interface.
+pub(crate) unsafe fn resource_barrier_host(list: &HostList, barriers: &[D3D12_RESOURCE_BARRIER]) {
+    unsafe { list.list.ResourceBarrier(barriers) };
+    if !pfp_sync() || !legacy_needs_pfp_sync(barriers) {
+        return;
+    }
+    if unsafe { list.list7.GetType() } != D3D12_COMMAND_LIST_TYPE_DIRECT {
+        return;
+    }
+    unsafe { emit_pfp_sync_global(&list.list7) };
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
-fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
-    let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
+fn record(list7: &ID3D12GraphicsCommandList7, globals: &mut [Global], textures: &[Texture]) {
+    let direct_pfp = pfp_sync() && unsafe { list7.GetType() } == D3D12_COMMAND_LIST_TYPE_DIRECT;
+    let extra_pfp = direct_pfp && apply_pfp_sync(globals, textures);
+    let trailing_pfp = direct_pfp && enhanced_needs_trailing_pfp_sync(textures);
+    let mut groups = [
+        D3D12_BARRIER_GROUP::default(),
+        D3D12_BARRIER_GROUP::default(),
+        D3D12_BARRIER_GROUP::default(),
+    ];
     let mut count = 0;
     if !globals.is_empty() {
         groups[count] = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_GLOBAL,
             NumBarriers: globals.len() as u32,
             Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: globals.as_ptr().cast() },
+        };
+        count += 1;
+    }
+    if extra_pfp {
+        groups[count] = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: std::ptr::from_ref(&PFP_SYNC_GLOBAL).cast() },
         };
         count += 1;
     }
@@ -1006,6 +1287,10 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
     // and `Texture` `D3D12_TEXTURE_BARRIER`'s, the barriers outlive the
     // call, and the textures they borrow are held by the caller.
     unsafe { list7.Barrier(&groups[..count]) };
+    if trailing_pfp {
+        // SAFETY: an open DIRECT list; `PFP_SYNC_GLOBAL` is `'static`.
+        unsafe { emit_pfp_sync_global(list7) };
+    }
 }
 
 /// A title call `(count, groups)` on `list`: read, and recorded as one
@@ -1024,6 +1309,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        // Note: `describe` logs the title's barriers before `record()`'s
+        // optional `LARP_BARRIER_PFP_SYNC=1` widening/trailing global.
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1050,7 +1337,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
-            record(&list.list7, &read.kept, &read.textures);
+            record(&list.list7, &mut read.kept, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
@@ -1090,7 +1377,7 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 pub(crate) fn sync_wait(list: &HostList) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
-    record(&list.list7, &[FULL], &[]);
+    record(&list.list7, &mut [FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }
@@ -1100,7 +1387,7 @@ pub(crate) fn sync_wait(list: &HostList) {
 /// `ID3D12GraphicsCommandList7` if that fails (the host device's lists
 /// have the interface, `crate::host` `enhanced_barriers`).
 pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
-    record(&list.cast()?, &[FULL], &[]);
+    record(&list.cast()?, &mut [FULL], &[]);
     Ok(())
 }
 
@@ -1602,5 +1889,213 @@ pub(crate) mod stats {
             c[SYNC_420],
             c[SYNC_418],
         );
+    }
+}
+
+#[cfg(test)]
+mod pfp_sync_tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_STATES,
+        D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_GENERIC_READ,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_TRANSITION_BARRIER,
+    };
+
+    fn tex(sync: [u32; 2], layout: [u32; 2]) -> Texture {
+        tex_res(sync, layout, std::ptr::null_mut())
+    }
+
+    fn tex_res(sync: [u32; 2], layout: [u32; 2], resource: *mut core::ffi::c_void) -> Texture {
+        Texture { sync, access: [ACCESS_COMMON, ACCESS_COMMON], layout, resource, sub: WHOLE, flags: 0 }
+    }
+
+    fn legacy_transition(before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES, begin_only: bool) -> D3D12_RESOURCE_BARRIER {
+        D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: if begin_only {
+                D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY
+            } else {
+                D3D12_RESOURCE_BARRIER_FLAG_NONE
+            },
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(None),
+                    Subresource: u32::MAX,
+                    StateBefore: before,
+                    StateAfter: after,
+                }),
+            },
+        }
+    }
+
+    #[test]
+    fn pfp_sync_global_is_d3d12_valid_and_not_indirect() {
+        assert!(PFP_SYNC_GLOBAL.global_takes());
+        assert!(PFP_SYNC_GLOBAL.known());
+        assert!(!PFP_SYNC_GLOBAL.orders_indirect());
+    }
+
+    #[test]
+    fn widens_narrow_global_barrier_in_place() {
+        let mut globals = [Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        }];
+        let extra = apply_pfp_sync(&mut globals, &[]);
+        assert!(!extra);
+        assert_eq!(globals[0].sync[0], SYNC_COMPUTE_SHADING);
+        assert_eq!(globals[0].sync[1], SYNC_COMPUTE_SHADING | SYNC_INDEX_INPUT);
+        assert_eq!(globals[0].access, [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE]);
+        assert!(globals[0].global_takes());
+        assert!(!globals[0].orders_indirect());
+    }
+
+    #[test]
+    fn skips_enhanced_barriers_already_triggering_pfp() {
+        for sync_after in [SYNC_ALL, SYNC_DRAW, SYNC_INDEX_INPUT, SYNC_EXECUTE_INDIRECT] {
+            let mut globals = [Global {
+                sync: [SYNC_COMPUTE_SHADING, sync_after],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
+            }];
+            let original = globals;
+            assert!(!apply_pfp_sync(&mut globals, &[]));
+            assert_eq!(globals, original);
+        }
+        // Single-batch mixed call where a texture barrier already triggers PFP leaves globals untouched.
+        let mut globals = [Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        }];
+        let textures = [tex([SYNC_COMPUTE_SHADING, SYNC_ALL], [LAYOUT_UNORDERED_ACCESS, LAYOUT_COMMON])];
+        assert!(!apply_pfp_sync(&mut globals, &textures));
+        assert_eq!(globals[0].sync[1], SYNC_COMPUTE_SHADING);
+    }
+
+    #[test]
+    fn texture_barriers_handle_in_call_trailing_and_batch_splits() {
+        // Layout-changing narrow texture barrier needs both in-call and trailing PFP sync.
+        let rt_to_srv = [tex([0x40, 0x10], [LAYOUT_RENDER_TARGET, LAYOUT_GENERIC_READ])];
+        assert!(apply_pfp_sync(&mut [], &rt_to_srv));
+        assert!(enhanced_needs_trailing_pfp_sync(&rt_to_srv));
+
+        // Layout transition from UNDEFINED with SyncBefore=NONE still enters radv_stage_flush + meta init.
+        let init_rt = [tex([SYNC_NONE, 0x40], [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET])];
+        assert!(apply_pfp_sync(&mut [], &init_rt));
+        assert!(enhanced_needs_trailing_pfp_sync(&init_rt));
+
+        // Same-layout narrow texture barrier needs in-call PFP sync but no trailing barrier.
+        let same_layout = [tex([SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS])];
+        assert!(apply_pfp_sync(&mut [], &same_layout));
+        assert!(!enhanced_needs_trailing_pfp_sync(&same_layout));
+
+        // Deactivating to UNDEFINED with SyncBefore=NONE needs neither.
+        let deactivate = [tex([SYNC_NONE, SYNC_NONE], [LAYOUT_RENDER_TARGET, LAYOUT_UNDEFINED])];
+        assert!(!apply_pfp_sync(&mut [], &deactivate));
+        assert!(!enhanced_needs_trailing_pfp_sync(&deactivate));
+
+        // Split begin is skipped by vkd3d-proton.
+        let split_begin = [tex([0x40, SYNC_SPLIT], [LAYOUT_RENDER_TARGET, LAYOUT_GENERIC_READ])];
+        assert!(!apply_pfp_sync(&mut [], &split_begin));
+        assert!(!enhanced_needs_trailing_pfp_sync(&split_begin));
+
+        // Layout-changing texture barrier with SYNC_ALL already triggers pre-transition PFP sync,
+        // but still needs a trailing barrier in case RADV meta work clears PFP_SYNC_ME before dst_flush_bits.
+        let to_common = [tex([SYNC_COPY, SYNC_ALL], [LAYOUT_COPY_SOURCE, LAYOUT_COMMON])];
+        assert!(!apply_pfp_sync(&mut [], &to_common));
+        assert!(enhanced_needs_trailing_pfp_sync(&to_common));
+
+        // Repeated resource pointer (possible vkd3d batch split): SYNC_ALL on one entry must not
+        // suppress injection or trailing barrier for a narrow entry on the same resource.
+        let dummy = 0x1000 as *mut core::ffi::c_void;
+        let split_same_res = [
+            tex_res([SYNC_COMPUTE_SHADING, SYNC_ALL], [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS], dummy),
+            tex_res([SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS], dummy),
+        ];
+        assert!(apply_pfp_sync(&mut [], &split_same_res));
+        assert!(enhanced_needs_trailing_pfp_sync(&split_same_res));
+
+        // > 64 textures (vkd3d-proton splits batches at 64): narrow entry requires trailing barrier too.
+        let mut big = vec![tex([SYNC_COMPUTE_SHADING, SYNC_ALL], [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS]); 64];
+        big.push(tex([SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS]));
+        assert!(apply_pfp_sync(&mut [], &big));
+        assert!(enhanced_needs_trailing_pfp_sync(&big));
+    }
+
+    #[test]
+    fn legacy_barrier_detection_matches_vkd3d_stage_mapping() {
+        assert!(!legacy_needs_pfp_sync(&[]));
+
+        let uav = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
+        assert!(legacy_needs_pfp_sync(&[uav]));
+
+        // Pure COPY_DEST <-> (NON_)PIXEL_SHADER_RESOURCE batches are deferred by vkd3d-proton's
+        // trivial copy fast path, so a trailing barrier would flush early and land too soon.
+        for (before, after) in [
+            (D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            (D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+            (
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            ),
+            (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+            (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+            (D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+        ] {
+            assert!(
+                !legacy_needs_pfp_sync(&[legacy_transition(before, after, false)]),
+                "deferred copy batch {before:?} -> {after:?} should skip trailing barrier"
+            );
+        }
+
+        // Non-deferred narrow transitions need a trailing barrier.
+        assert!(legacy_needs_pfp_sync(&[legacy_transition(
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            false,
+        )]));
+        assert!(legacy_needs_pfp_sync(&[legacy_transition(
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            false,
+        )]));
+        assert!(legacy_needs_pfp_sync(&[legacy_transition(
+            D3D12_RESOURCE_STATE_PRESENT,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            false,
+        )]));
+
+        for after in [
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_PRESENT,
+            D3D12_RESOURCE_STATE_INDEX_BUFFER,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            D3D12_RESOURCE_STATE_STREAM_OUT,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        ] {
+            assert!(
+                !legacy_needs_pfp_sync(&[legacy_transition(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, after, false)]),
+                "StateAfter {after:?} already triggers PFP_SYNC_ME"
+            );
+        }
+
+        // Mixed UAV + transition to COMMON in one unsplit batch already sets ALL_COMMANDS.
+        assert!(!legacy_needs_pfp_sync(&[
+            D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() },
+            legacy_transition(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON, false),
+        ]));
+
+        // BEGIN_ONLY is skipped by vkd3d-proton; same-state transitions can still emit a dependency.
+        assert!(!legacy_needs_pfp_sync(&[legacy_transition(
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            true,
+        )]));
+        assert!(legacy_needs_pfp_sync(&[legacy_transition(
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            false,
+        )]));
     }
 }
