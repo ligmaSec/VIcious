@@ -2274,7 +2274,12 @@ mod state {
 }
 
 fn count_draw() {
-    DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Only the present's debug line of attempted draws and dispatches
+    // reads these counters (`crate::queue`), and every recording thread
+    // would write them: a diagnostics build's.
+    if cfg!(feature = "diagnostics") {
+        DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     crate::framewaits::happened(crate::framewaits::Then::Draw);
 }
 
@@ -2349,7 +2354,9 @@ pub(crate) fn take_indirect() -> u64 {
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn count_dispatch() {
-    DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if cfg!(feature = "diagnostics") {
+        DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

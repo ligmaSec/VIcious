@@ -965,24 +965,28 @@ extern "system" fn present(
     release_held(true, Releaser::Present);
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if frame.is_power_of_two() {
-        let (draws, dispatches) = crate::list::take_counts();
-        let (drawn, dispatched) = {
-            static DRAWN: AtomicU64 = AtomicU64::new(0);
-            static DISPATCHED: AtomicU64 = AtomicU64::new(0);
-            let since = |last: &AtomicU64, now: u64| now - last.swap(now, Ordering::Relaxed);
-            (
-                since(&DRAWN, crate::draw::drawn()),
-                since(&DISPATCHED, crate::draw::dispatched()),
-            )
-        };
-        tracing::debug!(
-            frame,
-            draws,
-            drawn,
-            dispatches,
-            dispatched,
-            "present: draws and dispatches since the last line, and those run on the host"
-        );
+        // The attempts are counted in a diagnostics build only
+        // (`crate::list::count_draw`), so the line is that build's.
+        if cfg!(feature = "diagnostics") {
+            let (draws, dispatches) = crate::list::take_counts();
+            let (drawn, dispatched) = {
+                static DRAWN: AtomicU64 = AtomicU64::new(0);
+                static DISPATCHED: AtomicU64 = AtomicU64::new(0);
+                let since = |last: &AtomicU64, now: u64| now - last.swap(now, Ordering::Relaxed);
+                (
+                    since(&DRAWN, crate::draw::drawn()),
+                    since(&DISPATCHED, crate::draw::dispatched()),
+                )
+            };
+            tracing::debug!(
+                frame,
+                draws,
+                drawn,
+                dispatches,
+                dispatched,
+                "present: draws and dispatches since the last line, and those run on the host"
+            );
+        }
         if frame >= 256 {
             let (hits, misses) = crate::shader_cache::counts();
             tracing::debug!(hits, misses, "shaders: from the cache and translated so far");
