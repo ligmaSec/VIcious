@@ -151,6 +151,21 @@ fn note_keyboard_primary_at(now: u64) {
     ACTIVE.store(InputKind::Keyboard as u8, Ordering::Relaxed);
 }
 
+/// Forgets keyboard and mouse ownership (the title's keyboard and mouse
+/// were turned off): prompts follow the connected controller again.
+pub fn forget_keyboard() {
+    LAST_KBD_PRIMARY_MS.store(0, Ordering::Relaxed);
+    let _ = ACTIVE.compare_exchange(InputKind::Keyboard as u8, UNSET, Ordering::Relaxed, Ordering::Relaxed);
+}
+
+/// Forgets controller ownership (the title's controllers were turned off):
+/// prompts show keys.
+pub fn forget_pads() {
+    LAST_PAD_PRIMARY_MS.store(0, Ordering::Relaxed);
+    LAST_PAD_ANY_MS.store(0, Ordering::Relaxed);
+    ACTIVE.store(InputKind::Keyboard as u8, Ordering::Relaxed);
+}
+
 /// Records raw mouse look motion (counts).
 pub fn note_mouse_motion(dx: i32, dy: i32) {
     if dx.abs().saturating_add(dy.abs()) < MOUSE_JITTER_COUNTS {
@@ -214,6 +229,25 @@ mod tests {
         LAST_MOUSE_LOOK_MS.store(0, Ordering::Relaxed);
         HOST_PAD_PRESENT.store(false, Ordering::Relaxed);
         CONNECTED_FAMILIES.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn forgetting_one_input_hands_the_prompts_to_the_other() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        reset();
+        note_keyboard_primary_at(1_000);
+        forget_keyboard();
+        assert_eq!(ACTIVE.load(Ordering::Relaxed), UNSET);
+        assert_eq!(LAST_KBD_PRIMARY_MS.load(Ordering::Relaxed), 0);
+
+        note_pad_at(PadFamily::Xbox, true, 2_000);
+        forget_keyboard();
+        assert_eq!(active(), InputKind::Xbox);
+
+        forget_pads();
+        assert_eq!(active(), InputKind::Keyboard);
+        assert_eq!(LAST_PAD_PRIMARY_MS.load(Ordering::Relaxed), 0);
+        reset();
     }
 
     #[test]

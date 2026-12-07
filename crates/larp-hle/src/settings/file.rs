@@ -206,6 +206,7 @@ mod tests {
         let text = default_text();
         assert!(text.contains("[controls]"));
         for key in [
+            "input_method",
             "mouse_sensitivity",
             "mouse_invert_y",
             "wheel_sensitivity",

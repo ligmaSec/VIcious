@@ -61,6 +61,10 @@ pub enum Target {
     HdrPeak,
     /// The brightness of SDR white (paper white) under HDR output, in nits.
     HdrPaperWhite,
+    /// What the title takes input from (`larp_hle`
+    /// `gameinput::set_input_method`): 0 auto, 1 controller, 2 mouse and
+    /// keyboard.
+    InputMethod,
     /// Native mouse camera look, radians per mouse count.
     MouseSensitivity,
     /// Native mouse camera look, vertical axis inverted.
@@ -103,6 +107,7 @@ impl Target {
             Target::HdrTonemapper => Some("title"),
             Target::HdrPeak => Some("1000"),
             Target::HdrPaperWhite => Some("203"),
+            Target::InputMethod => Some("auto"),
             Target::MouseSensitivity => Some("0.0015"),
             Target::MouseInvertY => Some("off"),
             Target::WheelSensitivity => Some("0.008"),
@@ -112,6 +117,14 @@ impl Target {
             Target::DlcUltimateEdition | Target::DlcViceCityPack => Some("launcher"),
             Target::FovScale => Some("1"),
         }
+    }
+
+    /// Whether the layer's default is itself one of the option's modes:
+    /// the menu names it alone (`auto`, not `default (auto)`) and
+    /// `settings.ini` takes that name for `default`, so it is not listed
+    /// twice.
+    pub const fn default_is_a_mode(self) -> bool {
+        matches!(self, Target::InputMethod)
     }
 
     /// Whether it sets fields of the title's settings block (else it is one
@@ -131,6 +144,7 @@ impl Target {
             | Target::HdrTonemapper
             | Target::HdrPeak
             | Target::HdrPaperWhite
+            | Target::InputMethod
             | Target::MouseSensitivity
             | Target::MouseInvertY
             | Target::WheelSensitivity
@@ -646,6 +660,17 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LARP_SPEAKER_GAIN_DB"),
+    },
+    Setting {
+        key: "input_method",
+        page: Page::Controls,
+        label: "Input method",
+        about: "auto: all input. controller: keyboard and mouse do nothing in the game. mouse and keyboard: controllers do nothing, with no rumble or trigger effects. This menu always takes all input.",
+        target: Target::InputMethod,
+        // `auto` is the default (`default_is_a_mode`).
+        choices: &[c("controller", 1.0), c("mouse and keyboard", 2.0)],
+        when: When::Now,
+        env: Some("LARP_INPUT_METHOD"),
     },
     Setting {
         key: "mouse_sensitivity",

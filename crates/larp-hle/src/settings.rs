@@ -89,7 +89,13 @@ impl Opt {
     fn text(&self, pick: Pick) -> String {
         match pick {
             Some(i) => self.def.choices[i].text.to_owned(),
-            None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
+            None if let Some(ours) = self.def.target.layer_default() => {
+                if self.def.target.default_is_a_mode() {
+                    ours.to_owned()
+                } else {
+                    format!("default ({ours})")
+                }
+            }
             None => match self.title {
                 Some(v) => format!("title ({})", self.number(v)),
                 None => "title".to_owned(),
@@ -273,7 +279,9 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 /// The choice of `s` whose text is `value` (any case) or whose number it
 /// is; `Some(None)` for `default`, `None` if it is neither.
 fn parse(s: &Setting, value: &str) -> Option<Pick> {
-    if value.eq_ignore_ascii_case("default") {
+    if value.eq_ignore_ascii_case("default")
+        || (s.target.default_is_a_mode() && s.target.layer_default().is_some_and(|d| d.eq_ignore_ascii_case(value)))
+    {
         return Some(None);
     }
     if let Some(i) = s
@@ -380,6 +388,14 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             .parse::<f64>()
             .ok()
             .filter(|v| v.is_finite() && (0.0001..=0.05).contains(v)),
+        // auto, controller, or mouse and keyboard, in any case and order,
+        // with spaces, `-` or `_` between words.
+        Target::InputMethod => match text.trim().to_ascii_lowercase().replace(['-', '_'], " ").as_str() {
+            "auto" | "" => Some(0.0),
+            "controller" | "controllers" | "pad" | "gamepad" => Some(1.0),
+            "mouse and keyboard" | "keyboard and mouse" | "keyboard" | "kbm" | "mkb" => Some(2.0),
+            _ => None,
+        },
         Target::MouseInvertY => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" => Some(0.0),
             "1" | "on" | "true" => Some(1.0),
@@ -447,6 +463,14 @@ fn ours(target: Target, value: Option<f64>) {
             // manager ([`asking`]).
             QUEUED.store(true, Ordering::Release);
         }
+        Target::InputMethod => {
+            use crate::modules::gameinput::{InputMethod, set_input_method};
+            set_input_method(match value.map(|v| v.round() as u32) {
+                Some(1) => InputMethod::Controller,
+                Some(2) => InputMethod::KeyboardMouse,
+                _ => InputMethod::Auto,
+            });
+        }
         Target::MouseSensitivity => {
             crate::modules::gameinput::mouse::set_sensitivity(value.unwrap_or(0.0015) as f32);
         }
@@ -501,7 +525,8 @@ fn ours_status(target: Target) -> String {
         Target::Prompts => crate::modules::prompts::status(),
         Target::DlcUltimateEdition => crate::modules::xstore::dlc_status(crate::modules::xstore::Dlc::UltimateEdition),
         Target::DlcViceCityPack => crate::modules::xstore::dlc_status(crate::modules::xstore::Dlc::ViceCityPack),
-        Target::MouseSensitivity
+        Target::InputMethod
+        | Target::MouseSensitivity
         | Target::MouseInvertY
         | Target::WheelSensitivity
         | Target::VehicleAutoCentre
@@ -912,6 +937,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::HdrTonemapper
             | Target::HdrPeak
             | Target::HdrPaperWhite
+            | Target::InputMethod
             | Target::MouseSensitivity
             | Target::MouseInvertY
             | Target::WheelSensitivity
@@ -951,6 +977,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::HdrTonemapper
             | Target::HdrPeak
             | Target::HdrPaperWhite
+            | Target::InputMethod
             | Target::MouseSensitivity
             | Target::MouseInvertY
             | Target::WheelSensitivity

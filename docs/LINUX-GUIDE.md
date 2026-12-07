@@ -61,7 +61,7 @@ Supported Sony IDs (`VID 0x054C`): DualSense (`0x0CE6`), DualSense Edge (`0x0DF2
 
 ### Raw Mouse & Keyboard Bindings
 
-- **1:1 raw mouse camera look** (`NATIVE_MOUSE=1` default) with live sensitivity (`MOUSE_SENS`), Y-invert (`MOUSE_INVERT_Y`), quick-select wheel sensitivity (`WHEEL_SENS`), vehicle auto-centre (`VEHICLE_AUTO_CENTRE=auto|off|on`), and menu/map mouse support (`MENU_MOUSE=1`).
+- **1:1 raw mouse camera look** (`NATIVE_MOUSE=1` default) with live sensitivity (`MOUSE_SENS`), Y-invert (`MOUSE_INVERT_Y`), quick-select wheel sensitivity (`WHEEL_SENS`), vehicle auto-centre (`VEHICLE_AUTO_CENTRE=auto|off|on`), and menu/map mouse support (`MENU_MOUSE=1`). `INPUT_METHOD=auto|controller|keyboard` (also in `F10` → **Controls**, live) picks what the game takes input from: `controller` ignores keyboard and mouse and leaves the cursor free, `keyboard` ignores controllers and stops their rumble and DualSense trigger effects and haptics. The F10 menu, F9 and Alt+Enter work with any.
 - **Live bindings:** Rebind keys directly in `F10` → **Bindings** or edit `data/bindings.ini` while the game runs (reloaded automatically). Point `BINDINGS=/path/to/bindings.ini` to a custom file, or set `BINDINGS_ONLY=1` to disable legacy hardcoded fallback keys.
 
 ---

@@ -155,9 +155,11 @@ fn image_bytes(base: usize, rva: usize, n: usize) -> &'static [u8] {
     unsafe { std::slice::from_raw_parts((base + rva) as *const u8, n) }
 }
 
-/// Current menu/map mouse mode (`UiMode::None` while in-world or F10 is open).
+/// Current menu/map mouse mode (`UiMode::None` while in-world, while F10 is
+/// open, or with the title's keyboard and mouse off).
 pub fn ui_mode() -> UiMode {
     if !MENUS_ON.load(Ordering::Relaxed)
+        || !super::keyboard_mouse()
         || crate::settings::menu_suppressed()
         || larp_gpu::pipeline::holding_input()
         || larp_gpu::overlay::boot::active()

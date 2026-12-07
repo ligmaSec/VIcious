@@ -5,7 +5,9 @@
 //! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
 //! too. A poll thread turns host state into readings (a new one per change)
 //! and runs device callbacks on connect and disconnect. `LARP_INPUT_SCRIPT`
-//! plays a script of presses on host slot 0 (`script`).
+//! plays a script of presses on host slot 0 (`script`). The `input_method`
+//! option can leave the title only controllers or only the keyboard and
+//! mouse ([`set_input_method`]).
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
 // would trust.
@@ -15,7 +17,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -93,6 +95,78 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
     (b'F', LEFT_STICK),
     (b'H', RIGHT_STICK),
 ];
+
+/// What the title takes input from (the `input_method` option).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum InputMethod {
+    /// Controllers, keyboard and mouse together.
+    Auto = 0,
+    /// Controllers only: the keyboard device reads no keys, keys and mouse
+    /// drive no pad, and the mouse neither looks, presses, scrolls nor
+    /// moves a menu or map cursor, nor is the cursor held in the window
+    /// (`mouse`).
+    Controller = 1,
+    /// Keyboard and mouse only: controllers stay connected but read at
+    /// rest, and give no feedback (rumble, a DualSense's trigger effects
+    /// and haptics).
+    KeyboardMouse = 2,
+}
+
+static INPUT_METHOD: AtomicU8 = AtomicU8::new(InputMethod::Auto as u8);
+
+pub fn input_method() -> InputMethod {
+    match INPUT_METHOD.load(Ordering::Relaxed) {
+        1 => InputMethod::Controller,
+        2 => InputMethod::KeyboardMouse,
+        _ => InputMethod::Auto,
+    }
+}
+
+/// Whether the title gets the keyboard and mouse.
+pub fn keyboard_mouse() -> bool {
+    input_method() != InputMethod::Controller
+}
+
+/// Whether the title gets the controllers.
+pub fn controllers() -> bool {
+    input_method() != InputMethod::KeyboardMouse
+}
+
+/// Sets what the title takes input from. The layer's own input (F7 to
+/// F10, its menu by keyboard, mouse or controller) is served before this
+/// and works whatever the method.
+pub fn set_input_method(method: InputMethod) {
+    if INPUT_METHOD.swap(method as u8, Ordering::Relaxed) != method as u8 {
+        tracing::info!(?method, "input: method for the title");
+        // Nothing held or queued from before carries across the change.
+        mouse::clear_all();
+        menumouse::reset();
+        // A controller the title does not read gives no feedback either.
+        larp_loader::sony_pad::set_feedback(method != InputMethod::KeyboardMouse);
+        // Prompts follow what the title now reads.
+        match method {
+            InputMethod::Auto => {}
+            InputMethod::Controller => arbiter::forget_keyboard(),
+            InputMethod::KeyboardMouse => arbiter::forget_pads(),
+        }
+    }
+}
+
+/// What of the host's input the title gets, by `method`, after the layer's
+/// own menu has had it: controllers only, no keys; keyboard and mouse
+/// only, pads at rest (still connected, so nothing comes or goes).
+fn title_input(
+    method: InputMethod,
+    pads: [Option<PadState>; PADS],
+    keys: Vec<KeyState>,
+) -> ([Option<PadState>; PADS], Vec<KeyState>) {
+    match method {
+        InputMethod::Auto => (pads, keys),
+        InputMethod::Controller => (pads, Vec::new()),
+        InputMethod::KeyboardMouse => (pads.map(|p| p.map(|_| PadState::default())), keys),
+    }
+}
 
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[repr(C)]
@@ -389,7 +463,7 @@ fn held_at_menu(
     let pad_pressed = pads.iter().flatten().any(|p| p.buttons != 0);
     let alt_held = keys.iter().any(|k| matches!(k.virtual_key, 0x12 | 0xA4 | 0xA5));
     let key_pressed = !alt_held && keys.iter().any(|k| !is_boot_ignored_key(k.virtual_key));
-    let mouse_pressed = mouse::any_button_down();
+    let mouse_pressed = keyboard_mouse() && mouse::any_button_down();
     let any_continue = pad_pressed || key_pressed || mouse_pressed;
 
     if suppressed || larp_gpu::pipeline::holding_input() {
@@ -760,7 +834,12 @@ impl Hub {
         arbiter::update_connected_pads(has_xbox, has_ps);
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
-        let (pads, keys, suppressed) = held_at_menu(menu_input(pads, perf_key(keys)));
+        let (pads, keys, suppressed) = menu_input(pads, perf_key(keys));
+        // The layer's menu has had the input; what the title does not take
+        // reaches nothing after it (the boot screen's continue press
+        // included).
+        let (pads, keys) = title_input(input_method(), pads, keys);
+        let (pads, keys, suppressed) = held_at_menu((pads, keys, suppressed));
         mouse::sync_capture(crate::settings::menu_open(), radial::menu_or_paused());
         let events = self
             .state()
@@ -816,17 +895,25 @@ impl State {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         let any_pad = pads.iter().any(Option::is_some);
+        let method = input_method();
         // Skip arbiter updates and mouse/keyboard gameplay bindings while the
         // F10 overlay or pipeline gate is suppressing title input.
         let typed = if suppressed {
             PadState::default()
         } else {
-            for (slot, pad) in pads.iter().enumerate() {
-                if let Some(pad) = pad {
-                    arbiter::note_pad(families[slot], pad);
+            if method != InputMethod::KeyboardMouse {
+                for (slot, pad) in pads.iter().enumerate() {
+                    if let Some(pad) = pad {
+                        arbiter::note_pad(families[slot], pad);
+                    }
                 }
             }
-            fallback(&keys)
+            // The mouse too: `fallback` reads its buttons and wheel.
+            if method != InputMethod::Controller {
+                fallback(&keys)
+            } else {
+                PadState::default()
+            }
         };
         for (slot, pad) in pads.into_iter().enumerate() {
             let pad = pad.map(|p| with_keys(p, &typed));
@@ -1320,7 +1407,9 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         // SAFETY: checked non-null; four motor levels.
         unsafe { *params }
     };
-    let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
+    // A controller the title does not read does not rumble either.
+    let on = if controllers() { 1.0 } else { 0.0 };
+    let speed = |level: f32| (level.clamp(0.0, 1.0) * on * f32::from(u16::MAX)) as u16;
     // The call returns at once, as the API's does: the levels are left for
     // the rumble thread, which sets the newest on the host. The title calls
     // this from its input update; the host's call can block, and under the
@@ -1469,6 +1558,80 @@ pub(crate) fn module() -> HleModule {
             name: "#1",
             address: GameInputCreate as *const () as usize,
         }],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn newest(state: &State, index: usize) -> Option<&Value> {
+        state.slots[index].history.back().map(|r| &r.value)
+    }
+
+    const W: KeyState = KeyState {
+        scan_code: 0x11,
+        code_point: 0,
+        virtual_key: b'W',
+        dead_key: false,
+    };
+    const PAD: PadState = PadState {
+        buttons: A,
+        left_trigger: 0.0,
+        right_trigger: 0.0,
+        left_x: 0.5,
+        left_y: 0.0,
+        right_x: 0.0,
+        right_y: 0.0,
+    };
+
+    #[test]
+    fn each_method_leaves_the_title_its_own_input() {
+        let pads = [Some(PAD), None, None, None];
+        let (p, k) = title_input(InputMethod::Auto, pads, vec![W]);
+        assert_eq!((p, k), (pads, vec![W]));
+        let (p, k) = title_input(InputMethod::Controller, pads, vec![W]);
+        assert_eq!((p, k), (pads, Vec::new()));
+        // The pad stays connected, at rest: the title sees nothing come or go.
+        let (p, k) = title_input(InputMethod::KeyboardMouse, pads, vec![W]);
+        assert_eq!((p, k), ([Some(PadState::default()), None, None, None], vec![W]));
+    }
+
+    #[test]
+    fn controller_method_leaves_the_title_pads_alone() {
+        let _arbiter = arbiter::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let _mouse = mouse::tests::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        /// Puts the method back however the test ends.
+        struct Auto;
+        impl Drop for Auto {
+            fn drop(&mut self) {
+                set_input_method(InputMethod::Auto);
+            }
+        }
+        let devices: [Device; DEVICES] = std::array::from_fn(Device::new);
+        let mut state = State {
+            slots: Default::default(),
+            callbacks: Vec::new(),
+            pending: Vec::new(),
+            running: Vec::new(),
+        };
+        let families = [arbiter::PadFamily::Xbox; PADS];
+
+        set_input_method(InputMethod::Controller);
+        let _auto = Auto;
+        let poll = |state: &mut State, pads| {
+            let (pads, keys) = title_input(input_method(), pads, vec![W]);
+            state.poll(&devices, pads, families, keys, false);
+        };
+        // A pad: it reads as it is, W held on the keyboard reaches nothing.
+        poll(&mut state, [Some(PAD), None, None, None]);
+        assert!(newest(&state, 0) == Some(&Value::Pad(PAD)));
+        assert!(newest(&state, KEYBOARD) == Some(&Value::Keys(Vec::new())));
+        assert!(!state.slots[FALLBACK].connected);
+        // No pad: the stand-in pad is there, at rest.
+        poll(&mut state, [None; PADS]);
+        assert!(newest(&state, FALLBACK) == Some(&Value::Pad(PadState::default())));
+        assert!(newest(&state, KEYBOARD) == Some(&Value::Keys(Vec::new())));
     }
 }
 

@@ -169,6 +169,7 @@ static OUT: LazyLock<(Mutex<SharedOut>, Condvar)> = LazyLock::new(|| (Mutex::def
 static RUMBLE: AtomicU32 = AtomicU32::new(0);
 static ACTIVE_KIND: AtomicU32 = AtomicU32::new(0);
 static HAPTICS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static FEEDBACK: AtomicBool = AtomicBool::new(true);
 static SPEAKER_ROUTING: AtomicBool = AtomicBool::new(false);
 static STOPPING: AtomicBool = AtomicBool::new(false);
 static SHUTDOWN_RAN: AtomicBool = AtomicBool::new(false);
@@ -246,6 +247,20 @@ pub fn dualsense_usb_present() -> bool {
         && find_sony_pads()
             .iter()
             .any(|dev| dev.kind == PadKind::DualSense && !dev.bluetooth)
+}
+
+/// Whether the title's feedback reaches the pad: rumble, trigger effects
+/// and haptics audio ([`crate::haptics`]). Off while the title takes no
+/// controllers (`larp_hle`'s input method `mouse and keyboard`): rumble
+/// stops and the triggers are let go. The light bar and the speaker stay.
+pub fn set_feedback(on: bool) {
+    if FEEDBACK.swap(on, Ordering::Relaxed) != on {
+        refresh_output();
+    }
+}
+
+pub fn feedback() -> bool {
+    FEEDBACK.load(Ordering::Relaxed)
 }
 
 pub fn set_haptics_active(active: bool) {
@@ -1108,7 +1123,16 @@ fn writer_thread() {
         }
 
         if let (Some(h), Some(dev)) = (handle, current.as_ref()) {
-            let r = RUMBLE.load(Ordering::Relaxed);
+            let feedback = feedback();
+            let r = if feedback { RUMBLE.load(Ordering::Relaxed) } else { 0 };
+            let out = if feedback {
+                out
+            } else {
+                Output {
+                    triggers: [Some(Trigger::Off), Some(Trigger::Off)],
+                    ..out
+                }
+            };
             let audio_haptics = dev.kind == PadKind::DualSense
                 && !dev.bluetooth
                 && HAPTICS_ACTIVE.load(Ordering::Relaxed);
