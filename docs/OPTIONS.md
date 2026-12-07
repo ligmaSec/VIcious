@@ -199,6 +199,7 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 | `LARP_SHADER_REPLACE` | `<exe>/shader-replace` or `../../shader-replace` | Override directory containing compiled `.dxil` replacement shaders. |
 | `LARP_SHADER_SAVE` | unset | Directory to dump raw `.cdxil` and translated `.dxil` shaders by hash. |
 | `LARP_SKIP_PIPELINES` | unset | Skip pre-warming listed pipeline hashes. |
+| `LARP_WORKER_STACK_MB` | `64` under Wine, else system default | Stack reservation size in MiB for pipeline compilation worker threads (`0` uses the system default; capped at `1024`). |
 | `LARP_DXIL` | auto | Explicit path to `dxil.dll` for `larp translate --validate`. |
 | `LARP_HOST_MAX_WAVE` / `LARP_VIEW_LIMIT` / `LARP_EMIT_DUMP` / `LARP_WARP` | unset | Offline `larp translate` overrides (simulate wave size, view heap cap, dump emitted DXIL, or test pipelines on WARP). |
 

@@ -1232,15 +1232,36 @@ fn worker_count() -> usize {
     workers
 }
 
+/// The pipeline workers' stack size, if not the default (2 MiB).
+///
+/// The host driver compiles on these threads. Under Wine that is
+/// vkd3d-proton's DXIL to SPIR-V translation, which another build of this
+/// layer saw recurse past 2 MiB on some of the title's programs: a stack
+/// overflow on a worker ends the process. `LARP_WORKER_STACK_MB=<n>` sets
+/// the size (`0`: the default); unset, 64 MiB under Wine and the default
+/// elsewhere. It is reserved, not committed: address space, not memory.
+fn worker_stack() -> Option<usize> {
+    let mb = std::env::var("LARP_WORKER_STACK_MB").ok().and_then(|v| v.trim().parse::<usize>().ok());
+    match mb {
+        Some(0) => None,
+        Some(mb) => Some(mb.min(1024) << 20),
+        None => crate::host::on_wine().then_some(64 << 20),
+    }
+}
+
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
         let workers = worker_count();
+        let stack = worker_stack();
         for i in 0..workers {
-            let spawned = std::thread::Builder::new()
-                .name(format!("larp-pipelines-{i}"))
+            let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
+            if let Some(stack) = stack {
+                builder = builder.stack_size(stack);
+            }
+            let spawned = builder
                 .spawn(|| {
                     // Below the title's own threads (loading, recording).
                     // SAFETY: a plain call on our own thread.
