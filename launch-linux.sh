@@ -107,10 +107,13 @@ Optional environment variables:
                                        (RX 6000) with RADV: read copies of positions through an SRV
                                        (default: 0; unset on such a card, the launcher names it
                                        in a note; 0 hides the note)
-  BARRIER_PFP_SYNC=1                   Experimental opt-in workaround for AMD RDNA2 (RX 6000) on
-                                       Mesa 26.3+ RADV: add SYNC_INDEX_INPUT to DIRECT barriers so
-                                       RADV emits PFP_SYNC_ME (LARP_BARRIER_PFP_SYNC=1; default: 0;
-                                       0 hides the RDNA2 launcher note)
+  BARRIER_PFP_SYNC=1|0                 AMD RDNA2 (RX 6000) Mesa 26.3+ RADV workaround: inject
+                                       SYNC_INDEX_INPUT on DIRECT barriers so RADV emits PFP_SYNC_ME
+                                       (LARP_BARRIER_PFP_SYNC; auto-enabled on RDNA2 + unpatched
+                                       Mesa 26.3+, off elsewhere; 0 forces off and skips the prompt)
+  RDNA2_MESA_FIX=rollback|patch|ignore Non-interactive choice for RDNA2 on unpatched Mesa 26.3+:
+                                       rollback (build per-game RADV 26.2.6), patch (build per-game
+                                       patched RADV), or ignore (save SHA-256 and silence prompt)
   HEAP_FIRST_LANE=1|0                  RDNA2 pixel-shader heap index WaveReadLaneFirst override
                                        (default: on on AMD RDNA2, off elsewhere)
   HEAP_NONUNIFORM=default|off|<hashes> Compute shaders whose heap indices are marked non-uniform
@@ -137,6 +140,9 @@ EOF
 
 REBUILD=0
 source "$HERE/launcher-options.sh"
+if [ -f "$HERE/radv-rdna2.sh" ]; then
+  source "$HERE/radv-rdna2.sh"
+fi
 # A restart asked for from the F10 menu starts the launcher again as it was started now.
 larp_capture_launch "$@"
 SAFE_MODE=0
@@ -1300,6 +1306,7 @@ USER_DUALSENSE_ICONS_PATH="${DUALSENSE_ICONS_PATH:-${LARP_DUALSENSE_ICONS_PATH:-
 USER_PHONE_PHOTO_BACK="${PHONE_PHOTO_BACK:-${LARP_PHONE_PHOTO_BACK:-}}"
 USER_RT_COPY_SRV="${RT_COPY_SRV:-${LARP_RT_COPY_SRV:-}}"
 USER_BARRIER_PFP_SYNC="${BARRIER_PFP_SYNC:-${LARP_BARRIER_PFP_SYNC:-}}"
+RDNA2_F10_RESTARTED="${LARP_F10_RESTARTED:-0}"
 USER_HEAP_FIRST_LANE="${HEAP_FIRST_LANE:-${LARP_HEAP_FIRST_LANE:-}}"
 USER_HEAP_NONUNIFORM="${HEAP_NONUNIFORM:-${LARP_HEAP_NONUNIFORM:-}}"
 USER_MESH_COUNTS="${MESH_COUNTS:-${LARP_MESH_COUNTS:-}}"
@@ -1329,7 +1336,8 @@ USER_STREAMLINE_DIR="${STREAMLINE_DIR:-${LARP_STREAMLINE_DIR:-}}"
 # LARP_* override reaches the title unless overridden by a short-name option.
 unset LARP_CACHE_DIR LARP_DATA_DIR LARP_DLSS_PATH LARP_STREAMLINE_DIR LARP_FSR_PATH LARP_SDL_PATH \
   LARP_FRAME_RATE LARP_OWNED_DURABLES LARP_BINDINGS LARP_DUALSENSE_ICONS LARP_DUALSENSE_ICONS_PATH \
-  LARP_RELAUNCHED_FROM LARP_RELAUNCH_ARGS_FILE LARP_RELAUNCH_CWD LARP_RESTART_FILE LARP_SAFE_MODE LARP_LAUNCH_CUSTOM
+  LARP_RELAUNCHED_FROM LARP_RELAUNCH_ARGS_FILE LARP_RELAUNCH_CWD LARP_RESTART_FILE LARP_SAFE_MODE LARP_LAUNCH_CUSTOM \
+  LARP_F10_RESTARTED LARP_BARRIER_PFP_SYNC
 LARP_CACHE_DIR="$(win_path "$HERE/cache")"; export LARP_CACHE_DIR
 LARP_DATA_DIR="$(win_path "$HERE/data")"; export LARP_DATA_DIR
 if [ -n "$USER_DLSS_PATH" ]; then LARP_DLSS_PATH="$(win_path "$USER_DLSS_PATH")"; export LARP_DLSS_PATH;
@@ -1362,36 +1370,29 @@ if [ -n "$USER_SPEAKER_SCANNER" ]; then export LARP_SPEAKER_SCANNER="$USER_SPEAK
 if [ -n "$USER_PAD_EFFECTS_LOG" ]; then export LARP_PAD_EFFECTS_LOG="$USER_PAD_EFFECTS_LOG"; fi
 if [ -n "$USER_PHONE_PHOTO_BACK" ]; then export LARP_PHONE_PHOTO_BACK="$USER_PHONE_PHOTO_BACK"; fi
 if [ -n "$USER_RT_COPY_SRV" ]; then export LARP_RT_COPY_SRV="$USER_RT_COPY_SRV"; fi
-if [ -n "$USER_BARRIER_PFP_SYNC" ]; then export LARP_BARRIER_PFP_SYNC="$USER_BARRIER_PFP_SYNC"; fi
+if [ -n "$USER_BARRIER_PFP_SYNC" ]; then
+  case "$USER_BARRIER_PFP_SYNC" in
+    0|1) export LARP_BARRIER_PFP_SYNC="$USER_BARRIER_PFP_SYNC" ;;
+    *)
+      echo "warning: ignoring invalid BARRIER_PFP_SYNC='$USER_BARRIER_PFP_SYNC' (expected 0 or 1)" | tee -a "${LOG:-/dev/null}" >&2
+      USER_BARRIER_PFP_SYNC=""
+      ;;
+  esac
+fi
 if [ -n "$USER_HEAP_FIRST_LANE" ]; then export LARP_HEAP_FIRST_LANE="$USER_HEAP_FIRST_LANE"; fi
 if [ -n "$USER_HEAP_NONUNIFORM" ]; then export LARP_HEAP_NONUNIFORM="$USER_HEAP_NONUNIFORM"; fi
 if [ -n "$USER_MESH_COUNTS" ]; then export LARP_MESH_COUNTS="$USER_MESH_COUNTS"; fi
 if [ -n "$USER_CACHE_GC" ]; then export LARP_CACHE_GC="$USER_CACHE_GC"; fi
-# On an RDNA2 card with RT_COPY_SRV and/or BARRIER_PFP_SYNC neither chosen nor declined:
-# print a single concise note naming whichever opt-in workaround(s) remain un-hidden.
-# Neither is turned on automatically (setting either to 0 hides its part of the note).
-if [ "$NVIDIA_ON" -eq 0 ] && has_rdna2_gpu "$MESA_SELECT"; then
-  RDNA2_HINTS=()
-  RDNA2_HIDE=()
-  if [ -z "$USER_RT_COPY_SRV" ]; then
-    RDNA2_HINTS+=("for ray-tracing artifacts under RADV, try RT_COPY_SRV=1")
-    RDNA2_HIDE+=("RT_COPY_SRV=0")
-  fi
-  if [ -z "$USER_BARRIER_PFP_SYNC" ]; then
-    RDNA2_HINTS+=("for progressive screen-wide corruption on Mesa 26.3+ RADV (Mesa commit ed9f7acc), try BARRIER_PFP_SYNC=1 (experimental, not yet verified on RDNA2 hardware)")
-    RDNA2_HIDE+=("BARRIER_PFP_SYNC=0")
-  fi
-  if [ "${#RDNA2_HINTS[@]}" -gt 0 ]; then
-    RDNA2_HINT_TEXT="${RDNA2_HINTS[0]}"
-    if [ "${#RDNA2_HINTS[@]}" -gt 1 ]; then
-      RDNA2_HINT_TEXT="${RDNA2_HINTS[0]}; ${RDNA2_HINTS[1]}"
-    fi
-    RDNA2_HIDE_TEXT="${RDNA2_HIDE[0]}"
-    if [ "${#RDNA2_HIDE[@]}" -gt 1 ]; then
-      RDNA2_HIDE_TEXT="${RDNA2_HIDE[0]} / ${RDNA2_HIDE[1]}"
-    fi
-    echo "note: this is an AMD RDNA2 card (RX 6000 series): ${RDNA2_HINT_TEXT} (see docs/LINUX-GUIDE.md). ${RDNA2_HIDE_TEXT} hides this note." | tee -a "$LOG" >&2
-  fi
+# On an RDNA2 card with RT_COPY_SRV neither chosen nor declined: say that the RT
+# workaround exists (scoped strictly to ray-tracing artifacts).
+if [ -z "$USER_RT_COPY_SRV" ] && [ "$NVIDIA_ON" -eq 0 ] && has_rdna2_gpu "$MESA_SELECT"; then
+  echo "note: this is an AMD RDNA2 card (RX 6000 series): for ray-tracing artifacts under RADV, try RT_COPY_SRV=1 (see docs/LINUX-GUIDE.md). RT_COPY_SRV=0 hides this note." | tee -a "$LOG" >&2
+fi
+# On an RDNA2 card with unpatched Mesa 26.3+ RADV: auto-enable BARRIER_PFP_SYNC=1
+# (unless overridden or using a managed per-game RADV), and offer the 3-choice
+# rollback/patch/ignore prompt once per driver SHA-256 on interactive terminals.
+if declare -F larp_rdna2_mesa_check >/dev/null 2>&1; then
+  larp_rdna2_mesa_check
 fi
 # The Strix Halo UMA opt-in on another GPU, an NVIDIA card beside the Strix Halo chip
 # included: its patch does nothing there.
@@ -1529,7 +1530,11 @@ larp_custom_options_line
 if [ -n "$REPLY" ]; then export LARP_LAUNCH_CUSTOM="$REPLY"; fi
 if [ "$SAFE_MODE" = 1 ]; then export LARP_SAFE_MODE=1; fi
 
-PREFIX_CMD=("${LAUNCH_CMD[@]}" "${RUNTIME_WRAPPERS[@]}" "$WINE" "$EXE_PATH")
+WINE_ENV_PREFIX=()
+if [ -n "${MANAGED_RADV_ICD:-}" ]; then
+  WINE_ENV_PREFIX=(env "VK_DRIVER_FILES=$MANAGED_RADV_ICD")
+fi
+PREFIX_CMD=("${LAUNCH_CMD[@]}" "${RUNTIME_WRAPPERS[@]}" "${WINE_ENV_PREFIX[@]}" "$WINE" "$EXE_PATH")
 GAMESCOPE_SESSION_DIR=
 GAMESCOPE_STATUS_FILE=
 cleanup_gamescope_session() {
@@ -1570,7 +1575,8 @@ fi
   echo "[launcher] wrappers=${RUNTIME_WRAPPERS[*]:-none}"
   echo "[launcher] gamescope=${GAMESCOPE_CMD[*]:-off}"
   echo "[launcher] gamemode=${GAMEMODE:-0} (host session when netns=isolated)"
-  echo "[launcher] mesa_icd=${VK_DRIVER_FILES:-system default}"
+  echo "[launcher] mesa_icd=${MANAGED_RADV_ICD:-${VK_DRIVER_FILES:-system default}}"
+  echo "[launcher] rdna2_radv=${RDNA2_RADV_SUMMARY:-skipped} barrier_pfp_sync=${LARP_BARRIER_PFP_SYNC:-0}$([ "${RDNA2_BARRIER_PFP_AUTO:-0}" = 1 ] && printf ' (auto)' || true)"
   echo "[launcher] vkd3d_source=$VKD3D_DIR"
   echo "[launcher] proton=$PROTON"
   echo "[launcher] options frame_rate=${OPT_FRAME_RATE:-settings.ini} stream_budget=$OPT_STREAM_BUDGET licenses=${LICENSES:-none} owned_durables=$OPT_OWNED_DURABLES"
@@ -1613,7 +1619,7 @@ if [ -n "$RESTART_MODE" ]; then
   if [ "$REBUILD" = 1 ]; then LARP_START_ENV+=("LARP_EXE=$EXE_PATH"); fi
   echo "Restarting from the F10 menu ($RESTART_MODE): $SELF ${LARP_RESTART_ARGS[*]}" | tee -a "$LOG"
   cd "$LARP_START_PWD"
-  exec env -i "${LARP_START_ENV[@]}" "$BASH" "$SELF" "${LARP_RESTART_ARGS[@]}"
+  exec env -i "${LARP_START_ENV[@]}" "LARP_F10_RESTARTED=1" "$BASH" "$SELF" "${LARP_RESTART_ARGS[@]}"
 fi
 
 ELAPSED="$(( $(date +%s) - START_TS ))"

@@ -1814,7 +1814,7 @@ fn create() -> windows::core::Result<Host> {
         if crate::barriers::pfp_sync() {
             tracing::info!(
                 rdna2,
-                "barriers: experimental RDNA2 PFP_SYNC_ME workaround active (LARP_BARRIER_PFP_SYNC=1)"
+                "barriers: RDNA2 Mesa 26.3+ PFP_SYNC_ME workaround active (LARP_BARRIER_PFP_SYNC=1)"
             );
         }
         tracing::info!("host device: D3D12 device made");

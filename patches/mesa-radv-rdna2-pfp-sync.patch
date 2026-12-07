@@ -1,0 +1,17 @@
+--- a/src/amd/vulkan/radv_cs.c
++++ b/src/amd/vulkan/radv_cs.c
+@@ -41,6 +41,14 @@
+                          enum ac_rgp_flush_bits *rgp_flush_bits, enum ac_pws_acquire_point pws_acquire_point,
+                          uint64_t eop_bug_va)
+ {
++   /* Restore GFX10.3 (RDNA2) PFP_SYNC_ME on GFX queue partial/CB/DB flushes
++    * (reverts Mesa commit ed9f7acc on GFX10.3 to avoid desktop-wide corruption). */
++   if (gfx_level == GFX10_3 && cs->hw_ip == AMD_IP_GFX &&
++       (flush_bits & (AC_BARRIER_SYNC_AND_INV_CB | AC_BARRIER_SYNC_AND_INV_DB |
++                      AC_BARRIER_SYNC_VS | AC_BARRIER_SYNC_PS | AC_BARRIER_SYNC_CS))) {
++      flush_bits |= AC_BARRIER_PFP_SYNC_ME;
++   }
++
+    struct ac_barrier_state barrier = {
+       .flags = flush_bits,
+       .pws_acquire_point = pws_acquire_point,

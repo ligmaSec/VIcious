@@ -136,13 +136,14 @@ const VKD3D_IMAGE_BARRIER_BATCH_LIMIT: usize = 64;
 const PFP_SYNC_GLOBAL: Global =
     Global { sync: [SYNC_INDEX_INPUT, SYNC_INDEX_INPUT], access: [ACCESS_INDEX_BUFFER, ACCESS_INDEX_BUFFER] };
 
-/// `LARP_BARRIER_PFP_SYNC=1`: experimental opt-in workaround for AMD RDNA2
-/// (GFX10.3) under Mesa 26.3+ RADV, where Mesa commit `ed9f7acc` removed
-/// unconditional `PFP_SYNC_ME` from GFX10 cache flushes and only dirties it
-/// when `dstStageMask` includes a PFP-consuming stage (`INDEX_INPUT`,
-/// `DRAW_INDIRECT`, `COPY_INDIRECT`, `CONDITIONAL_RENDERING`,
-/// `COMMAND_PREPROCESS`, or `ACCELERATION_STRUCTURE_BUILD`/`_COPY`). Off by
-/// default.
+/// `LARP_BARRIER_PFP_SYNC=1`: workaround for AMD RDNA2 (GFX10.3) under Mesa
+/// 26.3+ RADV, where Mesa commit `ed9f7acc` removed unconditional `PFP_SYNC_ME`
+/// from GFX10 cache flushes and only dirties it when `dstStageMask` includes a
+/// PFP-consuming stage (`INDEX_INPUT`, `DRAW_INDIRECT`, `COPY_INDIRECT`,
+/// `CONDITIONAL_RENDERING`, `COMMAND_PREPROCESS`, or
+/// `ACCELERATION_STRUCTURE_BUILD`/`_COPY`). Off by default in `larp.exe`
+/// itself; `launch-linux.sh` auto-enables it on RDNA2 when an unpatched Mesa
+/// 26.3+ RADV driver is active.
 pub(crate) fn pfp_sync() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_BARRIER_PFP_SYNC").is_ok_and(|v| v.trim() == "1"))

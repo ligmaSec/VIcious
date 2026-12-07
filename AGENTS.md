@@ -49,7 +49,7 @@ Follow this file as the single source of truth for agents working in this reposi
 | [`crates/larp-pipeline`](crates/larp-pipeline) | Offline user-side asset conversion. |
 | [`crates/larp-tracy`](crates/larp-tracy) | Optional Tracy profiler instrumentation (`--profile tracy --features tracy`). |
 | [`shaders/replace/`](shaders/replace/) | Hand-written HLSL replacement shaders and `.views`/`.interface` manifests (read [`shaders/replace/README.md`](shaders/replace/README.md) before touching any file here). |
-| [`start.sh`](start.sh), [`launch-linux.sh`](launch-linux.sh), [`launcher-options.sh`](launcher-options.sh), [`launcher-preload.sh`](launcher-preload.sh), [`gamemode-session.sh`](gamemode-session.sh) | Linux Proton launcher, `options.ini` parser, Steam preload sanitizer, and GameMode/netns bridge. |
+| [`start.sh`](start.sh), [`launch-linux.sh`](launch-linux.sh), [`launcher-options.sh`](launcher-options.sh), [`launcher-preload.sh`](launcher-preload.sh), [`gamemode-session.sh`](gamemode-session.sh), [`gamescope-session.sh`](gamescope-session.sh), [`radv-rdna2.sh`](radv-rdna2.sh), [`radv-build.sh`](radv-build.sh) | Linux Proton launcher, `options.ini` parser, Steam preload sanitizer, GameMode/gamescope session helpers, and RDNA 2 Mesa 26.3+ RADV detection/builder. |
 | [`build.sh`](build.sh) | Linux → `x86_64-pc-windows-msvc` cross-compiler and license-gated SDK/DLL fetcher. |
 | [`patches/`](patches/), [`vkd3d-proton/`](vkd3d-proton/), [`vkd3d-proton-strix-halo/`](vkd3d-proton-strix-halo/) | AMD RADV / Strix Halo `vkd3d-proton` & `dxil-spirv` patches and prebuilt DLLs. |
 | [`tools/`](tools/) | Python unit tests for scripts (`test-*.py`) and C hardware probes (`tools/probe/`). |
@@ -72,11 +72,12 @@ cargo test -p larp-core -p larp-pe -p larp-formats -p larp-shader -p larp-game -
 mkdir -p cache/build-work
 python3 tools/test-launcher-options.py
 python3 tools/test-launcher-preload.py
+python3 tools/test-radv-rdna2.py
 python3 tools/test-build-dxc.py
 
 # 4. Shell syntax & lint
-bash -n build.sh start.sh launch-linux.sh launcher-options.sh launcher-preload.sh gamemode-session.sh
-shellcheck build.sh start.sh launch-linux.sh launcher-options.sh launcher-preload.sh gamemode-session.sh
+bash -n build.sh start.sh launch-linux.sh launcher-options.sh launcher-preload.sh gamemode-session.sh gamescope-session.sh radv-rdna2.sh radv-build.sh
+shellcheck build.sh start.sh launch-linux.sh launcher-options.sh launcher-preload.sh gamemode-session.sh gamescope-session.sh radv-rdna2.sh radv-build.sh
 
 # 5. Config dry-run (no Wine / no game required)
 ./start.sh --check-config

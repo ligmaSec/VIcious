@@ -856,46 +856,58 @@ sys.exit(0)
             ({'BARRIER_PFP_SYNC': '1'}, '<1>'),
             ({'LARP_BARRIER_PFP_SYNC': '1'}, '<1>'),
             ({'BARRIER_PFP_SYNC': '0', 'LARP_BARRIER_PFP_SYNC': '1'}, '<0>'),
+            ({'BARRIER_PFP_SYNC': 'true'}, '<unset>'),
+            ({'LARP_BARRIER_PFP_SYNC': 'yes'}, '<unset>'),
         ):
             with self.subTest(env_in=env_in):
                 env = {'PATH': os.environ['PATH'], **env_in}
                 r = subprocess.run(['bash', '-euo', 'pipefail', '-c', snippet], env=env, text=True, capture_output=True)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual(r.stdout.strip(), expected)
-        # Safe mode must clear both the short alias and the LARP_* override.
-        r = self.launcher(['--safe'], 'game_dir=/games/title\n', {'BARRIER_PFP_SYNC': '1', 'LARP_BARRIER_PFP_SYNC': '1'})
+        # Safe mode must clear the short aliases, RDNA2_MESA_FIX, Vulkan loader filters,
+        # and LARP_BARRIER_PFP_SYNC, while ignoring internal LARP_F10_RESTARTED.
+        r = self.launcher(
+            ['--safe'],
+            'game_dir=/games/title\n',
+            {
+                'BARRIER_PFP_SYNC': '1',
+                'LARP_BARRIER_PFP_SYNC': '1',
+                'RDNA2_MESA_FIX': 'patch',
+                'VK_ADD_DRIVER_FILES': '/tmp/extra.json',
+                'VK_LOADER_DRIVERS_SELECT': 'radeon*',
+                'LARP_F10_RESTARTED': '1',
+            },
+        )
         self.assertEqual(r.returncode, 0, r.stderr)
         lines = r.stdout.splitlines()
         self.assertIn('SAFE_MODE_NOT_USED=BARRIER_PFP_SYNC=1', lines)
         self.assertIn('SAFE_MODE_NOT_USED=LARP_BARRIER_PFP_SYNC=1', lines)
+        self.assertIn('SAFE_MODE_NOT_USED=RDNA2_MESA_FIX=patch', lines)
+        self.assertIn('SAFE_MODE_NOT_USED=VK_ADD_DRIVER_FILES=/tmp/extra.json', lines)
+        self.assertIn('SAFE_MODE_NOT_USED=VK_LOADER_DRIVERS_SELECT=radeon*', lines)
+        self.assertNotIn('SAFE_MODE_NOT_USED=LARP_F10_RESTARTED=1', lines)
 
-    def test_rdna2_launcher_note_merges_and_hides_independently(self):
+    def test_rdna2_rt_note_is_scoped_and_hidden_by_zero(self):
         source = (ROOT / 'launch-linux.sh').read_text()
-        start = source.index('# On an RDNA2 card with RT_COPY_SRV and/or BARRIER_PFP_SYNC')
-        end = source.index('# The Strix Halo UMA opt-in on another GPU', start)
+        start = source.index('# On an RDNA2 card with RT_COPY_SRV neither chosen nor declined:')
+        end = source.index('# On an RDNA2 card with unpatched Mesa 26.3+ RADV:', start)
         block = source[start:end]
-        for rt_val, pfp_val, expect_rt, expect_pfp in (
-            ('', '', True, True),
-            ('0', '', False, True),
-            ('', '0', True, False),
-            ('0', '0', False, False),
-            ('1', '1', False, False),
-        ):
-            with self.subTest(rt=rt_val, pfp=pfp_val):
+        for rt_val, expect_rt in (('', True), ('0', False), ('1', False)):
+            with self.subTest(rt=rt_val):
                 script = (
                     'NVIDIA_ON=0; MESA_SELECT=""; LOG=/dev/null; '
                     'has_rdna2_gpu() { return 0; }; '
-                    f'USER_RT_COPY_SRV="{rt_val}"; USER_BARRIER_PFP_SYNC="{pfp_val}";\n'
+                    f'USER_RT_COPY_SRV="{rt_val}";\n'
                     + block
                 )
-                r = subprocess.run(['bash', '-euo', 'pipefail', '-c', script], text=True, capture_output=True)
+                r = subprocess.run(['bash', '-euo', 'pipefail', '-c', script], stdin=subprocess.DEVNULL, text=True, capture_output=True)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 lines = [l for l in r.stderr.splitlines() if l.strip()]
-                if not expect_rt and not expect_pfp:
+                if not expect_rt:
                     self.assertEqual(lines, [])
                 else:
                     self.assertEqual(len(lines), 1, lines)
-                    self.assertEqual('RT_COPY_SRV=1' in lines[0], expect_rt)
-                    self.assertEqual('BARRIER_PFP_SYNC=1' in lines[0], expect_pfp)
+                    self.assertIn('RT_COPY_SRV=1', lines[0])
+                    self.assertNotIn('major graphical issues', lines[0])
 
 if __name__=='__main__': unittest.main()
