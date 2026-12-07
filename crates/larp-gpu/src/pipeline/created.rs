@@ -317,32 +317,63 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     Some(Ok((count, disk.keys.len())))
 }
 
-/// The stored containers of a file's bytes by their hash as logged, and
-/// the length up to the last whole one.
-fn parse_shaders(bytes: &[u8]) -> (HashMap<String, Vec<u8>>, u64) {
-    let mut stored = HashMap::new();
+/// Walks the whole stored shader containers in `bytes`, yielding each
+/// container's full blake3 hash and borrowed bytes, and returns the byte
+/// length up to the end of the last whole record (0 if the header is missing).
+fn visit_shaders<'a>(bytes: &'a [u8], mut f: impl FnMut(blake3::Hash, &'a [u8])) -> u64 {
     if !bytes.starts_with(SHADERS_TAG) {
-        return (stored, 0);
+        return 0;
     }
     let mut at = Reader(&bytes[SHADERS_TAG.len()..]);
     let mut whole = SHADERS_TAG.len();
     while let Some(container) = at.u32().and_then(|len| at.bytes(len as usize)) {
         whole += 4 + container.len();
-        stored.insert(blake3::hash(container).to_hex()[..16].to_owned(), container.to_vec());
+        f(blake3::hash(container), container);
     }
-    (stored, whole as u64)
+    whole as u64
 }
 
-/// The container of every shader a listed creation names, by its hash as
-/// logged, its byte length, and whether the file existed, was non-empty and
-/// parsed whole to EOF.
-pub(crate) fn containers_checked() -> (HashMap<String, Vec<u8>>, u64, bool) {
+/// The stored containers of a file's bytes by their hash as logged, and
+/// the length up to the last whole one.
+fn parse_shaders(bytes: &[u8]) -> (HashMap<String, Vec<u8>>, u64) {
+    let mut stored = HashMap::new();
+    let whole = visit_shaders(bytes, |full, container| {
+        stored.insert(full.to_hex()[..16].to_owned(), container.to_vec());
+    });
+    (stored, whole)
+}
+
+/// Raw bytes of `SHADERS_FILE` from the blob directory (empty if missing).
+pub(crate) fn container_bytes() -> Vec<u8> {
     let Some(dir) = super::blobs::dir() else {
-        return (HashMap::new(), 0, false);
+        return Vec::new();
     };
-    containers_checked_at(dir)
+    std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default()
 }
 
+/// The listed thread owns this index. Many recipes name the same shader: a
+/// repeat should neither hash its bytes again nor contend with live creations.
+pub(crate) struct ListedShaders<'a>(HashMap<String, (blake3::Hash, &'a [u8], Option<Arc<super::Shader>>)>);
+
+impl<'a> ListedShaders<'a> {
+    /// Indexes whole shader records in `bytes`, returning the index and whether
+    /// `bytes` was non-empty and parsed cleanly to EOF (required by `cache_gc`).
+    pub(crate) fn new(bytes: &'a [u8]) -> (Self, bool) {
+        let mut entries = HashMap::new();
+        let whole = visit_shaders(bytes, |full, container| {
+            entries.insert(full.to_hex()[..16].to_owned(), (full, container, None));
+        });
+        let complete = !entries.is_empty() && whole == bytes.len() as u64;
+        (Self(entries), complete)
+    }
+
+    pub(crate) fn resolve(&mut self, stage: &'static str, short: &str) -> Option<Arc<super::Shader>> {
+        let (full, bytes, held) = self.0.get_mut(short)?;
+        Some(held.get_or_insert_with(|| super::shader_hashed(stage, bytes, *full)).clone())
+    }
+}
+
+#[cfg(test)]
 fn containers_checked_at(dir: &Path) -> (HashMap<String, Vec<u8>>, u64, bool) {
     let Ok(bytes) = std::fs::read(dir.join(SHADERS_FILE)) else {
         return (HashMap::new(), 0, false);
@@ -658,6 +689,13 @@ mod tests {
         sbytes.extend_from_slice(&[99, 0, 0, 0, 1]);
         std::fs::write(dir.join(SHADERS_FILE), &sbytes).unwrap();
         assert!(!containers_checked_at(&dir).2);
+        let (mut torn_idx, torn_ok) = ListedShaders::new(&sbytes);
+        assert!(!torn_ok, "torn shader store must remain untrusted for cache GC");
+        let live = super::super::shader("pixel", blob);
+        assert!(torn_idx.resolve("pixel", "not-present").is_none());
+        for _ in 0..2 {
+            assert!(Arc::ptr_eq(&live, &torn_idx.resolve("pixel", &live.hash).unwrap()));
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

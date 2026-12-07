@@ -876,7 +876,9 @@ fn listed() {
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
         let (list, list_bytes, list_complete) = super::created::list_checked();
-        let (containers, shaders_bytes, containers_complete) = super::created::containers_checked();
+        let shader_file = super::created::container_bytes();
+        let shaders_bytes = shader_file.len() as u64;
+        let (mut stored, containers_complete) = super::created::ListedShaders::new(&shader_file);
         let (with_variant, quads_complete) = super::created::quads_checked();
         let world_reached =
             super::created::world_reached_for_snapshot(list_bytes, shaders_bytes, !with_variant.is_empty());
@@ -890,7 +892,7 @@ fn listed() {
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
                 .iter()
-                .map(|(stage, hash)| containers.get(hash).map(|container| super::shader(stage, container)))
+                .map(|(stage, hash)| stored.resolve(stage, hash))
                 .collect();
             let Some(shaders) = shaders else {
                 without_shader += 1;
