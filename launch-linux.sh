@@ -1252,6 +1252,22 @@ fi
 if [ -z "${VKD3D_STRIX_HALO_UMA:-}" ] && [ "$NVIDIA_ON" -eq 0 ] && has_strix_halo_gpu "$MESA_SELECT"; then
   echo "note: this is AMD Strix Halo graphics (Radeon 8050S/8060S). VKD3D_STRIX_HALO_UMA=1 starts the game on a vkd3d-proton build that treats its memory as shared with the CPU (see docs/LINUX-UMA-MLFG.md); it is experimental and has not been run in the game. VKD3D_STRIX_HALO_UMA=0 hides this note." | tee -a "$LOG" >&2
 fi
+# Warn when FSR upscaling/FG would be used (explicitly requested, or default on non-NVIDIA)
+# but the FidelityFX loader DLL is missing from LARP_FSR_PATH / bin/fsr/.
+if [ "$PROBE_MODE" = 0 ]; then
+  FSR_WANTED=1
+  case "${USER_UPSCALER,,}" in
+    off|0|dlss|1) FSR_WANTED=0 ;;
+    fsr|2) FSR_WANTED=1 ;;
+    *) if [ "$NVIDIA_ON" -ne 0 ]; then FSR_WANTED=0; fi ;;
+  esac
+  if [ "$FSR_WANTED" = 1 ]; then
+    FSR_CHECK_DIR="${USER_FSR_PATH:-$BIN/fsr}"
+    if [[ ! "$FSR_CHECK_DIR" =~ ^[A-Za-z]:\\ ]] && [ ! -f "$FSR_CHECK_DIR/amd_fidelityfx_loader_dx12.dll" ]; then
+      echo "warning: FSR is off: $FSR_CHECK_DIR/amd_fidelityfx_loader_dx12.dll is missing, so the game has no FSR upscaling or frame generation. Run ./build.sh and accept AMD's FidelityFX SDK licence to download it (add --prompt-licenses if you declined it before), or set LARP_FSR_PATH to a folder with amd_fidelityfx_loader_dx12.dll." | tee -a "$LOG" >&2
+    fi
+  fi
+fi
 if [ -n "$USER_DSP_PASS" ]; then export LARP_DSP_PASS="$USER_DSP_PASS"; fi
 if [ -n "$USER_DSP_PASS_GAIN" ]; then export LARP_DSP_PASS_GAIN="$USER_DSP_PASS_GAIN"; fi
 if [ -n "$USER_DSP_PASS_MAX_IR" ]; then export LARP_DSP_PASS_MAX_IR="$USER_DSP_PASS_MAX_IR"; fi

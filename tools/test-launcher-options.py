@@ -748,4 +748,31 @@ sys.exit(0)
             self.assertEqual(got['LARP_RESOLUTION'], '2560x1440')
             self.assertIsNone(got['LARP_RELAUNCH_ARGS_FILE'])
 
+    def test_launcher_warns_when_fsr_loader_missing_only_when_fsr_relevant(self):
+        cases = [
+            ('missing_default', False, {}, True),
+            ('missing_fsr_explicit', False, {'UPSCALER': 'fsr'}, True),
+            ('present_default', True, {}, False),
+            ('missing_dlss_explicit', False, {'UPSCALER': 'dlss'}, False),
+            ('missing_off_explicit', False, {'UPSCALER': 'off'}, False),
+        ]
+        for name, with_fsr, extra_env, expect_warn in cases:
+            with self.subTest(case=name):
+                with tempfile.TemporaryDirectory(dir=ROOT / 'cache/build-work', prefix=f'fsr-warn-{name}-') as folder:
+                    root, game, proton, tools = self._make_fake_launcher_root(folder)
+                    if with_fsr:
+                        fsr_dir = root / 'bin' / 'fsr'
+                        fsr_dir.mkdir(parents=True)
+                        (fsr_dir / 'amd_fidelityfx_loader_dx12.dll').write_bytes(b'MZ')
+                    env = {
+                        'PATH': f'{tools}:{os.environ["PATH"]}', 'HOME': os.environ['HOME'], 'LANG': 'C.UTF-8',
+                        'GAME_DIR': str(game), 'PROTON': str(proton), 'VKD3D_DIR': 'proton',
+                        'LARP_NO_NETNS': '1', 'NVIDIA': '0',
+                    }
+                    env.update(extra_env)
+                    r = subprocess.run(['bash', str(root / 'launch-linux.sh')], env=env, text=True, capture_output=True, timeout=15)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    has_warn = 'warning: FSR is off:' in r.stderr
+                    self.assertEqual(has_warn, expect_warn, r.stderr)
+
 if __name__=='__main__': unittest.main()
