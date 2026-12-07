@@ -30,7 +30,8 @@ Usage:
                                        are not used. No file is changed. Also the F10 menu's Restart/Quit page
   ./launch-linux.sh --fsr4-fg          Enable FSR 4 frame generation (also FSR4_FG=1; needs amdxcffx64.dll
                                        in fsr4/ or bin/fsr/). Sets FSR4_UPGRADE=1 and
-                                       DXIL_SPIRV_CONFIG=wmma_rdna3_workaround (FP8 emulated on RDNA3)
+                                       DXIL_SPIRV_CONFIG=wmma_rdna3_workaround (FP8 emulated; not
+                                       on RDNA4, which has FP8; FSR4_FG_FP8_EMULATION=1|0 forces it)
 
 options.ini supports launcher settings and Mesa/RADV/ACO/vkd3d/FSR environment
 variables. Values are literal; shell expansion is not performed.
@@ -410,6 +411,35 @@ has_strix_halo_gpu() {
     case "$(cat "$dev/class" 2>/dev/null)" in
       0x03*)
         if is_strix_halo_device "$(cat "$dev/device" 2>/dev/null)"; then
+          return 0
+        fi
+        ;;
+    esac
+  done
+  return 1
+}
+
+# Whether PCI device ID $1 (as sysfs gives it) is an AMD RDNA4 card (Navi 48 and Navi 44,
+# the RX 9000 and Radeon AI PRO R9000 series), which runs FP8 matrix work natively.
+is_rdna4_device() {
+  case "$1" in
+    0x755?|0x759?) return 0 ;;
+  esac
+  return 1
+}
+
+# Whether the game plays on an AMD RDNA4 card. $1 as for has_rdna2_gpu.
+has_rdna4_gpu() {
+  local select="${1:-}" dev
+  if [[ "$select" =~ ^0*([0-9a-f]{1,4}):0*([0-9a-f]{1,4}) ]]; then
+    [ "${BASH_REMATCH[1]}" = "1002" ] && is_rdna4_device "0x${BASH_REMATCH[2]}"
+    return
+  fi
+  for dev in /sys/bus/pci/devices/*; do
+    [ "$(cat "$dev/vendor" 2>/dev/null)" = "0x1002" ] || continue
+    case "$(cat "$dev/class" 2>/dev/null)" in
+      0x03*)
+        if is_rdna4_device "$(cat "$dev/device" 2>/dev/null)"; then
           return 0
         fi
         ;;
@@ -987,7 +1017,9 @@ done
 # request to amdxcffx64.dll only with FSR4_UPGRADE=1 (without it, frame generation stays on
 # 3.1). DXIL_SPIRV_CONFIG=wmma_rdna3_workaround has it report FP8 matrix work on RDNA3 and
 # vkd3d-proton emulate it in FP16 (the bundled build has extended emulation); larp hides it
-# again while the upscaler is made, which keeps FSR 4's upscaler on its INT8 model.
+# again while the upscaler is made, which keeps FSR 4's upscaler on its INT8 model. RDNA4
+# runs FP8 natively and is left without it, so its upscaler keeps the FP8 model.
+# FSR4_FG_FP8_EMULATION=1|0 forces it on or off.
 case "$FSR4_FG" in
   1|on|yes|true)
     if [ "$FSR4_DLL_FOUND" != 1 ]; then
@@ -995,11 +1027,20 @@ case "$FSR4_FG" in
       exit 1
     fi
     export FSR4_UPGRADE=1
-    if [ -n "${DXIL_SPIRV_CONFIG:-}" ] && [ "$DXIL_SPIRV_CONFIG" != "wmma_rdna3_workaround" ]; then
-      echo "warning: --fsr4-fg replaces DXIL_SPIRV_CONFIG=$DXIL_SPIRV_CONFIG with wmma_rdna3_workaround" >&2
+    case "${FSR4_FG_FP8_EMULATION:-auto}" in
+      1|on|yes|true) fsr4_emulate=1 ;;
+      0|off|no|false) fsr4_emulate=0 ;;
+      *) if [ "$NVIDIA_ON" -eq 0 ] && has_rdna4_gpu "$MESA_SELECT"; then fsr4_emulate=0; else fsr4_emulate=1; fi ;;
+    esac
+    if [ "$fsr4_emulate" = 1 ]; then
+      if [ -n "${DXIL_SPIRV_CONFIG:-}" ] && [ "$DXIL_SPIRV_CONFIG" != "wmma_rdna3_workaround" ]; then
+        echo "warning: --fsr4-fg replaces DXIL_SPIRV_CONFIG=$DXIL_SPIRV_CONFIG with wmma_rdna3_workaround" >&2
+      fi
+      export DXIL_SPIRV_CONFIG=wmma_rdna3_workaround
+      FSR4_FG_SHOWN=on
+    else
+      FSR4_FG_SHOWN="on (native FP8)"
     fi
-    export DXIL_SPIRV_CONFIG=wmma_rdna3_workaround
-    FSR4_FG_SHOWN=on
     ;;
   *)
     FSR4_FG_SHOWN=off
