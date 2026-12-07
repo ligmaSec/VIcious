@@ -77,7 +77,7 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 | `--options <path>` | Use a custom `options.ini` file. |
 | `--check-config` | Parse, validate, and print effective config without starting Wine or the game. |
 | `--rebuild` | Run `build.sh` first (deploying into `bin/` if `bin/larp.exe` exists), then launch that build. Incompatible with `LARP_EXE`. |
-| `--fsr4-fg` | Enable FSR 4 frame generation (`FSR4_FG=1`, `FSR4_UPGRADE=1`, `DXIL_SPIRV_CONFIG=wmma_rdna3_workaround`; requires 64-bit `amdxcffx64.dll` in `fsr4/` or `bin/fsr/`). |
+| `--fsr4-fg` | Enable FSR 4 frame generation (`FSR4_FG=1`, `FSR4_UPGRADE=1`, `DXIL_SPIRV_CONFIG=wmma_rdna3_workaround`, left out when the game surely plays on RDNA 4, see the Linux guide; `FSR4_FG_FP8_EMULATION=1` or `0` forces it on or off; requires 64-bit `amdxcffx64.dll` in `fsr4/` or `bin/fsr/`). |
 | `probe [cmd] [args...]` | Run `bin/larp-probe.exe` (built via `bash tools/probe/build.sh`) inside the same Proton/prefix/driver setup (`help`, `env`, `dxgi`, `wave`, `copy`, `copy-queue`, `fsr`, `fg [401\|402] [w h]`, `controller`). Logs to `logs/probe-*.log`. |
 | `-h`, `--help` | Print launcher usage and exit. |
 
@@ -102,6 +102,8 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 | `NVIDIA` *(env only)* | `auto` (`1` if kernel driver loaded) | `auto`, `1`, or `0`: syncs host NVIDIA NGX core (`_nvngx.dll`/`nvngx.dll`) and Proton's `dxvk-nvapi` (`nvapi64.dll`/`nvofapi64.dll`) + `DXVK_ENABLE_NVAPI=1`. |
 | `NVIDIA_WINE_DLL_DIR` *(env only)* | `nvidia/wine` beside `libGLX_nvidia.so.0` | Override directory containing the NVIDIA driver's Wine NGX DLLs. |
 | `FSR4_FG` (`ini: fsr4_fg`) | `0` | Same as `--fsr4-fg`. |
+| `FSR4_FG_FP8_EMULATION` (`ini:` exact name) | `auto` | With `--fsr4-fg`: `1` always sets `DXIL_SPIRV_CONFIG=wmma_rdna3_workaround` (FP8 emulated), `0` never does (and unsets an inherited one), `auto` leaves it out only when the game surely plays on RDNA 4: every AMD GPU is RDNA 4, or `MESA_VK_DEVICE_SELECT=1002:<device id>!` names one (`DRI_PRIME` overrides that). Integrated AMD graphics do not count unless `DRI_PRIME` or another `MESA_VK_DEVICE_SELECT` form (`integrated!`, ...) picks the GPU. |
+| `FSR4_FG_FP8_COUNT_IGPU` (`ini:` exact name) | `0` | `1` makes `FSR4_FG_FP8_EMULATION=auto` count integrated AMD graphics too, for a machine where the game plays on them beside an RDNA 4 card. |
 | `FSR4_UPGRADE`, `FSR4_MODEL`, `PROTON_FSR4_MODEL`, `MLFG_UPGRADE`, `FSR_WATERMARK`, `FSR_FG_WATERMARK` (`ini:` exact names) | unset | FSR 4 / MLFG driver & overlay switches (`FSR4_MODEL` / `PROTON_FSR4_MODEL`: `fp8`, `int8`, `int8_lite`, `int8_rdna2`). |
 | `D3DCOMPILER_47` (`ini: d3dcompiler_47`) | auto (`bin/`, beside `larp.exe`, `deps/`) | Explicit path to native 64-bit `d3dcompiler_47.dll` (aborts if invalid). |
 | `LARP_EXE` (`ini: larp_exe`) | auto (`bin/`, `target/.../release/`) | Explicit `larp.exe` path (skips stale-build check). |

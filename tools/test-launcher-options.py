@@ -123,7 +123,7 @@ class OptionsTests(unittest.TestCase):
                     r=subprocess.run(['bash','-euo','pipefail','-c',script,'test',str(ROOT),str(cfg),ifs],env={'PATH':os.environ['PATH']},capture_output=True,text=True)
                     self.assertEqual(r.returncode,0,r.stderr);self.assertEqual(r.stdout,'1|/icons')
     def test_invalid_values_are_rejected(self):
-        for text in ['console=ps5','frame_rate=45','gamemode=perhaps','unknown_option=1','[unexpected]\nconsole=series-x','stream_budget=-1','FSR4_MODEL=bad']:
+        for text in ['console=ps5','frame_rate=45','gamemode=perhaps','unknown_option=1','[unexpected]\nconsole=series-x','stream_budget=-1','FSR4_MODEL=bad','FSR4_FG_FP8_EMULATION=maybe']:
             with self.subTest(text=text):
                 r,_=self.run_options(text+'\n');self.assertNotEqual(r.returncode,0)
     def test_sections_comments_quotes_and_equals(self):

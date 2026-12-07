@@ -192,7 +192,7 @@ larp_validate_options() {
   case "${FRAME_RATE:-}" in ''|30|40|60) ;; *) larp_option_error 'frame_rate must be 30, 40 or 60 (or unset)'; return 1;; esac
   STREAM_BUDGET=${STREAM_BUDGET:-default}
   [[ $STREAM_BUDGET == default || $STREAM_BUDGET =~ ^[1-9][0-9]{0,6}$ ]] || { larp_option_error 'stream_budget must be default or a positive MB count'; return 1; }
-  for variable in GAMEMODE GAMESCOPE GAMESCOPE_VRR MANGOHUD INTRO FSR4_FG LARP_PERF_OVERLAY LARP_TRANSFER_STATS LARP_NO_NETNS VKD3D_FORCE_WAVE32 VKD3D_STRIX_HALO_UMA WINEFSYNC FSR_WATERMARK FSR_FG_WATERMARK FSR4_UPGRADE MLFG_UPGRADE LOW_LATENCY_LAYER LOW_LATENCY_LAYER_REFLEX LOW_LATENCY_LAYER_FORCE_DECOUPLED LOW_LATENCY_LAYER_SPOOF_NVIDIA SDL_JOYSTICK_DISABLE_UDEV SONY_PAD DUALSENSE_RUMBLE PHONE_PHOTO_BACK HAPTICS_LOG PAD_EFFECTS_LOG DSP_LOG; do
+  for variable in GAMEMODE GAMESCOPE GAMESCOPE_VRR MANGOHUD INTRO FSR4_FG LARP_PERF_OVERLAY LARP_TRANSFER_STATS LARP_NO_NETNS VKD3D_FORCE_WAVE32 VKD3D_STRIX_HALO_UMA FSR4_FG_FP8_COUNT_IGPU WINEFSYNC FSR_WATERMARK FSR_FG_WATERMARK FSR4_UPGRADE MLFG_UPGRADE LOW_LATENCY_LAYER LOW_LATENCY_LAYER_REFLEX LOW_LATENCY_LAYER_FORCE_DECOUPLED LOW_LATENCY_LAYER_SPOOF_NVIDIA SDL_JOYSTICK_DISABLE_UDEV SONY_PAD DUALSENSE_RUMBLE PHONE_PHOTO_BACK HAPTICS_LOG PAD_EFFECTS_LOG DSP_LOG; do
     value=${!variable-}; [[ -n $value ]] || continue
     case "${value,,}" in 1|true|yes|on) printf -v "$variable" '%s' 1;; 0|false|no|off) printf -v "$variable" '%s' 0;; *) larp_option_error "$variable must be 0 or 1 (or true/false)"; return 1;; esac
     export "${variable?}"
@@ -217,6 +217,13 @@ larp_validate_options() {
     value=${!variable-}; [[ -n $value ]] || continue; value=${value,,}
     case "$value" in fp8|int8|int8_lite|int8_rdna2) printf -v "$variable" '%s' "$value"; export "${variable?}";; *) larp_option_error "$variable must be fp8, int8, int8_lite or int8_rdna2"; return 1;; esac
   done
+  if [[ -n ${FSR4_FG_FP8_EMULATION-} ]]; then
+    FSR4_FG_FP8_EMULATION=${FSR4_FG_FP8_EMULATION,,}
+    case "$FSR4_FG_FP8_EMULATION" in
+      auto|1|0|on|off|yes|no|true|false) export FSR4_FG_FP8_EMULATION;;
+      *) larp_option_error 'FSR4_FG_FP8_EMULATION must be 1, 0 or auto'; return 1;;
+    esac
+  fi
   # Match xstore.rs presence precedence even if larp_validate_options is called directly.
   local raw_owned="${OWNED_DURABLES-${LARP_OWNED_DURABLES-${LARP_OWNED-none}}}"
   # larp_read_options has copied LARP_LICENSES into LICENSES when only it was set.
