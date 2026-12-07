@@ -428,24 +428,79 @@ is_rdna4_device() {
   return 1
 }
 
-# Whether the game plays on an AMD RDNA4 card. $1 as for has_rdna2_gpu.
+# Whether amdgpu drives PCI device $1: a card bound to vfio-pci, or to no driver, cannot run the
+# game, and Vulkan does not see it.
+amdgpu_bound() {
+  local driver
+  driver="$(readlink "$1/driver" 2>/dev/null)" || return 1
+  [ "${driver##*/}" = amdgpu ]
+}
+
+# Whether the game surely plays on an AMD RDNA4 card. Here a wrong yes costs more than a wrong
+# no (it takes away the FP8 emulation an RDNA3 card needs for frame generation), so it is
+# stricter than has_rdna2_gpu. $1 is MESA_VK_DEVICE_SELECT in lower case. Only the
+# "vendor:device!" form hides the other cards from the game, and then the card it names has to
+# be an RDNA4 card of this machine that amdgpu drives. Otherwise (no "!", where Mesa only lists
+# the named card first) every AMD display device amdgpu drives has to be RDNA4, as the game can
+# pick any of them; a named card that is not RDNA4 is a no either way. Integrated graphics (a
+# Ryzen's, beside the card) do not count, as the game does not play on them next to a card:
+# amdgpu shows board_info (Linux 6.7 and later, which RDNA4 needs anyway) only for a discrete
+# GPU, and hides it on an APU, the flag RADV reports as an integrated GPU.
+# FSR4_FG_FP8_COUNT_IGPU=1 counts them too. Mesa's device selection layer reads DRI_PRIME
+# (other than 0) before MESA_VK_DEVICE_SELECT, and it often picks integrated graphics, so with
+# it set the named card does not count and integrated graphics do. The same goes for a
+# MESA_VK_DEVICE_SELECT this does not read as vendor:device (integrated!, a PCI bus id, ...).
+# NODEVICE_SELECT turns the layer, and both variables, off. When an RDNA4 card is found beside
+# another AMD GPU that counts, RDNA4_ID is the card's device ID (7550) and RDNA4_OTHERS lists
+# the others ("0000:0c:00.0 (1002:744c)"), for the warning; RDNA4_CHOOSER is the variable that
+# picks among them ("DRI_PRIME=1") when one does.
+RDNA4_ID=
+RDNA4_OTHERS=
+RDNA4_CHOOSER=
 has_rdna4_gpu() {
-  local select="${1:-}" dev
-  if [[ "$select" =~ ^0*([0-9a-f]{1,4}):0*([0-9a-f]{1,4}) ]]; then
-    [ "${BASH_REMATCH[1]}" = "1002" ] && is_rdna4_device "0x${BASH_REMATCH[2]}"
-    return
+  local select="${1:-}" dev id only="" count_igpu="${FSR4_FG_FP8_COUNT_IGPU:-0}"
+  RDNA4_ID=
+  RDNA4_OTHERS=
+  RDNA4_CHOOSER=
+  if [ -n "${NODEVICE_SELECT:-}" ]; then
+    select=
+  elif [ -n "${DRI_PRIME:-}" ] && [ "$DRI_PRIME" != 0 ]; then
+    RDNA4_CHOOSER="DRI_PRIME=$DRI_PRIME"
+    select=
+    count_igpu=1
+  fi
+  if [[ "$select" =~ ^(0x)?0*([0-9a-f]{1,4}):(0x)?0*([0-9a-f]{1,4})(.*)$ ]]; then
+    [ "${BASH_REMATCH[2]}" = "1002" ] && is_rdna4_device "0x${BASH_REMATCH[4]}" || return 1
+    if [ "${BASH_REMATCH[5]}" = "!" ]; then
+      only="0x${BASH_REMATCH[4]}"
+    fi
+  elif [ -n "$select" ]; then
+    RDNA4_CHOOSER="MESA_VK_DEVICE_SELECT=${MESA_VK_DEVICE_SELECT:-$select}"
+    count_igpu=1
   fi
   for dev in /sys/bus/pci/devices/*; do
     [ "$(cat "$dev/vendor" 2>/dev/null)" = "0x1002" ] || continue
     case "$(cat "$dev/class" 2>/dev/null)" in
       0x03*)
-        if is_rdna4_device "$(cat "$dev/device" 2>/dev/null)"; then
-          return 0
+        id="$(cat "$dev/device" 2>/dev/null)"
+        if [ -n "$only" ]; then
+          if [ "$id" = "$only" ] && amdgpu_bound "$dev"; then
+            return 0
+          fi
+        elif ! amdgpu_bound "$dev"; then
+          :
+        elif is_rdna4_device "$id"; then
+          RDNA4_ID="${RDNA4_ID:-${id#0x}}"
+        elif [ "$count_igpu" = 1 ] || [ -e "$dev/board_info" ]; then
+          RDNA4_OTHERS="${RDNA4_OTHERS:+$RDNA4_OTHERS, }${dev##*/} (1002:${id#0x})"
         fi
         ;;
     esac
   done
-  return 1
+  if [ -n "$only" ]; then
+    return 1
+  fi
+  [ -n "$RDNA4_ID" ] && [ -z "$RDNA4_OTHERS" ]
 }
 
 proton_has_wine() {
@@ -1018,8 +1073,10 @@ done
 # 3.1). DXIL_SPIRV_CONFIG=wmma_rdna3_workaround has it report FP8 matrix work on RDNA3 and
 # vkd3d-proton emulate it in FP16 (the bundled build has extended emulation); larp hides it
 # again while the upscaler is made, which keeps FSR 4's upscaler on its INT8 model. RDNA4
-# runs FP8 natively and is left without it, so its upscaler keeps the FP8 model.
-# FSR4_FG_FP8_EMULATION=1|0 forces it on or off.
+# runs FP8 natively and is left without it, so its upscaler keeps the FP8 model; when it is
+# not clear that the game plays on RDNA4, or DXIL_SPIRV_CONFIG already asks for the
+# workaround, it stays. FSR4_FG_FP8_EMULATION=1|0 forces it on or off (checked, and lowered to
+# lower case, by larp_validate_options). dxil-spirv reads DXIL_SPIRV_CONFIG as one exact value.
 case "$FSR4_FG" in
   1|on|yes|true)
     if [ "$FSR4_DLL_FOUND" != 1 ]; then
@@ -1030,7 +1087,25 @@ case "$FSR4_FG" in
     case "${FSR4_FG_FP8_EMULATION:-auto}" in
       1|on|yes|true) fsr4_emulate=1 ;;
       0|off|no|false) fsr4_emulate=0 ;;
-      *) if [ "$NVIDIA_ON" -eq 0 ] && has_rdna4_gpu "$MESA_SELECT"; then fsr4_emulate=0; else fsr4_emulate=1; fi ;;
+      *)
+        if [ "${DXIL_SPIRV_CONFIG:-}" = wmma_rdna3_workaround ]; then
+          fsr4_emulate=1
+        elif [ "$NVIDIA_ON" -eq 0 ] && has_rdna4_gpu "$MESA_SELECT"; then
+          fsr4_emulate=0
+        else
+          fsr4_emulate=1
+          if [ -n "$RDNA4_ID" ] && [ -n "$RDNA4_OTHERS" ]; then
+            if [ -n "$RDNA4_CHOOSER" ]; then
+              rdna4_fix="If $RDNA4_CHOOSER picks the RDNA4 card, set FSR4_FG_FP8_EMULATION=0"
+            elif [ -n "${NODEVICE_SELECT:-}" ]; then
+              rdna4_fix="If the game plays on the RDNA4 card, set FSR4_FG_FP8_EMULATION=0"
+            else
+              rdna4_fix="If the game plays on the RDNA4 card, set MESA_VK_DEVICE_SELECT=1002:$RDNA4_ID! (the game then sees only that card) or FSR4_FG_FP8_EMULATION=0"
+            fi
+            echo "warning: --fsr4-fg keeps FP8 emulated, so FSR 4's upscaler stays on its INT8 model: beside the RDNA4 card (1002:$RDNA4_ID) the game may play on another AMD GPU${RDNA4_CHOOSER:+ ($RDNA4_CHOOSER chooses)}: $RDNA4_OTHERS. $rdna4_fix. If it plays on the other GPU, FSR4_FG_FP8_EMULATION=1 keeps the emulation and hides this warning." | tee -a "$LOG" >&2
+          fi
+        fi
+        ;;
     esac
     if [ "$fsr4_emulate" = 1 ]; then
       if [ -n "${DXIL_SPIRV_CONFIG:-}" ] && [ "$DXIL_SPIRV_CONFIG" != "wmma_rdna3_workaround" ]; then
@@ -1039,6 +1114,10 @@ case "$FSR4_FG" in
       export DXIL_SPIRV_CONFIG=wmma_rdna3_workaround
       FSR4_FG_SHOWN=on
     else
+      if [ "${DXIL_SPIRV_CONFIG:-}" = wmma_rdna3_workaround ]; then
+        echo "warning: FSR4_FG_FP8_EMULATION=0 unsets DXIL_SPIRV_CONFIG=wmma_rdna3_workaround" >&2
+        unset DXIL_SPIRV_CONFIG
+      fi
       FSR4_FG_SHOWN="on (native FP8)"
     fi
     ;;
