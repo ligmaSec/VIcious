@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Launcher configuration regression tests. No Wine or game is started."""
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -56,6 +57,71 @@ class OptionsTests(unittest.TestCase):
                 with self.subTest(name=name):
                     r=subprocess.run(['bash',str(ROOT/'launch-linux.sh'),'--options',str(cfg),'--check-config'],env={'PATH':os.environ['PATH'],'HOME':os.environ['HOME'],name:'none'},capture_output=True,text=True)
                     self.assertEqual(r.returncode,0,r.stderr);self.assertIn('OWNED_DURABLES=none\n',r.stdout)
+    # Options launch-linux.sh passes to the title as LARP_<name>, with an INI value, an inherited
+    # LARP_<name> value and the value expected once both are given.
+    FORWARDED={'SHADER_OPT':('fast','none','none'),'MESH_EDGE_FLAGS':('1','0','0'),'SONY_PAD':('0','true','1'),
+               'DUALSENSE_RUMBLE':('0','1','1'),'HAPTICS_GAIN_DB':('-6','3','3'),'HAPTICS_LOG':('0','1','1'),
+               'PAD_EFFECTS_LOG':('0','on','1'),'DUALSENSE_ICONS':('0','auto','auto'),
+               'DUALSENSE_ICONS_PATH':('/ini/icons','/env/icons','/env/icons'),'PHONE_PHOTO_BACK':('1','false','0'),
+               'DSP_PASS':('4','0','0'),'DSP_PASS_GAIN':('5.0','2.5','2.5'),'DSP_PASS_MAX_IR':('65536','4096','4096'),
+               'DSP_PHONE':('300,3400','0','0'),'DSP_LOG':('0','1','1')}
+    def test_forwarded_options_cover_the_launcher_list(self):
+        script='source "$1/launcher-options.sh"; printf "%s\\n" "${LARP_FORWARDED_OPTIONS[@]}"'
+        r=subprocess.run(['bash','-euo','pipefail','-c',script,'test',str(ROOT)],env={'PATH':os.environ['PATH']},capture_output=True,text=True)
+        self.assertEqual(r.returncode,0,r.stderr);self.assertEqual(sorted(r.stdout.split()),sorted(self.FORWARDED))
+        # Every short name launch-linux.sh turns into LARP_<name> and options.ini accepts under that name.
+        source=(ROOT/'launch-linux.sh').read_text()
+        names=set(re.findall(r'^USER_([A-Z0-9_]+)="\$\{\1:-\$\{LARP_\1',source,re.M))
+        names|=set(re.findall(r'\$\{([A-Z0-9_]+):-\}" \]; then export LARP_\1=',source))
+        script='source "$1/launcher-options.sh"; shift; for n; do if larp_option_target "$n" 2>/dev/null && [[ $REPLY == "$n" ]]; then printf "%s\\n" "$n"; fi; done'
+        r=subprocess.run(['bash','-euo','pipefail','-c',script,'test',str(ROOT),*sorted(names)],env={'PATH':os.environ['PATH']},capture_output=True,text=True)
+        self.assertEqual(r.returncode,0,r.stderr);self.assertEqual(sorted(r.stdout.split()),sorted(self.FORWARDED))
+    def test_larp_environment_overrides_forwarded_ini_options(self):
+        for name,(ini,env,expected) in self.FORWARDED.items():
+            with self.subTest(name=name):
+                r,_=self.run_options(f'{name.lower()} = {ini}\n',{f'LARP_{name}':env})
+                self.assertEqual(r.returncode,0,r.stderr);self.assertIn(f'\n{name}={expected}\n',r.stdout)
+                r,_=self.run_options(f'{name.lower()} = {ini}\n')
+                self.assertEqual(r.returncode,0,r.stderr);self.assertIn(f'\n{name}={ini}\n',r.stdout)
+        for env,expected in [({'SONY_PAD':'0','LARP_SONY_PAD':'1'},'0'),({'LARP_SONY_PAD':''},''),({'SONY_PAD':''},'')]:
+            with self.subTest(env=env):
+                r,_=self.run_options('sony_pad = 1\n',env)
+                self.assertEqual(r.returncode,0,r.stderr);self.assertIn(f'\nSONY_PAD={expected}\n',r.stdout)
+        r,_=self.run_options('sony_pad = 0\n',{'LARP_SONY_PAD':'maybe'})
+        self.assertNotEqual(r.returncode,0)
+    def test_larp_environment_over_ini_reaches_the_title(self):
+        source=(ROOT/'launch-linux.sh').read_text()
+        start=source.index('# Save supported user overrides before cleaning inherited LARP_* variables')
+        end=source.index('\nTITLE_WIN=',start)
+        names=['LARP_SONY_PAD','LARP_SHADER_OPT','LARP_DSP_LOG','LARP_DUALSENSE_ICONS','LARP_DUALSENSE_ICONS_PATH','LARP_FSR_PATH','LARP_DLSS_PATH','LARP_STREAMLINE_DIR']
+        with tempfile.TemporaryDirectory(dir=ROOT/'cache/build-work') as folder:
+            icons=Path(folder)/'icons';icons.mkdir()
+            cfg=Path(folder)/'options.ini'
+            cfg.write_text('sony_pad = 0\nshader_opt = fast\ndsp_log = 0\ndualsense_icons = 0\ndualsense_icons_path = /ini/icons\n'
+                           'fsr_path = /ini/fsr\ndlss_path = /ini/dlss\nstreamline_dir = /ini/sl\n')
+            script=('source "$1/launcher-options.sh"; HERE="$1"; larp_read_options "$2"; larp_validate_options; '
+                    'win_path() { printf "Z:%s" "$1"; }; BIN=/nonexistent; NVIDIA_ON=1; MESA_SELECT=; PROBE_MODE=0; WAYLAND_MODE=x11; GAME_DIR=/game; '
+                    +source[start:end]+'\nfor v in '+' '.join(names)+'; do printf "%s=<%s>\\n" "$v" "${!v-unset}"; done')
+            base={'PATH':os.environ['PATH'],'HOME':os.environ['HOME']}
+            cases=[({'LARP_SONY_PAD':'1','LARP_SHADER_OPT':'none','LARP_DUALSENSE_ICONS':'on','LARP_DUALSENSE_ICONS_PATH':str(icons),
+                     'FSR_PATH':'/env/fsr','DLSS_PATH':'rel/dlss','STREAMLINE_DIR':'/env/sl'},
+                    ['<1>','<none>','<0>','<1>',f'<Z:{icons}>','<Z:/env/fsr>',f'<Z:{folder}/rel/dlss>','<Z:/env/sl>']),
+                   ({'LARP_FSR_PATH':'/larp/fsr','LARP_DUALSENSE_ICONS':''},
+                    ['<0>','<fast>','<0>','<auto>','<unset>','<Z:/larp/fsr>','<Z:/ini/dlss>','<Z:/ini/sl>']),
+                   ({},['<0>','<fast>','<0>','<0>','<unset>','<Z:/ini/fsr>','<Z:/ini/dlss>','<Z:/ini/sl>'])]
+            for env,expected in cases:
+                with self.subTest(env=env):
+                    r=subprocess.run(['bash','-euo','pipefail','-c',script,'test',str(ROOT),str(cfg)],env={**base,**env},cwd=folder,capture_output=True,text=True)
+                    self.assertEqual(r.returncode,0,r.stderr)
+                    self.assertEqual(r.stdout,''.join(f'{n}={e}\n' for n,e in zip(names,expected)))
+    def test_forwarded_ini_keys_do_not_depend_on_ifs(self):
+        with tempfile.TemporaryDirectory(dir=ROOT/'cache/build-work') as folder:
+            cfg=Path(folder)/'options.ini';cfg.write_text('sony_pad = 1\ndualsense_icons_path = /icons\n')
+            for ifs in (',',''):
+                with self.subTest(ifs=ifs):
+                    script='source "$1/launcher-options.sh"; HERE="$1"; IFS="$3"; larp_read_options "$2"; printf "%s|%s" "$SONY_PAD" "$DUALSENSE_ICONS_PATH"'
+                    r=subprocess.run(['bash','-euo','pipefail','-c',script,'test',str(ROOT),str(cfg),ifs],env={'PATH':os.environ['PATH']},capture_output=True,text=True)
+                    self.assertEqual(r.returncode,0,r.stderr);self.assertEqual(r.stdout,'1|/icons')
     def test_invalid_values_are_rejected(self):
         for text in ['console=ps5','frame_rate=45','gamemode=perhaps','unknown_option=1','[unexpected]\nconsole=series-x','stream_budget=-1','FSR4_MODEL=bad']:
             with self.subTest(text=text):

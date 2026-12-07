@@ -4,9 +4,9 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 
 > **Precedence under `launch-linux.sh` / `start.sh`:** CLI flags (`--game-dir`, `--fsr4-fg`, etc.) > inherited environment > `options.ini` > defaults.
 >
-> **Pass-through rule:** Any inherited `LARP_*` environment variable reaches `larp.exe` unless overridden by a short-name option (in the environment or `options.ini`) or replaced by the launcher itself (`LARP_CACHE_DIR`, `LARP_DATA_DIR`, path-converted `LARP_DLSS_PATH`, `LARP_STREAMLINE_DIR`, `LARP_FSR_PATH`, `LARP_SDL_PATH`, `LARP_BINDINGS`, `LARP_DUALSENSE_ICONS_PATH`, plus `LARP_DUALSENSE_ICONS`, `LARP_OWNED_DURABLES`, `LARP_FRAME_RATE`, and internal `LARP_RELAUNCHED_FROM`). Unmanaged path variables (e.g. `LARP_CAPTURE`, `LARP_AFTERMATH_PATH`, `LARP_INPUT_SCRIPT`) pass verbatim and must already be Windows-usable paths.
+> **Pass-through rule:** Any inherited `LARP_*` environment variable reaches `larp.exe` unless the same option's short name is set to a non-empty value in the environment (`SONY_PAD` wins over `LARP_SONY_PAD`) or the launcher replaces it by the launcher itself (`LARP_CACHE_DIR`, `LARP_DATA_DIR`, path-converted `LARP_DLSS_PATH`, `LARP_STREAMLINE_DIR`, `LARP_FSR_PATH`, `LARP_SDL_PATH`, `LARP_BINDINGS`, `LARP_DUALSENSE_ICONS_PATH`, plus `LARP_DUALSENSE_ICONS`, `LARP_OWNED_DURABLES`, `LARP_FRAME_RATE`, and internal `LARP_RELAUNCHED_FROM`). Unmanaged path variables (e.g. `LARP_CAPTURE`, `LARP_AFTERMATH_PATH`, `LARP_INPUT_SCRIPT`) pass verbatim and must already be Windows-usable paths. `options.ini` never overrides an inherited `LARP_*` variable: for the short-name keys the launcher hands to the title as `LARP_<name>` (`shader_opt`, `mesh_edge_flags`, `sony_pad`, `dualsense_*`, `haptics_*`, `pad_effects_log`, `phone_photo_back`, `dsp_*`), an inherited `LARP_<name>`, even an empty one, wins over the INI and is checked like the short name (an invalid value stops the launch).
 >
-> **Environment vs. `options.ini`:** Most short aliases (`RESOLUTION`, `HDR*`, `RUMBLE_GAIN`, `SPEAKER*`, `PROMPTS`, `NATIVE_MOUSE`, `BINDINGS*`, `CACHE_GC`, `HEAP_*`, `MESH_COUNTS`, `RT_COPY_SRV`, `FSR_FG_PROXY`, etc.) are **environment-only** — putting an unaccepted key in `options.ini` aborts launch with `unknown option`. Keys accepted in `options.ini` are explicitly tagged **`ini:`** below. Conversely, `fsr_path`, `dlss_path`, and `streamline_dir` are **`options.ini`-only** (the launcher reads only `LARP_FSR_PATH`, `LARP_DLSS_PATH`, and `LARP_STREAMLINE_DIR` from the environment; `STREAMLINE_DIR` in the environment is `build.sh`'s fetch destination, not a runtime launcher alias).
+> **Environment vs. `options.ini`:** Most short aliases (`RESOLUTION`, `HDR*`, `RUMBLE_GAIN`, `SPEAKER*`, `PROMPTS`, `NATIVE_MOUSE`, `BINDINGS*`, `CACHE_GC`, `HEAP_*`, `MESH_COUNTS`, `RT_COPY_SRV`, `FSR_FG_PROXY`, etc.) are **environment-only** — putting an unaccepted key in `options.ini` aborts launch with `unknown option`. Keys accepted in `options.ini` are explicitly tagged **`ini:`** below. `FSR_PATH`, `DLSS_PATH` and `STREAMLINE_DIR` are read from the environment like `SDL_PATH` (short name first, then the `LARP_*` name), as Linux paths. `STREAMLINE_DIR` is also where `build.sh` puts Streamline's DLLs, so one setting serves both.
 >
 > **Legacy compatibility fallbacks:** Several modules still accept legacy `VICTORY_*` or `DARNER_*` fallbacks (such as `DARNER_MNK_BINDINGS`, `DARNER_BINDINGS_ONLY`, `DARNER_NATIVE_MOUSE`) for migration compatibility; prefer the canonical `LARP_*` names below.
 
@@ -60,7 +60,7 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 | `D3DCOMPILER_47` | unset | Path to an existing native 64-bit `d3dcompiler_47.dll`. |
 | `D3DCOMPILER_VERSION` | `10.0.26100.7705` | `Microsoft.Windows.SDK.CPP` NuGet version (a custom version also requires `D3DCOMPILER_SHA256`). |
 | `FSR_ACCEPT_LICENSE` / `DLSS_ACCEPT_LICENSE` / `STREAMLINE_ACCEPT_LICENSE` | prompt | `1` accepts the respective vendor license and downloads the optional `F10` runtime DLLs; `0` skips. |
-| `FSR_DIR` / `DLSS_DIR` / `STREAMLINE_DIR` | `./bin/fsr`, `./bin/dlss`, `./bin/streamline` | Build-time fetch destinations for AMD FidelityFX (`2.4.0`), NVIDIA DLSS (`310.9.16`), and NVIDIA Streamline (`2.14.16`) DLLs. *(Note: `STREAMLINE_DIR` in the environment affects `build.sh` — including `--rebuild` — not the runtime launcher.)* |
+| `FSR_DIR` / `DLSS_DIR` / `STREAMLINE_DIR` | `./bin/fsr`, `./bin/dlss`, `./bin/streamline` | Build-time fetch destinations for AMD FidelityFX (`2.4.0`), NVIDIA DLSS (`310.9.16`), and NVIDIA Streamline (`2.14.16`) DLLs. *(Note: `STREAMLINE_DIR` in the environment is also the folder the launcher loads Streamline from.)* |
 | `FSR_VERSION` / `DLSS_VERSION` / `STREAMLINE_VERSION` | `2.4.0` / `310.9.16` / `2.14.16` | Override fetched SDK release versions (matching SHA-256 overrides required if changed). |
 
 ---
@@ -176,12 +176,12 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 | `LARP_BOOT_SCREEN` | auto (on with `-skipToIIS`, off with `INTRO=1`) | Full-screen OLED Event Horizon boot/pipeline-progress screen (`1` forces on, `0` disables and shows the compact top progress bar). |
 | `LARP_PERF_OVERLAY` (ini: `perf_overlay`) | `0` | Set `1` to display the `F9` performance panel immediately at startup. |
 | `LARP_HDR_UI_WHITE` (env: `HDR_UI_WHITE`) | paper white | Brightness of SDR UI planes and layer overlays in nits (`80`–`1000`, HDR10 only; no `F10` row). |
-| `LARP_DLSS_PATH` (ini: `dlss_path`) | `bin/dlss` | Folder containing `nvngx_dlss.dll`. |
+| `LARP_DLSS_PATH` (env/ini: `DLSS_PATH` / `dlss_path`) | `bin/dlss` | Folder containing `nvngx_dlss.dll`. |
 | `LARP_DLSS_PRESET` | `M` | DLSS render preset letter or number. |
 | `LARP_DLSS_JITTER` | default | Set `negate` to invert DLSS jitter sign. |
 | `LARP_DLSS_LOG` | `0` | Set `1` to enable verbose NVIDIA NGX/DLSS logging. |
-| `LARP_STREAMLINE_DIR` (ini: `streamline_dir`) | `bin/streamline` | Folder containing NVIDIA Streamline DLLs (`sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll`, `nvngx_dlssg.dll`). |
-| `LARP_FSR_PATH` (ini: `fsr_path`) | `bin/fsr` | Folder containing 64-bit FidelityFX DX12 DLLs (`amd_fidelityfx_loader_dx12.dll`, `..._upscaler_dx12.dll`, `..._framegeneration_dx12.dll`). |
+| `LARP_STREAMLINE_DIR` (env/ini: `STREAMLINE_DIR` / `streamline_dir`) | `bin/streamline` | Folder containing NVIDIA Streamline DLLs (`sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll`, `nvngx_dlssg.dll`). |
+| `LARP_FSR_PATH` (env/ini: `FSR_PATH` / `fsr_path`) | `bin/fsr` | Folder containing 64-bit FidelityFX DX12 DLLs (`amd_fidelityfx_loader_dx12.dll`, `..._upscaler_dx12.dll`, `..._framegeneration_dx12.dll`). |
 | `LARP_FSR_FG_PROXY` (env: `FSR_FG_PROXY`) | `0` | Set `1` to route FSR frame generation through AMD's swap-chain proxy. |
 | `LARP_FSR_SWAPCHAIN_VERSION` (env: `FSR_SWAPCHAIN_VERSION`) | newest | Substring selector for choosing a specific FSR swap-chain provider version. |
 | `LARP_PHONE_PHOTO_BACK` (env/ini: `PHONE_PHOTO_BACK` / `phone_photo_back`) | `1` | Set `0` to disable `960x536` linear RGBA8 phone-camera GPU→CPU readback. |

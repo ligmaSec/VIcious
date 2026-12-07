@@ -191,17 +191,32 @@ keys. Every page has the same size.
 `LARP_PERF_OVERLAY` (alias `perf_overlay`) accepts a boolean and shows the
 layer performance panel at startup. F9 toggles it while playing.
 
-Any `LARP_*` variable in the environment reaches the title unless a short-name
-option (in the environment or `options.ini`) sets it, or the launcher replaces
-it itself (`LARP_CACHE_DIR`, `LARP_DATA_DIR`, the path variables it converts to
-Windows form: `LARP_DLSS_PATH`, `LARP_STREAMLINE_DIR`, `LARP_FSR_PATH`,
+Any `LARP_*` variable in the environment reaches the title unless the same
+option's short name is set to a non-empty value in the environment (`SONY_PAD`
+wins over `LARP_SONY_PAD`), or the launcher replaces it itself
+(`LARP_CACHE_DIR`, `LARP_DATA_DIR`, the path variables it converts to Windows
+form: `LARP_DLSS_PATH`, `LARP_STREAMLINE_DIR`, `LARP_FSR_PATH`,
 `LARP_SDL_PATH`, `LARP_BINDINGS`, `LARP_DUALSENSE_ICONS_PATH`, plus
 `LARP_DUALSENSE_ICONS`, `LARP_OWNED_DURABLES`, `LARP_FRAME_RATE` and the
 internal `LARP_RELAUNCHED_FROM` / `LARP_RELAUNCH_ARGS_FILE` /
 `LARP_RELAUNCH_CWD`). For example,
 `LARP_LOG=debug ./launch-linux.sh` sets the title's log filter. Unmanaged path
 variables (such as `LARP_AFTERMATH_PATH` or `LARP_INPUT_SCRIPT`) are passed
-verbatim and must already be Windows-usable paths.
+verbatim and must already be Windows-usable paths. `SDL_PATH`, `FSR_PATH`,
+`DLSS_PATH` and `STREAMLINE_DIR` are read as Linux paths like their `LARP_*`
+names.
+
+`options.ini` never overrides an inherited `LARP_*` variable. For the
+short-name options the launcher hands to the title as `LARP_<name>`
+(`shader_opt`, `mesh_edge_flags`, `sony_pad`, `dualsense_rumble`,
+`haptics_gain_db`, `haptics_log`, `pad_effects_log`, `dualsense_icons`,
+`dualsense_icons_path`, `phone_photo_back`, `dsp_pass`, `dsp_pass_gain`,
+`dsp_pass_max_ir`, `dsp_phone`, `dsp_log`), an inherited `LARP_<name>` counts
+as the environment setting the option: it wins over `options.ini` and is
+checked and normalized like the short name (`LARP_SONY_PAD=true` reaches the
+title as `1`; an invalid value stops the launch). An empty one counts as set,
+as for `owned_durables`: it keeps `options.ini` out and leaves the title's
+default.
 
 Steam's inherited gameoverlayrenderer preload entries are removed at the
 start of start.sh and launch-linux.sh. This disables Steam Overlay injection
