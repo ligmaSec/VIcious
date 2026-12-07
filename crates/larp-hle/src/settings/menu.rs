@@ -1216,6 +1216,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn upscaler_mode_native_sets_one_to_one_scale_and_fits_the_menu() {
+        let def = larp_game::settings::SETTINGS
+            .iter()
+            .find(|d| d.key == "upscaler_mode")
+            .expect("upscaler_mode setting");
+        let lines = wrap(def.about, usize::from(COLUMNS - 2));
+        assert!(lines.len() <= ABOUT_ROWS, "upscaler_mode about takes {} lines", lines.len());
+
+        let native_idx = super::super::parse(def, "native").flatten().expect("native choice");
+        assert_eq!(def.choices[native_idx].text, "native");
+        assert!((def.choices[native_idx].value - 1.0).abs() < 1e-9);
+        assert_eq!(super::super::parse(def, "1"), Some(Some(native_idx)));
+        assert_eq!(super::super::parse(def, "1.0"), Some(Some(native_idx)));
+
+        let editing = format!("< {} >", def.choices[native_idx].text);
+        assert!(VALUE_AT as usize + editing.len() < WHEN_AT as usize);
+    }
+
     /// A state with every option at default, as a run with an empty file
     /// starts.
     fn fresh(name: &str) -> State {
