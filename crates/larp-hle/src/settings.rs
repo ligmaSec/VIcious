@@ -295,11 +295,16 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
     let text = std::env::var(var).ok()?;
     let value = match s.target {
-        Target::UpscalerScale => text
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|v| (0.33..=1.0).contains(v)),
+        // One of the mode's names, as the menu and settings.ini have them
+        // (`performance`), or a scale.
+        Target::UpscalerScale => {
+            let text = text.trim();
+            s.choices
+                .iter()
+                .find(|c| c.text.eq_ignore_ascii_case(text))
+                .map(|c| c.value)
+                .or_else(|| text.parse::<f64>().ok().filter(|v| (0.33..=1.0).contains(v)))
+        }
         Target::Field { .. } => text
             .trim()
             .parse::<u32>()

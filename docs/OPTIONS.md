@@ -130,7 +130,7 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 | **Picture** | `fov_scale` | `0.8`–`2.0` (`0.5`–`2.0` via env/file; default `1`) | Live | `LARP_FOV_SCALE` (env: `FOV_SCALE`) |
 | **Picture** | `frame_rate` | `30`, `40` (reports 120 Hz pacing), `60` | Live | `LARP_FRAME_RATE` (env/ini: `FRAME_RATE` / `frame_rate`) |
 | **Picture** | `upscaler` | `off`, `dlss`, `fsr` (default: DLSS if available, else FSR) | Frame reset | `LARP_UPSCALER` (env: `UPSCALER`) |
-| **Picture** | `upscaler_mode` | `quality` (`0.667`), `balanced` (`0.58`), `performance` (`0.5`), `ultra performance` (`0.333`) | Frame reset | `LARP_UPSCALER_SCALE` |
+| **Picture** | `upscaler_mode` | `native` (`1.0`), `quality` (`0.667`), `balanced` (`0.58`), `performance` (`0.5`), `ultra performance` (`0.333`) | Frame reset | `LARP_UPSCALER_SCALE` (mode name, any case, or `0.33`–`1.0`) |
 | **Picture** | `upscaler_sharpening` | `off`, `0.1`–`1` | Live | `LARP_SHARPENING` |
 | **Picture** | `frame_generation` | `off`, `2x`, `3x`, `4x` (requires DLSS/FSR upscaling; FSR generates `2x`) | Live | `LARP_FRAME_GENERATION` |
 | **Picture** | `frame_generator` | `dlss`, `fsr` | Live | `LARP_FRAME_GENERATOR` |
