@@ -324,7 +324,13 @@ fn menu_input(
         .iter()
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
+    // The pad's chord for F10: View and Menu together (neither has a menu
+    // action of its own, so closing the menu cannot flip pages).
+    const TOGGLE_CHORD: u32 = VIEW | MENU;
     for pad in pads.iter().flatten() {
+        if pad.buttons & TOGGLE_CHORD == TOGGLE_CHORD {
+            held |= menu::TOGGLE;
+        }
         held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
         // The left stick as a d-pad.
         for (on, action) in [(pad.left_y > 0.5, menu::UP), (pad.left_y < -0.5, menu::DOWN), (pad.left_x < -0.5, menu::LEFT), (pad.left_x > 0.5, menu::RIGHT)] {

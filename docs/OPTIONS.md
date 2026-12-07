@@ -122,7 +122,7 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 
 ## 4. In-Game `F10` Menu & `settings.ini`
 
-`F10` opens the 5-page settings menu (**Picture**, **Controls**, **Bindings**, **DLC**, **Untested**) and writes changes immediately to `settings.ini`. Bound `LARP_*` environment variables override `settings.ini` and display as `"environment"` in the menu.
+`F10` (or **View+Menu** on a controller) opens the 6-page settings menu (**Picture**, **Controls**, **Keys**, **DLC**, **Untested**, **Restart/Quit**) and writes changes immediately to `settings.ini`. Bound `LARP_*` environment variables override `settings.ini` and display as `"environment"` in the menu.
 
 | Page | `settings.ini` Key | Choices / Default | Effect Timing | Env Override (short env alias / `ini:` key) |
 |---|---|---|---|---|
