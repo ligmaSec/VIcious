@@ -330,9 +330,105 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
 /// of the process it replaces.
 const RELAUNCHED_FROM: &str = "LARP_RELAUNCHED_FROM";
 
-/// Starts `larp` again with `args` (after the title has suspended); the
-/// new process waits until this one has ended.
+/// Set by `gamescope-session.sh`: host-visible file where `XLaunchNewGame`
+/// publishes the replacement `larp.exe` working directory and argv
+/// (NUL-delimited: `cwd\0arg0\0arg1\0...`) so the session script runs the
+/// replacement directly in the same gamescope window.
+const RELAUNCH_ARGS_FILE: &str = "LARP_RELAUNCH_ARGS_FILE";
+
+/// Set by `gamescope-session.sh` on a supervised `XLaunchNewGame` replacement:
+/// the previous process's working directory to restore before reading `exe`.
+const RELAUNCH_CWD: &str = "LARP_RELAUNCH_CWD";
+
+fn relaunch_args_file() -> Option<std::path::PathBuf> {
+    std::env::var_os(RELAUNCH_ARGS_FILE)
+        .filter(|f| !f.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+fn temp_sibling(path: &std::path::Path) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".tmp.{}", std::process::id()));
+    std::path::PathBuf::from(name)
+}
+
+fn write_relaunch_args(
+    path: &std::path::Path,
+    cwd: Option<&std::path::Path>,
+    args: &[std::ffi::OsString],
+) -> std::io::Result<()> {
+    if args.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "relaunch argv is empty",
+        ));
+    }
+    let mut payload = Vec::new();
+    let cwd_text = match cwd {
+        Some(dir) => {
+            let Some(text) = dir.to_str() else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "relaunch cwd is not valid UTF-8",
+                ));
+            };
+            if text.as_bytes().contains(&0) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "relaunch cwd contains NUL",
+                ));
+            }
+            text
+        }
+        None => "",
+    };
+    payload.extend_from_slice(cwd_text.as_bytes());
+    payload.push(0);
+    for arg in args {
+        let Some(text) = arg.to_str() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "relaunch argument is not valid UTF-8",
+            ));
+        };
+        if text.as_bytes().contains(&0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "relaunch argument contains NUL",
+            ));
+        }
+        payload.extend_from_slice(text.as_bytes());
+        payload.push(0);
+    }
+    let tmp = temp_sibling(path);
+    if let Err(e) = std::fs::write(&tmp, &payload) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Starts `larp` again with `args` (after the title has suspended); when
+/// supervised by `gamescope-session.sh`, hands the replacement cwd and argv to
+/// the session script so it runs the next copy directly; otherwise spawns a new
+/// process that waits until this one has ended.
 pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
+    if let Some(file) = relaunch_args_file() {
+        let cwd = std::env::current_dir().ok();
+        match write_relaunch_args(&file, cwd.as_deref(), &args) {
+            Ok(()) => {
+                tracing::info!(file = %file.display(), ?cwd, ?args, "relaunch: handed off to gamescope session");
+            }
+            Err(e) => {
+                tracing::warn!(%e, file = %file.display(), "relaunch: failed to write session request, the title just ends");
+            }
+        }
+        return;
+    }
     use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
     let mut me: HANDLE = std::ptr::null_mut();
     // SAFETY: an inheritable duplicate of our own process handle.
@@ -361,9 +457,19 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
     }
 }
 
-/// In a relaunched `larp`: waits (30 s at most) for the process it
+/// In a relaunched `larp`: restores the previous working directory when handed
+/// off by `gamescope-session.sh`, and waits (30 s at most) for the process it
 /// replaces to be gone, so the two never share the title's files.
 pub fn wait_for_previous() {
+    if let Some(cwd) = std::env::var_os(RELAUNCH_CWD) {
+        // SAFETY: removing our own variable before any other thread reads it.
+        unsafe { std::env::remove_var(RELAUNCH_CWD) };
+        if !cwd.is_empty()
+            && let Err(e) = std::env::set_current_dir(&cwd)
+        {
+            tracing::warn!(%e, ?cwd, "relaunch: failed to restore working directory");
+        }
+    }
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::Threading::WaitForSingleObject;
     let Some(handle) = std::env::var(RELAUNCHED_FROM)
@@ -453,5 +559,56 @@ pub(crate) fn module() -> HleModule {
             hle_export!(CreateWindowExW),
             hle_export!(CreateWindowExA),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_relaunch_args_publishes_nul_delimited_record_atomically() {
+        let dir = std::env::temp_dir().join(format!(
+            "larp-lifecycle-relaunch-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("relaunch-args");
+        std::fs::write(&target, b"stale\0").unwrap();
+
+        let args: Vec<std::ffi::OsString> = [
+            "run",
+            r"Z:\games\my title\game_scarlett_master.exe",
+            "--execute",
+            "--",
+            "-arg",
+            "two words",
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect();
+
+        write_relaunch_args(
+            &target,
+            Some(std::path::Path::new(r"Z:\games\my title")),
+            &args,
+        )
+        .unwrap();
+        let raw = std::fs::read(&target).unwrap();
+        assert_eq!(
+            raw,
+            b"Z:\\games\\my title\0run\0Z:\\games\\my title\\game_scarlett_master.exe\0--execute\0--\0-arg\0two words\0"
+        );
+        assert!(!temp_sibling(&target).exists());
+
+        assert!(write_relaunch_args(&target, None, &[]).is_err());
+        let with_nul = vec![std::ffi::OsString::from("bad\0arg")];
+        assert!(write_relaunch_args(&target, None, &with_nul).is_err());
+        assert!(
+            write_relaunch_args(&target, Some(std::path::Path::new("bad\0dir")), &args).is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

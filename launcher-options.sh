@@ -460,3 +460,39 @@ larp_restart_request() {
   word=${word%$'\r'}
   case "$word" in restart|safe) REPLY=$word ;; esac
 }
+# Resolve the final exit code of a gamescope-wrapped launch:
+#   $1 = gamescope's own exit code
+#   $2 = exit-status file written atomically by gamescope-session.sh
+# Sets REPLY (final exit code), GAMESCOPE_EXIT_STATE (ok|missing|malformed),
+# and GAMESCOPE_WINE_RC (parsed integer when ok, else empty). When gamescope
+# exited 0 (masking its child's status), a valid non-zero Wine status replaces
+# it; otherwise gamescope's own status is kept, and missing/malformed records
+# are distinguished from a confirmed Wine exit of 0.
+larp_gamescope_exit_status() {
+  local gamescope_rc=$1 file=$2 raw= bad_bytes=0
+  local -a lines=()
+  REPLY=$gamescope_rc
+  GAMESCOPE_WINE_RC=
+  if [[ -z $file || ! -f $file ]]; then
+    GAMESCOPE_EXIT_STATE=missing
+    return 0
+  fi
+  # Reject NUL bytes or any non-digit / non-newline characters before mapfile,
+  # because Bash strips/truncates at NUL and wraps integers past 64 bits.
+  bad_bytes=$(LC_ALL=C tr -d '0-9\r\n' < "$file" 2>/dev/null | wc -c) || bad_bytes=1
+  if (( bad_bytes == 0 )); then
+    mapfile -t lines < "$file" 2>/dev/null || true
+    if (( ${#lines[@]} == 1 )); then
+      raw=${lines[0]%$'\r'}
+      if [[ $raw =~ ^[0-9]{1,3}$ ]] && (( 10#$raw >= 0 && 10#$raw <= 255 )); then
+        GAMESCOPE_EXIT_STATE=ok
+        GAMESCOPE_WINE_RC=$((10#$raw))
+        if (( gamescope_rc == 0 && GAMESCOPE_WINE_RC != 0 )); then
+          REPLY=$GAMESCOPE_WINE_RC
+        fi
+        return 0
+      fi
+    fi
+  fi
+  GAMESCOPE_EXIT_STATE=malformed
+}

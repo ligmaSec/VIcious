@@ -3,7 +3,9 @@
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -259,7 +261,7 @@ class OptionsTests(unittest.TestCase):
         end = source.index('if [ -n "$USER_SONY_PAD" ]', start)
         check_child = (
             "bash -c 'for v in LARP_LOG LARP_D3D12_DEBUG LARP_CACHE_DIR LARP_FRAME_RATE "
-            "LARP_OWNED_DURABLES LARP_DLSS_PATH LARP_FSR_PATH LARP_RESOLUTION LARP_RELAUNCHED_FROM; "
+            "LARP_OWNED_DURABLES LARP_DLSS_PATH LARP_FSR_PATH LARP_RESOLUTION LARP_RELAUNCHED_FROM LARP_RELAUNCH_ARGS_FILE LARP_RELAUNCH_CWD; "
             "do printf \"%s=<%s>\\n\" \"$v\" \"${!v-unset}\"; done'"
         )
         script = ('win_path() { printf "Z:%s" "$1"; }; HERE=/example; BIN=/nonexistent; OPT_FRAME_RATE=; OPT_OWNED_DURABLES=none; '
@@ -267,12 +269,14 @@ class OptionsTests(unittest.TestCase):
                   + '\n' + check_child)
         env = {'PATH': os.environ['PATH'], 'LARP_LOG': 'debug', 'LARP_D3D12_DEBUG': '1', 'LARP_CACHE_DIR': 'C:\\stale',
                'LARP_FRAME_RATE': '30', 'LARP_OWNED_DURABLES': 'STALE1', 'LARP_DLSS_PATH': '/opt/dlss',
-               'LARP_FSR_PATH': '', 'LARP_RELAUNCHED_FROM': '1234', 'RESOLUTION': '2560x1440', 'LARP_RESOLUTION': '1280x720'}
+               'LARP_FSR_PATH': '', 'LARP_RELAUNCHED_FROM': '1234', 'LARP_RELAUNCH_ARGS_FILE': 'Z:/stale/relaunch',
+               'LARP_RELAUNCH_CWD': 'Z:/stale/cwd', 'RESOLUTION': '2560x1440', 'LARP_RESOLUTION': '1280x720'}
         result = subprocess.run(['bash', '-euo', 'pipefail', '-c', script], env=env, text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, 'LARP_LOG=<debug>\nLARP_D3D12_DEBUG=<1>\nLARP_CACHE_DIR=<Z:/example/cache>\n'
                          'LARP_FRAME_RATE=<unset>\nLARP_OWNED_DURABLES=<none>\nLARP_DLSS_PATH=<Z:/opt/dlss>\n'
-                         'LARP_FSR_PATH=<unset>\nLARP_RESOLUTION=<2560x1440>\nLARP_RELAUNCHED_FROM=<unset>\n')
+                         'LARP_FSR_PATH=<unset>\nLARP_RESOLUTION=<2560x1440>\nLARP_RELAUNCHED_FROM=<unset>\n'
+                         'LARP_RELAUNCH_ARGS_FILE=<unset>\nLARP_RELAUNCH_CWD=<unset>\n')
 
     def test_streamline_dir_option(self):
         r,_=self.run_options('streamline_dir=bin/sl\n');self.assertEqual(r.returncode,0,r.stderr);self.assertIn(f'LARP_STREAMLINE_DIR={ROOT}/bin/sl\n',r.stdout)
@@ -300,5 +304,448 @@ class OptionsTests(unittest.TestCase):
         script='source "$1/launcher-options.sh"; GAMEMODE=0; MANGOHUD=0; larp_runtime_wrappers; printf "%s" "${#RUNTIME_WRAPPERS[@]}"'
         r=subprocess.run(['/bin/bash','-euo','pipefail','-c',script,'test',str(ROOT)],env={'PATH':'/nonexistent','HOME':os.environ['HOME']},capture_output=True,text=True)
         self.assertEqual(r.returncode,0,r.stderr);self.assertEqual(r.stdout,'0')
+
+    def _run_under_fake_reaper(self, reaper_name, cmd, env=None, mask_status=True):
+        """Run `cmd` as direct child of a Linux subreaper named `reaper_name`."""
+        driver = """
+import ctypes, os, subprocess, sys
+PR_SET_NAME = 15
+PR_SET_CHILD_SUBREAPER = 36
+libc = ctypes.CDLL(None, use_errno=True)
+name = sys.argv[1].encode('utf-8')[:15] + b'\\x00'
+if libc.prctl(PR_SET_NAME, ctypes.c_char_p(name), 0, 0, 0) != 0:
+    raise OSError(ctypes.get_errno(), 'PR_SET_NAME failed')
+if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+    raise OSError(ctypes.get_errno(), 'PR_SET_CHILD_SUBREAPER failed')
+mask = sys.argv[2] == '1'
+p = subprocess.Popen(sys.argv[3:])
+rc = p.wait()
+# Reap any adopted orphans that have already exited without blocking forever.
+while True:
+    try:
+        pid, _ = os.waitpid(-1, os.WNOHANG)
+        if pid == 0:
+            break
+    except ChildProcessError:
+        break
+sys.exit(0 if mask else rc)
+"""
+        run_env = {'PATH': os.environ['PATH'], 'HOME': os.environ['HOME'], 'LANG': 'C.UTF-8'}
+        run_env.update(env or {})
+        return subprocess.run(
+            [sys.executable, '-c', driver, reaper_name, '1' if mask_status else '0', *cmd],
+            env=run_env, text=True, capture_output=True, timeout=15,
+        )
+
+    def test_gamescope_session_relaunch_runs_past_grace_and_records_exit_37(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / 'cache/build-work', prefix='gs-relaunch-') as folder:
+            d = Path(folder)
+            status_file = d / 'exit-status'
+            relaunch_file = d / 'relaunch-args'
+            argv_log = d / 'invocations.log'
+            fake_wine = d / 'fake-wine.py'
+            fake_wine.write_text(f"""#!{sys.executable}
+import os, sys, time
+from pathlib import Path
+log = Path({str(argv_log)!r})
+count = len(log.read_text().splitlines()) if log.exists() else 0
+with log.open('a') as f:
+    f.write(repr((sys.argv[1:], os.environ.get('LARP_RELAUNCH_ARGS_FILE'), os.environ.get('LARP_RELAUNCH_CWD'))) + '\\n')
+relaunch = os.environ.get('LARP_RELAUNCH_ARGS_FILE')
+if count == 0:
+    # Atomically publish a NUL-delimited replacement cwd + argv with spaces and `--`.
+    tmp = Path(relaunch + '.tmp')
+    tmp.write_bytes(b'Z:\\\\game dir\\\\sub\\x00run\\x00alt.exe\\x00--execute\\x00--\\x00-flag\\x00two words\\x00')
+    tmp.rename(relaunch)
+    sys.exit(0)
+# Replacement run: stay alive well past the 200 ms grace period, leave a stale
+# relaunch file before failing with 37 (non-zero exit must NOT relaunch again).
+time.sleep(0.45)
+Path(relaunch).write_bytes(b'\\x00run\\x00should-not-run\\x00')
+sys.exit(37)
+""")
+            fake_wine.chmod(0o755)
+            cmd = [
+                'bash', str(ROOT / 'gamescope-session.sh'),
+                '--status-file', str(status_file),
+                '--relaunch-file', str(relaunch_file),
+                '--relaunch-win-file', str(relaunch_file),
+                '--prefix-count', '2',
+                '--',
+                str(fake_wine), 'larp.exe', 'run', 'initial.exe', '--', '-skipToIIS',
+            ]
+            r = self._run_under_fake_reaper(
+                'gamescopereaper', cmd,
+                env={'GAMESCOPE_SESSION_GRACE_MS': '200', 'GAMESCOPE_SESSION_KILL_MS': '200'},
+                mask_status=True,
+            )
+            # Fake reaper masked exit 37 as 0, while status_file holds 37.
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(status_file.read_text().strip(), '37')
+            # Request file consumed once and cleaned up on non-zero exit.
+            self.assertFalse(relaunch_file.exists())
+            # No empty cleanup log line when there are no leftovers.
+            self.assertNotIn('ending what Wine left running', r.stderr)
+            runs = [eval(line) for line in argv_log.read_text().splitlines()]
+            self.assertEqual(len(runs), 2)
+            self.assertEqual(runs[0][0], ['larp.exe', 'run', 'initial.exe', '--', '-skipToIIS'])
+            self.assertEqual(runs[0][1], str(relaunch_file))
+            self.assertIsNone(runs[0][2])
+            self.assertEqual(runs[1][0], ['larp.exe', 'run', 'alt.exe', '--execute', '--', '-flag', 'two words'])
+            self.assertEqual(runs[1][1], str(relaunch_file))
+            self.assertEqual(runs[1][2], r'Z:\game dir\sub')
+
+    def test_gamescope_session_kills_term_resistant_grandchild(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / 'cache/build-work', prefix='gs-grandchild-') as folder:
+            d = Path(folder)
+            pid_file = d / 'grandchild.pid'
+            status_file = d / 'exit-status'
+            spawner = d / 'spawn-grandchild.py'
+            spawner.write_text(f"""#!{sys.executable}
+import os, signal, subprocess, sys, time
+from pathlib import Path
+# Spawn a child that spawns a TERM-ignoring grandchild and stays alive (ignoring
+# TERM itself only for 0.05s or exiting on TERM so the grandchild is reparented).
+child_code = '''
+import signal, subprocess, sys, time
+from pathlib import Path
+gc_code = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"
+gc = subprocess.Popen([sys.executable, "-c", gc_code])
+Path(sys.argv[1]).write_text(str(gc.pid))
+time.sleep(30)
+'''
+p = subprocess.Popen([sys.executable, '-c', child_code, {str(pid_file)!r}], start_new_session=True)
+deadline = time.monotonic() + 3.0
+while not Path({str(pid_file)!r}).exists() and time.monotonic() < deadline:
+    time.sleep(0.02)
+sys.exit(0)
+""")
+            spawner.chmod(0o755)
+            cmd = [
+                'bash', str(ROOT / 'gamescope-session.sh'),
+                '--status-file', str(status_file),
+                '--',
+                str(spawner),
+            ]
+            r = self._run_under_fake_reaper(
+                'gamescopereaper', cmd,
+                env={'GAMESCOPE_SESSION_GRACE_MS': '150', 'GAMESCOPE_SESSION_KILL_MS': '200'},
+                mask_status=False,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(status_file.read_text().strip(), '0')
+            self.assertIn('gamescope-session: ending what Wine left running:', r.stderr)
+            gc_pid = int(pid_file.read_text().strip())
+            # Give kernel a brief moment to finish reaping after SIGKILL.
+            for _ in range(20):
+                try:
+                    os.kill(gc_pid, 0)
+                    time.sleep(0.05)
+                except ProcessLookupError:
+                    break
+            with self.assertRaises(ProcessLookupError):
+                os.kill(gc_pid, 0)
+
+    def test_gamescope_session_falls_back_when_pidfd_raises_enosys(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / 'cache/build-work', prefix='gs-enosys-') as folder:
+            d = Path(folder)
+            pid_file = d / 'orphan.pid'
+            # Fake python3 wrapper that injects a sitecustomize making pidfd_open raise ENOSYS.
+            shim_dir = d / 'shim'
+            shim_dir.mkdir()
+            (shim_dir / 'sitecustomize.py').write_text(
+                'import errno, os\n'
+                'def _no_pidfd(*a, **kw): raise OSError(errno.ENOSYS, "Function not implemented")\n'
+                'os.pidfd_open = _no_pidfd\n'
+            )
+            spawner = d / 'spawn-orphan.sh'
+            spawner.write_text(f'#!/usr/bin/env bash\nsleep 30 &\necho $! > {str(pid_file)!r}\nexit 0\n')
+            spawner.chmod(0o755)
+            cmd = ['bash', str(ROOT / 'gamescope-session.sh'), '--', str(spawner)]
+            r = self._run_under_fake_reaper(
+                'gamescopereaper', cmd,
+                env={
+                    'PYTHONPATH': str(shim_dir),
+                    'GAMESCOPE_SESSION_GRACE_MS': '150',
+                    'GAMESCOPE_SESSION_KILL_MS': '150',
+                },
+                mask_status=False,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn('gamescope-session: ending what Wine left running:', r.stderr)
+            orphan_pid = int(pid_file.read_text().strip())
+            for _ in range(20):
+                try:
+                    os.kill(orphan_pid, 0)
+                    time.sleep(0.05)
+                except ProcessLookupError:
+                    break
+            with self.assertRaises(ProcessLookupError):
+                os.kill(orphan_pid, 0)
+
+    def test_gamescope_session_skips_cleanup_when_parent_not_gamescopereaper(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / 'cache/build-work', prefix='gs-mismatch-') as folder:
+            d = Path(folder)
+            sib_pid_file = d / 'sibling.pid'
+            driver = f"""
+import ctypes, os, subprocess, sys, time
+from pathlib import Path
+PR_SET_NAME = 15
+PR_SET_CHILD_SUBREAPER = 36
+libc = ctypes.CDLL(None, use_errno=True)
+libc.prctl(PR_SET_NAME, ctypes.c_char_p(b'notgamescope\\x00'), 0, 0, 0)
+libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
+sib = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+Path({str(sib_pid_file)!r}).write_text(str(sib.pid))
+try:
+    p = subprocess.Popen(['bash', {str(ROOT / 'gamescope-session.sh')!r}, 'true'])
+    rc = p.wait()
+    alive = sib.poll() is None
+    print(f'rc={{rc}} alive={{alive}}')
+finally:
+    sib.kill()
+    sib.wait()
+"""
+            env = {
+                'PATH': os.environ['PATH'], 'HOME': os.environ['HOME'], 'LANG': 'C.UTF-8',
+                'GAMESCOPE_SESSION_GRACE_MS': '100', 'GAMESCOPE_SESSION_KILL_MS': '100',
+            }
+            r = subprocess.run([sys.executable, '-c', driver], env=env, text=True, capture_output=True, timeout=15)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.strip(), 'rc=0 alive=True')
+            self.assertNotIn('ending what Wine left running', r.stderr)
+
+    def test_gamescope_exit_status_helper_distinguishes_ok_missing_and_malformed(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / 'cache/build-work', prefix='gs-status-') as folder:
+            cases = [
+                (0, None, '0|missing|'),
+                (134, None, '134|missing|'),
+                (0, b'0\n', '0|ok|0'),
+                (134, b'0\n', '134|ok|0'),
+                (0, b'37\n', '37|ok|37'),
+                (0, b'37\r\n', '37|ok|37'),
+                # Non-zero gamescope status (134) must NOT be replaced by Wine status (37).
+                (134, b'37\n', '134|ok|37'),
+                (0, b'', '0|malformed|'),
+                (0, b'abc\n', '0|malformed|'),
+                (0, b'256\n', '0|malformed|'),
+                # 64-bit integer wrap (2^64 + 37) and embedded NUL must be rejected.
+                (0, b'18446744073709551653\n', '0|malformed|'),
+                (0, b'37\x00junk\n', '0|malformed|'),
+                (0, b'0\nextra\n', '0|malformed|'),
+            ]
+            for gs_rc, content, expected in cases:
+                with self.subTest(gs_rc=gs_rc, content=content):
+                    path = Path(folder) / 'status'
+                    if content is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        path.write_bytes(content)
+                    out = self.bash(
+                        'larp_gamescope_exit_status "$1" "$2"; printf "%s|%s|%s" "$REPLY" "$GAMESCOPE_EXIT_STATE" "$GAMESCOPE_WINE_RC"',
+                        args=[str(gs_rc), str(path)],
+                    )
+                    self.assertEqual(out, expected)
+
+    def _make_fake_launcher_root(self, folder, include_gamescope_session=True, fake_wine_body=None, fake_gamescope_body=None):
+        import shutil
+        root = Path(folder) / 'root'
+        root.mkdir()
+        for name in ('start.sh', 'launch-linux.sh', 'launcher-options.sh', 'launcher-preload.sh'):
+            shutil.copy2(ROOT / name, root / name)
+        if include_gamescope_session:
+            shutil.copy2(ROOT / 'gamescope-session.sh', root / 'gamescope-session.sh')
+        pe64 = b'MZ' + b'\x00' * 58 + b'\x40\x00\x00\x00PE\x00\x00\x64\x86'
+        # Fake game_dir
+        game = root / 'game'
+        game.mkdir()
+        (game / 'game_scarlett_master.exe').write_bytes(pe64)
+        # Fake bin + vkd3d
+        bin_dir = root / 'bin'
+        bin_dir.mkdir()
+        (bin_dir / 'larp.exe').write_bytes(pe64)
+        (bin_dir / 'larp-probe.exe').write_bytes(pe64)
+        for dll in ('SDL3.dll', 'd3dcompiler_47.dll', 'msvcp140.dll', 'vcruntime140.dll'):
+            (bin_dir / dll).write_bytes(pe64)
+        # Fake Proton
+        proton = root / 'proton'
+        pbin = proton / 'files' / 'bin'
+        pbin.mkdir(parents=True)
+        # Pre-seeded prefix so launch-linux.sh skips wineboot/setup
+        sys32 = root / 'prefix' / 'drive_c' / 'windows' / 'system32'
+        sys32.mkdir(parents=True)
+        (root / 'prefix' / 'system.reg').write_text('WINE REGISTRY Version 2\n')
+        (root / 'prefix' / '.larp-proton-runner').write_text(f'{proton.resolve()}|\n')
+        (sys32 / 'kernel32.dll').write_bytes(pe64)
+        (sys32 / 'd3dcompiler_47.dll').write_bytes(pe64)
+        (proton / 'files' / 'lib' / 'wine' / 'x86_64-unix').mkdir(parents=True)
+        (proton / 'files' / 'lib' / 'wine' / 'x86_64-unix' / 'winewayland.so').write_bytes(b'')
+        dxvk = proton / 'files' / 'lib' / 'wine' / 'dxvk' / 'x86_64-windows'
+        dxvk.mkdir(parents=True)
+        (dxvk / 'dxgi.dll').write_bytes(pe64)
+        vkd3d = proton / 'files' / 'lib' / 'wine' / 'vkd3d-proton' / 'x86_64-windows'
+        vkd3d.mkdir(parents=True)
+        for dll in ('d3d12.dll', 'd3d12core.dll'):
+            (vkd3d / dll).write_bytes(pe64)
+        (pbin / 'wineserver').write_text('#!/usr/bin/env bash\nexit 0\n')
+        (pbin / 'wineserver').chmod(0o755)
+        wine = pbin / 'wine'
+        wine.write_text(fake_wine_body or f'#!{sys.executable}\nimport sys\nsys.exit(0)\n')
+        wine.chmod(0o755)
+        # Fake tools bin on PATH
+        tools = root / 'fake-bin'
+        tools.mkdir()
+        xrandr = tools / 'xrandr'
+        xrandr.write_text('#!/usr/bin/env bash\ncat <<EOF\nDP-1 connected primary 3440x1440+0+0\n   3440x1440     165.00*+\nEOF\n')
+        xrandr.chmod(0o755)
+        if fake_gamescope_body is not None:
+            gs = tools / 'gamescope'
+            gs.write_text(fake_gamescope_body)
+            gs.chmod(0o755)
+        return root, game, proton, tools
+
+    def test_launcher_gamescope_status_propagation_and_f10_restart_cleanup(self):
+        # Fake gamescope runs everything after `--` under a fake gamescopereaper
+        # and ALWAYS returns 0 (just like real gamescope/gamescopereaper).
+        fake_gs_run = f"""#!{sys.executable}
+import ctypes, subprocess, sys
+idx = sys.argv.index('--')
+cmd = sys.argv[idx + 1:]
+libc = ctypes.CDLL(None, use_errno=True)
+libc.prctl(15, ctypes.c_char_p(b'gamescopereaper\\x00'), 0, 0, 0)
+libc.prctl(36, 1, 0, 0, 0)
+subprocess.run(cmd)
+sys.exit(0)
+"""
+        # 1. Non-zero Wine crash (37) must propagate even though gamescope exits 0.
+        with tempfile.TemporaryDirectory(dir=ROOT / 'cache/build-work', prefix='gs-crash-') as folder:
+            root, game, proton, tools = self._make_fake_launcher_root(
+                folder,
+                fake_wine_body=f'#!{sys.executable}\nimport sys\nprint("simulated crash")\nsys.exit(37)\n',
+                fake_gamescope_body=fake_gs_run,
+            )
+            env = {
+                'PATH': f'{tools}:{os.environ["PATH"]}', 'HOME': os.environ['HOME'], 'LANG': 'C.UTF-8',
+                'GAME_DIR': str(game), 'PROTON': str(proton), 'VKD3D_DIR': 'proton',
+                'LARP_NO_NETNS': '1', 'GAMESCOPE': '1',
+                'GAMESCOPE_SESSION_GRACE_MS': '50', 'GAMESCOPE_SESSION_KILL_MS': '50',
+            }
+            r = subprocess.run(['bash', str(root / 'launch-linux.sh')], env=env, text=True, capture_output=True, timeout=15)
+            self.assertEqual(r.returncode, 37, r.stderr)
+            self.assertIn('ERROR: larp.exe exited with code 37', r.stderr)
+            self.assertEqual(list((root / 'cache').glob('gamescope-session.*')), [])
+
+        # 2. Missing status record vs malformed status record.
+        for mode, gs_body, expect_state in [
+            ('missing', f'#!{sys.executable}\nimport sys\nsys.exit(0)\n', 'missing'),
+            ('malformed', f"""#!{sys.executable}
+import sys
+from pathlib import Path
+i = sys.argv.index('--status-file')
+Path(sys.argv[i + 1]).write_text('not-a-code\\n')
+sys.exit(0)
+""", 'malformed'),
+        ]:
+            with self.subTest(mode=mode):
+                with tempfile.TemporaryDirectory(dir=ROOT / 'cache/build-work', prefix=f'gs-{mode}-') as folder:
+                    root, game, proton, tools = self._make_fake_launcher_root(folder, fake_gamescope_body=gs_body)
+                    env = {
+                        'PATH': f'{tools}:{os.environ["PATH"]}', 'HOME': os.environ['HOME'], 'LANG': 'C.UTF-8',
+                        'GAME_DIR': str(game), 'PROTON': str(proton), 'VKD3D_DIR': 'proton',
+                        'LARP_NO_NETNS': '1', 'GAMESCOPE': '1',
+                    }
+                    r = subprocess.run(['bash', str(root / 'launch-linux.sh')], env=env, text=True, capture_output=True, timeout=15)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertIn(f'with {expect_state} Wine exit status record', r.stderr)
+                    log_text = (root / 'logs' / 'play.log').read_text()
+                    self.assertIn(f'gamescope_exit_state={expect_state}', log_text)
+                    self.assertEqual(list((root / 'cache').glob('gamescope-session.*')), [])
+
+        # 3. F10 restart cleans up the run-1 session directory BEFORE exec.
+        with tempfile.TemporaryDirectory(dir=ROOT / 'cache/build-work', prefix='gs-f10-restart-') as folder:
+            root, game, proton, tools = self._make_fake_launcher_root(
+                folder,
+                fake_wine_body=f"""#!{sys.executable}
+import os, sys
+from pathlib import Path
+cache = Path({str(Path(folder) / 'root' / 'cache')!r})
+seen = cache / 'seen-runs.log'
+run_no = len(seen.read_text().splitlines()) if seen.exists() else 0
+dirs = sorted(p.name for p in cache.glob('gamescope-session.*'))
+with seen.open('a') as f:
+    f.write(f'{{run_no}}|{{",".join(dirs)}}\\n')
+if run_no == 0:
+    req = os.environ['LARP_RESTART_FILE']
+    # Convert Z:\\... back to Linux path
+    linux_req = req[2:].replace('\\\\', '/')
+    Path(linux_req).write_text('restart\\n')
+sys.exit(0)
+""",
+                fake_gamescope_body=fake_gs_run,
+            )
+            env = {
+                'PATH': f'{tools}:{os.environ["PATH"]}', 'HOME': os.environ['HOME'], 'LANG': 'C.UTF-8',
+                'GAME_DIR': str(game), 'PROTON': str(proton), 'VKD3D_DIR': 'proton',
+                'LARP_NO_NETNS': '1', 'GAMESCOPE': '1',
+                'GAMESCOPE_SESSION_GRACE_MS': '50', 'GAMESCOPE_SESSION_KILL_MS': '50',
+            }
+            r = subprocess.run(['bash', str(root / 'launch-linux.sh')], env=env, text=True, capture_output=True, timeout=15)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            rows = (root / 'cache' / 'seen-runs.log').read_text().splitlines()
+            self.assertEqual(len(rows), 2)
+            # Run 2 must see ONLY its own single session dir (run 1's was removed before exec).
+            self.assertEqual(len(rows[0].split('|')[1].split(',')), 1)
+            self.assertEqual(len(rows[1].split('|')[1].split(',')), 1)
+            self.assertNotEqual(rows[0].split('|')[1], rows[1].split('|')[1])
+            self.assertEqual(list((root / 'cache').glob('gamescope-session.*')), [])
+
+    def test_start_probe_ignores_gamescope_and_preserves_wayland_and_resolution(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / 'cache/build-work', prefix='gs-probe-') as folder:
+            record = Path(folder) / 'probe-record.txt'
+            fake_wine = f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+Path({str(record)!r}).write_text(json.dumps({{
+    'argv': sys.argv[1:],
+    'WINE_GRAPHICS_DRIVER': os.environ.get('WINE_GRAPHICS_DRIVER'),
+    'WINEDLLOVERRIDES': os.environ.get('WINEDLLOVERRIDES'),
+    'LARP_RESOLUTION': os.environ.get('LARP_RESOLUTION'),
+    'LARP_RELAUNCH_ARGS_FILE': os.environ.get('LARP_RELAUNCH_ARGS_FILE'),
+}}))
+sys.exit(0)
+"""
+            # Explicitly omit gamescope-session.sh AND provide no `gamescope` binary on PATH.
+            root, game, proton, tools = self._make_fake_launcher_root(
+                folder,
+                include_gamescope_session=False,
+                fake_wine_body=fake_wine,
+                fake_gamescope_body=None,
+            )
+            (root / 'options.ini').write_text(
+                f'game_dir={game}\nproton={proton}\nvkd3d_dir=proton\n'
+                'gamescope=1\ngamescope_resolution=1280x720\n'
+            )
+            # Restrict PATH so any real system gamescope is unreachable.
+            clean_bin = Path(folder) / 'clean-bin'
+            clean_bin.mkdir()
+            for tool in ('bash', 'awk', 'sed', 'grep', 'tr', 'wc', 'tail', 'tee', 'date', 'ln', 'rm', 'mkdir', 'cp', 'mv', 'cmp', 'od', 'flock', 'sha256sum', 'install', 'cat', 'basename', 'dirname', 'realpath', 'sort', 'cut', 'head', 'uname', 'mktemp', 'env', 'id', 'printf', 'chmod', 'ls', 'stat', 'find', 'readlink'):
+                found = subprocess.run(['which', tool], capture_output=True, text=True).stdout.strip()
+                if found:
+                    (clean_bin / tool).symlink_to(found)
+            env = {
+                'PATH': f'{tools}:{clean_bin}', 'HOME': os.environ['HOME'], 'LANG': 'C.UTF-8',
+                'LARP_NO_NETNS': '1', 'WAYLAND': '1', 'WAYLAND_DISPLAY': 'wayland-0',
+                'RESOLUTION': '2560x1440',
+            }
+            r = subprocess.run(['bash', str(root / 'start.sh'), 'probe', 'dxgi'], env=env, text=True, capture_output=True, timeout=15)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertNotIn('WAYLAND=1 is ignored with gamescope=1', r.stderr)
+            import json
+            got = json.loads(record.read_text())
+            self.assertEqual(got['argv'], [str(root / 'bin' / 'larp-probe.exe'), 'dxgi'])
+            self.assertEqual(got['WINE_GRAPHICS_DRIVER'], 'wayland')
+            self.assertIn('winewayland.drv=b', got['WINEDLLOVERRIDES'])
+            self.assertEqual(got['LARP_RESOLUTION'], '2560x1440')
+            self.assertIsNone(got['LARP_RELAUNCH_ARGS_FILE'])
 
 if __name__=='__main__': unittest.main()

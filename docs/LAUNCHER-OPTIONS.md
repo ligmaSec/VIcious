@@ -126,12 +126,16 @@ With `gamescope=1`, gamescope is the outermost command: `gamescope ... --
 gamescope-session.sh [gamemoderun gamemode-session.sh] [unshare -rn] [mangohud]
 wine larp.exe`. gamescope keeps its window open until every process the game
 started has ended, and Wine can leave a hung `winedevice.exe` behind after the
-game exits; `gamescope-session.sh` gives what is left five seconds to end, then
-ends it, so the window closes with the game. Keep it beside `launch-linux.sh`. The
+game exits; `gamescope-session.sh` supervises in-session title relaunches
+(`XLaunchNewGame`), records the final Wine exit code so crashes are not masked
+as `0`, and (when its live parent is verified to be `gamescopereaper`) gives
+leftover Wine processes five seconds to end before ending them so the window
+closes with the game. Keep it beside `launch-linux.sh`. The
 game uses Wine's X11 driver inside gamescope's own XWayland, so `WAYLAND=1` is
 ignored with a warning. For HDR, add `--hdr-enabled` to `gamescope_args` and set
 `HDR=on`. `--check-config` prints the gamescope command it would run as
-`GAMESCOPE_COMMAND`.
+`GAMESCOPE_COMMAND`. `./start.sh probe` always runs outside gamescope and keeps
+its own `WAYLAND` and `RESOLUTION` settings.
 
 Quit with **Quit game** on the F10 menu's **Restart/Quit** page (Enter twice)
 under gamescope. The
@@ -193,7 +197,8 @@ it itself (`LARP_CACHE_DIR`, `LARP_DATA_DIR`, the path variables it converts to
 Windows form: `LARP_DLSS_PATH`, `LARP_STREAMLINE_DIR`, `LARP_FSR_PATH`,
 `LARP_SDL_PATH`, `LARP_BINDINGS`, `LARP_DUALSENSE_ICONS_PATH`, plus
 `LARP_DUALSENSE_ICONS`, `LARP_OWNED_DURABLES`, `LARP_FRAME_RATE` and the
-internal `LARP_RELAUNCHED_FROM`). For example,
+internal `LARP_RELAUNCHED_FROM` / `LARP_RELAUNCH_ARGS_FILE` /
+`LARP_RELAUNCH_CWD`). For example,
 `LARP_LOG=debug ./launch-linux.sh` sets the title's log filter. Unmanaged path
 variables (such as `LARP_AFTERMATH_PATH` or `LARP_INPUT_SCRIPT`) are passed
 verbatim and must already be Windows-usable paths.
