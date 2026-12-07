@@ -145,6 +145,38 @@ struct State {
     live: bool,
     /// The title's first apply was seen.
     applied: bool,
+    /// How this run started, for the menu's restart page.
+    launch: Launch,
+}
+
+/// How this run started: what a restart from the menu goes back to, or
+/// leaves out.
+#[derive(Default)]
+struct Launch {
+    /// The settings file's text as this run read it.
+    text: String,
+    /// Each option's value in it then: the file's pick and its custom text.
+    wanted: Vec<(Pick, Option<String>)>,
+    /// The bindings file's text and each control's keys, from when the menu
+    /// first opened (nothing changes them before that but a hand's edit).
+    bindings: Option<(String, Vec<(&'static str, String)>)>,
+    /// The options the launcher was given beyond its defaults, as it names
+    /// them (`LARP_LAUNCH_CUSTOM`): what its safe mode leaves out.
+    launcher: Vec<(String, String)>,
+    /// This run is the launcher's safe mode (`LARP_SAFE_MODE=1`): the
+    /// file's values are shown and can be changed, and none is put into
+    /// the title.
+    safe: bool,
+}
+
+/// The launcher's list of its options beyond the defaults: `name=value`
+/// entries with a tab between them.
+fn launcher_options(list: &str) -> Vec<(String, String)> {
+    list.split('\t')
+        .filter_map(|entry| entry.split_once('='))
+        .map(|(name, value)| (name.trim().to_owned(), value.trim().to_owned()))
+        .filter(|(name, _)| !name.is_empty())
+        .collect()
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -510,6 +542,9 @@ pub fn load(path: PathBuf) {
         }
     };
     let file = file::File::parse(&text);
+    // The launcher's safe mode: nothing of the file or the environment is
+    // put into the title, so a value that stops the game can be changed.
+    let safe = std::env::var("LARP_SAFE_MODE").is_ok_and(|v| v.trim() == "1");
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
         .map(|def| Opt {
@@ -520,7 +555,7 @@ pub fn load(path: PathBuf) {
             custom_running: None,
             queued: None,
             title: None,
-            env: env(def),
+            env: if safe { None } else { env(def) },
         })
         .collect();
     for line in file.strays() {
@@ -574,8 +609,10 @@ pub fn load(path: PathBuf) {
         // A DLC entry at `default` stays `None` here, so xstore follows the
         // launcher's allowlist (`options.ini` `licenses`/`owned_durables`)
         // and an `on` chosen from the menu is still written to the file.
-        o.running = o.wanted;
-        o.custom_running = o.custom_wanted.clone();
+        if !safe {
+            o.running = o.wanted;
+            o.custom_running = o.custom_wanted.clone();
+        }
         if matches!(o.def.target, Target::OutputSize { .. }) {
             // Resolve `auto` once at startup so `0x0` is never written into the
             // title's settings block.
@@ -653,6 +690,9 @@ pub fn load(path: PathBuf) {
                 .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.def.env.unwrap_or_default()))
         })
         .collect();
+    if safe {
+        println!("settings       safe mode: {} is read but not applied in this run", path.display());
+    }
     println!(
         "settings       {}: {}{}",
         path.display(),
@@ -688,6 +728,16 @@ pub fn load(path: PathBuf) {
         };
         println!("resolution     the title's output size this run: {given}");
     }
+    let launch = Launch {
+        wanted: opts
+            .iter()
+            .map(|o| (o.wanted, o.custom_wanted.as_ref().map(|c| c.0.clone())))
+            .collect(),
+        text,
+        bindings: None,
+        launcher: launcher_options(&std::env::var("LARP_LAUNCH_CUSTOM").unwrap_or_default()),
+        safe,
+    };
     *state() = Some(State {
         path,
         file,
@@ -696,6 +746,7 @@ pub fn load(path: PathBuf) {
         manager: None,
         live: false,
         applied: false,
+        launch,
     });
 }
 

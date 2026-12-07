@@ -126,17 +126,67 @@ With `gamescope=1`, gamescope is the outermost command: `gamescope ... --
 gamescope-session.sh [gamemoderun gamemode-session.sh] [unshare -rn] [mangohud]
 wine larp.exe`. gamescope keeps its window open until every process the game
 started has ended, and Wine can leave a hung `winedevice.exe` behind after the
-game exits; `gamescope-session.sh` gives what is left five seconds to end, then
-ends it, so the window closes with the game. Keep it beside `launch-linux.sh`. The
+game exits; `gamescope-session.sh` supervises in-session title relaunches
+(`XLaunchNewGame`), records the final Wine exit code so crashes are not masked
+as `0`, and (when its live parent is verified to be `gamescopereaper`) gives
+leftover Wine processes five seconds to end before ending them so the window
+closes with the game. Keep it beside `launch-linux.sh`. The
 game uses Wine's X11 driver inside gamescope's own XWayland, so `WAYLAND=1` is
 ignored with a warning. For HDR, add `--hdr-enabled` to `gamescope_args` and set
 `HDR=on`. `--check-config` prints the gamescope command it would run as
-`GAMESCOPE_COMMAND`.
+`GAMESCOPE_COMMAND`. `./start.sh probe` always runs outside gamescope and keeps
+its own `WAYLAND` and `RESOLUTION` settings.
 
-Quit with the F10 menu's **Quit** page (Enter twice) under gamescope. The
+Quit with **Quit game** on the F10 menu's **Restart/Quit** page (Enter twice)
+under gamescope. The
 desktop's Alt+F4 or close button goes to gamescope's window, not the game's:
 gamescope ends and takes its display with it, so the game is killed without
 the clean shutdown that closing its own window runs.
+
+## Restart and safe mode
+
+The F10 menu's last page, **Restart/Quit**, restarts the game without going
+back to the shell, or quits it. Each of its rows asks for a second Enter, and
+a restart lists what it changes, in the menu's order: green for a value that
+comes into use or stays, red for one that is dropped.
+
+| Row | What it does |
+| --- | --- |
+| Restart | Ends the game cleanly and starts it again with the same launch options. What the menu changed stays, and a change that waits for the next start takes effect. |
+| Restart as started | Puts `settings.ini` and `bindings.ini` back as they were when this run started, then restarts: every change made in the menu since then is discarded. |
+| Restart in safe mode | Restarts with `--safe` (below). |
+| Quit game | Ends the game cleanly, as closing its window does. |
+
+The game leaves its request in `cache/restart-request` and ends; the launcher
+then starts itself again with the arguments, folder and environment it was
+started with, and reads `options.ini` anew. `--rebuild` is not repeated. Inside
+gamescope the gamescope window closes and opens again. Started without the
+launcher, `larp.exe` starts itself again with its own arguments, and safe mode
+is not there.
+
+`./launch-linux.sh --safe` (or `./start.sh --safe`) is safe mode, for when an
+option stops the game from starting or showing a picture:
+
+- `options.ini` is read only for `game_dir`, `proton`, `larp_exe`,
+  `d3dcompiler_47`, `licenses` and `owned_durables`; a line it does not read
+  cannot stop the launch.
+- Option variables of the environment (`RESOLUTION`, `HDR`, `WAYLAND`,
+  `MANGOHUD`, `GAMESCOPE`, every `LARP_*`, `VKD3D_*`, `MESA_*`, `RADV_*`,
+  `DXVK_*`, `FSR4_*` and `SDL_*` one, and the others the launcher names) are
+  cleared, but for `GAME_DIR`, `PROTON`, `LARP_EXE`, `LARP_SRC`,
+  `D3DCOMPILER_47`, `LICENSES` and `OWNED_DURABLES`.
+- `--fsr4-fg`, `--gamescope` and `--no-gamescope` are ignored.
+- The game reads `settings.ini` but puts none of its values into the title;
+  the F10 menu shows and changes them as usual, so the one at fault can be set
+  right. `bindings.ini` stays in use, unless `BINDINGS` named another file.
+
+No file is changed. The launcher says how many options it left out,
+`--safe --check-config` lists them as `SAFE_MODE_NOT_USED`, and the
+Restart/Quit page lists them in red. **Restart** on that page leaves safe mode.
+
+The menu takes a pad's d-pad or left stick, A and B and the shoulders, or the
+keyboard's arrows or W, A, S and D, Enter or Space, Escape, Tab and the page
+keys. Every page has the same size.
 
 `LARP_PERF_OVERLAY` (alias `perf_overlay`) accepts a boolean and shows the
 layer performance panel at startup. F9 toggles it while playing.
@@ -147,7 +197,8 @@ it itself (`LARP_CACHE_DIR`, `LARP_DATA_DIR`, the path variables it converts to
 Windows form: `LARP_DLSS_PATH`, `LARP_STREAMLINE_DIR`, `LARP_FSR_PATH`,
 `LARP_SDL_PATH`, `LARP_BINDINGS`, `LARP_DUALSENSE_ICONS_PATH`, plus
 `LARP_DUALSENSE_ICONS`, `LARP_OWNED_DURABLES`, `LARP_FRAME_RATE` and the
-internal `LARP_RELAUNCHED_FROM`). For example,
+internal `LARP_RELAUNCHED_FROM` / `LARP_RELAUNCH_ARGS_FILE` /
+`LARP_RELAUNCH_CWD`). For example,
 `LARP_LOG=debug ./launch-linux.sh` sets the title's log filter. Unmanaged path
 variables (such as `LARP_AFTERMATH_PATH` or `LARP_INPUT_SCRIPT`) are passed
 verbatim and must already be Windows-usable paths.

@@ -81,6 +81,8 @@ normalize_owned_durables() {
 # options.ini parsing for launch-linux.sh. Values are data, never shell code.
 # The options whose value came from options.ini (larp_read_options fills it).
 declare -gA LARP_INI_VALUES=()
+# In safe mode (LARP_SAFE_MODE_ON=1): the options options.ini set that were not read.
+declare -gA LARP_INI_SKIPPED=()
 larp_option_error() { printf 'error: %s\n' "$*" >&2; return 1; }
 larp_trim() {
   REPLY="${1#"${1%%[![:space:]]*}"}"
@@ -130,8 +132,8 @@ larp_option_value() {
   fi
 }
 larp_read_options() {
-  local file=$1 line key value target section=launcher number=0
-  declare -gA LARP_CONFIG_KEYS=() LARP_INI_VALUES=()
+  local file=$1 line key value target section=launcher number=0 safe=${LARP_SAFE_MODE_ON:-0}
+  declare -gA LARP_CONFIG_KEYS=() LARP_INI_VALUES=() LARP_INI_SKIPPED=()
   if [[ ! -v FRAME_RATE && -v LARP_FRAME_RATE ]]; then export FRAME_RATE="$LARP_FRAME_RATE"; fi
   if [[ ! -v LICENSES && -v LARP_LICENSES ]]; then export LICENSES="$LARP_LICENSES"; fi
   # Same order as the game reads them: LARP_OWNED_DURABLES, then the upstream LARP_OWNED.
@@ -146,14 +148,24 @@ larp_read_options() {
     larp_trim "$line"; line=$REPLY
     [[ -n $line && $line != \#* && $line != \;* ]] || continue
     if [[ $line == \[* ]]; then
-      [[ $line =~ ^\[([a-zA-Z0-9_]+)\]([[:space:]]*([#\;].*)?)$ ]] || { larp_option_error "$file:$number: invalid section"; return 1; }
+      # Safe mode reads only the kept options: a line that is none of them cannot stop it.
+      [[ $line =~ ^\[([a-zA-Z0-9_]+)\]([[:space:]]*([#\;].*)?)$ ]] || { [[ $safe != 1 ]] || continue; larp_option_error "$file:$number: invalid section"; return 1; }
       section=${BASH_REMATCH[1],,}
-      case "$section" in launcher|environment|mesa|proton|vkd3d|fsr|controller|overlay|gamemode) ;; *) larp_option_error "$file:$number: unknown section '$section'"; return 1;; esac
+      case "$section" in launcher|environment|mesa|proton|vkd3d|fsr|controller|overlay|gamemode) ;; *) [[ $safe != 1 ]] || continue; larp_option_error "$file:$number: unknown section '$section'"; return 1;; esac
       continue
     fi
-    [[ $line == *=* ]] || { larp_option_error "$file:$number: expected key=value"; return 1; }
+    [[ $line == *=* ]] || { [[ $safe != 1 ]] || continue; larp_option_error "$file:$number: expected key=value"; return 1; }
     larp_trim "${line%%=*}"; key=$REPLY
-    [[ $key =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { larp_option_error "$file:$number: invalid key '$key'"; return 1; }
+    [[ $key =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { [[ $safe != 1 ]] || continue; larp_option_error "$file:$number: invalid key '$key'"; return 1; }
+    if [[ $safe == 1 ]]; then
+      larp_option_target "$key" 2>/dev/null || continue; target=$REPLY
+      if ! larp_safe_mode_keeps "$target"; then
+        if [[ ! -v LARP_CONFIG_KEYS[$target] ]] && larp_option_value "${line#*=}" 2>/dev/null && [[ -n $REPLY ]]; then
+          LARP_CONFIG_KEYS[$target]=$number; LARP_INI_SKIPPED[$target]=$REPLY
+        fi
+        continue
+      fi
+    fi
     larp_option_target "$key" || return 1; target=$REPLY
     [[ ! -v LARP_CONFIG_KEYS[$target] ]] || { larp_option_error "$file:$number: duplicate option '$key'"; return 1; }
     LARP_CONFIG_KEYS[$target]=$number
@@ -332,4 +344,155 @@ larp_gamescope_command() {
     GAMESCOPE_CMD+=("${extra[@]}")
   fi
   GAMESCOPE_CMD+=(--)
+}
+# The options safe mode keeps: where the game, Proton and larp.exe are, and
+# which add-ons are owned. Everything else goes back to its default.
+larp_safe_mode_keeps() {
+  case "$1" in
+    GAME_DIR|PROTON|LARP_EXE|LARP_SRC|D3DCOMPILER_47|LICENSES|LARP_LICENSES|OWNED_DURABLES|LARP_OWNED_DURABLES|LARP_OWNED) return 0 ;;
+  esac
+  return 1
+}
+# Whether the environment variable $1 is an option of the launcher or of the
+# game: one safe mode clears and the F10 menu lists. A short name the launcher
+# reads (RESOLUTION for LARP_RESOLUTION) has to be named here.
+larp_is_option_variable() {
+  if larp_safe_mode_keeps "$1"; then return 1; fi
+  case "$1" in
+    LARP_*|MESA_*|RADV_*|ACO_*|VKD3D_*|DXVK_*|DXIL_SPIRV_*|FSR4_*|PROTON_FSR4_*|LOW_LATENCY_LAYER|LOW_LATENCY_LAYER_*|SDL_*|GAMESCOPE|GAMESCOPE_*|MANGOHUD|MANGOHUD_*|HDR|HDR_*|DSP_*|FSR_*) return 0 ;;
+    CONSOLE|FRAME_RATE|STREAM_BUDGET|INTRO|GAMEMODE|GAMEMODERUN|WAYLAND|RESOLUTION|FOV_SCALE|UPSCALER|NVIDIA|NVIDIA_WINE_DLL_DIR|NVIDIA_NGX_DIR|NVAPI_DIR) return 0 ;;
+    WINEDEBUG|WINEFSYNC|WINEDLLOVERRIDES|WINEDLLPATH|MLFG_UPGRADE|ENABLE_VKBASALT|DISABLE_WINE_HDR_COLORSPACE_LAYER) return 0 ;;
+    MESA_ICD|VK_DRIVER_FILES|VK_ICD_FILENAMES|VK_LAYER_PATH|VK_ADD_LAYER_PATH|VK_INSTANCE_LAYERS|VK_LOADER_DEBUG) return 0 ;;
+    SHADER_OPT|MESH_EDGE_FLAGS|MESH_COUNTS|RT_COPY_SRV|HEAP_FIRST_LANE|HEAP_NONUNIFORM|CACHE_GC|PHONE_PHOTO_BACK) return 0 ;;
+    SONY_PAD|DUALSENSE_RUMBLE|DUALSENSE_ICONS|DUALSENSE_ICONS_PATH|RUMBLE_GAIN|HAPTICS_GAIN_DB|HAPTICS_LOG|SPEAKER|SPEAKER_GAIN_DB|SPEAKER_SCANNER|PAD_EFFECTS_LOG) return 0 ;;
+    NATIVE_MOUSE|MENU_MOUSE|MOUSE_SENS|MOUSE_INVERT_Y|WHEEL_SENS|VEHICLE_AUTO_CENTRE|PROMPTS|BINDINGS|BINDINGS_ONLY|SDL_PATH|DLSS_PATH|STREAMLINE_DIR) return 0 ;;
+  esac
+  return 1
+}
+# Whether option $1 with value $2 is at the default options.ini.example gives it.
+larp_option_is_default() {
+  local value=${2,,}
+  case "$1" in
+    CONSOLE) [[ $value == series-x ]] ;;
+    STREAM_BUDGET) [[ $value == default ]] ;;
+    INTRO|GAMEMODE|MANGOHUD|GAMESCOPE) [[ $value =~ ^(0|false|no|off)$ ]] ;;
+    GAMESCOPE_VRR|VKD3D_FORCE_WAVE32) [[ $value =~ ^(1|true|yes|on)$ ]] ;;
+    VKD3D_CONFIG) [[ $value == dxr11,no_descriptor_heap ]] ;;
+    VKD3D_DIR) [[ $2 == vkd3d-proton || $2 == "$HERE/vkd3d-proton" ]] ;;
+    LARP_FSR_PATH) [[ $2 == bin/fsr || $2 == "$HERE/bin/fsr" ]] ;;
+    *) return 1 ;;
+  esac
+}
+# The launcher's own start: its arguments, folder and environment, so that a
+# restart asked for from the F10 menu starts it the same way. Call before
+# anything changes them. Builtins only: nothing is run.
+larp_capture_launch() {
+  local name
+  LARP_START_ARGS=("$@"); LARP_START_PWD=$PWD; LARP_START_ENV=()
+  while IFS= read -r name; do
+    LARP_START_ENV+=("$name=${!name}")
+  done < <(compgen -e)
+}
+# Safe mode: the option variables of the environment are cleared, so every
+# option but the kept ones is at the launcher's default.
+larp_safe_mode_environment() {
+  local name
+  while IFS= read -r name; do
+    if larp_is_option_variable "$name"; then unset "$name"; fi
+  done < <(compgen -e)
+}
+# The options this launch was given beyond the defaults, as name=value in
+# LARP_CUSTOM_OPTIONS: options.ini's in the file's order, then the
+# environment's by name, then the command line's (LARP_CLI_OPTIONS). They
+# are what safe mode leaves out, and the F10 menu's last page lists them.
+larp_custom_options() {
+  local target value entry name
+  LARP_CUSTOM_OPTIONS=()
+  while IFS=' ' read -r _ target; do
+    [[ -n $target ]] || continue
+    if [[ -v LARP_INI_SKIPPED[$target] ]]; then value=${LARP_INI_SKIPPED[$target]}
+    elif [[ -v LARP_INI_VALUES[$target] ]]; then value=${!target-}
+    else continue; fi
+    if larp_safe_mode_keeps "$target" || larp_option_is_default "$target" "$value"; then continue; fi
+    LARP_CUSTOM_OPTIONS+=("${target,,}=$value")
+  done < <(for target in "${!LARP_CONFIG_KEYS[@]}"; do printf '%s %s\n' "${LARP_CONFIG_KEYS[$target]}" "$target"; done | sort -n)
+  while IFS= read -r -d '' entry; do
+    name=${entry%%=*}
+    if ! larp_is_option_variable "$name" || larp_option_is_default "$name" "${entry#*=}"; then continue; fi
+    LARP_CUSTOM_OPTIONS+=("$entry")
+  done < <(if ((${#LARP_START_ENV[@]})); then printf '%s\0' "${LARP_START_ENV[@]}" | sort -z; fi)
+  LARP_CUSTOM_OPTIONS+=("${LARP_CLI_OPTIONS[@]}")
+}
+# The same list as one line for the game (LARP_LAUNCH_CUSTOM): a tab between
+# the entries, none inside one.
+larp_custom_options_line() {
+  local entry out=
+  for entry in "${LARP_CUSTOM_OPTIONS[@]}"; do
+    entry=${entry//[$'\t\r\n']/ }
+    out+="${out:+$'\t'}${entry:0:160}"
+  done
+  REPLY=${out:0:8000}
+}
+# The launcher's arguments for a restart of mode $1 (restart or safe) from
+# its own ($2...): without --safe and --rebuild (the build is done), with
+# --safe first for safe mode. In LARP_RESTART_ARGS.
+larp_restart_args() {
+  local mode=$1; shift
+  LARP_RESTART_ARGS=()
+  if [[ $mode == safe ]]; then LARP_RESTART_ARGS+=(--safe); fi
+  while (($#)); do
+    case "$1" in
+      --safe|--rebuild) ;;
+      --options|--game-dir)
+        LARP_RESTART_ARGS+=("$1")
+        if (($# > 1)); then LARP_RESTART_ARGS+=("$2"); shift; fi ;;
+      *) LARP_RESTART_ARGS+=("$1") ;;
+    esac
+    shift
+  done
+}
+# What the game left in the restart file $1: restart, safe, or nothing.
+larp_restart_request() {
+  local word=
+  REPLY=
+  [[ -f $1 ]] || return 0
+  IFS= read -r word < "$1" || true
+  word=${word%$'\r'}
+  case "$word" in restart|safe) REPLY=$word ;; esac
+}
+# Resolve the final exit code of a gamescope-wrapped launch:
+#   $1 = gamescope's own exit code
+#   $2 = exit-status file written atomically by gamescope-session.sh
+# Sets REPLY (final exit code), GAMESCOPE_EXIT_STATE (ok|missing|malformed),
+# and GAMESCOPE_WINE_RC (parsed integer when ok, else empty). When gamescope
+# exited 0 (masking its child's status), a valid non-zero Wine status replaces
+# it; otherwise gamescope's own status is kept, and missing/malformed records
+# are distinguished from a confirmed Wine exit of 0.
+larp_gamescope_exit_status() {
+  local gamescope_rc=$1 file=$2 raw= bad_bytes=0
+  local -a lines=()
+  REPLY=$gamescope_rc
+  GAMESCOPE_WINE_RC=
+  if [[ -z $file || ! -f $file ]]; then
+    GAMESCOPE_EXIT_STATE=missing
+    return 0
+  fi
+  # Reject NUL bytes or any non-digit / non-newline characters before mapfile,
+  # because Bash strips/truncates at NUL and wraps integers past 64 bits.
+  bad_bytes=$(LC_ALL=C tr -d '0-9\r\n' < "$file" 2>/dev/null | wc -c) || bad_bytes=1
+  if (( bad_bytes == 0 )); then
+    mapfile -t lines < "$file" 2>/dev/null || true
+    if (( ${#lines[@]} == 1 )); then
+      raw=${lines[0]%$'\r'}
+      if [[ $raw =~ ^[0-9]{1,3}$ ]] && (( 10#$raw >= 0 && 10#$raw <= 255 )); then
+        GAMESCOPE_EXIT_STATE=ok
+        GAMESCOPE_WINE_RC=$((10#$raw))
+        if (( gamescope_rc == 0 && GAMESCOPE_WINE_RC != 0 )); then
+          REPLY=$GAMESCOPE_WINE_RC
+        fi
+        return 0
+      fi
+    fi
+  fi
+  GAMESCOPE_EXIT_STATE=malformed
 }

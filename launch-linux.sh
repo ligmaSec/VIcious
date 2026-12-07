@@ -12,6 +12,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN="$HERE/bin"
+SELF="$HERE/$(basename "${BASH_SOURCE[0]}")"
 
 usage() {
   cat <<'EOF' >&2
@@ -23,6 +24,10 @@ Usage:
   ./start.sh probe [help|env|dxgi|wave|copy|copy-queue|fsr|fg|controller] [args...]
   ./launch-linux.sh --gamescope        Run in gamescope with black bars (also GAMESCOPE=1, or gamescope=1 in options.ini)
   ./launch-linux.sh --no-gamescope     Run without gamescope, whatever options.ini says
+  ./launch-linux.sh --safe             Safe mode: the launcher's defaults. options.ini (but for game_dir, proton,
+                                       larp_exe, d3dcompiler_47, licenses and owned_durables), option variables
+                                       of the environment, the other option arguments and the game's settings.ini
+                                       are not used. No file is changed. Also the F10 menu's Restart/Quit page
   ./launch-linux.sh --fsr4-fg          Enable FSR 4 frame generation (also FSR4_FG=1; needs amdxcffx64.dll
                                        in fsr4/ or bin/fsr/). Sets FSR4_UPGRADE=1 and
                                        DXIL_SPIRV_CONFIG=wmma_rdna3_workaround (FP8 emulated on RDNA3)
@@ -124,6 +129,13 @@ EOF
 
 REBUILD=0
 source "$HERE/launcher-options.sh"
+# A restart asked for from the F10 menu starts the launcher again as it was started now.
+larp_capture_launch "$@"
+SAFE_MODE=0
+for ARG in "$@"; do
+  case "$ARG" in probe) break ;; --safe) SAFE_MODE=1 ;; esac
+done
+LARP_CLI_OPTIONS=()
 OPTIONS_INI="$HERE/options.ini"
 CHECK_CONFIG=0
 OPTIONS_EXPLICIT=0
@@ -148,11 +160,13 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     --fsr4-fg)
-      FSR4_FG=1
+      LARP_CLI_OPTIONS+=("--fsr4-fg")
+      if [ "$SAFE_MODE" = 0 ]; then FSR4_FG=1; fi
       shift
       ;;
-    --gamescope) GAMESCOPE=1; shift ;;
-    --no-gamescope) GAMESCOPE=0; shift ;;
+    --gamescope) LARP_CLI_OPTIONS+=("--gamescope"); if [ "$SAFE_MODE" = 0 ]; then GAMESCOPE=1; fi; shift ;;
+    --no-gamescope) if [ "$SAFE_MODE" = 0 ]; then GAMESCOPE=0; fi; shift ;;
+    --safe) shift ;;
     -h|--help)
       usage
       exit 0
@@ -169,26 +183,40 @@ if [ "$OPTIONS_EXPLICIT" = 1 ] && [ ! -f "$OPTIONS_INI" ]; then
   echo "error: options file not found: $OPTIONS_INI" >&2
   exit 1
 fi
+if [ "$SAFE_MODE" = 1 ]; then
+  LARP_SAFE_MODE_ON=1
+  larp_safe_mode_environment
+fi
 larp_read_options "$OPTIONS_INI"
 larp_validate_options
+larp_custom_options
 FSR4_FG="${FSR4_FG:-0}"
 if [ "$CHECK_CONFIG" = 1 ]; then
   larp_print_options
+  if [ "$SAFE_MODE" = 1 ]; then
+    printf 'SAFE_MODE=1\n'
+    if [ ${#LARP_CUSTOM_OPTIONS[@]} -gt 0 ]; then printf 'SAFE_MODE_NOT_USED=%s\n' "${LARP_CUSTOM_OPTIONS[@]}"; fi
+  fi
   if [ "${GAMESCOPE:-0}" = 1 ] && larp_gamescope_command; then
     printf 'GAMESCOPE_COMMAND=%s\n' "${GAMESCOPE_CMD[*]}"
   fi
   exit 0
 fi
 larp_runtime_wrappers
-larp_gamescope_command
-# gamescope's window stays open until every process the game started has
-# ended: the session script ends what Wine leaves hung after the game exits.
-if [ ${#GAMESCOPE_CMD[@]} -gt 0 ]; then
-  if [ ! -f "$HERE/gamescope-session.sh" ]; then
-    echo "error: gamescope=1 needs gamescope-session.sh beside launch-linux.sh" >&2
-    exit 1
+GAMESCOPE_CMD=()
+GAMESCOPE_GAME_SIZE=
+USE_GAMESCOPE=0
+# Probe runs larp-probe.exe directly outside gamescope; construct the gamescope
+# wrapper (and require gamescope / gamescope-session.sh) only for a game launch.
+if [ "$PROBE_MODE" = 0 ] && [ "${GAMESCOPE:-0}" = 1 ]; then
+  larp_gamescope_command
+  if [ ${#GAMESCOPE_CMD[@]} -gt 0 ]; then
+    if [ ! -f "$HERE/gamescope-session.sh" ]; then
+      echo "error: gamescope=1 needs gamescope-session.sh beside launch-linux.sh" >&2
+      exit 1
+    fi
+    USE_GAMESCOPE=1
   fi
-  GAMESCOPE_CMD+=(bash "$HERE/gamescope-session.sh")
 fi
 VKD3D_DIR="${VKD3D_DIR:-$HERE/vkd3d-proton}"
 
@@ -1091,7 +1119,7 @@ fi
 # SDR). The X11 driver is turned off, which every build obeys; WINE_GRAPHICS_DRIVER is only
 # read by some (GE-Proton), and with it alone the others stay on X11.
 WAYLAND_MODE="x11"
-if [ "${WAYLAND:-0}" = "1" ] && [ "${GAMESCOPE:-0}" = 1 ]; then
+if [ "${WAYLAND:-0}" = "1" ] && [ "$USE_GAMESCOPE" = 1 ]; then
   # Inside gamescope the title must draw into gamescope's own X server; a
   # Wayland window would go to the desktop's compositor instead.
   echo "warning: WAYLAND=1 is ignored with gamescope=1; for HDR add --hdr-enabled to gamescope_args and set HDR=on" >&2
@@ -1172,7 +1200,7 @@ USER_STREAMLINE_DIR="${LARP_STREAMLINE_DIR:-}"
 # LARP_* override reaches the title unless overridden by a short-name option.
 unset LARP_CACHE_DIR LARP_DATA_DIR LARP_DLSS_PATH LARP_STREAMLINE_DIR LARP_FSR_PATH LARP_SDL_PATH \
   LARP_FRAME_RATE LARP_OWNED_DURABLES LARP_BINDINGS LARP_DUALSENSE_ICONS LARP_DUALSENSE_ICONS_PATH \
-  LARP_RELAUNCHED_FROM
+  LARP_RELAUNCHED_FROM LARP_RELAUNCH_ARGS_FILE LARP_RELAUNCH_CWD LARP_RESTART_FILE LARP_SAFE_MODE LARP_LAUNCH_CUSTOM
 LARP_CACHE_DIR="$(win_path "$HERE/cache")"; export LARP_CACHE_DIR
 LARP_DATA_DIR="$(win_path "$HERE/data")"; export LARP_DATA_DIR
 if [ -n "$USER_DLSS_PATH" ]; then LARP_DLSS_PATH="$(win_path "$USER_DLSS_PATH")"; export LARP_DLSS_PATH;
@@ -1322,13 +1350,53 @@ if [ "$PROBE_MODE" = 1 ]; then
   exit "$probe_rc"
 fi
 
+# The F10 menu's Restart/Quit page: the game leaves its request in this file and ends, and the
+# launcher starts again (below). The page lists the options beyond the defaults, which are
+# what safe mode leaves out.
+RESTART_REQUEST="$HERE/cache/restart-request"
+mkdir -p "$HERE/cache"
+rm -f "$RESTART_REQUEST"
+LARP_RESTART_FILE="$(win_path "$RESTART_REQUEST")"; export LARP_RESTART_FILE
+larp_custom_options_line
+if [ -n "$REPLY" ]; then export LARP_LAUNCH_CUSTOM="$REPLY"; fi
+if [ "$SAFE_MODE" = 1 ]; then export LARP_SAFE_MODE=1; fi
+
+PREFIX_CMD=("${LAUNCH_CMD[@]}" "${RUNTIME_WRAPPERS[@]}" "$WINE" "$EXE_PATH")
+GAMESCOPE_SESSION_DIR=
+GAMESCOPE_STATUS_FILE=
+cleanup_gamescope_session() {
+  if [ -n "${GAMESCOPE_SESSION_DIR:-}" ] && [ -d "$GAMESCOPE_SESSION_DIR" ]; then
+    rm -rf "$GAMESCOPE_SESSION_DIR"
+  fi
+  GAMESCOPE_SESSION_DIR=
+}
+if [ "$USE_GAMESCOPE" = 1 ]; then
+  GAMESCOPE_SESSION_DIR="$(mktemp -d "$HERE/cache/gamescope-session.XXXXXX")"
+  trap cleanup_gamescope_session EXIT
+  GAMESCOPE_STATUS_FILE="$GAMESCOPE_SESSION_DIR/exit-status"
+  GAMESCOPE_RELAUNCH_FILE="$GAMESCOPE_SESSION_DIR/relaunch-args"
+  GAMESCOPE_RELAUNCH_WIN_FILE="$(win_path "$GAMESCOPE_RELAUNCH_FILE")"
+  GAMESCOPE_CMD+=(
+    bash "$HERE/gamescope-session.sh"
+    --status-file "$GAMESCOPE_STATUS_FILE"
+    --relaunch-file "$GAMESCOPE_RELAUNCH_FILE"
+    --relaunch-win-file "$GAMESCOPE_RELAUNCH_WIN_FILE"
+    --prefix-count "${#PREFIX_CMD[@]}"
+    --
+  )
+fi
+
 cd "$HERE"
 echo "Launching larp.exe (console=$CONSOLE, frame_rate=${OPT_FRAME_RATE:-settings.ini}, stream_budget=$OPT_STREAM_BUDGET, licenses=${LICENSES:-none}, owned_durables=$OPT_OWNED_DURABLES, proton=$(basename "$PROTON"), wave32=$WAVE32_SHOWN, netns=$NETNS_MODE, display=$WAYLAND_MODE, hdr=${USER_HDR:-auto}, ps_icons=$USER_DUALSENSE_ICONS, fsr4_fg=$FSR4_FG_SHOWN, gamescope=${GAMESCOPE_GAME_SIZE:-off})" | tee -a "$LOG"
 echo "Log: $LOG (symlink: $HERE/logs/play.log)"
 if [ -n "${GAMESCOPE_GAME_SIZE:-}" ]; then
-  echo "gamescope: quit with F10 > Quit; Alt+F4 closes gamescope, which kills the game without its clean shutdown"
+  echo "gamescope: quit with F10 > Restart/Quit > Quit game; Alt+F4 closes gamescope, which kills the game without its clean shutdown"
+fi
+if [ "$SAFE_MODE" = 1 ]; then
+  echo "Safe mode: the launcher's defaults; ${#LARP_CUSTOM_OPTIONS[@]} option(s) beyond them and the game's settings.ini are not used (F10 > Restart/Quit lists them, and its Restart leaves safe mode)" | tee -a "$LOG"
 fi
 {
+  echo "[launcher] safe_mode=$SAFE_MODE custom_options=${LARP_CUSTOM_OPTIONS[*]:-none}"
   echo "[launcher] larp.exe=$EXE_PATH build=$EXE_BUILD"
   echo "[launcher] options_file=$OPTIONS_INI"
   echo "[launcher] wrappers=${RUNTIME_WRAPPERS[*]:-none}"
@@ -1350,9 +1418,35 @@ LAUNCH_LOG_LINE="$(wc -l < "$LOG")"
 START_TS="$(date +%s)"
 
 set +e
-"${GAMESCOPE_CMD[@]}" "${LAUNCH_CMD[@]}" "${RUNTIME_WRAPPERS[@]}" "$WINE" "$EXE_PATH" "${ARGS[@]}" >> "$LOG" 2>&1
+"${GAMESCOPE_CMD[@]}" "${PREFIX_CMD[@]}" "${ARGS[@]}" >> "$LOG" 2>&1
 rc=$?
 set -e
+
+if [ "$USE_GAMESCOPE" = 1 ]; then
+  GAMESCOPE_RC=$rc
+  larp_gamescope_exit_status "$GAMESCOPE_RC" "$GAMESCOPE_STATUS_FILE"
+  rc=$REPLY
+  echo "[launcher] gamescope_exit_state=$GAMESCOPE_EXIT_STATE wine_rc=${GAMESCOPE_WINE_RC:-none} gamescope_rc=$GAMESCOPE_RC" >> "$LOG"
+  if [ "$GAMESCOPE_EXIT_STATE" != ok ] && [ "$GAMESCOPE_RC" -eq 0 ]; then
+    echo "warning: gamescope exited 0 with $GAMESCOPE_EXIT_STATE Wine exit status record" | tee -a "$LOG" >&2
+  fi
+  cleanup_gamescope_session
+fi
+
+# The F10 menu's Restart/Quit page asked for a restart: the launcher starts again with the
+# arguments, folder and environment it was started with, and reads its options anew.
+larp_restart_request "$RESTART_REQUEST"
+RESTART_MODE=$REPLY
+rm -f "$RESTART_REQUEST"
+if [ -n "$RESTART_MODE" ]; then
+  cleanup_gamescope_session
+  larp_restart_args "$RESTART_MODE" "${LARP_START_ARGS[@]}"
+  # --rebuild is not repeated: the build it made is the one to run again.
+  if [ "$REBUILD" = 1 ]; then LARP_START_ENV+=("LARP_EXE=$EXE_PATH"); fi
+  echo "Restarting from the F10 menu ($RESTART_MODE): $SELF ${LARP_RESTART_ARGS[*]}" | tee -a "$LOG"
+  cd "$LARP_START_PWD"
+  exec env -i "${LARP_START_ENV[@]}" "$BASH" "$SELF" "${LARP_RESTART_ARGS[@]}"
+fi
 
 ELAPSED="$(( $(date +%s) - START_TS ))"
 if [ "$rc" -ne 0 ]; then

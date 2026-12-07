@@ -1,11 +1,15 @@
 //! The settings menu over the game: toggled with F10, driven by a pad's
 //! d-pad or left stick, A and B and the shoulders, or by the keyboard's
-//! arrows, Enter, Escape, Tab and the page keys (`crate::modules::gameinput`
-//! gives the buttons held at each of its polls). While it is open, and
+//! arrows or W, A, S and D, Enter or Space, Escape, Tab and the page keys
+//! (`crate::modules::gameinput` gives the buttons held at each of its
+//! polls). While it is open, and
 //! until everything is let go after it closes, the title is given no pad
-//! or keyboard input. Drawn by `larp_gpu::overlay`. Its last page quits
-//! the game cleanly, as closing its window does (which a window manager's
-//! close cannot reach when the game runs inside gamescope).
+//! or keyboard input. Drawn by `larp_gpu::overlay`, every page at the
+//! one size. Its last page ends the run: it quits the game cleanly, as
+//! closing its window does (which a window manager's close cannot reach
+//! when the game runs inside gamescope), or restarts it: as it is, with
+//! what the menu changed since the start put back, or in the launcher's
+//! safe mode; it lists what each restart changes.
 
 use std::time::{Duration, Instant};
 
@@ -56,8 +60,9 @@ pub(super) struct Menu {
     bind_last: Vec<u8>,
     /// The reset row asked for a second Enter.
     bind_reset_armed: bool,
-    /// The quit row asked for a second Enter.
-    quit_armed: bool,
+    /// On the last page: the row, and whether it asked for a second Enter.
+    exit_cursor: usize,
+    exit_armed: bool,
     /// While a value is being chosen: its index in the option's picks
     /// (0 the default).
     edit: Option<usize>,
@@ -72,7 +77,8 @@ pub(super) struct Menu {
 }
 
 const PAGE_COUNT: usize = 6;
-/// The menu's pages: the settings file's, then the quit page (`None`).
+/// The menu's pages: the settings file's, then the page that restarts or
+/// quits the game (`None`).
 const PAGES: [Option<Page>; PAGE_COUNT] = [
     Some(Page::Picture),
     Some(Page::Controls),
@@ -81,8 +87,89 @@ const PAGES: [Option<Page>; PAGE_COUNT] = [
     Some(Page::Untested),
     None,
 ];
-const PAGE_NAMES: [&str; PAGE_COUNT] = ["Picture", "Controls", "Keys", "DLC", "Untested", "Quit"];
+const PAGE_NAMES: [&str; PAGE_COUNT] =
+    ["Picture", "Controls", "Keys", "DLC", "Untested", "Restart/Quit"];
 const TAB_START_COLUMN: u16 = 12;
+/// A page's rows, whatever it shows: the title, a line about the page, the
+/// list and the lines about the row the cursor is on, with their rules, and
+/// the keys. The settings pages fill them all.
+const PANEL_ROWS: usize = 3 + VISIBLE + 1 + ABOUT_ROWS + EFFECT_ROWS + 1 + 2;
+
+/// The last page's rows: the three restarts, then the quit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Exit {
+    /// Restart as the game stands: what the menu changed stays.
+    Keep,
+    /// Restart as this run started: what the menu changed since is put
+    /// back.
+    AsStarted,
+    /// Restart in the launcher's safe mode.
+    Safe,
+    Quit,
+}
+
+const EXITS: [Exit; 4] = [Exit::Keep, Exit::AsStarted, Exit::Safe, Exit::Quit];
+
+impl Exit {
+    fn label(self) -> &'static str {
+        match self {
+            Exit::Keep => "Restart",
+            Exit::AsStarted => "Restart as started",
+            Exit::Safe => "Restart in safe mode",
+            Exit::Quit => "Quit game",
+        }
+    }
+
+    fn about(self) -> &'static str {
+        match self {
+            Exit::Keep => {
+                "Ends the game as closing its window does and starts it again with the same launch \
+                 options. What this menu changed stays, and a change that waits for the next start \
+                 takes effect."
+            }
+            Exit::AsStarted => {
+                "Puts settings.ini and bindings.ini back as they were when this run started, then \
+                 restarts with the same launch options: every change made in this menu since then \
+                 is discarded."
+            }
+            Exit::Safe => {
+                "Restarts with the launcher's defaults: options.ini (but for the game's and \
+                 Proton's paths and the licences), option variables of the environment and \
+                 settings.ini are not used. No file is changed."
+            }
+            Exit::Quit => {
+                "Ends the game the way closing its window does: the title is suspended as the \
+                 console suspends it, then the game closes. Use this inside gamescope, where \
+                 closing the window ends gamescope instead of the game."
+            }
+        }
+    }
+}
+
+/// One line of the restart page's list: an option and the values it goes
+/// from and to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Change {
+    /// The menu page's name, or `Launcher`.
+    group: &'static str,
+    label: String,
+    from: String,
+    to: String,
+    /// Not in effect in this run: it waits for the next start.
+    waits: bool,
+}
+
+/// The colours of a value gained and of one lost.
+const GAINED: Tone = Tone::Rgb([112, 224, 136]);
+const LOST: Tone = Tone::Rgb([242, 112, 112]);
+/// Lines of the restart page's list shown at once.
+const LIST_ROWS: usize = VISIBLE - EXITS.len() - 2;
+// The list keeps a line for "and N more".
+const _: () = assert!(LIST_ROWS >= 4);
+/// Where a list line's page, option and values start.
+const GROUP_AT: u16 = 4;
+const OPTION_AT: u16 = 14;
+const CHANGE_AT: u16 = 40;
 
 /// The options of page `page`, by index into the state's.
 fn on_page(s: &State, page: usize) -> Vec<usize> {
@@ -116,6 +203,12 @@ pub fn input(held: u32, anything: bool, raw: &[u8]) -> bool {
             close(s);
         } else {
             s.menu.open = true;
+            if s.launch.bindings.is_none()
+                && let Some(text) = bindings::file_text()
+            {
+                let keys = bindings::menu_controls().into_iter().map(|c| (c.label, c.keys)).collect();
+                s.launch.bindings = Some((text, keys));
+            }
             super::MENU_OPEN.store(true, std::sync::atomic::Ordering::Relaxed);
             super::MENU_SUPPRESSED.store(true, std::sync::atomic::Ordering::Relaxed);
             s.menu.swallow = false;
@@ -196,7 +289,7 @@ fn close(s: &mut State) {
     s.menu.bind_capture = None;
     s.menu.bind_last.clear();
     s.menu.bind_reset_armed = false;
-    s.menu.quit_armed = false;
+    s.menu.exit_armed = false;
     s.menu.swallow = true;
     overlay::hide();
 }
@@ -204,7 +297,7 @@ fn close(s: &mut State) {
 fn act_on(s: &mut State, act: u32) {
     let page = s.menu.page;
     if PAGES[page].is_none() {
-        act_on_quit(s, act);
+        act_on_exit(s, act);
         return;
     }
     if PAGES[page] == Some(Page::Bindings) {
@@ -311,36 +404,228 @@ fn act_on(s: &mut State, act: u32) {
     sync_scroll_for_active_page(&mut s.menu);
 }
 
-/// The quit page: Enter asks for a second Enter, which ends the game the
-/// way closing its window does (`lifecycle::end_title`: the title is
-/// suspended as the console suspends it, then the process ends).
-fn act_on_quit(s: &mut State, act: u32) {
+/// The last page: Up and Down choose a restart or the quit, Enter asks for
+/// a second Enter, which starts it.
+fn act_on_exit(s: &mut State, act: u32) {
     let page = s.menu.page;
+    let at = s.menu.exit_cursor.min(EXITS.len() - 1);
     s.menu.note = None;
-    if act & (LEFT | PREV_PAGE) != 0 {
+    if act & UP != 0 {
+        s.menu.exit_cursor = (at + EXITS.len() - 1) % EXITS.len();
+        s.menu.exit_armed = false;
+    } else if act & DOWN != 0 {
+        s.menu.exit_cursor = (at + 1) % EXITS.len();
+        s.menu.exit_armed = false;
+    } else if act & (LEFT | PREV_PAGE) != 0 {
         s.menu.page = (page + PAGES.len() - 1) % PAGES.len();
-        s.menu.quit_armed = false;
+        s.menu.exit_armed = false;
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
         s.menu.page = (page + 1) % PAGES.len();
-        s.menu.quit_armed = false;
+        s.menu.exit_armed = false;
     } else if act & CONFIRM != 0 {
-        if s.menu.quit_armed {
-            println!("settings       menu: quit game");
-            close(s);
-            crate::modules::lifecycle::end_title("quit from the menu", Box::new(|| {}));
+        if s.menu.exit_armed {
+            leave(s, EXITS[at]);
             return;
         }
-        s.menu.quit_armed = true;
-        s.menu.note = Some("Press Enter again to quit the game.".to_owned());
+        s.menu.exit_armed = true;
+        s.menu.note = Some(match EXITS[at] {
+            Exit::Quit => "Press Enter again to quit the game.".to_owned(),
+            kind => format!("Press Enter again: {}.", kind.label().to_lowercase()),
+        });
     } else if act & BACK != 0 {
-        if s.menu.quit_armed {
-            s.menu.quit_armed = false;
+        if s.menu.exit_armed {
+            s.menu.exit_armed = false;
         } else {
             close(s);
             return;
         }
     }
     sync_scroll_for_active_page(&mut s.menu);
+}
+
+/// What the menu changed since this run started, in the menu's order: an
+/// option of the settings file by the file's value then and now, a control
+/// by its keys.
+fn changed(s: &State) -> Vec<Change> {
+    let mut out = Vec::new();
+    for (page, tab) in PAGES.iter().enumerate() {
+        match tab {
+            Some(Page::Bindings) => {
+                let Some((_, then)) = &s.launch.bindings else { continue };
+                let now = bindings::menu_controls();
+                for (label, was) in then {
+                    if let Some(control) = now.iter().find(|c| c.label == *label)
+                        && control.keys != *was
+                    {
+                        out.push(Change {
+                            group: PAGE_NAMES[page],
+                            label: (*label).to_owned(),
+                            from: was.clone(),
+                            to: control.keys.clone(),
+                            waits: false,
+                        });
+                    }
+                }
+            }
+            Some(_) => {
+                for o in on_page(s, page) {
+                    let opt = &s.opts[o];
+                    let Some((pick, custom)) = s.launch.wanted.get(o) else { continue };
+                    let custom_now = opt.custom_wanted.as_ref().map(|c| c.0.as_str());
+                    if *pick == opt.wanted && custom.as_deref() == custom_now {
+                        continue;
+                    }
+                    out.push(Change {
+                        group: PAGE_NAMES[page],
+                        label: opt.def.label.to_owned(),
+                        from: custom.clone().unwrap_or_else(|| opt.text(*pick)),
+                        to: opt.wanted_text(),
+                        waits: opt.differs_from_running(),
+                    });
+                }
+            }
+            None => {}
+        }
+    }
+    out
+}
+
+/// What the launcher's safe mode leaves out, each going to its default:
+/// the launcher's options beyond its defaults in the launcher's order, then
+/// every option of the settings file that is not at default, in the
+/// menu's. The bindings stay in use.
+fn custom(s: &State) -> Vec<Change> {
+    let mut out: Vec<Change> = s
+        .launch
+        .launcher
+        .iter()
+        .map(|(name, value)| Change {
+            group: "Launcher",
+            label: name.clone(),
+            from: value.clone(),
+            to: "default".to_owned(),
+            waits: false,
+        })
+        .collect();
+    for (page, tab) in PAGES.iter().enumerate() {
+        if tab.is_none_or(|p| p == Page::Bindings) {
+            continue;
+        }
+        for o in on_page(s, page) {
+            let opt = &s.opts[o];
+            if opt.wanted.is_none() && opt.custom_wanted.is_none() {
+                continue;
+            }
+            out.push(Change {
+                group: PAGE_NAMES[page],
+                label: opt.def.label.to_owned(),
+                from: opt.wanted_text(),
+                to: opt.text(None),
+                waits: false,
+            });
+        }
+    }
+    out
+}
+
+/// What a restart does to the options: a heading, the lines under it, and
+/// whether their values are gained (else lost).
+fn restart_list(s: &State, kind: Exit) -> (String, Vec<Change>, bool) {
+    let back = |lines: Vec<Change>| -> Vec<Change> {
+        lines.into_iter().map(|c| Change { from: c.to, to: c.from, ..c }).collect()
+    };
+    match kind {
+        Exit::Keep if s.launch.safe => {
+            let lines = back(custom(s));
+            let heading = if lines.is_empty() {
+                "Leaves safe mode. Nothing is set beyond the defaults.".to_owned()
+            } else {
+                format!("Leaves safe mode. {} back in use:", lines.len())
+            };
+            (heading, lines, true)
+        }
+        Exit::Keep => {
+            let lines = changed(s);
+            let waiting = lines.iter().filter(|c| c.waits).count();
+            let heading = match (lines.len(), waiting) {
+                (0, _) => "Nothing was changed in this menu since the game started.".to_owned(),
+                (n, 0) => format!("{n} changed since the game started, in effect already:"),
+                (n, w) if n == w => format!("{n} changed since the game started, taking effect with this restart:"),
+                (n, w) => format!("{n} changed since the game started, {w} taking effect with this restart:"),
+            };
+            (heading, lines, true)
+        }
+        Exit::AsStarted => {
+            let lines = back(changed(s));
+            let heading = if lines.is_empty() {
+                "Nothing was changed in this menu since the game started.".to_owned()
+            } else {
+                format!("{} changed since the game started, discarded:", lines.len())
+            };
+            (heading, lines, false)
+        }
+        Exit::Safe => {
+            let lines = custom(s);
+            let heading = if lines.is_empty() {
+                "Nothing is set beyond the defaults.".to_owned()
+            } else {
+                format!("{} not used in safe mode:", lines.len())
+            };
+            (heading, lines, false)
+        }
+        Exit::Quit => ("No setting is changed.".to_owned(), Vec::new(), true),
+    }
+}
+
+/// Puts the settings file and the bindings file back as this run found
+/// them.
+fn put_back(s: &State) -> Result<(), String> {
+    if file::File::parse(&s.launch.text).text() != s.file.text() {
+        save(&s.path, &s.launch.text).map_err(|e| format!("{}: {e}", s.path.display()))?;
+    }
+    if let Some((text, _)) = &s.launch.bindings
+        && bindings::file_text().as_deref() != Some(text.as_str())
+    {
+        bindings::restore(text)?;
+    }
+    Ok(())
+}
+
+/// Starts `kind`. The quit ends the title the way closing its window does
+/// (`lifecycle::end_title`: the title is suspended as the console suspends
+/// it, then the process ends). For a restart the log gets what it changes,
+/// the files are put back for one as the run started, and the title ends
+/// the same way, to be started again.
+fn leave(s: &mut State, kind: Exit) {
+    if kind == Exit::Quit {
+        println!("settings       menu: quit game");
+        close(s);
+        crate::modules::lifecycle::end_title("quit from the menu", Box::new(|| {}));
+        return;
+    }
+    let (heading, lines, _) = restart_list(s, kind);
+    println!("settings       menu: {} ({heading})", kind.label().to_lowercase());
+    for c in &lines {
+        println!("settings       menu:   {} / {}: {} -> {}", c.group, c.label, c.from, c.to);
+    }
+    // A run in safe mode restarted as it started stays in safe mode.
+    let safe = match kind {
+        Exit::Keep | Exit::Quit => false,
+        Exit::AsStarted => s.launch.safe,
+        Exit::Safe => true,
+    };
+    let result = crate::modules::lifecycle::restart(safe, || match kind {
+        Exit::AsStarted => put_back(s),
+        Exit::Keep | Exit::Safe | Exit::Quit => Ok(()),
+    });
+    match result {
+        Ok(()) => close(s),
+        Err(e) => {
+            println!("settings       menu: not restarted ({e})");
+            s.menu.exit_armed = false;
+            s.menu.note = Some(format!("Not restarted: {e}"));
+        }
+    }
 }
 
 fn sync_scroll_for_active_page(menu: &mut Menu) {
@@ -563,59 +848,155 @@ fn show_bindings(s: &State) {
         "Up/Down move   Left/Right page   A/Enter rebind   B/Esc close   F10 hide"
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
-    overlay::show(Panel {
+    overlay::show(settled(Panel {
         columns: COLUMNS,
         rows,
-    });
+    }));
 }
 
-fn show_quit(s: &State) {
+/// `panel` with as many rows as every page has ([`PANEL_ROWS`]), so the
+/// menu keeps its size from page to page: empty rows go in above its last
+/// row, the keys, and the rule over it (put in if it has none).
+fn settled(mut panel: Panel) -> Panel {
+    let Some(keys) = panel.rows.pop() else { return panel };
+    if panel.rows.last().is_some_and(|r| r.band == Band::Rule) {
+        panel.rows.pop();
+    }
+    while panel.rows.len() + 2 < PANEL_ROWS {
+        panel.rows.push(row(Band::Plain, Vec::new()));
+    }
+    panel.rows.push(rule());
+    panel.rows.push(keys);
+    panel
+}
+
+/// `text` in at most `width` characters, its end cut.
+fn clip(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(width.saturating_sub(2)).collect();
+    out.push_str("..");
+    out
+}
+
+/// `from -> to` in at most `width` characters: the value it goes from is
+/// cut first, so the one it goes to stays whole where it can.
+fn change_text(from: &str, to: &str, width: usize) -> String {
+    let room = width.saturating_sub(to.chars().count() + 4).max(6);
+    clip(&format!("{} -> {to}", clip(from, room)), width)
+}
+
+/// The last page: the restarts and the quit, then what the one the cursor
+/// is on changes.
+fn exit_panel(s: &State) -> Panel {
     let page = s.menu.page;
+    let at = s.menu.exit_cursor.min(EXITS.len() - 1);
     let mut rows = Vec::new();
     rows.push(title_row(page));
     rows.push(row(
         Band::Plain,
-        vec![span(1, "End the game the way closing its window does.", Tone::Dim)],
-    ));
-    rows.push(rule());
-    rows.push(row(
-        Band::Selected,
         vec![
-            span(LABEL_AT, "Quit game", Tone::Heading),
-            span(VALUE_AT, if s.menu.quit_armed { "Enter again" } else { "Enter" }, Tone::Value),
+            span(1, "Restart or quit the game; a restart lists what it changes.", Tone::Dim),
+            span(WHEN_AT + 6, format!("{}/{}", at + 1, EXITS.len()), Tone::Dim),
         ],
     ));
-    for _ in 1..VISIBLE {
-        rows.push(row(Band::Plain, Vec::new()));
+    rows.push(rule());
+    for (i, kind) in EXITS.iter().enumerate() {
+        let selected = i == at;
+        let (_, lines, gained) = restart_list(s, *kind);
+        let count = match (kind, lines.len()) {
+            (_, 0) => String::new(),
+            (Exit::Keep, n) if s.launch.safe => format!("{n} back in use"),
+            (Exit::Keep, n) => format!("{n} changed"),
+            (Exit::AsStarted, n) => format!("{n} discarded"),
+            (Exit::Safe, n) => format!("{n} not used"),
+            (Exit::Quit, _) => String::new(),
+        };
+        rows.push(row(
+            if selected { Band::Selected } else { Band::Plain },
+            vec![
+                span(LABEL_AT, kind.label(), if selected { Tone::Heading } else { Tone::Text }),
+                span(
+                    VALUE_AT,
+                    if selected && s.menu.exit_armed { "Enter again" } else { "Enter" },
+                    Tone::Value,
+                ),
+                span(WHEN_AT, count, if gained { GAINED } else { LOST }),
+            ],
+        ));
+    }
+    rows.push(row(Band::Plain, Vec::new()));
+    let (heading, lines, gained) = restart_list(s, EXITS[at]);
+    rows.push(row(Band::Plain, vec![span(LABEL_AT, heading, Tone::Text)]));
+    let tone = if gained { GAINED } else { LOST };
+    // The last line says how many more there are when not all fit.
+    let shown = if lines.len() > LIST_ROWS { LIST_ROWS - 1 } else { lines.len() };
+    for slot in 0..LIST_ROWS {
+        let spans = match lines.get(slot).filter(|_| slot < shown) {
+            Some(c) => vec![
+                span(LABEL_AT, if gained { "+" } else { "-" }, tone),
+                span(GROUP_AT, c.group, Tone::Dim),
+                span(OPTION_AT, clip(&c.label, usize::from(CHANGE_AT - OPTION_AT - 1)), tone),
+                span(CHANGE_AT, change_text(&c.from, &c.to, usize::from(COLUMNS - CHANGE_AT - 1)), tone),
+            ],
+            None if slot == shown && lines.len() > shown => vec![span(
+                GROUP_AT,
+                format!("and {} more; the log lists them all at the restart", lines.len() - shown),
+                Tone::Dim,
+            )],
+            None => Vec::new(),
+        };
+        rows.push(row(Band::Plain, spans));
     }
     rows.push(rule());
-    let about = "The title is suspended as the console suspends it before it is ended, then the game closes. \
-                 Use this inside gamescope, where closing the window ends gamescope instead of the game.";
-    let mut lines = wrap(about, (COLUMNS - 2) as usize);
-    lines.resize(ABOUT_ROWS, String::new());
-    for line in lines.into_iter().take(ABOUT_ROWS) {
+    let mut about = wrap(EXITS[at].about(), (COLUMNS - 2) as usize);
+    about.resize(ABOUT_ROWS, String::new());
+    for line in about.into_iter().take(ABOUT_ROWS) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
+    }
+    let (effect, effect_tone) = if EXITS[at] == Exit::Quit {
+        ("", Tone::Dim)
+    } else if !crate::modules::lifecycle::launcher_restarts() {
+        (
+            "Started without the launcher: the game starts itself again with its own arguments, \
+             and safe mode, which is the launcher's, is not there.",
+            Tone::Fixed,
+        )
+    } else if s.launch.safe {
+        (
+            "This run is in safe mode: settings.ini and the launcher's options beyond its \
+             defaults are not in use.",
+            Tone::Fixed,
+        )
+    } else {
+        ("The launcher starts the game again once it has closed.", Tone::Later)
+    };
+    let mut effect = wrap(effect, (COLUMNS - 2) as usize);
+    effect.resize(EFFECT_ROWS, String::new());
+    for line in effect.into_iter().take(EFFECT_ROWS) {
+        rows.push(row(Band::Plain, vec![span(1, line, effect_tone)]));
     }
     let note = s.menu.note.clone().unwrap_or_default();
     rows.push(row(Band::Plain, vec![span(1, note, Tone::Later)]));
     rows.push(rule());
-    let hints = if s.menu.quit_armed {
-        "A/Enter quit   B/Esc cancel   Left/Right page   F10 hide"
+    let hints = if s.menu.exit_armed {
+        "A/Enter confirm   B/Esc cancel   Up/Down move   Left/Right page   F10 hide"
     } else {
-        "A/Enter quit   Left/Right page   B/Esc close   F10 hide"
+        "Up/Down move   A/Enter choose   Left/Right page   B/Esc close   F10 hide"
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
-    overlay::show(Panel {
+    Panel {
         columns: COLUMNS,
         rows,
-    });
+    }
 }
 
 /// The panel for the menu as it stands, shown from the next present.
 fn show(s: &State) {
     let page = s.menu.page;
     let Some(this_page) = PAGES[page] else {
-        show_quit(s);
+        overlay::show(exit_panel(s));
         return;
     };
     if this_page == Page::Bindings {
@@ -634,10 +1015,15 @@ fn show(s: &State) {
         Page::Dlc => "Offline add-on allowlist; restart before loading a DLC save.",
         Page::Untested => "Read by the title; their effect on this host is not known.",
     };
+    let (about_page, about_tone) = if s.launch.safe {
+        ("Safe mode: the file's values are not in use in this run.", Tone::Fixed)
+    } else {
+        (about_page, Tone::Dim)
+    };
     rows.push(row(
         Band::Plain,
         vec![
-            span(1, about_page, Tone::Dim),
+            span(1, about_page, about_tone),
             span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim),
         ],
     ));
@@ -710,7 +1096,10 @@ fn show(s: &State) {
                 } else {
                     Tone::Later
                 };
-                let running = if o.differs_from_running() && !matches!(when, When::Now | When::Reset) {
+                // In safe mode not even a value that takes effect at once
+                // was given to the title.
+                let held = s.launch.safe || !matches!(when, When::Now | When::Reset);
+                let running = if o.differs_from_running() && held {
                     format!("This run: {}.", o.running_text())
                 } else {
                     super::ours_status(o.def.target)
@@ -796,6 +1185,7 @@ mod tests {
             manager: None,
             live: false,
             applied: false,
+            launch: Default::default(),
         };
         let o = s.opts.iter().position(|o| o.def.key == "ultimate_edition").unwrap();
         change(&mut s, o, Some(1));
@@ -826,25 +1216,227 @@ mod tests {
         }
     }
 
-    #[test]
-    fn quit_page_needs_a_second_enter_and_back_disarms() {
-        let mut s = State {
-            path: std::env::temp_dir().join("larp-menu-quit-test-settings.ini"),
+    /// A state with every option at default, as a run with an empty file
+    /// starts.
+    fn fresh(name: &str) -> State {
+        let opts: Vec<super::super::Opt> = larp_game::settings::SETTINGS
+            .iter()
+            .map(|def| super::super::Opt {
+                def,
+                wanted: None,
+                custom_wanted: None,
+                running: None,
+                custom_running: None,
+                queued: None,
+                title: None,
+                env: None,
+            })
+            .collect();
+        State {
+            path: std::env::temp_dir().join(format!("larp-menu-{name}-{}.ini", std::process::id())),
             file: file::File::parse(""),
-            opts: Vec::new(),
+            launch: super::super::Launch {
+                wanted: opts.iter().map(|_| (None, None)).collect(),
+                ..Default::default()
+            },
+            opts,
             menu: Menu { open: true, page: PAGE_COUNT - 1, ..Default::default() },
             manager: None,
             live: false,
             applied: false,
-        };
+        }
+    }
+
+    fn option(s: &State, key: &str) -> usize {
+        s.opts.iter().position(|o| o.def.key == key).unwrap()
+    }
+
+    #[test]
+    fn the_last_page_needs_a_second_enter_and_moving_disarms() {
+        let mut s = fresh("exit-arm");
+        assert!(PAGES[s.menu.page].is_none());
+        assert_eq!(EXITS.last(), Some(&Exit::Quit));
         act_on(&mut s, CONFIRM);
-        assert!(s.menu.quit_armed && s.menu.open);
+        assert!(s.menu.exit_armed && s.menu.open);
         act_on(&mut s, BACK);
-        assert!(!s.menu.quit_armed && s.menu.open);
+        assert!(!s.menu.exit_armed && s.menu.open);
         act_on(&mut s, CONFIRM);
+        act_on(&mut s, DOWN);
+        assert_eq!(s.menu.exit_cursor, 1);
+        assert!(!s.menu.exit_armed);
+        // Up from the first row is the quit, which asks as the restarts do.
+        act_on(&mut s, UP);
+        act_on(&mut s, UP);
+        assert_eq!(EXITS[s.menu.exit_cursor], Exit::Quit);
+        act_on(&mut s, CONFIRM);
+        assert!(s.menu.exit_armed && s.menu.open);
+        assert_eq!(s.menu.note.as_deref(), Some("Press Enter again to quit the game."));
         act_on(&mut s, RIGHT);
         assert_eq!(s.menu.page, 0);
-        assert!(!s.menu.quit_armed);
+        assert!(!s.menu.exit_armed);
+        // Closing the menu disarms as well.
+        s.menu.page = PAGE_COUNT - 1;
+        act_on(&mut s, CONFIRM);
+        close(&mut s);
+        assert!(!s.menu.exit_armed);
+    }
+
+    #[test]
+    fn a_restart_lists_what_the_menu_changed_in_the_menus_order() {
+        let mut s = fresh("restart-changed");
+        assert!(changed(&s).is_empty());
+        assert!(restart_list(&s, Exit::Keep).1.is_empty());
+        // Changed later in the run, but earlier in the menu.
+        let (dlc, picture) = (option(&s, "ultimate_edition"), option(&s, "resolution"));
+        s.opts[dlc].wanted = Some(1);
+        s.opts[picture].wanted = Some(0);
+        // In effect already, as a change that takes effect at once is.
+        s.opts[picture].running = Some(0);
+        let lines = changed(&s);
+        assert_eq!(lines.len(), 2);
+        assert_eq!((lines[0].group, lines[0].label.as_str()), ("Picture", s.opts[picture].def.label));
+        assert_eq!((lines[1].group, lines[1].label.as_str()), ("DLC", s.opts[dlc].def.label));
+        assert_eq!(lines[0].from, s.opts[picture].text(None));
+        assert_eq!(lines[0].to, s.opts[picture].def.choices[0].text);
+        assert!(!lines[0].waits && lines[1].waits);
+        // Kept: gained, from the start's value to the new one.
+        let (heading, kept, gained) = restart_list(&s, Exit::Keep);
+        assert!(gained && kept == lines, "{heading}");
+        assert!(heading.starts_with("2 changed") && heading.contains("1 taking effect"), "{heading}");
+        // As started: lost, from the new value back to the start's.
+        let (_, discarded, gained) = restart_list(&s, Exit::AsStarted);
+        assert!(!gained);
+        assert_eq!(discarded[0].from, lines[0].to);
+        assert_eq!(discarded[0].to, lines[0].from);
+        // A value the file had at the start and still has is no change.
+        s.launch.wanted[dlc] = (Some(1), None);
+        assert_eq!(changed(&s).len(), 1);
+    }
+
+    #[test]
+    fn safe_mode_lists_the_launchers_options_then_the_files() {
+        let mut s = fresh("restart-safe");
+        assert!(restart_list(&s, Exit::Safe).1.is_empty());
+        s.launch.launcher = super::super::launcher_options("gamescope=1\tVKD3D_CONFIG=dxr11\tbroken\t");
+        let untested = s.opts.iter().position(|o| o.def.page == Page::Untested).unwrap();
+        let picture = option(&s, "resolution");
+        s.opts[untested].wanted = Some(0);
+        s.opts[picture].wanted = Some(0);
+        let (heading, lines, gained) = restart_list(&s, Exit::Safe);
+        assert!(!gained && heading.starts_with("4 not used"), "{heading}");
+        let order: Vec<_> = lines.iter().map(|c| (c.group, c.label.as_str())).collect();
+        assert_eq!(
+            order,
+            [
+                ("Launcher", "gamescope"),
+                ("Launcher", "VKD3D_CONFIG"),
+                ("Picture", s.opts[picture].def.label),
+                ("Untested", s.opts[untested].def.label),
+            ]
+        );
+        assert_eq!((lines[0].from.as_str(), lines[0].to.as_str()), ("1", "default"));
+        assert_eq!(lines[2].to, s.opts[picture].text(None));
+        // From a run in safe mode a plain restart brings them back.
+        s.launch.safe = true;
+        let (heading, back, gained) = restart_list(&s, Exit::Keep);
+        assert!(gained && heading.starts_with("Leaves safe mode"), "{heading}");
+        assert_eq!((back[0].from.as_str(), back[0].to.as_str()), ("default", "1"));
+    }
+
+    #[test]
+    fn a_restart_as_started_puts_the_settings_file_back() {
+        let mut s = fresh("restart-put-back");
+        s.launch.text = "; kept comment\n[picture]\nresolution = default\n".to_owned();
+        s.file = file::File::parse(&s.launch.text);
+        s.file.set("resolution", "auto", Page::Picture);
+        save(&s.path, &s.file.text()).unwrap();
+        put_back(&s).unwrap();
+        let text = std::fs::read_to_string(&s.path).unwrap();
+        let _ = std::fs::remove_file(&s.path);
+        assert_eq!(text, s.launch.text);
+    }
+
+    /// A panel as text: a row to a line, each span at its column.
+    fn drawn(panel: &Panel) -> String {
+        let mut out = String::new();
+        for row in &panel.rows {
+            let mut line = String::new();
+            for span in &row.spans {
+                let at = usize::from(span.column);
+                assert!(line.chars().count() <= at, "{:?} runs into {:?}", line, span.text);
+                while line.chars().count() < at {
+                    line.push(' ');
+                }
+                line.push_str(&span.text);
+            }
+            assert!(line.chars().count() <= usize::from(panel.columns), "{line:?} is wider than the panel");
+            out.push_str(line.trim_end());
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn the_restart_page_keeps_every_line_in_its_columns() {
+        let mut s = fresh("restart-panel");
+        // The size of every page, with the same rules.
+        let rules = |panel: &Panel| panel.rows.iter().filter(|r| r.band == Band::Rule).count();
+        let (rows, ruled) = (exit_panel(&s).rows.len(), rules(&exit_panel(&s)));
+        assert_eq!((rows, ruled), (PANEL_ROWS, 3));
+        // A page with fewer rows, as the bindings page has, is brought to it.
+        let short = settled(Panel {
+            columns: COLUMNS,
+            rows: vec![title_row(2), rule(), row(Band::Plain, Vec::new()), row(Band::Plain, vec![span(1, "keys", Tone::Dim)])],
+        });
+        assert_eq!((short.rows.len(), rules(&short)), (PANEL_ROWS, 2));
+        assert_eq!(short.rows[PANEL_ROWS - 1].spans[0].text, "keys");
+        assert_eq!(short.rows[PANEL_ROWS - 2].band, Band::Rule);
+        assert_eq!(settled(exit_panel(&s)).rows.len(), PANEL_ROWS);
+        // More lines than fit, with values and names longer than their columns.
+        s.launch.launcher = (0..12)
+            .map(|i| (format!("A_LAUNCHER_OPTION_WITH_A_LONG_NAME_{i}"), "a value that is far too long for its column".to_owned()))
+            .collect();
+        for i in 0..s.opts.len() {
+            s.opts[i].wanted = Some(0);
+        }
+        for cursor in 0..EXITS.len() {
+            for armed in [false, true] {
+                for safe in [false, true] {
+                    s.menu.exit_cursor = cursor;
+                    s.menu.exit_armed = armed;
+                    s.launch.safe = safe;
+                    let panel = exit_panel(&s);
+                    assert_eq!(panel.rows.len(), rows);
+                    let text = drawn(&panel);
+                    if std::env::var_os("LARP_SHOW_PANELS").is_some() {
+                        println!("{text}");
+                    }
+                    assert_eq!(text.contains("Enter again"), armed);
+                }
+            }
+        }
+        s.menu.exit_cursor = 2;
+        s.launch.safe = false;
+        let text = drawn(&exit_panel(&s));
+        assert!(text.contains("more; the log lists them all"), "{text}");
+        assert!(text.contains("- Launcher"), "{text}");
+    }
+
+    #[test]
+    fn the_restart_pages_texts_fit_their_rows() {
+        for kind in EXITS {
+            let lines = wrap(kind.about(), usize::from(COLUMNS - 2));
+            assert!(lines.len() <= ABOUT_ROWS, "{kind:?}: about takes {} lines", lines.len());
+            assert!(usize::from(LABEL_AT) + kind.label().len() < usize::from(VALUE_AT));
+        }
+        assert_eq!(clip("short", 10), "short");
+        assert_eq!(clip("a value too long for its column", 10), "a value ..");
+        assert_eq!(change_text("title", "auto", 35), "title -> auto");
+        assert_eq!(change_text("default (DLSS where the card has it)", "off", 35), "default (DLSS where the ca.. -> off");
+        assert_eq!(change_text("a long value", "another value as long as the column", 35).chars().count(), 35);
+        // The longest label of an option still leaves its page's name clear.
+        let named = PAGE_NAMES.iter().zip(PAGES).filter(|(_, page)| page.is_some());
+        assert!(named.chain([(&"Launcher", None)]).all(|(n, _)| n.len() < usize::from(OPTION_AT - GROUP_AT)));
     }
 
     #[test]
@@ -889,6 +1481,7 @@ mod tests {
             manager: None,
             live: false,
             applied: false,
+            launch: Default::default(),
         };
         // Open edit picker on the custom value (slot 0) and confirm immediately.
         act_on(&mut s, CONFIRM);

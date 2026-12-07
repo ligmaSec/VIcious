@@ -562,6 +562,25 @@ pub fn menu_controls() -> Vec<MenuControl> {
     out
 }
 
+/// The bindings file's text as it stands; `None` if it cannot be read.
+pub fn file_text() -> Option<String> {
+    let guard = state();
+    std::fs::read_to_string(&guard.path).ok()
+}
+
+/// Puts `text` back as the bindings file and takes it into use.
+pub fn restore(text: &str) -> Result<(), String> {
+    let mut guard = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    let path = guard.path.clone();
+    let parsed = parse(text)?;
+    std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+    guard.bindings = parsed;
+    guard.modified = mtime(&path);
+    guard.checked = Instant::now();
+    GENERATION.fetch_add(1, Ordering::Relaxed);
+    Ok(())
+}
+
 pub fn reset_to_defaults() -> Result<(), String> {
     let mut guard = STATE.lock().unwrap_or_else(PoisonError::into_inner);
     let path = guard.path.clone();
