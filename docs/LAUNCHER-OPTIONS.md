@@ -180,6 +180,8 @@ No file is changed. The launcher says how many options it left out,
 `--safe --check-config` lists them as `SAFE_MODE_NOT_USED`, and the
 Restart/Quit page lists them in red. **Restart** on that page leaves safe mode.
 
+Every page of the F10 menu has the same size.
+
 `LARP_PERF_OVERLAY` (alias `perf_overlay`) accepts a boolean and shows the
 layer performance panel at startup. F9 toggles it while playing.
 

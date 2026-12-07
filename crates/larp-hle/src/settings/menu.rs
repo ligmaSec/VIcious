@@ -3,12 +3,12 @@
 //! arrows, Enter, Escape, Tab and the page keys (`crate::modules::gameinput`
 //! gives the buttons held at each of its polls). While it is open, and
 //! until everything is let go after it closes, the title is given no pad
-//! or keyboard input. Drawn by `larp_gpu::overlay`. Its last page ends
-//! the run: it quits the game cleanly, as closing its window does (which a
-//! window manager's close cannot reach when the game runs inside
-//! gamescope), or restarts it: as it is, with what the menu changed since
-//! the start put back, or in the launcher's safe mode; it lists what each
-//! restart changes.
+//! or keyboard input. Drawn by `larp_gpu::overlay`, every page at the
+//! one size. Its last page ends the run: it quits the game cleanly, as
+//! closing its window does (which a window manager's close cannot reach
+//! when the game runs inside gamescope), or restarts it: as it is, with
+//! what the menu changed since the start put back, or in the launcher's
+//! safe mode; it lists what each restart changes.
 
 use std::time::{Duration, Instant};
 
@@ -89,6 +89,10 @@ const PAGES: [Option<Page>; PAGE_COUNT] = [
 const PAGE_NAMES: [&str; PAGE_COUNT] =
     ["Picture", "Controls", "Keys", "DLC", "Untested", "Restart/Quit"];
 const TAB_START_COLUMN: u16 = 12;
+/// A page's rows, whatever it shows: the title, a line about the page, the
+/// list and the lines about the row the cursor is on, with their rules, and
+/// the keys. The settings pages fill them all.
+const PANEL_ROWS: usize = 3 + VISIBLE + 1 + ABOUT_ROWS + EFFECT_ROWS + 1 + 2;
 
 /// The last page's rows: the three restarts, then the quit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -843,10 +847,26 @@ fn show_bindings(s: &State) {
         "Up/Down move   Left/Right page   A/Enter rebind   B/Esc close   F10 hide"
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
-    overlay::show(Panel {
+    overlay::show(settled(Panel {
         columns: COLUMNS,
         rows,
-    });
+    }));
+}
+
+/// `panel` with as many rows as every page has ([`PANEL_ROWS`]), so the
+/// menu keeps its size from page to page: empty rows go in above its last
+/// row, the keys, and the rule over it (put in if it has none).
+fn settled(mut panel: Panel) -> Panel {
+    let Some(keys) = panel.rows.pop() else { return panel };
+    if panel.rows.last().is_some_and(|r| r.band == Band::Rule) {
+        panel.rows.pop();
+    }
+    while panel.rows.len() + 2 < PANEL_ROWS {
+        panel.rows.push(row(Band::Plain, Vec::new()));
+    }
+    panel.rows.push(rule());
+    panel.rows.push(keys);
+    panel
 }
 
 /// `text` in at most `width` characters, its end cut.
@@ -1358,7 +1378,19 @@ mod tests {
     #[test]
     fn the_restart_page_keeps_every_line_in_its_columns() {
         let mut s = fresh("restart-panel");
-        let rows = exit_panel(&s).rows.len();
+        // The size of every page, with the same rules.
+        let rules = |panel: &Panel| panel.rows.iter().filter(|r| r.band == Band::Rule).count();
+        let (rows, ruled) = (exit_panel(&s).rows.len(), rules(&exit_panel(&s)));
+        assert_eq!((rows, ruled), (PANEL_ROWS, 3));
+        // A page with fewer rows, as the bindings page has, is brought to it.
+        let short = settled(Panel {
+            columns: COLUMNS,
+            rows: vec![title_row(2), rule(), row(Band::Plain, Vec::new()), row(Band::Plain, vec![span(1, "keys", Tone::Dim)])],
+        });
+        assert_eq!((short.rows.len(), rules(&short)), (PANEL_ROWS, 2));
+        assert_eq!(short.rows[PANEL_ROWS - 1].spans[0].text, "keys");
+        assert_eq!(short.rows[PANEL_ROWS - 2].band, Band::Rule);
+        assert_eq!(settled(exit_panel(&s)).rows.len(), PANEL_ROWS);
         // More lines than fit, with values and names longer than their columns.
         s.launch.launcher = (0..12)
             .map(|i| (format!("A_LAUNCHER_OPTION_WITH_A_LONG_NAME_{i}"), "a value that is far too long for its column".to_owned()))
