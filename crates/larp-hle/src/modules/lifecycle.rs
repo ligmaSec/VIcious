@@ -14,6 +14,7 @@ use std::thread::ThreadId;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
 use windows_sys::core::{PCSTR, PCWSTR, w};
@@ -157,14 +158,16 @@ pub extern "system" fn CreateWindowExW(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
+    let top_level = parent.is_null();
+    let name = if top_level { w!("mythical") } else { name };
     let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    // SAFETY: the title's own arguments, forwarded (size fitted, top-level title branded).
     let hwnd = unsafe {
         wm::CreateWindowExW(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
         )
     };
-    hook(hwnd, parent.is_null());
+    hook(hwnd, top_level);
     hwnd
 }
 
@@ -183,14 +186,16 @@ pub extern "system" fn CreateWindowExA(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
+    let top_level = parent.is_null();
+    let name = if top_level { c"mythical".as_ptr().cast() } else { name };
     let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    // SAFETY: the title's own arguments, forwarded (size fitted, top-level title branded).
     let hwnd = unsafe {
         wm::CreateWindowExA(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
         )
     };
-    hook(hwnd, parent.is_null());
+    hook(hwnd, top_level);
     hwnd
 }
 
@@ -244,8 +249,45 @@ fn hook(hwnd: HWND, top_level: bool) {
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
     }
-    if top_level && unsafe { wm::IsWindowVisible(hwnd) } != 0 {
-        super::gameinput::mouse::register_raw_mouse(hwnd);
+    if top_level {
+        set_window_icon(hwnd);
+        if unsafe { wm::IsWindowVisible(hwnd) } != 0 {
+            super::gameinput::mouse::register_raw_mouse(hwnd);
+        }
+    }
+}
+
+/// Applies the executable's embedded application icon (`RT_GROUP_ICON` #1) to `hwnd`.
+fn set_window_icon(hwnd: HWND) {
+    // SAFETY: `GetModuleHandleW(null)` returns the host executable (`larp.exe`);
+    // `LoadImageW` with `LR_SHARED` returns a shared icon handle owned by the system.
+    unsafe {
+        let module = GetModuleHandleW(std::ptr::null());
+        if module.is_null() {
+            return;
+        }
+        let big = wm::LoadImageW(
+            module,
+            1usize as PCWSTR,
+            wm::IMAGE_ICON,
+            wm::GetSystemMetrics(wm::SM_CXICON),
+            wm::GetSystemMetrics(wm::SM_CYICON),
+            wm::LR_SHARED,
+        );
+        if !big.is_null() {
+            wm::SendMessageW(hwnd, wm::WM_SETICON, wm::ICON_BIG as usize, big as isize);
+        }
+        let small = wm::LoadImageW(
+            module,
+            1usize as PCWSTR,
+            wm::IMAGE_ICON,
+            wm::GetSystemMetrics(wm::SM_CXSMICON),
+            wm::GetSystemMetrics(wm::SM_CYSMICON),
+            wm::LR_SHARED,
+        );
+        if !small.is_null() {
+            wm::SendMessageW(hwnd, wm::WM_SETICON, wm::ICON_SMALL as usize, small as isize);
+        }
     }
 }
 

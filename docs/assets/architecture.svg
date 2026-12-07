@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 226" width="920" height="226" role="img" aria-label="mythical - larp runtime architecture">
+  <defs>
+    <linearGradient id="topBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#dc2626"/>
+      <stop offset="55%" stop-color="#ff2e4c"/>
+      <stop offset="100%" stop-color="#a855f7"/>
+    </linearGradient>
+    <marker id="arrowRed" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#ef4444"/>
+    </marker>
+    <marker id="arrowPurple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#a855f7"/>
+    </marker>
+    <clipPath id="frameClip">
+      <rect x="2" y="2" width="916" height="222" rx="14"/>
+    </clipPath>
+  </defs>
+
+  <!-- True OLED black background -->
+  <g clip-path="url(#frameClip)">
+    <rect x="2" y="2" width="916" height="222" fill="#000000"/>
+    <rect x="2" y="2" width="916" height="2.5" fill="url(#topBar)" opacity="0.85"/>
+  </g>
+  <rect x="2" y="2" width="916" height="222" rx="14" fill="none" stroke="#261217" stroke-width="1.25"/>
+
+  <!-- Header -->
+  <g transform="translate(28, 34)">
+    <rect x="0" y="-11" width="6" height="12" rx="1.5" fill="#ef4444"/>
+    <text x="14" y="0" fill="#ffffff" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="13.5" font-weight="700" letter-spacing="0.8">RUNTIME PIPELINE</text>
+  </g>
+  <text x="892" y="34" text-anchor="end" fill="#71717a" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">User-supplied title files -&gt; Native host APIs</text>
+
+  <!-- Box 1: Linux Launcher -->
+  <g transform="translate(28, 56)">
+    <rect width="176" height="140" rx="10" fill="#000000" stroke="#dc2626" stroke-width="1.4"/>
+    <path d="M10 0 H166" stroke="#ff2e4c" stroke-width="2" opacity="0.7"/>
+    <!-- Minimal terminal icon -->
+    <g transform="translate(18, 16)" stroke="#ef4444" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M0 3 L4 7 L0 11 M6 11 H11"/>
+    </g>
+    <text x="36" y="28" fill="#fca5a5" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13.5" font-weight="700">Linux Launcher</text>
+    <text x="88" y="49" text-anchor="middle" fill="#a1a1aa" font-family="ui-monospace, SFMono-Regular, monospace" font-size="9.8">start.sh / launch-linux.sh</text>
+    <line x1="16" y1="62" x2="160" y2="62" stroke="#2a1217" stroke-width="1"/>
+    <text x="16" y="83" fill="#e4e4e7" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5">• options.ini &amp; env flags</text>
+    <text x="16" y="103" fill="#e4e4e7" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5">• Isolated netns &amp; prefix</text>
+    <text x="16" y="123" fill="#e4e4e7" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5">• Proton / DLL sync</text>
+  </g>
+
+  <circle cx="204" cy="126" r="3" fill="#ef4444"/>
+  <line x1="207" y1="126" x2="238" y2="126" stroke="#ef4444" stroke-width="1.8" marker-end="url(#arrowRed)"/>
+
+  <!-- Box 2: larp.exe core -->
+  <g transform="translate(242, 56)">
+    <rect width="268" height="140" rx="10" fill="#000000" stroke="#ef4444" stroke-width="1.5"/>
+    <path d="M10 0 H258" stroke="#ff2e4c" stroke-width="2" opacity="0.8"/>
+    <!-- Minimal layered core icon -->
+    <g transform="translate(36, 15)" stroke="#f87171" stroke-width="1.4" fill="none" stroke-linejoin="round">
+      <polygon points="7,1 14,5 7,9 0,5"/>
+      <path d="M0 9 L7 13 L14 9"/>
+    </g>
+    <text x="58" y="28" fill="#f87171" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13.5" font-weight="700">larp.exe (Rust Workspace)</text>
+    <text x="134" y="49" text-anchor="middle" fill="#a1a1aa" font-family="ui-monospace, SFMono-Regular, monospace" font-size="11">apps/larp + crates/larp-*</text>
+    <line x1="16" y1="62" x2="252" y2="62" stroke="#30121a" stroke-width="1"/>
+    <text x="16" y="83" fill="#e4e4e7" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5">• loader + hle: PE map, HLE, KBM/HID</text>
+    <text x="16" y="103" fill="#e4e4e7" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5">• gpu + shader: D3D12.X -&gt; DX12 / DXIL</text>
+    <text x="16" y="123" fill="#e4e4e7" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5">• F9 perf · F10 menu · HDR10 · Upscalers</text>
+  </g>
+
+  <circle cx="510" cy="126" r="3" fill="#a855f7"/>
+  <line x1="513" y1="126" x2="544" y2="126" stroke="#a855f7" stroke-width="1.8" marker-end="url(#arrowPurple)"/>
+
+  <!-- Box 3: Host Graphics (Purple accent) -->
+  <g transform="translate(548, 56)">
+    <rect width="168" height="140" rx="10" fill="#000000" stroke="#a855f7" stroke-width="1.5"/>
+    <path d="M10 0 H158" stroke="#c084fc" stroke-width="2" opacity="0.8"/>
+    <!-- Minimal prism/spark icon -->
+    <g transform="translate(23, 15)" stroke="#c084fc" stroke-width="1.4" fill="none" stroke-linejoin="round">
+      <polygon points="7,1 13,12 1,12"/>
+    </g>
+    <text x="44" y="28" fill="#d8b4fe" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13.5" font-weight="700">Host Graphics</text>
+    <text x="84" y="49" text-anchor="middle" fill="#a1a1aa" font-family="ui-monospace, SFMono-Regular, monospace" font-size="10.2">Wine/Proton or Win10/11</text>
+    <line x1="16" y1="62" x2="152" y2="62" stroke="#2c1545" stroke-width="1"/>
+    <text x="16" y="83" fill="#e4e4e7" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5">• Patched vkd3d-proton</text>
+    <text x="16" y="103" fill="#e4e4e7" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5">• DXVK / Wayland HDR</text>
+    <text x="16" y="123" fill="#e4e4e7" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5">• FSR / DLSS / Streamline</text>
+  </g>
+
+  <circle cx="716" cy="126" r="3" fill="#ef4444"/>
+  <line x1="719" y1="126" x2="750" y2="126" stroke="#ef4444" stroke-width="1.8" marker-end="url(#arrowRed)"/>
+
+  <!-- Box 4: Host System -->
+  <g transform="translate(754, 56)">
+    <rect width="138" height="140" rx="10" fill="#000000" stroke="#f43f5e" stroke-width="1.4"/>
+    <path d="M10 0 H128" stroke="#fb7185" stroke-width="2" opacity="0.7"/>
+    <!-- Minimal hardware chip icon -->
+    <g transform="translate(15, 16)" stroke="#fb7185" stroke-width="1.4" fill="none">
+      <rect x="2" y="2" width="8" height="8" rx="1.5"/>
+      <path d="M6 0 V2 M6 10 V12 M0 6 H2 M10 6 H12"/>
+    </g>
+    <text x="35" y="28" fill="#fda4af" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13.5" font-weight="700">Host System</text>
+    <text x="69" y="49" text-anchor="middle" fill="#a1a1aa" font-family="ui-monospace, SFMono-Regular, monospace" font-size="11">Vulkan / D3D12</text>
+    <line x1="14" y1="62" x2="124" y2="62" stroke="#30121b" stroke-width="1"/>
+    <text x="14" y="83" fill="#e4e4e7" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5">• RADV / NVIDIA</text>
+    <text x="14" y="103" fill="#e4e4e7" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5">• hidraw / WASAPI</text>
+    <text x="14" y="123" fill="#e4e4e7" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5">• HDR10 / Wide</text>
+  </g>
+</svg>

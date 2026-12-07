@@ -351,18 +351,82 @@ fn menu_input(
     }
 }
 
+/// Keys ignored when waiting for "Press any button to continue" on the boot
+/// screen: modifiers, system keys, and overlay toggles.
+fn is_boot_ignored_key(vk: u8) -> bool {
+    matches!(
+        vk,
+        0x10..=0x12 // Shift, Ctrl, Alt
+            | 0x14 // Caps Lock
+            | 0x2C // Print Screen
+            | 0x5B..=0x5D // Win / Apps
+            | 0x78..=0x79 // F9, F10
+            | 0x90..=0x91 // Num Lock, Scroll Lock
+            | 0xA0..=0xA5 // L/R Shift, Ctrl, Alt
+    )
+}
+
 /// While the layer makes the title's pipelines the title gets pads at
 /// rest and no keys (`larp_gpu::pipeline::holding_input`): it stands at
 /// its menu, and its world starts with a press made after the last
 /// pipeline. The layer's own menu and keys are served before this.
+///
+/// When the OLED boot screen is active and ready, waits for a fresh button,
+/// key, or mouse click, dismisses the boot screen, and passes a brief `A`
+/// confirmation through so the title advances past its initial sign-in screen.
 fn held_at_menu(
-    (pads, keys, suppressed): ([Option<PadState>; PADS], Vec<KeyState>, bool),
+    (mut pads, mut keys, suppressed): ([Option<PadState>; PADS], Vec<KeyState>, bool),
 ) -> ([Option<PadState>; PADS], Vec<KeyState>, bool) {
+    static WAS_PRESSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static INJECT_A_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+
+    let pad_pressed = pads.iter().flatten().any(|p| p.buttons != 0);
+    let alt_held = keys.iter().any(|k| matches!(k.virtual_key, 0x12 | 0xA4 | 0xA5));
+    let key_pressed = !alt_held && keys.iter().any(|k| !is_boot_ignored_key(k.virtual_key));
+    let mouse_pressed = mouse::any_button_down();
+    let any_continue = pad_pressed || key_pressed || mouse_pressed;
+
     if suppressed || larp_gpu::pipeline::holding_input() {
-        (pads.map(|p| p.map(|_| PadState::default())), Vec::new(), true)
-    } else {
-        (pads, keys, false)
+        WAS_PRESSED.store(any_continue, Ordering::Relaxed);
+        return (pads.map(|p| p.map(|_| PadState::default())), Vec::new(), true);
     }
+
+    if larp_gpu::overlay::boot::is_ready() {
+        let prev = WAS_PRESSED.swap(any_continue, Ordering::Relaxed);
+        if any_continue && !prev {
+            larp_gpu::overlay::boot::dismiss();
+            *INJECT_A_UNTIL.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(Instant::now() + Duration::from_millis(120));
+        } else {
+            return (pads.map(|p| p.map(|_| PadState::default())), Vec::new(), true);
+        }
+    }
+
+    let injecting = {
+        let mut until = INJECT_A_UNTIL.lock().unwrap_or_else(|e| e.into_inner());
+        match *until {
+            Some(deadline) if Instant::now() < deadline => true,
+            Some(_) => {
+                *until = None;
+                false
+            }
+            None => false,
+        }
+    };
+    if injecting {
+        if let Some(pad) = pads.iter_mut().flatten().next() {
+            pad.buttons |= A;
+        } else if !keys.iter().any(|k| k.virtual_key == 0x0D) {
+            keys.push(KeyState {
+                scan_code: 0x1C,
+                code_point: 0,
+                virtual_key: 0x0D,
+                dead_key: false,
+            });
+        }
+    }
+
+    (pads, keys, false)
 }
 
 #[repr(C)]

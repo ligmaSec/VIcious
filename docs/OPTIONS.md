@@ -1,0 +1,249 @@
+# Flags, Switches & Options Reference
+
+Comprehensive reference for every CLI flag, build switch, Linux launcher variable, `options.ini` key, `F10` / `settings.ini` option, and `LARP_*` runtime/diagnostic environment variable in **mythical - larp**.
+
+> **Precedence under `launch-linux.sh` / `start.sh`:** CLI flags (`--game-dir`, `--fsr4-fg`, etc.) > inherited environment > `options.ini` > defaults.
+>
+> **Pass-through rule:** Any inherited `LARP_*` environment variable reaches `larp.exe` unless overridden by a short-name option (in the environment or `options.ini`) or replaced by the launcher itself (`LARP_CACHE_DIR`, `LARP_DATA_DIR`, path-converted `LARP_DLSS_PATH`, `LARP_STREAMLINE_DIR`, `LARP_FSR_PATH`, `LARP_SDL_PATH`, `LARP_BINDINGS`, `LARP_DUALSENSE_ICONS_PATH`, plus `LARP_DUALSENSE_ICONS`, `LARP_OWNED_DURABLES`, `LARP_FRAME_RATE`, and internal `LARP_RELAUNCHED_FROM`). Unmanaged path variables (e.g. `LARP_CAPTURE`, `LARP_AFTERMATH_PATH`, `LARP_INPUT_SCRIPT`) pass verbatim and must already be Windows-usable paths.
+>
+> **Environment vs. `options.ini`:** Most short aliases (`RESOLUTION`, `HDR*`, `RUMBLE_GAIN`, `SPEAKER*`, `PROMPTS`, `NATIVE_MOUSE`, `BINDINGS*`, `CACHE_GC`, `HEAP_*`, `MESH_COUNTS`, `RT_COPY_SRV`, `FSR_FG_PROXY`, etc.) are **environment-only** — putting an unaccepted key in `options.ini` aborts launch with `unknown option`. Keys accepted in `options.ini` are explicitly tagged **`ini:`** below. Conversely, `fsr_path`, `dlss_path`, and `streamline_dir` are **`options.ini`-only** (the launcher reads only `LARP_FSR_PATH`, `LARP_DLSS_PATH`, and `LARP_STREAMLINE_DIR` from the environment; `STREAMLINE_DIR` in the environment is `build.sh`'s fetch destination, not a runtime launcher alias).
+>
+> **Legacy compatibility fallbacks:** Several modules still accept legacy `VICTORY_*` or `DARNER_*` fallbacks (such as `DARNER_MNK_BINDINGS`, `DARNER_BINDINGS_ONLY`, `DARNER_NATIVE_MOUSE`) for migration compatibility; prefer the canonical `LARP_*` names below.
+
+---
+
+## 1. `larp.exe` CLI Commands & Flags
+
+| Command | Flags | Purpose |
+|---|---|---|
+| `larp run <exe> --execute` | `--console <series-x\|series-s>` (default `series-x`), `--stream-budget <MB>`, `--card-budget <MB>`, `--unimplemented <trap\|zero>` (default `trap`), `--strict`, `-- <title_args...>` | Prepare, map, bind, and (with `--execute`) run the title executable. `--stream-budget` lowers the title's streaming memory budget (values at/above the title's own do nothing). `--card-budget` caps the card memory budget the layer reports when lower than system budget. |
+| `larp inspect <file>` | `--imports`, `--exports` | Summarize a PE32+ image (headers, sections, TLS, build ID, imports/exports). |
+| `larp census [paths...]` | `--strict`, `--missing` | Aggregate imports across PE images (defaults to `LARP_GAME_DIR`) and report runtime coverage. |
+| `larp lib-exports <lib>` | `--list` | List `dll!export` pairs from a COFF import library. |
+| `larp shader-info [paths...]` | `--verbose`, `--disasm` | Locate shader containers (and uncompressed archive entries) and inspect/disassemble them. |
+| `larp translate [paths...]` | `--validate`, `--pipelines`, `--list`, `--jobs <N>` | Run shaders through the translator (`--validate` checks DXIL via `dxil.dll`; `--pipelines` creates host D3D12 pipelines). |
+| `larp config` | — | Print resolved `LARP_GAME_DIR`, `LARP_CACHE_DIR`, `LARP_DATA_DIR` and verify the repo write-guard policy. |
+| `larp nvprofile` | — | Configure NVIDIA's shader-heap driver profile setting (`0` set, `1` failed, `2` needs admin, `3` nothing to do). |
+| `larp --version` / `-h`, `--help` | — | Print package version with embedded build stamp (`<commit>`, `<commit>-dirty`, or `unknown`), or CLI help. |
+
+---
+
+## 2. `build.sh` Flags & Variables
+
+### CLI Flags
+
+| Flag | Purpose |
+|---|---|
+| `--diag` | Build the `diag` profile (`--features diagnostics`, enables `F7`/`F8` capture/recording and extra debug checks) into `target/x86_64-pc-windows-msvc/diag/larp.exe`. |
+| `--deploy <dir>` | Install `larp.exe` (plus `d3dcompiler_47.dll` and fetched `fsr/`, `dlss/`, `streamline/` folders if present) into `<dir>`. |
+| `--reinstall` | Re-download/reinstall the optional FSR, DLSS, and Streamline DLLs. |
+| `--prompt-licenses` | Ask interactive license prompts again, even if previously declined in `deps/.licenses`. |
+| `-h`, `--help` | Print build script usage and exit. |
+
+### Environment Variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `PROFILE` | `release` | Build profile: `release` or `diag`. |
+| `CARGO_TARGET_DIR` | `./target` | Override Cargo target directory. |
+| `MSVC_SDK` | `./deps/msvc` | Existing MSVC + Windows SDK sysroot in `--use-winsysroot-style` layout (also checks `../deps/msvc`, `../../deps/msvc`). |
+| `XWIN_ACCEPT_LICENSE` | prompt | `1` accepts the Microsoft license and downloads the SDK via `xwin`; `0` never downloads (same as `MSVC_SDK_FETCH=0`). |
+| `MSVC_SDK_FETCH` | `1` | Set `0` to disable automatic SDK download. |
+| `XWIN` / `XWIN_VERSION` / `XWIN_CACHE_DIR` | auto / `0.10.0` / `./cache/xwin` | Custom `xwin` binary, release version, or download cache. |
+| `DXC` | auto | Explicit `dxc` compiler path (must support HLSL 2021 for HDR). |
+| `DXC_FETCH` | `1` | Set `0` to disable automatic DXC `v1.10.2611` download (`x86_64` Linux only). |
+| `DXC_DIR` | `./deps/dxc` | Directory for downloaded or manual local Linux DXC (`bin/dxc` + `lib/libdxcompiler.so`). |
+| `SHADER_REPLACE_DIR` | auto | Precompiled `shader-replace/` directory when building without `dxc` (covers replacement shaders only, not the HDR pass). |
+| `D3DCOMPILER_ACCEPT_LICENSE` | prompt | `1` extracts native x64 `d3dcompiler_47.dll` from `Microsoft.Windows.SDK.CPP`; `0` refuses (stops unless `D3DCOMPILER_FETCH=0`). |
+| `D3DCOMPILER_FETCH` | `1` | Set `0` to allow building without `d3dcompiler_47.dll` when none is found. |
+| `D3DCOMPILER_DIR` | `./deps` | Build destination for `d3dcompiler_47.dll`. |
+| `D3DCOMPILER_47` | unset | Path to an existing native 64-bit `d3dcompiler_47.dll`. |
+| `D3DCOMPILER_VERSION` | `10.0.26100.7705` | `Microsoft.Windows.SDK.CPP` NuGet version (a custom version also requires `D3DCOMPILER_SHA256`). |
+| `FSR_ACCEPT_LICENSE` / `DLSS_ACCEPT_LICENSE` / `STREAMLINE_ACCEPT_LICENSE` | prompt | `1` accepts the respective vendor license and downloads the optional `F10` runtime DLLs; `0` skips. |
+| `FSR_DIR` / `DLSS_DIR` / `STREAMLINE_DIR` | `./bin/fsr`, `./bin/dlss`, `./bin/streamline` | Build-time fetch destinations for AMD FidelityFX (`2.4.0`), NVIDIA DLSS (`310.9.16`), and NVIDIA Streamline (`2.14.16`) DLLs. *(Note: `STREAMLINE_DIR` in the environment affects `build.sh` — including `--rebuild` — not the runtime launcher.)* |
+| `FSR_VERSION` / `DLSS_VERSION` / `STREAMLINE_VERSION` | `2.4.0` / `310.9.16` / `2.14.16` | Override fetched SDK release versions (matching SHA-256 overrides required if changed). |
+
+---
+
+## 3. `start.sh` / `launch-linux.sh` Flags & `options.ini`
+
+`start.sh` strips Steam's inherited `gameoverlayrenderer` preload and `exec`s `launch-linux.sh "$@"`. See [docs/LAUNCHER-OPTIONS.md](LAUNCHER-OPTIONS.md) for full `options.ini` syntax, valid sections (`launcher`, `environment`, `mesa`, `proton`, `vkd3d`, `fsr`, `controller`, `overlay`, `gamemode`), and quoting rules.
+
+### CLI Flags
+
+| Flag / Command | Purpose |
+|---|---|
+| `--game-dir <path>` | Game folder path (overrides `GAME_DIR`, `options.ini`, `game-dir.txt`). |
+| `--options <path>` | Use a custom `options.ini` file. |
+| `--check-config` | Parse, validate, and print effective config without starting Wine or the game. |
+| `--rebuild` | Run `build.sh` first (deploying into `bin/` if `bin/larp.exe` exists), then launch that build. Incompatible with `LARP_EXE`. |
+| `--fsr4-fg` | Enable FSR 4 frame generation (`FSR4_FG=1`, `FSR4_UPGRADE=1`, `DXIL_SPIRV_CONFIG=wmma_rdna3_workaround`; requires 64-bit `amdxcffx64.dll` in `fsr4/` or `bin/fsr/`). |
+| `probe [cmd] [args...]` | Run `bin/larp-probe.exe` (built via `bash tools/probe/build.sh`) inside the same Proton/prefix/driver setup (`help`, `env`, `dxgi`, `wave`, `copy`, `copy-queue`, `fsr`, `fg [401\|402] [w h]`, `controller`). Logs to `logs/probe-*.log`. |
+| `-h`, `--help` | Print launcher usage and exit. |
+
+### Launcher & Driver Variables
+
+| Variable (`ini:` if accepted in `options.ini`) | Default | Purpose |
+|---|---|---|
+| `GAME_DIR` (`ini: game_dir`) | `game-dir.txt` | Path to the user's game folder. |
+| `PROTON` (`ini: proton`) | auto-detect | Proton root directory (auto-detects Proton-CachyOS, GE-Proton, Steam Proton). |
+| `CONSOLE` (`ini: console`) | `series-x` | Target console profile: `series-x` or `series-s`. |
+| `STREAM_BUDGET` (`ini: stream_budget`) | `default` | Positive MB count passed to `--stream-budget`, or `default`. |
+| `INTRO` (`ini: intro`) | `0` | `0` passes `-skipToIIS`; `1` plays the intro. |
+| `GAMEMODE` (`ini: gamemode`, `gamemoderun`) | `0` | `1` wraps Wine in `gamemoderun` (uses `gamemode-session.sh` when combined with `unshare -rn`). |
+| `MANGOHUD` (`ini: mangohud`) | `0` | `1` wraps Wine in `mangohud`. |
+| `WAYLAND` *(env only)* | `0` | `1` uses Wine's Wayland driver (`winewayland.drv`); required for HDR on Wayland (falls back to X11 if `WAYLAND_DISPLAY` or `winewayland.so` is absent). |
+| `DISABLE_WINE_HDR_COLORSPACE_LAYER` *(env only)* | `0` | Set `1` to skip enabling GE-Proton's `WINE_HDR_COLORSPACE_LAYER` under `WAYLAND=1`. |
+| `VKD3D_DIR` (`ini: vkd3d_dir`) | `vkd3d-proton/` | Folder with 64-bit `d3d12.dll` + `d3d12core.dll`, or `proton` for Proton's stock DLLs. |
+| `VKD3D_FORCE_WAVE32` (`ini: VKD3D_FORCE_WAVE32`) | `1` | Caps `WaveLaneCountMax` to 32 (when `minSubgroupSize <= 32`) and requests minimum subgroup size when `maxSubgroupSize > 32` (requires patched `vkd3d-proton`). |
+| `VKD3D_CONFIG` (`ini: VKD3D_CONFIG`) | `dxr11,no_descriptor_heap` | `vkd3d-proton` config flags (`no_descriptor_heap` avoids a black screen on RADV + vkd3d-proton 3.2). |
+| `VKD3D_DEBUG` (`ini: VKD3D_DEBUG`) | `err` | `vkd3d-proton` log verbosity. |
+| `VKD3D_STRIX_HALO_UMA` (`ini: VKD3D_STRIX_HALO_UMA`) | `0` | `1` selects `vkd3d-proton-strix-halo/` and enables the experimental AMD Strix Halo (`1002:1586`) UMA patch (see [docs/LINUX-UMA-MLFG.md](LINUX-UMA-MLFG.md)). `0` suppresses the hardware note. |
+| `NVIDIA` *(env only)* | `auto` (`1` if kernel driver loaded) | `auto`, `1`, or `0`: syncs host NVIDIA NGX core (`_nvngx.dll`/`nvngx.dll`) and Proton's `dxvk-nvapi` (`nvapi64.dll`/`nvofapi64.dll`) + `DXVK_ENABLE_NVAPI=1`. |
+| `NVIDIA_WINE_DLL_DIR` *(env only)* | `nvidia/wine` beside `libGLX_nvidia.so.0` | Override directory containing the NVIDIA driver's Wine NGX DLLs. |
+| `FSR4_FG` (`ini: fsr4_fg`) | `0` | Same as `--fsr4-fg`. |
+| `FSR4_UPGRADE`, `FSR4_MODEL`, `PROTON_FSR4_MODEL`, `MLFG_UPGRADE`, `FSR_WATERMARK`, `FSR_FG_WATERMARK` (`ini:` exact names) | unset | FSR 4 / MLFG driver & overlay switches (`FSR4_MODEL` / `PROTON_FSR4_MODEL`: `fp8`, `int8`, `int8_lite`, `int8_rdna2`). |
+| `D3DCOMPILER_47` (`ini: d3dcompiler_47`) | auto (`bin/`, beside `larp.exe`, `deps/`) | Explicit path to native 64-bit `d3dcompiler_47.dll` (aborts if invalid). |
+| `LARP_EXE` (`ini: larp_exe`) | auto (`bin/`, `target/.../release/`) | Explicit `larp.exe` path (skips stale-build check). |
+| `LARP_SRC` *(env only)* | `.` or `./src` | Source checkout used for `--rebuild` and stale-build comparison. |
+| `LARP_NO_NETNS` (`ini: no_netns`, `LARP_NO_NETNS`) | `0` | `1` disables `unshare -rn` network namespace isolation (troubleshooting only). |
+| `LARP_KEEP_STEAM_MESA_CACHE` *(env only)* | `0` | When launched from Steam, `1` preserves Steam's `MESA_SHADER_CACHE_DIR` / `MESA_SHADER_CACHE_MAX_SIZE` instead of `cache/mesa` (`32G`). |
+| `SDL_JOYSTICK_DISABLE_UDEV` (`ini: SDL_JOYSTICK_DISABLE_UDEV`) | `1` (in netns) | Watches `/dev/input` so hotplugged/woken pads work inside `unshare -rn`. |
+| `WINEFSYNC` (`ini: WINEFSYNC`) | `1` | Enable/disable Wine fsync. |
+| `WINEDEBUG` (`ini: WINEDEBUG`) | `fixme-all` | Wine debug channel filter. |
+| `VK_DRIVER_FILES` (`ini: mesa_icd`, `VK_DRIVER_FILES`), `MESA_VK_DEVICE_SELECT`, `DXVK_FILTER_DEVICE_NAME`, `VKD3D_FILTER_DEVICE_NAME` | unset | GPU / Vulkan ICD selection filters. |
+
+**Exact `options.ini` pass-through allowlist** (`launcher-options.sh`):
+- **Wildcard prefixes:** `MESA_*`, `RADV_*`, `ACO_*`, `VKD3D_*`, `DXVK_*`, `DXIL_SPIRV_*`, `FSR4_*`, `PROTON_FSR4_*`, `LOW_LATENCY_LAYER_*`, `SDL_*`.
+- **Exact driver/wrapper keys:** `VK_DRIVER_FILES`, `VK_ICD_FILENAMES`, `VK_LAYER_PATH`, `VK_INSTANCE_LAYERS`, `VK_LOADER_DEBUG`, `WINEDEBUG`, `WINEFSYNC`, `WINEDLLOVERRIDES`, `WINEDLLPATH`, `MANGOHUD_CONFIG`, `MANGOHUD_CONFIGFILE`, `FSR_WATERMARK`, `FSR_FG_WATERMARK`, `MLFG_UPGRADE`, `LOW_LATENCY_LAYER`, `ENABLE_VKBASALT`, `LARP_TRANSFER_STATS`.
+- **Exact launcher/runtime aliases:** `game_dir`, `proton`, `console`, `frame_rate` / `larp_frame_rate`, `stream_budget`, `licenses` / `larp_licenses`, `owned_durables` / `larp_owned_durables` / `larp_owned`, `intro`, `gamemode` / `gamemoderun`, `mangohud`, `mesa_icd`, `vkd3d_dir`, `fsr_path` / `larp_fsr_path`, `fsr4_fg`, `dlss_path` / `larp_dlss_path`, `streamline_dir` / `larp_streamline_dir`, `sdl_path` / `larp_sdl_path`, `d3dcompiler_47`, `larp_exe`, `no_netns` / `larp_no_netns`, `perf_overlay` / `larp_perf_overlay`, `sony_pad`, `dualsense_rumble`, `haptics_gain_db`, `haptics_log`, `pad_effects_log`, `dualsense_icons`, `dualsense_icons_path`, `phone_photo_back`, `dsp_pass`, `dsp_pass_gain`, `dsp_pass_max_ir`, `dsp_phone`, `dsp_log`, `shader_opt`, `mesh_edge_flags`.
+
+---
+
+## 4. In-Game `F10` Menu & `settings.ini`
+
+`F10` opens the 5-page settings menu (**Picture**, **Controls**, **Bindings**, **DLC**, **Untested**) and writes changes immediately to `settings.ini`. Bound `LARP_*` environment variables override `settings.ini` and display as `"environment"` in the menu.
+
+| Page | `settings.ini` Key | Choices / Default | Effect Timing | Env Override (short env alias / `ini:` key) |
+|---|---|---|---|---|
+| **Picture** | `resolution` | `auto`, `3840x2160`, `3840x1600`, `3440x1440`, `2560x1440`, `2560x1080`, `1920x1080`, `1664x936`, `1280x720`, or any even `WxH` in `4:3`–`32:9` up to `4096x2160` within 4K pixel budget | Next start | `LARP_RESOLUTION` (env: `RESOLUTION`) |
+| **Picture** | `fov_scale` | `0.8`–`2.0` (`0.5`–`2.0` via env/file; default `1`) | Live | `LARP_FOV_SCALE` (env: `FOV_SCALE`) |
+| **Picture** | `frame_rate` | `30`, `40` (reports 120 Hz pacing), `60` | Live | `LARP_FRAME_RATE` (env/ini: `FRAME_RATE` / `frame_rate`) |
+| **Picture** | `upscaler` | `off`, `dlss`, `fsr` (default: DLSS if available, else FSR) | Frame reset | `LARP_UPSCALER` (env: `UPSCALER`) |
+| **Picture** | `upscaler_mode` | `quality` (`0.667`), `balanced` (`0.58`), `performance` (`0.5`), `ultra performance` (`0.333`) | Frame reset | `LARP_UPSCALER_SCALE` |
+| **Picture** | `upscaler_sharpening` | `off`, `0.1`–`1` | Live | `LARP_SHARPENING` |
+| **Picture** | `frame_generation` | `off`, `2x`, `3x`, `4x` (requires DLSS/FSR upscaling; FSR generates `2x`) | Live | `LARP_FRAME_GENERATION` |
+| **Picture** | `frame_generator` | `dlss`, `fsr` | Live | `LARP_FRAME_GENERATOR` |
+| **Picture** | `reflex` | `off`, `on`, `boost` (NVIDIA) | Live | `LARP_REFLEX` |
+| **Picture** | `texture_detail` | `full`, `1 level down`, `2 levels down` | Live | `LARP_TEXTURE_DETAIL` |
+| **Picture** | `hdr` | `off`, `on`, `auto` | Next start | `LARP_HDR` (env: `HDR`) |
+| **Picture** | `hdr_tonemapper` | `title` (default), `psychov` (experimental scene LUT replacement) | Live | `LARP_HDR_TONEMAP` (env: `HDR_TONEMAP`) |
+| **Picture** | `hdr_peak` | `400`–`10000` nits (default `1000`; `100`–`10000` via env) | Live | `LARP_HDR_PEAK` (env: `HDR_PEAK`) |
+| **Picture** | `hdr_paper_white` | `80`–`500` nits (default `203`; `80`–`1000` via env) | Live | `LARP_HDR_PAPER_WHITE` (env: `HDR_PAPER_WHITE`) |
+| **Picture** | `scaling_mode`, `taa`, `motion_blur`, `motion_blur_limit`, `motion_blur_scale`, `gamma`, `sync_interval` | Title graphics fields (see `settings.ini` comments) | Live / Reset | — |
+| **Picture** | `speaker_gain` | `0 dB`–`24 dB` (default `10 dB`, DualSense USB speaker) | Live | `LARP_SPEAKER_GAIN_DB` (env: `SPEAKER_GAIN_DB`) |
+| **Controls** | `mouse_sensitivity` | `0.0005`–`0.008` rad/count (default `0.0015`) | Live | `LARP_MOUSE_SENS` (env: `MOUSE_SENS`) |
+| **Controls** | `mouse_invert_y` | `off`, `on` | Live | `LARP_MOUSE_INVERT_Y` (env: `MOUSE_INVERT_Y`) |
+| **Controls** | `wheel_sensitivity` | `0.004`–`0.024` step/count (default `0.008`) | Live | `LARP_WHEEL_SENS` (env: `WHEEL_SENS`) |
+| **Controls** | `vehicle_auto_centre` | `auto` (default), `off`, `on` | Live | `LARP_VEHICLE_AUTO_CENTRE` (env: `VEHICLE_AUTO_CENTRE`) |
+| **Controls** | `prompts` | `auto` (live swap), `xbox`, `playstation`, `keys` | Live | `LARP_PROMPTS` (env: `PROMPTS`) |
+| **Bindings** | `bindings.ini` | Interactive keyboard/mouse rebinding (auto-reloaded live) | Live | `LARP_BINDINGS` (env: `BINDINGS`) |
+| **DLC** | Offline durable allowlist entries | `default` (follows launcher), `off`, `on` | Next start | `LARP_OWNED_DURABLES` (env/ini: `licenses`, `owned_durables`) |
+| **Untested** | 81 additional engine graphics/LOD/shadow/water/RT fields | Listed with inline comments in generated `settings.ini` | Live / Reset | — |
+
+---
+
+## 5. Runtime `LARP_*` Environment Variables
+
+### Core, Paths & Caching
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `LARP_GAME_DIR` | unset | Default path for CLI subcommands (`census`, `shader-info`, `translate`, `config`). |
+| `LARP_CACHE_DIR` | `%LOCALAPPDATA%\larp\cache` (launcher: `./cache`) | Root for shader, pipeline, image, and DirectStorage caches. |
+| `LARP_DATA_DIR` | `%LOCALAPPDATA%\larp\data` (launcher: `./data`) | Persistent saves, `settings.ini`, `bindings.ini`. |
+| `LARP_LOG` | `info` | `tracing_subscriber` log filter (falls back to `RUST_LOG`; e.g. `larp_gpu=debug,info`). |
+| `LARP_CACHE_GC` (env: `CACHE_GC`) | on | Set `0` to disable automatic post-warmup pruning of stale shader and pipeline caches (>7 days unused / >8 GiB unseen blobs). |
+| `LARP_DSTORAGE_CACHE_GB` | `256` | Cap size (in GB) of the decoded DirectStorage cache under `cache/dstorage`. |
+| `LARP_DSTORAGE_CACHE_CHECK` | `0` | Set `1` to verify cached DirectStorage reads against live decompression. |
+| `LARP_CORES` | `fast` | CPU thread placement mode: `fast` (default), `title`, or `free` (unbound). |
+| `LARP_SUBRENDER_WORKERS` | auto (host max, `6`–`8`) | Number of command-list recording worker threads (`5` up to the host maximum of `6`–`8`; `5` leaves the title's default unchanged). |
+
+### Display, GPU, Upscaling & Shaders
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `LARP_BOOT_SCREEN` | auto (on with `-skipToIIS`, off with `INTRO=1`) | Full-screen OLED Event Horizon boot/pipeline-progress screen (`1` forces on, `0` disables and shows the compact top progress bar). |
+| `LARP_PERF_OVERLAY` (ini: `perf_overlay`) | `0` | Set `1` to display the `F9` performance panel immediately at startup. |
+| `LARP_HDR_UI_WHITE` (env: `HDR_UI_WHITE`) | paper white | Brightness of SDR UI planes and layer overlays in nits (`80`–`1000`, HDR10 only; no `F10` row). |
+| `LARP_DLSS_PATH` (ini: `dlss_path`) | `bin/dlss` | Folder containing `nvngx_dlss.dll`. |
+| `LARP_DLSS_PRESET` | `M` | DLSS render preset letter or number. |
+| `LARP_DLSS_JITTER` | default | Set `negate` to invert DLSS jitter sign. |
+| `LARP_DLSS_LOG` | `0` | Set `1` to enable verbose NVIDIA NGX/DLSS logging. |
+| `LARP_STREAMLINE_DIR` (ini: `streamline_dir`) | `bin/streamline` | Folder containing NVIDIA Streamline DLLs (`sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll`, `nvngx_dlssg.dll`). |
+| `LARP_FSR_PATH` (ini: `fsr_path`) | `bin/fsr` | Folder containing 64-bit FidelityFX DX12 DLLs (`amd_fidelityfx_loader_dx12.dll`, `..._upscaler_dx12.dll`, `..._framegeneration_dx12.dll`). |
+| `LARP_FSR_FG_PROXY` (env: `FSR_FG_PROXY`) | `0` | Set `1` to route FSR frame generation through AMD's swap-chain proxy. |
+| `LARP_FSR_SWAPCHAIN_VERSION` (env: `FSR_SWAPCHAIN_VERSION`) | newest | Substring selector for choosing a specific FSR swap-chain provider version. |
+| `LARP_PHONE_PHOTO_BACK` (env/ini: `PHONE_PHOTO_BACK` / `phone_photo_back`) | `1` | Set `0` to disable `960x536` linear RGBA8 phone-camera GPU→CPU readback. |
+| `LARP_RT_COPY_SRV` (env: `RT_COPY_SRV`) | `0` | Experimental AMD RDNA 2 (`RX 6000`) RADV workaround: read copied RT triangle positions via SRV instead of UAV (`0` also hides the RDNA 2 launcher note). |
+| `LARP_RT_POSITIONS_MB` | default | Ray-tracing vertex positions pool size in MiB (`1`–`4095`). |
+| `LARP_RT_WHOLE` | `0` | Set `1` to allocate whole (non-sparse) RT buffers (useful for captures/replays). |
+| `LARP_ALIAS_SHARE` | auto | Force `1` or `0` for host alias-pool resource sharing regardless of card VRAM. |
+| `LARP_ONE_QUEUE` | `0` | Set `1` to collapse async compute onto a single D3D12 queue (fault isolation). |
+| `LARP_TRANSFER_STATS` (ini: `LARP_TRANSFER_STATS`) | `0` | Set `1` to log GPU upload/transfer statistics. |
+| `LARP_HEAP_FIRST_LANE` (env: `HEAP_FIRST_LANE`) | `1` on RDNA 2, else `0` | Scalarize non-`NonUniform` pixel-shader heap indices via `WaveReadLaneFirst`. *(Shader-cache key.)* |
+| `LARP_HEAP_NONUNIFORM` (env: `HEAP_NONUNIFORM`) | `3e28ebd6128bd351` on RDNA 2 | Compute shader hashes (`default`, `on`/`1`, `off`/`0`/`none`, or comma-separated 16-hex hashes) whose non-constant heap indices get `NonUniformResourceIndex`. *(Shader-cache key.)* |
+| `LARP_MESH_COUNTS` (env: `MESH_COUNTS`) | unset | Set `exact` so mesh shaders with `GS_ALLOC_REQ` declare requested output counts instead of maxima. *(Shader-cache key.)* |
+| `LARP_MESH_EDGE_FLAGS` (env/ini: `MESH_EDGE_FLAGS` / `mesh_edge_flags`) | `0` | Set `1` to strip mesh-shader primitive edge flags before indexing. *(Shader-cache key.)* |
+| `LARP_SHADER_OPT` (env/ini: `SHADER_OPT` / `shader_opt`) | all passes | Control translator optimization passes. *(Shader-cache key.)* |
+| `LARP_SHADER_REPLACE` | `<exe>/shader-replace` or `../../shader-replace` | Override directory containing compiled `.dxil` replacement shaders. |
+| `LARP_SHADER_SAVE` | unset | Directory to dump raw `.cdxil` and translated `.dxil` shaders by hash. |
+| `LARP_SKIP_PIPELINES` | unset | Skip pre-warming listed pipeline hashes. |
+| `LARP_DXIL` | auto | Explicit path to `dxil.dll` for `larp translate --validate`. |
+| `LARP_HOST_MAX_WAVE` / `LARP_VIEW_LIMIT` / `LARP_EMIT_DUMP` / `LARP_WARP` | unset | Offline `larp translate` overrides (simulate wave size, view heap cap, dump emitted DXIL, or test pipelines on WARP). |
+
+### Input, Controllers & Audio DSP
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `LARP_SONY_PAD` (env/ini: `SONY_PAD` / `sony_pad`) | `1` | Set `0` to disable native direct-HID DualSense/DS4 stack on Wine (falls back to SDL3/XInput). |
+| `LARP_DUALSENSE_RUMBLE` (env/ini: `DUALSENSE_RUMBLE` / `dualsense_rumble`) | `1` | Set `0` to disable HID motor rumble on DualSense (keeps pure 4-ch USB haptics) and DualShock 4. |
+| `LARP_RUMBLE_GAIN` (env: `RUMBLE_GAIN`) | `1` | Sony controller motor rumble multiplier (`0.5`–`8`). |
+| `LARP_HAPTICS_GAIN_DB` (env/ini: `HAPTICS_GAIN_DB` / `haptics_gain_db`) | `8.0` | DualSense 4-ch USB actuator haptics gain in dB. |
+| `LARP_SPEAKER` (env: `SPEAKER`) | auto on USB | Controller-speaker routing: auto-enabled when a DualSense is on USB; `0` keeps sounds on main audio, `1` forces the route before a pad is seen. |
+| `LARP_SPEAKER_GAIN_DB` (env: `SPEAKER_GAIN_DB`) | `settings.ini` (`10`) | DualSense USB speaker gain in dB. |
+| `LARP_SPEAKER_SCANNER` (env: `SPEAKER_SCANNER`) | `0` | Set `1` to also copy police scanner audio to the DualSense speaker. |
+| `LARP_DUALSENSE_ICONS` (env/ini: `DUALSENSE_ICONS` / `dualsense_icons`) | `auto` | PlayStation prompt/diagram assets: `auto` (dynamic), `1` (always), `0` (disabled). |
+| `LARP_DUALSENSE_ICONS_PATH` (env/ini: `DUALSENSE_ICONS_PATH` / `dualsense_icons_path`) | `data/dualsense-icons` | Folder containing `platform.ttpf` and/or `platform_ps5.input_icons.gfx`. |
+| `LARP_NATIVE_MOUSE` (env: `NATIVE_MOUSE`) | `1` | Set `0` to disable 1:1 raw mouse camera look (mouse buttons/wheel remain active). |
+| `LARP_MENU_MOUSE` (env: `MENU_MOUSE`) | `1` | Set `0` to disable menu/map mouse cursor integration. |
+| `LARP_BINDINGS` (env: `BINDINGS`) | `data/bindings.ini` | Path to custom keyboard/mouse bindings file. |
+| `LARP_BINDINGS_ONLY` (env: `BINDINGS_ONLY`) | `0` | Set `1` to disable legacy hardcoded fallback keys. |
+| `LARP_SDL_PATH` (env/ini: `SDL_PATH` / `sdl_path`) | beside `larp.exe` (`bin/`) | Folder containing `SDL3.dll`. |
+| `LARP_INPUT_SCRIPT` | unset | Path to a scripted input sequence replayed on pad slot 0 (testing). |
+| `LARP_DSP_PASS` (env/ini: `DSP_PASS` / `dsp_pass`) | `4` | Phone-call audio DSP mode: `4` (short-IR phone streams only), `0` (off/silent), `1` (all streams), `2` (non-convolutions), `3` (all convolutions). |
+| `LARP_DSP_PASS_GAIN` (env/ini: `DSP_PASS_GAIN` / `dsp_pass_gain`) | `5.0` | Phone-call DSP output gain multiplier. |
+| `LARP_DSP_PASS_MAX_IR` (env/ini: `DSP_PASS_MAX_IR` / `dsp_pass_max_ir`) | `65536` | Max impulse-response length in floats passed in mode `4`. |
+| `LARP_DSP_PHONE` (env/ini: `DSP_PHONE` / `dsp_phone`) | `300,3400` | Telephone band-pass filter `<low>,<high>` in Hz, or `0` for unfiltered voice. |
+| `LARP_LICENSES` (env/ini: `LICENSES` / `licenses`) / `LARP_OWNED_DURABLES` (env/ini: `OWNED_DURABLES` / `owned_durables`) / `LARP_OWNED` | `none` | Offline durable allowlist entries (comma-separated; see [docs/LAUNCHER-OPTIONS.md](LAUNCHER-OPTIONS.md)). |
+
+---
+
+## 6. Debugging, Diagnostics & Profiling Variables
+
+*(Options marked **`diag`** require a `--diag` / `--features diagnostics` build; **`tracy`** requires `--profile tracy --features tracy`.)*
+
+| Variable | Purpose |
+|---|---|
+| `LARP_D3D12_DEBUG`, `LARP_D3D12_GBV`, `LARP_D3D12_DRED` | Enable D3D12 debug layer, GPU-based validation, and Device Removed Extended Data (DRED) program tracking. |
+| `LARP_AFTERMATH`, `LARP_AFTERMATH_PATH` | Enable NVIDIA Aftermath crash dumps into `<folder>` and optionally specify the Aftermath DLL path (Windows). |
+| `LARP_PIX`, `LARP_NAME_OBJECTS` | Load PIX capture libraries / attach debug names to host D3D12 objects. |
+| `LARP_GPU_TIMING`, `LARP_CARD_TIMES`, `LARP_SHADER_NAMES` | Collect GPU pass timing (`diag`), sum GPU time by shader/zone, and map shader hashes to names from a file. |
+| `LARP_STALL_S` | Seconds without a new frame before logging a stall report (default `20`; `0` disables). |
+| `LARP_STACKS` | Comma-separated timestamps (seconds from launch) at which to dump all thread stacks. |
+| `LARP_CAPTURE`, `LARP_CAPTURE_FRAMES`, `LARP_CAPTURE_WORLD`, `LARP_CAPTURE_WORLD_EVERY`, `LARP_DUMP_TARGETS`, `LARP_DUMP_DRAW_BYTES` | **`diag`:** Frame/target capture (`F7`) into `LARP_CAPTURE` folder, count of frames, automatic world captures, and draw/target dumps. |
+| `LARP_RECORD`, `LARP_RECORD_FIRST`, `LARP_RECORD_COPIES`, `LARP_RECORD_CONSTANTS`, `LARP_RECORD_CROP`, `LARP_RECORD_DEPTH`, `LARP_RECORD_FLASH`, `LARP_RECORD_TOGGLE_GB`, `LARP_RECORD_RING_MB` (`2048`), `LARP_RECORD_POOL_MB` (`1024`), `LARP_RECORD_CHUNK_MB` (`128`), `LARP_RECORD_BACKLOG_MB` (`1536`) | **`diag`:** Continuous pass recorder (`F8` toggles) for named programs, with limits on copies, constants, crop rect, depth, GB cap (default `40` GiB), and ring/pool/chunk/backlog buffer sizes in MiB. |
+| `LARP_SHADER_LOOP_LIMIT`, `LARP_LOOP_REPORT` | **`diag`:** Cap/report unbounded translated shader loops. *(Shader-cache keys.)* |
+| `LARP_ASK_WHY`, `LARP_ALIAS_POOL_DUMP`, `LARP_HEAP_CHECK`, `LARP_KEPT_CHECK`, `LARP_NOTE_BUFFERS`, `LARP_STREAMED_FINAL_CHECK`, `LARP_WCHEAP_FINAL_CHECK`, `LARP_WATCH_PICKS`, `LARP_WRITERS` | Deep GPU memory, view-heap, mip-level, streamed/write-combined final-range checksums, and resource-writer diagnostics. |
+| `LARP_DSP_LOG` (env/ini: `DSP_LOG` / `dsp_log`), `LARP_PAD_EFFECTS_LOG` (env/ini: `PAD_EFFECTS_LOG` / `pad_effects_log`), `LARP_HAPTICS_LOG` (env/ini: `HAPTICS_LOG` / `haptics_log`) | Log audio DSP levels, controller trigger/light-bar changes, and initial USB haptics frames. |
+| `LARP_TRACY_WAIT`, `LARP_TRACY_FINE` | **`tracy`:** Wait `<seconds>` for a Tracy profiler on `127.0.0.1` before running; `LARP_TRACY_FINE=1` enables fine-grained zones. |

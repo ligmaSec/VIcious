@@ -50,8 +50,8 @@ Long gameplay and other GPUs have not been validated for this adaptation.
 
 The pair in vkd3d-proton-strix-halo/ is vkd3d-proton v3.2 (commit
 16ff748bd71a, its subprojects/dxil-spirv at 7ce4a2d2aae9) with the three
-patches in patches/, built as README-LINUX.md describes ("AMD RADV
-vkd3d-proton Patches": release, stripped, `-Denable_extended_emulation=true`),
+patches in patches/, built as docs/LINUX-GUIDE.md describes ("Patched
+vkd3d-proton": release, stripped, `-Denable_extended_emulation=true`),
 with mingw-w64 GCC 16.2.0 and binutils 2.47:
 
 ```

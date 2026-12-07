@@ -160,6 +160,7 @@ pub fn ui_mode() -> UiMode {
     if !MENUS_ON.load(Ordering::Relaxed)
         || crate::settings::menu_suppressed()
         || larp_gpu::pipeline::holding_input()
+        || larp_gpu::overlay::boot::active()
     {
         return UiMode::None;
     }

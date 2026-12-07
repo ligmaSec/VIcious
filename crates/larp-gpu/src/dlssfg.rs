@@ -933,8 +933,9 @@ impl Presenting {
         let spaces = self.spaces.clone();
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size && !hdr;
-        // The layer's panel over the picture, if one shows: its buffer.
-        let mut panel = None;
+        // The layer's panel over the picture, if one shows: its buffers.
+        let mut panel: Vec<ID3D12Resource> = Vec::new();
+        let booting = crate::overlay::boot::active();
         let ran = self.run(host, |list| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
@@ -948,52 +949,66 @@ impl Presenting {
             // SAFETY: an open list of ours, the swap chain's current buffer
             // and textures of ours in their states of rest.
             unsafe {
-                if whole {
-                    to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                    list.CopyResource(&back, source);
-                }
-                let by_hdr = hdr && {
-                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                    let space_of = |i: usize| spaces.get(i).copied().unwrap_or(0);
-                    let planes: Vec<crate::hdr::Plane> =
-                        std::iter::once((source, DXGI_FORMAT(pictures.made_for.2), space_of(0)))
-                            .chain(pictures.over.iter().enumerate().map(|(i, (plane, viewed))| (plane, *viewed, space_of(i + 1))))
-                            .collect();
-                    crate::hdr::record(host, list, &back, size, format, &planes)
-                };
-                // Without HDR output, and where its pass drew nothing (it
-                // could not be made): the planes as they are.
-                // Under AMD's swap chain the planes over the picture (the
-                // interface) are drawn by its present callback over every
-                // picture it shows (`crate::fsrfg::set_interface`), so they
-                // go through no generation: here only the picture.
-                let amd_ui = !by_hdr && crate::fsrfg::proxy() && running() == Some(Generator::Fsr);
-                if amd_ui {
-                    crate::fsrfg::set_interface(Some(crate::fsrfg::UiPlanes {
-                        planes: pictures.over.clone(),
-                        size,
-                        format,
-                    }));
-                }
-                if !by_hdr && (!whole || (!amd_ui && !pictures.over.is_empty())) {
-                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                    if !whole {
-                        crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
+                if booting {
+                    if crate::fsrfg::proxy() && running() == Some(Generator::Fsr) {
+                        crate::fsrfg::set_interface(None);
                     }
-                    if !amd_ui {
-                        for (plane, viewed) in &pictures.over {
-                            crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
+                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    crate::overlay::boot::clear_black(host, list, &back);
+                    to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                    if let Some(buf) = crate::overlay::boot::record(host, list, &back, format, size[0], size[1]) {
+                        panel.push(buf);
+                    }
+                } else {
+                    if whole {
+                        to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                        list.CopyResource(&back, source);
+                    }
+                    let by_hdr = hdr && {
+                        to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                        let space_of = |i: usize| spaces.get(i).copied().unwrap_or(0);
+                        let planes: Vec<crate::hdr::Plane> =
+                            std::iter::once((source, DXGI_FORMAT(pictures.made_for.2), space_of(0)))
+                                .chain(pictures.over.iter().enumerate().map(|(i, (plane, viewed))| (plane, *viewed, space_of(i + 1))))
+                                .collect();
+                        crate::hdr::record(host, list, &back, size, format, &planes)
+                    };
+                    // Without HDR output, and where its pass drew nothing (it
+                    // could not be made): the planes as they are.
+                    // Under AMD's swap chain the planes over the picture (the
+                    // interface) are drawn by its present callback over every
+                    // picture it shows (`crate::fsrfg::set_interface`), so they
+                    // go through no generation: here only the picture.
+                    let amd_ui = !by_hdr && crate::fsrfg::proxy() && running() == Some(Generator::Fsr);
+                    if amd_ui {
+                        crate::fsrfg::set_interface(Some(crate::fsrfg::UiPlanes {
+                            planes: pictures.over.clone(),
+                            size,
+                            format,
+                        }));
+                    }
+                    if !by_hdr && (!whole || (!amd_ui && !pictures.over.is_empty())) {
+                        to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                        if !whole {
+                            crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
+                        }
+                        if !amd_ui {
+                            for (plane, viewed) in &pictures.over {
+                                crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
+                            }
                         }
                     }
                 }
                 if crate::overlay::shown() {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                    panel = crate::overlay::record(host, list, &back, format, size[0], size[1]);
+                    if let Some(bufs) = crate::overlay::record(host, list, &back, format, size[0], size[1]) {
+                        panel.extend(bufs);
+                    }
                 }
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
         });
-        if let Some(panel) = panel {
+        if !panel.is_empty() {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
         }

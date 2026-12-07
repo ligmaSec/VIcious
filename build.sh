@@ -724,9 +724,9 @@ fi
 if [ -n "$D3DCOMPILER_DLL" ]; then
   echo "Using native d3dcompiler_47: $D3DCOMPILER_DLL" >&2
 elif [ "${D3DCOMPILER_FETCH:-1}" = "0" ]; then
-  echo "warning: building without a native d3dcompiler_47.dll (D3DCOMPILER_FETCH=0); under Wine, host ray tracing will be off. See README-LINUX.md" >&2
+  echo "warning: building without a native d3dcompiler_47.dll (D3DCOMPILER_FETCH=0); under Wine, host ray tracing will be off. See docs/LINUX-GUIDE.md" >&2
 elif [ "${D3DCOMPILER_ACCEPT_LICENSE:-}" = "1" ] || [ "$(license_state_get d3dcompiler)" = "1" ]; then
-  echo "error: could not fetch a native d3dcompiler_47.dll (see README-LINUX.md). Check the download and run ./build.sh again, or run with D3DCOMPILER_FETCH=0 to build without it." >&2
+  echo "error: could not fetch a native d3dcompiler_47.dll (see docs/LINUX-GUIDE.md). Check the download and run ./build.sh again, or run with D3DCOMPILER_FETCH=0 to build without it." >&2
   exit 1
 else
   cat >&2 <<EOF
@@ -739,7 +739,7 @@ To accept them and download, run again with ./build.sh --prompt-licenses
 (or set D3DCOMPILER_ACCEPT_LICENSE=1).
 To build without it, run again with D3DCOMPILER_FETCH=0.
 Or copy your own 64-bit d3dcompiler_47.dll into $HERE/bin, or name it with
-D3DCOMPILER_47=/path/to/d3dcompiler_47.dll (see README-LINUX.md).
+D3DCOMPILER_47=/path/to/d3dcompiler_47.dll (see docs/LINUX-GUIDE.md).
 EOF
   exit 1
 fi

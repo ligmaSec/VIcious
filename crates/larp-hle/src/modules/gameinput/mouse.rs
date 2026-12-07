@@ -446,6 +446,7 @@ pub(super) fn sync_capture(menu_open: bool, title_paused: bool) {
     if !ours
         || menu_open
         || larp_gpu::pipeline::holding_input()
+        || larp_gpu::overlay::boot::active()
         || !enabled()
         || title_paused
         || super::menuhook::map_active()
@@ -501,6 +502,7 @@ fn hold_capture(hwnd: windows_sys::Win32::Foundation::HWND) {
         || super::radial::menu_or_paused()
         || super::menuhook::map_active()
         || larp_gpu::pipeline::holding_input()
+        || larp_gpu::overlay::boot::active()
         // SAFETY: plain foreground window query.
         || unsafe { wm::GetForegroundWindow() } != hwnd
     {

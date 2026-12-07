@@ -1,0 +1,151 @@
+# Linux Setup & Feature Guide
+
+Detailed Linux/Proton guide for **mythical - larp** covering controllers, HDR10, AMD RADV, NVIDIA, native `d3dcompiler_47.dll`, Steam Game Mode, and build management. For the complete switch reference, see [docs/OPTIONS.md](OPTIONS.md).
+
+---
+
+## Building & Deploying
+
+```bash
+# Release build -> target/x86_64-pc-windows-msvc/release/larp.exe
+./build.sh
+
+# Diagnostics build -> target/x86_64-pc-windows-msvc/diag/larp.exe
+./build.sh --diag
+
+# Build and deploy larp.exe (+ d3dcompiler_47.dll and fetched fsr/dlss/streamline) into an extracted bin/
+./build.sh --deploy /path/to/larp/bin
+```
+
+- **Interactive license prompts:** On a bare `./build.sh`, the script asks before downloading license-gated components:
+  1. MSVC + Windows SDK via [`xwin`](https://github.com/Jake-Shadle/xwin) into `./deps/msvc` ([Microsoft Software License Terms](https://go.microsoft.com/fwlink/?LinkId=2086102))
+  2. Native x64 `d3dcompiler_47.dll` into `./deps/` ([Windows SDK License](https://aka.ms/WinSDKLicenseURL))
+  3. Optional `F10` runtime DLLs: AMD FidelityFX (`bin/fsr/`), NVIDIA DLSS (`bin/dlss/`), and NVIDIA Streamline (`bin/streamline/`)
+  - Declined choices are remembered in `deps/.licenses`; pass `--prompt-licenses` to ask again, `--reinstall` to refresh FSR/DLSS/Streamline, or `*_ACCEPT_LICENSE=1` for non-interactive runs.
+  - If running `xwin` manually, use `xwin --accept-license splat --use-winsysroot-style --preserve-ms-arch-notation --output deps/msvc` (plain `xwin splat` layout is rejected).
+- **DXC:** Auto-downloads DXC `v1.10.2611` into `./deps/dxc` on `x86_64` Linux (or reuses a manual `deps/dxc/bin/dxc` + `lib/libdxcompiler.so`). Set `DXC=/path/to/dxc` or `DXC_FETCH=0`. Precompiled `SHADER_REPLACE_DIR` covers replacement shaders only — without an HLSL 2021-capable `dxc` (and `DXC` unset), the build falls back to SDR-only mode.
+- **Running `--diag` builds:** `launch-linux.sh` runs `bin/larp.exe` or `target/.../release/larp.exe` by default. To run a `--diag` build, use `./build.sh --diag --deploy bin`, `LARP_EXE=target/x86_64-pc-windows-msvc/diag/larp.exe ./start.sh`, or `PROFILE=diag ./start.sh --rebuild`.
+- **Extracted-release layout:** If copying the launcher into an extracted folder outside the git checkout, keep `start.sh`, `launch-linux.sh`, `launcher-options.sh`, `launcher-preload.sh`, `gamemode-session.sh`, and `vkd3d-proton/` together beside `bin/`.
+
+### Build Stamp & Stale-Build Detection
+
+`larp.exe` embeds the git commit it was built from (`-dirty` if any modified or untracked files exist under `apps`, `crates`, `shaders`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, or `.cargo`; docs-only edits do not mark a build dirty; builds outside git report `unknown`). It appears in the window title, the first output line (`larp           <commit>`), and `larp.exe --version`.
+
+When a source checkout is present (`.`, `./src`, or `LARP_SRC`), `launch-linux.sh` compares `larp.exe`'s stamp against the checkout and warns if they differ or if `bin/larp.exe` is older than a differing `target/` build. Run `./start.sh --rebuild` to rebuild and launch in one step, or set `LARP_EXE=...` to bypass the check.
+
+---
+
+## PlayStation Controllers & Input
+
+### Direct-HID Sony Stack (Linux / Wine)
+
+`larp` communicates directly with Sony controllers over Wine's `Z:\dev\hidrawN` (automatic fallback to SDL3/XInput when no Sony pad is connected, on native Windows, or with `SONY_PAD=0`):
+
+| Feature | DualSense / Edge (USB) | DualSense / Edge (Bluetooth) | DualShock 4 v1 / v2 / Adapter |
+|---|:---:|:---:|:---:|
+| Full input & hotplug | Yes | Yes | Yes |
+| Motor rumble (`RUMBLE_GAIN`) | Yes | Yes | Yes |
+| RGB light bar | Yes | Yes | Yes |
+| L2/R2 adaptive triggers | Yes | Yes | — |
+| PS5 R2 vehicle throttle notch (70%) | Yes | Yes | — |
+| PS5 rumble split curve | Yes | Yes | — |
+| 4-ch 48 kHz USB audio haptics | Yes | — *(USB only)* | — |
+| DualSense internal speaker | Yes | — *(USB only)* | — |
+
+Supported Sony IDs (`VID 0x054C`): DualSense (`0x0CE6`), DualSense Edge (`0x0DF2`), DualShock 4 v1 (`0x05C4`), DualShock 4 v2 (`0x09CC`), and Sony USB Wireless Adapter (`0x0BA0`, with unpaired idle filtering).
+
+- **DualSense Speaker:** Automatically routes controller-speaker audio (phone, GPS, radio, mini-games) to channels 1–2 of the USB audio endpoint when a DualSense is on USB (otherwise sounds stay on main audio). Adjust volume live in `F10` (**Controller speaker volume**, default `10 dB`), disable with `SPEAKER=0`, force before pad detection with `SPEAKER=1`, or copy the police scanner too with `SPEAKER_SCANNER=1`.
+- **Haptics & Rumble:** `HAPTICS_GAIN_DB` (default `8.0`) controls 4-ch USB haptics independently of `SPEAKER`. `DUALSENSE_RUMBLE=0` disables HID motor rumble (keeping pure USB haptics on DualSense; disables motor rumble on DS4 as well). `RUMBLE_GAIN` (`0.5`–`8`, default `1`) scales motor strength.
+- **Permissions:** If `logs/play.log` logs `sony-pad: failed to open hidraw node`, ensure your user has udev read/write permissions on `/dev/hidraw*`.
+- **PlayStation Icons & Live Prompts:** `data/dualsense-icons/` (`platform.ttpf` + `platform_ps5.input_icons.gfx`) is included. `PROMPTS=auto` (default, also in `F10` → **Controls**) switches prompts live across keyboard/mouse, Xbox, and PlayStation; `DUALSENSE_ICONS=auto|1|0` controls PlayStation asset loading.
+
+### Raw Mouse & Keyboard Bindings
+
+- **1:1 raw mouse camera look** (`NATIVE_MOUSE=1` default) with live sensitivity (`MOUSE_SENS`), Y-invert (`MOUSE_INVERT_Y`), quick-select wheel sensitivity (`WHEEL_SENS`), vehicle auto-centre (`VEHICLE_AUTO_CENTRE=auto|off|on`), and menu/map mouse support (`MENU_MOUSE=1`).
+- **Live bindings:** Rebind keys directly in `F10` → **Bindings** or edit `data/bindings.ini` while the game runs (reloaded automatically). Point `BINDINGS=/path/to/bindings.ini` to a custom file, or set `BINDINGS_ONLY=1` to disable legacy hardcoded fallback keys.
+
+---
+
+## HDR10 Output
+
+`larp` supports native HDR10 (`R10G10B10A2`, ST 2084 / BT.2020) including with Frame Generation:
+
+- **Linux (Wayland):** Enable HDR in your Wayland compositor (e.g., KDE Plasma Display Settings) and launch with:
+  ```bash
+  WAYLAND=1 ./start.sh
+  ```
+  The launcher enables `winewayland.drv` and sets `DXVK_HDR=1` (if unset) when `HDR=on` or when `HDR=auto` with active Wayland mode. *(Falls back to X11 if `WAYLAND_DISPLAY` is unset or Proton lacks `winewayland.so`.)*
+- **Live `F10` controls (Picture page):** **HDR output** (`auto`/`on`/`off`, takes effect next launch), **HDR peak brightness** (default `1000` nits), **HDR paper white** (default `203` nits), and **HDR tonemapper** (`title` / `psychov`). `HDR_UI_WHITE` adjusts SDR UI brightness independently via env var.
+- **Experimental `psychov` tonemapper:** Replaces the final tone/output LUT in the main scene composite using RenoDX PsychoV (MIT, `crates/larp-gpu/src/hdr/renodx/LICENSE`) anchored to the title's own luminance and contrast curve. Other composite variants retain the title's curve; compare `title` and `psychov` live in `F10` (leave `HDR_TONEMAP` unset so the menu isn't locked).
+- **Fallbacks:** If the swap chain refuses HDR10, the composite shader rolls highlights smoothly to SDR (frame captures of HDR10 are also 8-bit SDR roll-offs). If the GPU driver rejects the composite pipeline itself, planes draw undecoded with wrong colors — set `HDR=off`.
+
+---
+
+## AMD GPUs (Mesa RADV, RDNA 2, RDNA 3 & Strix Halo)
+
+### Patched `vkd3d-proton` (Included)
+
+[`vkd3d-proton/`](../vkd3d-proton/) ships prebuilt 64-bit `d3d12.dll` and `d3d12core.dll` built from [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton) commit `71cae091b065` (`subprojects/dxil-spirv` at `b540c8a2484e`) with `-Denable_extended_emulation=true` and two patches in [`patches/`](../patches/):
+
+1. [`patches/vkd3d-proton-wave32.patch`](../patches/vkd3d-proton-wave32.patch) — Caps `WaveLaneCountMax` to 32 (when `minSubgroupSize <= 32`) and requests the minimum subgroup size when `maxSubgroupSize > 32` under `VKD3D_FORCE_WAVE32=1`.
+2. [`patches/dxil-spirv-typed-uav-coherence.patch`](../patches/dxil-spirv-typed-uav-coherence.patch) — Marks typed UAV buffers coherent across workgroup barriers to prevent face/skinning corruption on RADV.
+
+<details>
+<summary><strong>Rebuilding the patched vkd3d-proton DLLs from source</strong></summary>
+
+`vkd3d-proton` is LGPL-2.1 ([`vkd3d-proton/LICENSE`](../vkd3d-proton/LICENSE)). Check out `71cae091b065` with submodules (`dxil-spirv` at `b540c8a2484e`), apply `patches/vkd3d-proton-wave32.patch` at the root and `patches/dxil-spirv-typed-uav-coherence.patch` in `subprojects/dxil-spirv`, then:
+
+```bash
+meson setup --cross-file build-win64.txt --buildtype release --strip \
+  -Denable_extended_emulation=true \
+  --prefix "$PWD/inst" --bindir x64 --libdir x64 build-x64
+ninja -C build-x64 install
+cp inst/x64/d3d12.dll inst/x64/d3d12core.dll /path/to/mythical-larp/vkd3d-proton/
+```
+
+</details>
+
+### AMD Architecture Notes
+
+- **AMD RDNA 2 (`RX 6000` / `W6000`):** `HEAP_FIRST_LANE=1` and `HEAP_NONUNIFORM=3e28ebd6128bd351` auto-enable on RDNA 2. If ray tracing still shows artifacts under RADV, try `RT_COPY_SRV=1` (experimental; set `RT_COPY_SRV=0` to hide the launcher note).
+- **AMD RDNA 3 — FSR 4 Frame Generation (`--fsr4-fg`):**
+  ```bash
+  ./start.sh --fsr4-fg
+  ```
+  Sets `FSR4_UPGRADE=1` and `DXIL_SPIRV_CONFIG=wmma_rdna3_workaround` (emulating FP8 WMMA in FP16 while keeping FSR 4 upscaling on INT8). Requires a 64-bit `amdxcffx64.dll` (from Proton's FSR 4 upgrade files; not fetched by `build.sh`) in `fsr4/` or `bin/fsr/`. Select FSR as the frame generator in `F10`. On RDNA 3, the first generated frame pauses briefly while compiling the emulated FP8 model.
+- **AMD Strix Halo (`Radeon 8050S/8060S`):** Opt-in experimental UMA build in [`vkd3d-proton-strix-halo/`](../vkd3d-proton-strix-halo/) via `VKD3D_STRIX_HALO_UMA=1`; see [docs/LINUX-UMA-MLFG.md](LINUX-UMA-MLFG.md).
+
+---
+
+## NVIDIA GPUs (DLSS, Reflex & Streamline)
+
+When NVIDIA's Linux kernel driver is loaded (`/proc/driver/nvidia/version`), `launch-linux.sh` automatically:
+1. Syncs the host driver's NGX core (`_nvngx.dll`, `nvngx.dll`) from `nvidia/wine` beside `libGLX_nvidia.so.0` (or `NVIDIA_WINE_DLL_DIR`) into the prefix.
+2. Syncs Proton's `dxvk-nvapi` (`nvapi64.dll`, `nvofapi64.dll`) and sets `DXVK_ENABLE_NVAPI=1` (unless already set).
+
+- A bare `./build.sh` can fetch the DLSS model (`bin/dlss/nvngx_dlss.dll`) and NVIDIA Streamline (`bin/streamline/` — required for DLSS Frame Generation).
+- Set `NVIDIA=0` if playing on a non-NVIDIA GPU on a dual-GPU machine (`MESA_VK_DEVICE_SELECT` targeting another vendor also disables it); `NVIDIA=1` forces it on. Check `[launcher] nvidia=` in `logs/play.log`.
+
+---
+
+## Native `d3dcompiler_47.dll` (Host Ray Tracing)
+
+`larp.exe` compiles five host ray-tracing compute shaders through `d3dcompiler_47.dll`. Wine's built-in `libvkd3d-shader-1.dll` is reported to fail on two of them (`E5005`), turning host ray tracing off.
+
+Provide a native **64-bit** Microsoft `d3dcompiler_47.dll` via any of:
+- `./build.sh` (interactive prompt, or `D3DCOMPILER_ACCEPT_LICENSE=1 ./build.sh`) — extracts it from `Microsoft.Windows.SDK.CPP` into `deps/d3dcompiler_47.dll`
+- Copy a 64-bit copy (never `SysWOW64`) into `bin/d3dcompiler_47.dll` (`mkdir -p bin` first in a checkout)
+- Pass `D3DCOMPILER_47=/path/to/d3dcompiler_47.dll` (aborts if invalid)
+
+> **License note:** `Microsoft.Windows.SDK.CPP` is governed by the [Windows SDK License](https://aka.ms/WinSDKLicenseURL), whose grant is worded for programs running on a Microsoft OS. Whether it covers Wine use or redistribution is for you to judge; pass `D3DCOMPILER_FETCH=0` to build without it.
+
+`launch-linux.sh` searches `D3DCOMPILER_47`, `bin/`, the folder containing `larp.exe`, and `deps/`, backs up any existing non-symlink file in `system32`, and restores it if no valid source DLL remains. Missing/invalid warnings print to terminal `stderr`.
+
+---
+
+## Steam Non-Steam Shortcut & Game Mode
+
+- `start.sh` and `launch-linux.sh` strip Steam's inherited `gameoverlayrenderer` preload (`launcher-preload.sh`) to avoid mixed-architecture Wine helper errors.
+- `launch-linux.sh` strips conflicting Steam-exported `WINEDLLOVERRIDES` entries (`d3d12`, `d3d12core`, `dxgi`, `d3d11`, `d3dcompiler_47`, `mmdevapi`, `winemenubuilder.exe`, plus `nvapi64`/`nvofapi64` when NVIDIA setup is active) so Wine built-ins do not take over.
+- Steam's Fossilize layer is disabled (`DISABLE_VK_LAYER_VALVE_steam_fossilize_1=1`), and Steam's Mesa cache env vars are replaced with `cache/mesa` (`32G`) unless `LARP_KEEP_STEAM_MESA_CACHE=1` is set.
+- **Repo write guard & cache GC:** Inside a git checkout, `launch-linux.sh` adds `.gitignore` (`*`) in `cache/`, `data/`, `logs/`, and `prefix/` (if absent) and excludes an in-checkout game dir via `.git/info/exclude`. Pipeline and shader caches auto-prune stale entries (>7 days unused / >8 GiB unseen) after a complete menu warm-up (`CACHE_GC=0` disables).

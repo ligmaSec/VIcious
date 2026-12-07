@@ -12278,8 +12278,6 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
-    /// The caption the window had, once read.
-    caption: Option<Vec<u16>>,
     plots: Plots,
 }
 
@@ -12295,7 +12293,6 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
-            caption: None,
             plots: Plots::new(),
         }
     }
@@ -12647,18 +12644,9 @@ impl Meter {
                 }
             }
         }
-        if self.caption.is_none() {
-            // The window's own text, read without a message.
-            let mut buffer = vec![0u16; 512];
-            // SAFETY: a window handle and a buffer of that length.
-            let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
-            buffer.truncate(n.max(0) as usize);
-            self.caption = Some(buffer);
-        }
-        let Some(caption) = &self.caption else { return };
         let build = BUILD.get().map(|build| format!(" ({build})")).unwrap_or_default();
-        let text = format!(" | larp{build} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
+        let text = format!("mythical | larp{build} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        let mut text: Vec<u16> = text.encode_utf16().collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
         // which may not pump for a while), so a thread of ours does it and
@@ -12901,40 +12889,50 @@ impl Host {
                 list.ResourceBarrier(&[transition(&back, *state, next)]);
                 *state = next;
             };
-            if whole {
-                to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                list.CopyResource(&back, texture);
-            }
-            if drawn {
+            let booting = crate::overlay::boot::active();
+            let mut boot_buf = None;
+            let capture = if booting {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                let by_hdr = hdr && {
-                    let planes: Vec<crate::hdr::Plane> = std::iter::once((texture, picture_format, space_of(0)))
-                        .chain(over.iter().map(|plane| (&plane.0.texture, plane.1, plane.4)))
-                        .collect();
-                    crate::hdr::record(self, list, &back, [width, height], format, &planes)
-                };
-                // Without HDR output, and where its pass drew nothing (it
-                // could not be made): the planes as they are, so that a
-                // picture is shown.
-                if !by_hdr {
-                    if !whole {
-                        crate::planes::record(self, list, &back, [width, height], format, texture, picture_format, false);
-                    }
-                    for plane in &over {
-                        crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
+                crate::overlay::boot::clear_black(self, list, &back);
+                to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                boot_buf = crate::overlay::boot::record(self, list, &back, format, width, height);
+                None
+            } else {
+                if whole {
+                    to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                    list.CopyResource(&back, texture);
+                }
+                if drawn {
+                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    let by_hdr = hdr && {
+                        let planes: Vec<crate::hdr::Plane> = std::iter::once((texture, picture_format, space_of(0)))
+                            .chain(over.iter().map(|plane| (&plane.0.texture, plane.1, plane.4)))
+                            .collect();
+                        crate::hdr::record(self, list, &back, [width, height], format, &planes)
+                    };
+                    // Without HDR output, and where its pass drew nothing (it
+                    // could not be made): the planes as they are, so that a
+                    // picture is shown.
+                    if !by_hdr {
+                        if !whole {
+                            crate::planes::record(self, list, &back, [width, height], format, texture, picture_format, false);
+                        }
+                        for plane in &over {
+                            crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
+                        }
                     }
                 }
-            }
-            let capture = crate::capture::wanted(frame)
-                .then(|| {
-                    if drawn {
-                        to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                        crate::capture::read_back(&self.device, list, &back)
-                    } else {
-                        crate::capture::read_back(&self.device, list, texture)
-                    }
-                })
-                .flatten();
+                crate::capture::wanted(frame)
+                    .then(|| {
+                        if drawn {
+                            to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                            crate::capture::read_back(&self.device, list, &back)
+                        } else {
+                            crate::capture::read_back(&self.device, list, texture)
+                        }
+                    })
+                    .flatten()
+            };
             if state != D3D12_RESOURCE_STATE_COPY_DEST {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
             }
@@ -12963,6 +12961,9 @@ impl Host {
             };
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
+            if let Some(buf) = boot_buf {
+                retire(buf);
+            }
             if let Some(panel) = overlay {
                 // Until the list that copies from it has run.
                 retire(panel);
@@ -13846,11 +13847,26 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
     // SAFETY: registers our class once and creates a window of it.
     unsafe {
         let instance = GetModuleHandleW(None)?;
+        let load_icon = |cx_metric, cy_metric| {
+            LoadImageW(
+                Some(instance.into()),
+                PCWSTR(1usize as *const u16),
+                IMAGE_ICON,
+                GetSystemMetrics(cx_metric),
+                GetSystemMetrics(cy_metric),
+                LR_SHARED,
+            )
+            .ok()
+            .map(|h| HICON(h.0))
+            .unwrap_or_default()
+        };
         let class = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(window_proc),
             hInstance: instance.into(),
             lpszClassName: CLASS,
+            hIcon: load_icon(SM_CXICON, SM_CYICON),
+            hIconSm: load_icon(SM_CXSMICON, SM_CYSMICON),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             ..Default::default()
         };
@@ -13865,7 +13881,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            w!("larp"),
+            w!("mythical | larp"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

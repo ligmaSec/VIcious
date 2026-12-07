@@ -948,7 +948,7 @@ static HOLD: AtomicBool = AtomicBool::new(false);
 /// later (the second batch of a first run, with no list; tens in play)
 /// are made beside the title.
 pub fn holding_input() -> bool {
-    HOLD.load(Ordering::Relaxed)
+    HOLD.load(Ordering::Acquire)
 }
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
@@ -1014,7 +1014,8 @@ fn progress() {
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64)> = None;
         loop {
-            std::thread::sleep(Duration::from_millis(250));
+            let hold = HOLD.load(Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(if hold { 50 } else { 250 }));
             let waiting = WAITING.load(Ordering::Relaxed);
             let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
             let of = made + waiting;
@@ -1022,7 +1023,9 @@ fn progress() {
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Acquire) && since.elapsed() >= HOLD_EMPTY {
-                    HOLD.store(false, Ordering::Relaxed);
+                    crate::overlay::boot::set_progress(made, made);
+                    crate::overlay::boot::mark_ready();
+                    HOLD.store(false, Ordering::Release);
                     super::cache_gc::warmup_finished(LISTED_COMPLETE.load(Ordering::Acquire));
                     tracing::info!(made, "pipelines: every queued one is made, the title gets its input");
                 }
@@ -1036,7 +1039,9 @@ fn progress() {
             } else {
                 empty_since = None;
             }
-            if (hold || of >= SHOWN_FROM) && shown != Some((made, of)) {
+            if hold && crate::overlay::boot::enabled() {
+                crate::overlay::boot::set_progress(made, of);
+            } else if (hold || of >= SHOWN_FROM) && shown != Some((made, of)) {
                 shown = Some((made, of));
                 crate::overlay::show_at_top(progress_panel(made, of));
             }
@@ -1044,7 +1049,8 @@ fn progress() {
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
-        HOLD.store(false, Ordering::Relaxed);
+        crate::overlay::boot::mark_ready();
+        HOLD.store(false, Ordering::Release);
     }
 }
 

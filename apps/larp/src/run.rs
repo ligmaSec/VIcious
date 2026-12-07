@@ -58,6 +58,8 @@ pub fn run(
     larp_hle::runtime::set_main_image(image.base());
     larp_hle::runtime::set_image_path(image.base(), exe);
     larp_hle::modules::kernel::set_title_args(exe, title_args);
+    let skip_to_iis = title_args.iter().any(|a| a.eq_ignore_ascii_case("-skipToIIS"));
+    larp_hle::boot_screen::configure(skip_to_iis);
     println!(
         "mapped at      {:#x} (preferred {:#x})",
         image.base(),

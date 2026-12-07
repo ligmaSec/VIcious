@@ -1,6 +1,6 @@
 //! Exports the two data symbols the D3D12 loader reads to pick the Agility
-//! SDK's runtime (`src/agility.rs`), keeps the build's stamp in the file,
-//! and compiles the replacement shaders.
+//! SDK's runtime (`src/agility.rs`), embeds the application icon (`icon.ico`),
+//! keeps the build's stamp in the file, and compiles the replacement shaders.
 //!
 //! The replacement shaders (`shaders/replace/`, its `README.md`) are loaded
 //! by the layer from `target/shader-replace/`, compiled. They are compiled
@@ -44,6 +44,7 @@ fn main() {
         // Nothing in the program reads the stamp `launch-linux.sh` looks
         // for (`src/stamp.rs`), and the linker drops what nothing reads.
         println!("cargo:rustc-link-arg-bins=/INCLUDE:LARP_BUILD_STAMP");
+        icon();
     }
     stamp();
     replacements();
@@ -231,4 +232,65 @@ fn replacements() {
         }
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+}
+
+/// Packs `apps/larp/icon.ico` into a 32-bit Win32 `.res` file (`RT_GROUP_ICON`
+/// ordinal `1` plus `RT_ICON` ordinals `1..=N`) and passes it to the linker so
+/// `larp.exe` carries the application icon with no external resource compiler.
+fn icon() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let src = manifest.join("icon.ico");
+    println!("cargo:rerun-if-changed={}", src.display());
+    let ico = std::fs::read(&src).unwrap_or_else(|e| panic!("{}: {e}", src.display()));
+    assert!(ico.len() >= 6, "{}: truncated ICO header", src.display());
+    let reserved = u16::from_le_bytes([ico[0], ico[1]]);
+    let kind = u16::from_le_bytes([ico[2], ico[3]]);
+    let count = u16::from_le_bytes([ico[4], ico[5]]);
+    assert!(reserved == 0 && kind == 1 && count > 0, "{}: invalid ICO header", src.display());
+    let dir_end = 6 + usize::from(count) * 16;
+    assert!(ico.len() >= dir_end, "{}: truncated ICO directory", src.display());
+
+    let mut res = Vec::with_capacity(ico.len() + 256);
+    // 32-byte empty header required at the start of every 32-bit `.res` file.
+    push_res_entry(&mut res, 0, 0, 0, &[]);
+
+    let mut group = Vec::with_capacity(6 + usize::from(count) * 14);
+    group.extend_from_slice(&ico[0..6]);
+    for i in 0..usize::from(count) {
+        let entry = &ico[6 + i * 16..6 + (i + 1) * 16];
+        let size = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
+        let offset = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]) as usize;
+        let end = offset.checked_add(size).expect("ICO entry overflow");
+        assert!(end <= ico.len(), "{}: ICO image {i} out of bounds", src.display());
+        let id = (i + 1) as u16;
+        // RT_ICON = 3
+        push_res_entry(&mut res, 3, id, 0x1030, &ico[offset..end]);
+        group.extend_from_slice(&entry[0..12]);
+        group.extend_from_slice(&id.to_le_bytes());
+    }
+    // RT_GROUP_ICON = 14, ordinal ID 1 (the executable's primary icon).
+    push_res_entry(&mut res, 14, 1, 0x1030, &group);
+
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("icon.res");
+    std::fs::write(&out, &res).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+    println!("cargo:rustc-link-arg-bins={}", out.display());
+}
+
+fn push_res_entry(out: &mut Vec<u8>, res_type: u16, res_id: u16, flags: u16, data: &[u8]) {
+    let data_size = u32::try_from(data.len()).expect("resource too large");
+    out.extend_from_slice(&data_size.to_le_bytes());
+    out.extend_from_slice(&32u32.to_le_bytes()); // HeaderSize (ordinals for type & name)
+    out.extend_from_slice(&0xffffu16.to_le_bytes());
+    out.extend_from_slice(&res_type.to_le_bytes());
+    out.extend_from_slice(&0xffffu16.to_le_bytes());
+    out.extend_from_slice(&res_id.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // DataVersion
+    out.extend_from_slice(&flags.to_le_bytes()); // MemoryFlags
+    out.extend_from_slice(&0u16.to_le_bytes()); // LanguageId (neutral)
+    out.extend_from_slice(&0u32.to_le_bytes()); // Version
+    out.extend_from_slice(&0u32.to_le_bytes()); // Characteristics
+    out.extend_from_slice(data);
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
 }

@@ -17,8 +17,8 @@ SELF="$HERE/$(basename "${BASH_SOURCE[0]}")"
 usage() {
   cat <<'EOF' >&2
 Usage:
-  GAME_DIR="/path/to/GTA6-Xbox-v1.0.2.1" ./launch-linux.sh
-  ./launch-linux.sh --game-dir "/path/to/GTA6-Xbox-v1.0.2.1"
+  GAME_DIR="/path/to/game" ./launch-linux.sh
+  ./launch-linux.sh --game-dir "/path/to/game"
   ./launch-linux.sh --rebuild          Build larp.exe from the source first (build.sh), then run that build
   ./launch-linux.sh --options /path/to/options.ini --check-config
   ./start.sh probe [help|env|dxgi|wave|copy|copy-queue|fsr|fg|controller] [args...]
@@ -841,7 +841,7 @@ else
   fi
   # The patches are for AMD on RADV; without them VKD3D_FORCE_WAVE32 does nothing.
   if has_amd_gpu; then
-    echo "warning: the patched vkd3d-proton is not in $HERE/vkd3d-proton/. On an AMD GPU the build used instead leaves VKD3D_FORCE_WAVE32 without effect and character faces broken, and larp is not tested with it. Put the patched d3d12.dll and d3d12core.dll in $HERE/vkd3d-proton/ (see README-LINUX.md)." | tee -a "$LOG" >&2
+    echo "warning: the patched vkd3d-proton is not in $HERE/vkd3d-proton/. On an AMD GPU the build used instead leaves VKD3D_FORCE_WAVE32 without effect and character faces broken, and larp is not tested with it. Put the patched d3d12.dll and d3d12core.dll in $HERE/vkd3d-proton/ (see docs/LINUX-GUIDE.md)." | tee -a "$LOG" >&2
   fi
 fi
 
@@ -1240,7 +1240,7 @@ if [ -n "$USER_CACHE_GC" ]; then export LARP_CACHE_GC="$USER_CACHE_GC"; fi
 # On an RDNA2 card with RT_COPY_SRV neither chosen nor declined: say that the workaround
 # exists. It is not turned on: whether it is needed is known from testers' reports alone.
 if [ -z "$USER_RT_COPY_SRV" ] && [ "$NVIDIA_ON" -eq 0 ] && has_rdna2_gpu "$MESA_SELECT"; then
-  echo "note: this is an AMD RDNA2 card (RX 6000 series). If ray tracing looks wrong or major graphical issues are encountered, start with RT_COPY_SRV=1, an experimental workaround for these cards under RADV (see README-LINUX.md). RT_COPY_SRV=0 hides this note." | tee -a "$LOG" >&2
+  echo "note: this is an AMD RDNA2 card (RX 6000 series). If ray tracing looks wrong or major graphical issues are encountered, start with RT_COPY_SRV=1, an experimental workaround for these cards under RADV (see docs/LINUX-GUIDE.md). RT_COPY_SRV=0 hides this note." | tee -a "$LOG" >&2
 fi
 # The Strix Halo UMA opt-in on another GPU, an NVIDIA card beside the Strix Halo chip
 # included: its patch does nothing there.

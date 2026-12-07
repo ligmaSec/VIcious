@@ -1,33 +1,126 @@
-# larp
+<p align="center">
+  <img src="docs/assets/banner.svg" alt="mythical - larp" width="100%">
+</p>
 
-A modified version of [VIctory](https://github.com/Marvisak/VIctory), a
-compatibility layer that runs an Xbox Series title natively on Windows from
-files the user supplies.
+**mythical - larp** is a compatibility layer for running an Xbox Series title on Linux (via Proton/Wine) and Windows from files the user supplies.
 
-**This repository contains no game files, code or assets.** You need your own
-copy of the game. It is not affiliated with or endorsed by the game's
-developer or publisher.
+It is based on **cnf's `larp`** (itself a modified fork of [VIctory](https://github.com/Marvisak/VIctory)). This repository has diverged enough in Linux, display, GPU, and input features that it uses its own name to avoid confusion with upstream `larp`, while staying in sync with upstream `larp` updates whenever it makes sense.
 
-## Credits
+> [!IMPORTANT]
+> **This repository contains no game files, copyrighted code, or game assets.** You must provide your own copy of the title. This project is independent and is not affiliated with or endorsed by any game developer, publisher, or console vendor.
 
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its
-  contributors is the base of everything here. Licensed GPL-3.0-or-later; so
-  is this fork.
-- **[XCL](https://github.com/ivall/xcl)** by ivall and its contributors
-  (GPL-2.0-only) was used as a reference for how the same title behaves under
-  another layer. Fixes inspired by it were written anew in VIctory's code.
+```text
+VIctory (Marvisak)  ──►  larp (cnf)  ──►  mythical - larp (this repo)
+                                              └── syncs upstream larp fixes where applicable
+```
 
-## Building
+---
 
-Requirements: Windows 10/11 x64, Rust (pinned in `rust-toolchain.toml`), a
-C++17 compiler, and `dxc` (the one `DXC` names, else the newest of the Windows
-Kits, else `dxc` on the path).
+## What's Included
+
+| Area | Summary |
+|---|---|
+| **Linux Launcher & Tooling** | [`start.sh`](start.sh) / [`launch-linux.sh`](launch-linux.sh) with [`options.ini.example`](options.ini.example), `--check-config`, `--rebuild`, Steam Game Mode support, optional GameMode/MangoHud, and a `probe` diagnostic runner. |
+| **AMD & NVIDIA on Linux** | Patched `vkd3d-proton` for Mesa RADV (Wave32 + typed-UAV coherence), RDNA 2 fixes, RDNA 3 `--fsr4-fg`, opt-in Strix Halo UMA, automatic NVIDIA NGX/`dxvk-nvapi` setup, and optional `build.sh` fetching for FSR, DLSS, Streamline, and `d3dcompiler_47.dll`. |
+| **Display & HDR10** | Native HDR10 (`WAYLAND=1` / DXGI) with live brightness controls and experimental RenoDX PsychoV; arbitrary/ultrawide resolutions, live FOV scaling, and 120 Hz pacing for the 40 FPS cap. |
+| **Input & Controllers** | Raw 1:1 mouse, live-editable KBM bindings, menu/map mouse, live button prompts (`auto` across Xbox, PlayStation, and keyboard/mouse, or pinned), and Linux/Wine direct-HID DualSense/DS4 support (adaptive triggers, PS5 R2 notch & rumble curve, light bar, USB haptics & speaker). |
+| **Audio, Camera & Stability** | Telephone band-pass DSP fix, phone-camera readback fix, automatic stale shader/pipeline cache pruning, and VRAM/memory stability fixes. |
+
+<p align="center">
+  <img src="docs/assets/architecture.svg" alt="mythical - larp runtime architecture" width="100%">
+</p>
+
+---
+
+## Quick Start
+
+### Linux (Proton / Wine)
+
+1. **Install prerequisites:** Steam/Proton with 64-bit DXVK (e.g. Proton-CachyOS, GE-Proton, or Steam Proton), [`rustup`](https://rustup.rs/) (reads [`rust-toolchain.toml`](rust-toolchain.toml)), and `clang-cl`, `lld-link`, `llvm-lib` (typically your distro's `clang`, `lld`, and `llvm` packages), plus `curl`/`wget`, `tar`, `sha256sum`, `git`, and `unshare`.
+2. **Build `larp.exe`:**
+   ```bash
+   ./build.sh
+   ```
+   On a first interactive run, `build.sh` prompts before downloading license-gated components (MSVC/Windows SDK via `xwin`, native 64-bit `d3dcompiler_47.dll` for Wine host ray tracing, and optional AMD FSR / NVIDIA DLSS / Streamline DLLs) and saves your choices in `deps/.licenses`. Use `--prompt-licenses` to re-ask or pass `*_ACCEPT_LICENSE=1` non-interactively (see [docs/OPTIONS.md](docs/OPTIONS.md#2-buildsh-flags--variables)).
+3. **Configure & launch:**
+   ```bash
+   cp options.ini.example options.ini
+   # Set game_dir=/path/to/your/game in options.ini (or pass GAME_DIR=...)
+   ./start.sh --check-config
+   ./start.sh
+   ```
+   Or launch directly without editing `options.ini`:
+   ```bash
+   GAME_DIR="/path/to/your/game" ./start.sh
+   ```
+4. **Update & rebuild in one step:**
+   ```bash
+   ./start.sh --rebuild
+   ```
+
+> [!NOTE]
+> The first run translates and caches shaders under `cache/`, so initial loading is slower than later runs.
+
+### Windows (Native)
+
+Requires Windows 10/11 x64, Rust ([`rust-toolchain.toml`](rust-toolchain.toml)), MSVC C++17 Build Tools, and `dxc` (from `DXC`, Windows Kits, or `PATH`):
 
 ```powershell
 cargo build --release -p larp
-target\release\larp.exe run <game dir>\<the title's exe> --execute
+.\target\release\larp.exe run 'C:\path\to\game\<title-exe>' --execute
 ```
 
-## License
+---
 
-GPL-3.0-or-later. See [LICENSE](LICENSE).
+## In-Game Controls
+
+| Key | Action |
+|---|---|
+| **`F9`** | Toggle the performance overlay (FPS, frame times, VRAM) |
+| **`F10`** | Toggle the settings menu (**Picture**, **Controls**, **Bindings**, **DLC**, **Untested**) |
+| **`Alt+Enter`** | Toggle fullscreen |
+
+Changes in `F10` save immediately to `settings.ini` (`data/<title-id>/settings.ini` under the Linux launcher, or `%LOCALAPPDATA%\larp\data\<title-id>\settings.ini` on direct Windows runs). Default keyboard/mouse bindings live in `bindings.ini` and can be rebound live from the `F10` **Bindings** page.
+
+---
+
+## Documentation
+
+| Document | Purpose |
+|---|---|
+| **[docs/OPTIONS.md](docs/OPTIONS.md)** | Complete reference of all CLI flags, `build.sh` switches, `options.ini` keys, `F10` settings, and `LARP_*` runtime/diagnostic variables |
+| **[docs/LINUX-GUIDE.md](docs/LINUX-GUIDE.md)** | Linux setup guide: PlayStation controllers, HDR10/Wayland, AMD RADV/RDNA2/RDNA3, NVIDIA/DLSS/Streamline, `d3dcompiler_47.dll`, and Steam Game Mode |
+| **[docs/LAUNCHER-OPTIONS.md](docs/LAUNCHER-OPTIONS.md)** | Detailed `options.ini` parser rules, section list, and path/wrapper semantics |
+| **[docs/LINUX-UMA-MLFG.md](docs/LINUX-UMA-MLFG.md)** | Opt-in AMD Strix Halo UMA `vkd3d-proton` build and ML frame-generation notes |
+| **[CONTRIBUTING.md](CONTRIBUTING.md)** | Contribution rules, human supervision policy, frontier-model rule, and review bar |
+| **[AGENTS.md](AGENTS.md)** | Repository map, build/test commands, and engineering invariants for coding agents ([`CLAUDE.md`](CLAUDE.md) and [`GEMINI.md`](GEMINI.md) import it) |
+
+---
+
+## Quick Troubleshooting
+
+| Symptom | What to check |
+|---|---|
+| **Black screen in-world on AMD RADV** | Keep `no_descriptor_heap` in `VKD3D_CONFIG` (default: `dxr11,no_descriptor_heap`). |
+| **Broken character faces or missing compute effects on AMD** | Check `[launcher] vkd3d-proton=patched` in `logs/play.log` and `VKD3D_FORCE_WAVE32=1`. |
+| **Degraded lighting / host ray tracing disabled on Wine** | Watch terminal `stderr` for a `d3dcompiler_47.dll` warning and provide a native 64-bit copy (see [docs/LINUX-GUIDE.md](docs/LINUX-GUIDE.md#native-d3dcompiler_47dll-host-ray-tracing)). |
+| **Ray tracing artifacts on AMD RDNA 2 (RX 6000)** | Try `RT_COPY_SRV=1 ./start.sh` (experimental RADV workaround). |
+| **HDR does not activate on Linux** | Run `WAYLAND=1 ./start.sh` with compositor HDR enabled and a `dxc`-built binary; if colors look wrong from a pipeline error, set `HDR=off`. |
+| **DualSense speaker / USB haptics silent** | Both require a **USB** connection (Bluetooth has no USB audio) and `/dev/hidraw*` read/write permissions. |
+| **Immediate exit with no `larp` header in log** | Test once with `LARP_NO_NETNS=1 ./start.sh` (do not keep network isolation off permanently). |
+| **Need to verify GPU/Vulkan/FSR/controller setup** | Run `./start.sh probe env` (or `dxgi`, `wave`, `fsr`, `controller`) after `bash tools/probe/build.sh`. |
+
+When reporting an issue, attach `logs/play.log`.
+
+---
+
+## Credits & License
+
+- **cnf** — Creator of the parent `larp` repository (GPL-3.0-or-later).
+- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors — Upstream base project (GPL-3.0-or-later).
+- **[XCL](https://github.com/ivall/xcl)** by ivall and contributors — Behavioral reference (GPL-2.0-only); fixes inspired by it were written anew.
+- **[VIctory-xmem](https://github.com/lobomfz/VIctory-xmem)** — Reference/port source for DualSense speaker routing, PS5 R2 vehicle notch, and PS5 rumble curve.
+- **[vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton)** — Prebuilt patched D3D12 DLLs in [`vkd3d-proton/`](vkd3d-proton/) and [`vkd3d-proton-strix-halo/`](vkd3d-proton-strix-halo/) (LGPL-2.1; see `LICENSE` in each folder).
+- **[RenoDX](https://github.com/clshortfuse/renodx)** — Vendored experimental PsychoV tonemapper (MIT; see [`crates/larp-gpu/src/hdr/renodx/LICENSE`](crates/larp-gpu/src/hdr/renodx/LICENSE)).
+
+Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).

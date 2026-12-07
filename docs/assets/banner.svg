@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 184" width="920" height="184" role="img" aria-label="mythical - larp">
+  <defs>
+    <linearGradient id="topBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#991b1b" stop-opacity="0.2"/>
+      <stop offset="22%" stop-color="#ef4444"/>
+      <stop offset="68%" stop-color="#dc2626"/>
+      <stop offset="100%" stop-color="#a855f7"/>
+    </linearGradient>
+    <linearGradient id="horizonArc" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#dc2626" stop-opacity="0"/>
+      <stop offset="55%" stop-color="#dc2626" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#a855f7" stop-opacity="0.45"/>
+    </linearGradient>
+    <radialGradient id="eclipseGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="55%" stop-color="#ef4444" stop-opacity="0.16"/>
+      <stop offset="80%" stop-color="#7e22ce" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="cardClip">
+      <rect x="2" y="2" width="916" height="180" rx="16"/>
+    </clipPath>
+  </defs>
+
+  <!-- Pure #000000 OLED canvas -->
+  <g clip-path="url(#cardClip)">
+    <rect x="2" y="2" width="916" height="180" fill="#000000"/>
+    <rect x="2" y="2" width="916" height="2" fill="url(#topBar)"/>
+
+    <!-- Subtle deep-space orbital horizon arcs on the right -->
+    <circle cx="955" cy="240" r="215" fill="none" stroke="url(#horizonArc)" stroke-width="1"/>
+    <circle cx="965" cy="255" r="275" fill="none" stroke="#3b164d" stroke-width="0.9" opacity="0.45"/>
+
+    <!-- Minimal restrained starlight pinpoints -->
+    <g>
+      <circle cx="758" cy="36" r="1.1" fill="#e4e4e7" opacity="0.5"/>
+      <circle cx="814" cy="64" r="0.9" fill="#fca5a5" opacity="0.45"/>
+      <circle cx="868" cy="32" r="1.2" fill="#d8b4fe" opacity="0.55"/>
+      <circle cx="888" cy="88" r="0.85" fill="#e4e4e7" opacity="0.35"/>
+      <circle cx="840" cy="116" r="1.0" fill="#a855f7" opacity="0.4"/>
+      <circle cx="782" cy="148" r="0.8" fill="#e4e4e7" opacity="0.3"/>
+      <circle cx="892" cy="152" r="0.95" fill="#f87171" opacity="0.4"/>
+    </g>
+  </g>
+  <rect x="2" y="2" width="916" height="180" rx="16" fill="none" stroke="#221218" stroke-width="1.2"/>
+
+  <!-- Event Horizon emblem (centered at 96, 92) -->
+  <g transform="translate(96, 92)">
+    <circle cx="0" cy="0" r="64" fill="url(#eclipseGlow)"/>
+    <g transform="scale(0.88) translate(-80, -80)">
+      <circle cx="80" cy="80" r="50.5" fill="#000000"/>
+      <path fill="#ef4444" d="M37 53a51 51 0 1 1 60 75 55 55 0 0 0 27-43 50 50 0 0 0-87-32Z"/>
+      <path fill="#fafafa" d="M31 68a50 50 0 0 0 54 62 47 47 0 0 1-54-62Z"/>
+    </g>
+  </g>
+
+  <!-- Title & subtitle -->
+  <text x="176" y="84" fill="#ffffff" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="40" font-weight="700" letter-spacing="-0.6">mythical <tspan fill="#ef4444" font-weight="300">-</tspan> larp</text>
+  <text x="176" y="114" fill="#a1a1aa" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="15.5" font-weight="400">Xbox Series compatibility layer for Linux (Proton/Wine) &amp; Windows · forked from cnf's larp</text>
+
+  <!-- Pure-black OLED capability pills -->
+  <g transform="translate(176, 132)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600">
+    <rect x="0" y="0" width="112" height="24" rx="12" fill="#000000" stroke="#991b1b" stroke-width="1.1"/>
+    <text x="56" y="16" text-anchor="middle" fill="#fca5a5">Linux / Proton</text>
+
+    <rect x="122" y="0" width="112" height="24" rx="12" fill="#000000" stroke="#be123c" stroke-width="1.1"/>
+    <text x="178" y="16" text-anchor="middle" fill="#fda4af">AMD &amp; NVIDIA</text>
+
+    <rect x="244" y="0" width="118" height="24" rx="12" fill="#000000" stroke="#7e22ce" stroke-width="1.1"/>
+    <text x="303" y="16" text-anchor="middle" fill="#d8b4fe">HDR10 / Wide</text>
+
+    <rect x="372" y="0" width="136" height="24" rx="12" fill="#000000" stroke="#b91c1c" stroke-width="1.1"/>
+    <text x="440" y="16" text-anchor="middle" fill="#f87171">DualSense + KBM</text>
+
+    <rect x="518" y="0" width="94" height="24" rx="12" fill="#000000" stroke="#3f3f46" stroke-width="1.1"/>
+    <text x="565" y="16" text-anchor="middle" fill="#e4e4e7">GPL-3.0+</text>
+  </g>
+</svg>

@@ -41,6 +41,7 @@ pub use larp_gpu::descriptor::view_slot_freeing;
 pub use larp_gpu::heapfeed;
 pub use larp_gpu::mips;
 pub use larp_gpu::name_build;
+pub use larp_gpu::overlay::boot as boot_screen;
 pub use larp_gpu::slotfree;
 #[cfg(feature = "diagnostics")]
 pub use larp_gpu::tableslots;
