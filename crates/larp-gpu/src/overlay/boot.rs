@@ -223,7 +223,7 @@ pub(crate) fn record(
 
     let scale = (height as f32 / 1080.0).clamp(0.65, 2.5);
     let box_w = ((520.0 * scale).round() as u32).min(width);
-    let box_h = ((360.0 * scale).round() as u32).min(height);
+    let box_h = ((400.0 * scale).round() as u32).min(height);
     if box_w < 64 || box_h < 64 {
         return None;
     }
@@ -759,19 +759,55 @@ fn render_widget_linear(
     }
 
     // ------------------------------------------------------------------------
-    // 2. Architectural Hairline Progress Rail
+    // 2. Stacked Brand Lockup
+    // ------------------------------------------------------------------------
+    let bar_ui_alpha = intro_ui * fade;
+    if bar_ui_alpha > 0.01 {
+        let title = "MYTHICAL - LARP";
+        let subtitle = "FORMERLY LARP-LINUX";
+        let title_h = (13.0 * scale).clamp(9.5, 32.0);
+        let sub_h = (8.4 * scale).clamp(6.5, 20.0);
+        let title_w = measure_vec_text(title, title_h, 0.34);
+        let sub_w = measure_vec_text(subtitle, sub_h, 0.30);
+        draw_vec_text(
+            pixels,
+            w,
+            h,
+            cx - title_w * 0.5,
+            224.0 * scale + ui_settle,
+            title_h,
+            0.34,
+            title,
+            [0.80, 0.81, 0.85],
+            bar_ui_alpha,
+        );
+        draw_vec_text(
+            pixels,
+            w,
+            h,
+            cx - sub_w * 0.5,
+            246.0 * scale + ui_settle,
+            sub_h,
+            0.30,
+            subtitle,
+            [0.22, 0.23, 0.27],
+            bar_ui_alpha,
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. Architectural Hairline Progress Rail
     // ------------------------------------------------------------------------
     let bar_w = (368.0 * scale).min(wf - 36.0 * scale).max(120.0);
     let bar_h = (2.6 * scale).max(2.0);
     let bar_r = bar_h * 0.5;
     let bar_x0 = cx - bar_w * 0.5;
     let bar_x1 = cx + bar_w * 0.5;
-    let bar_cy = 258.0 * scale + ui_settle;
+    let bar_cy = 296.0 * scale + ui_settle;
 
     // Smooth cross-fade when entering `Ready`: bar completes to 100%, flashes
     // subtly, then settles to a calm dim hairline while the prompt eases in.
     let ready_settle = ready_t.map_or(0.0, |rt| smoothstep(0.22, 0.85, rt));
-    let bar_ui_alpha = intro_ui * fade;
 
     let indeterminate = phase == PHASE_COMPILING && total == 0;
     let (fill_a, fill_b) = if indeterminate {
@@ -859,10 +895,10 @@ fn render_widget_linear(
     }
 
     // ------------------------------------------------------------------------
-    // 3. Precision Tracked Geometric Vector Typography
+    // 4. Precision Tracked Geometric Vector Typography
     // ------------------------------------------------------------------------
     let cap_h = (10.5 * scale).clamp(8.0, 26.0);
-    let text_y = 278.0 * scale + ui_settle;
+    let text_y = 316.0 * scale + ui_settle;
     let tracking = 0.26; // crisp architectural small-caps tracking
 
     // Cross-fade compiling status out as ready prompt fades in cleanly.
