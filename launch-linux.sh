@@ -91,6 +91,9 @@ Optional environment variables:
                                        1 = always PlayStation, 0 = disable PlayStation prompts
   DUALSENSE_ICONS_PATH=/path/to/icons  Custom folder with platform.ttpf + platform_ps5.input_icons.gfx
   PROMPTS=auto|xbox|playstation|keys   Live button prompt mode (default: auto)
+  INPUT_METHOD=auto|controller|keyboard
+                                       What the game takes input from (default: auto);
+                                       the F10 menu, F9 and Alt+Enter work with any
   NATIVE_MOUSE=1|0                     Native 1:1 mouse camera look (default: 1)
   MOUSE_SENS=<rad/count>               Native mouse sensitivity (default: 0.0015)
   MOUSE_INVERT_Y=0|1                   Invert native mouse Y axis (default: 0)
@@ -1181,6 +1184,7 @@ USER_DSP_PASS_GAIN="${DSP_PASS_GAIN:-${LARP_DSP_PASS_GAIN:-}}"
 USER_DSP_PASS_MAX_IR="${DSP_PASS_MAX_IR:-${LARP_DSP_PASS_MAX_IR:-}}"
 USER_DSP_PHONE="${DSP_PHONE:-${LARP_DSP_PHONE:-}}"
 USER_DSP_LOG="${DSP_LOG:-${LARP_DSP_LOG:-}}"
+USER_INPUT_METHOD="${INPUT_METHOD:-${LARP_INPUT_METHOD:-}}"
 USER_NATIVE_MOUSE="${NATIVE_MOUSE:-${LARP_NATIVE_MOUSE:-}}"
 USER_MENU_MOUSE="${MENU_MOUSE:-${LARP_MENU_MOUSE:-}}"
 USER_MOUSE_SENS="${MOUSE_SENS:-${LARP_MOUSE_SENS:-}}"
@@ -1273,6 +1277,7 @@ if [ -n "$USER_DSP_PASS_GAIN" ]; then export LARP_DSP_PASS_GAIN="$USER_DSP_PASS_
 if [ -n "$USER_DSP_PASS_MAX_IR" ]; then export LARP_DSP_PASS_MAX_IR="$USER_DSP_PASS_MAX_IR"; fi
 if [ -n "$USER_DSP_PHONE" ]; then export LARP_DSP_PHONE="$USER_DSP_PHONE"; fi
 if [ -n "$USER_DSP_LOG" ]; then export LARP_DSP_LOG="$USER_DSP_LOG"; fi
+if [ -n "$USER_INPUT_METHOD" ]; then export LARP_INPUT_METHOD="$USER_INPUT_METHOD"; fi
 if [ -n "$USER_NATIVE_MOUSE" ]; then export LARP_NATIVE_MOUSE="$USER_NATIVE_MOUSE"; fi
 if [ -n "$USER_MENU_MOUSE" ]; then export LARP_MENU_MOUSE="$USER_MENU_MOUSE"; fi
 if [ -n "$USER_MOUSE_SENS" ]; then export LARP_MOUSE_SENS="$USER_MOUSE_SENS"; fi

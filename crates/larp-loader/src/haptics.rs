@@ -231,6 +231,12 @@ unsafe fn take(group: usize, target: Target) {
             return;
         };
         match target {
+            // With the pad's feedback off the actuators get silence, so the
+            // player keeps its pace.
+            Target::Haptics if !sony_pad::feedback() => {
+                const SILENCE: [f32; FRAME] = [0.0; FRAME];
+                rings.haptics.push(&SILENCE, &SILENCE);
+            }
             Target::Haptics => rings.haptics.push(left, right),
             Target::Speaker => {
                 let slot = match rings.speaker.iter().position(|(g, _)| *g == group) {

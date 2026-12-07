@@ -142,6 +142,7 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 | **Picture** | `hdr_paper_white` | `80`–`500` nits (default `203`; `80`–`1000` via env) | Live | `LARP_HDR_PAPER_WHITE` (env: `HDR_PAPER_WHITE`) |
 | **Picture** | `scaling_mode`, `taa`, `motion_blur`, `motion_blur_limit`, `motion_blur_scale`, `gamma`, `sync_interval` | Title graphics fields (see `settings.ini` comments) | Live / Reset | — |
 | **Picture** | `speaker_gain` | `0 dB`–`24 dB` (default `10 dB`, DualSense USB speaker) | Live | `LARP_SPEAKER_GAIN_DB` (env: `SPEAKER_GAIN_DB`) |
+| **Controls** | `input_method` | `auto` (default), `controller` (keyboard and mouse ignored, cursor left free), `mouse and keyboard` (controllers ignored; no rumble, DualSense trigger effects or haptics); the F10 menu, F9 and Alt+Enter work with any | Live | `LARP_INPUT_METHOD` (env: `INPUT_METHOD`; `auto`, `controller`, `keyboard`) |
 | **Controls** | `mouse_sensitivity` | `0.0005`–`0.008` rad/count (default `0.0015`) | Live | `LARP_MOUSE_SENS` (env: `MOUSE_SENS`) |
 | **Controls** | `mouse_invert_y` | `off`, `on` | Live | `LARP_MOUSE_INVERT_Y` (env: `MOUSE_INVERT_Y`) |
 | **Controls** | `wheel_sensitivity` | `0.004`–`0.024` step/count (default `0.008`) | Live | `LARP_WHEEL_SENS` (env: `WHEEL_SENS`) |

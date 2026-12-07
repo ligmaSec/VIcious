@@ -1217,6 +1217,36 @@ mod tests {
     }
 
     #[test]
+    fn input_method_has_three_picks_that_fit() {
+        let def = larp_game::settings::SETTINGS
+            .iter()
+            .find(|d| d.key == "input_method")
+            .expect("input_method setting");
+        let lines = wrap(def.about, usize::from(COLUMNS - 2));
+        assert!(lines.len() <= ABOUT_ROWS, "input_method about takes {} lines", lines.len());
+        let opt = super::super::Opt {
+            def,
+            wanted: None,
+            custom_wanted: None,
+            running: None,
+            custom_running: None,
+            queued: None,
+            title: None,
+            env: None,
+        };
+        let picks: Vec<String> = (0..=def.choices.len()).map(|i| opt.text(pick(i))).collect();
+        assert_eq!(picks, ["auto", "controller", "mouse and keyboard"]);
+        for text in &picks {
+            let editing = format!("< {text} >");
+            assert!(VALUE_AT as usize + editing.len() < WHEN_AT as usize, "{editing:?} runs into the timing");
+        }
+        // `settings.ini` takes the default by its name too.
+        assert_eq!(super::super::parse(def, "auto"), Some(None));
+        assert_eq!(super::super::parse(def, "default"), Some(None));
+        assert_eq!(super::super::parse(def, "Mouse and Keyboard"), Some(Some(1)));
+    }
+
+    #[test]
     fn upscaler_mode_native_sets_one_to_one_scale_and_fits_the_menu() {
         let def = larp_game::settings::SETTINGS
             .iter()

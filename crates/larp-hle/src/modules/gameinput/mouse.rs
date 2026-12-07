@@ -14,6 +14,9 @@
 //!   never wipe held buttons or wheel pulses.
 //! - `LARP_NATIVE_MOUSE=0` disables only the 1:1 camera look hook; mouse
 //!   buttons and wheel bindings continue working normally.
+//! - With the title's keyboard and mouse off (input method `controller`,
+//!   `super::keyboard_mouse`) the pointer is never captured, only hidden
+//!   over the window, and presses and the wheel reach only the F10 menu.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -443,11 +446,27 @@ pub(super) fn sync_capture(menu_open: bool, title_paused: bool) {
         unsafe { wm::GetWindowThreadProcessId(hwnd, &mut pid) };
     }
     let ours = !hwnd.is_null() && pid == std::process::id();
+    // The cursor's look changes with the switch (hidden while off); show
+    // it now, not at the mouse's next move.
+    static SHOWN_FOR: AtomicU8 = AtomicU8::new(2);
+    let kbm = u8::from(super::keyboard_mouse());
+    if ours && SHOWN_FOR.swap(kbm, Ordering::Relaxed) != kbm {
+        // SAFETY: asks the window's thread to set its cursor via WM_SETCURSOR.
+        unsafe {
+            wm::PostMessageW(
+                hwnd,
+                wm::WM_SETCURSOR,
+                hwnd as usize,
+                (wm::HTCLIENT as isize) | ((wm::WM_MOUSEMOVE as isize) << 16),
+            );
+        }
+    }
     if !ours
         || menu_open
         || larp_gpu::pipeline::holding_input()
         || larp_gpu::overlay::boot::active()
         || !enabled()
+        || !super::keyboard_mouse()
         || title_paused
         || super::menuhook::map_active()
     {
@@ -498,6 +517,7 @@ fn hold_capture(hwnd: windows_sys::Win32::Foundation::HWND) {
     // the window thread can never interleave with ClipCursor.
     if hwnd.is_null()
         || !enabled()
+        || !super::keyboard_mouse()
         || crate::settings::menu_open()
         || super::radial::menu_or_paused()
         || super::menuhook::map_active()
@@ -596,6 +616,15 @@ pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
     }
 }
 
+/// A mouse press or wheel notch for the prompts' choice of icons; none
+/// while the F10 menu takes input or the title's keyboard and mouse are off.
+#[cfg(windows)]
+fn note_action() {
+    if super::keyboard_mouse() && !crate::settings::menu_suppressed() {
+        super::arbiter::note_mouse_action();
+    }
+}
+
 #[cfg(windows)]
 pub fn handle_window_message(
     hwnd: windows_sys::Win32::Foundation::HWND,
@@ -634,7 +663,7 @@ pub fn handle_window_message(
 
     // Always consume WM_INPUT when captured before routing UI messages.
     if message == wm::WM_INPUT {
-        if !CAPTURED.load(Ordering::Relaxed) {
+        if !CAPTURED.load(Ordering::Relaxed) || !super::keyboard_mouse() {
             return None;
         }
         let mut raw = [0u64; 8];
@@ -693,6 +722,9 @@ pub fn handle_window_message(
         return None;
     }
 
+    // With the title's keyboard and mouse off, a press or the wheel goes
+    // only to the F10 menu while it is open; releases still clear.
+    let take = super::keyboard_mouse() || crate::settings::menu_open();
     match message {
         wm::WM_KILLFOCUS => {
             clear_all();
@@ -713,16 +745,17 @@ pub fn handle_window_message(
             None
         }
         wm::WM_SETCURSOR
-            if CAPTURED.load(Ordering::Acquire) && (lparam & 0xFFFF) as u32 == wm::HTCLIENT =>
+            if (CAPTURED.load(Ordering::Acquire)
+                // SAFETY: plain foreground window query on the window thread.
+                || (!super::keyboard_mouse() && unsafe { wm::GetForegroundWindow() } == hwnd))
+                && (lparam & 0xFFFF) as u32 == wm::HTCLIENT =>
         {
             // SAFETY: called on the window's own thread.
             unsafe { wm::SetCursor(std::ptr::null_mut()) };
             Some(1)
         }
-        wm::WM_LBUTTONDOWN | wm::WM_LBUTTONDBLCLK => {
-            if !crate::settings::menu_suppressed() {
-                super::arbiter::note_mouse_action();
-            }
+        wm::WM_LBUTTONDOWN | wm::WM_LBUTTONDBLCLK if take => {
+            note_action();
             BUTTONS.fetch_or(MB_LEFT, Ordering::Relaxed);
             None
         }
@@ -730,10 +763,8 @@ pub fn handle_window_message(
             BUTTONS.fetch_and(!MB_LEFT, Ordering::Relaxed);
             None
         }
-        wm::WM_RBUTTONDOWN | wm::WM_RBUTTONDBLCLK => {
-            if !crate::settings::menu_suppressed() {
-                super::arbiter::note_mouse_action();
-            }
+        wm::WM_RBUTTONDOWN | wm::WM_RBUTTONDBLCLK if take => {
+            note_action();
             BUTTONS.fetch_or(MB_RIGHT, Ordering::Relaxed);
             None
         }
@@ -741,10 +772,8 @@ pub fn handle_window_message(
             BUTTONS.fetch_and(!MB_RIGHT, Ordering::Relaxed);
             None
         }
-        wm::WM_MBUTTONDOWN | wm::WM_MBUTTONDBLCLK => {
-            if !crate::settings::menu_suppressed() {
-                super::arbiter::note_mouse_action();
-            }
+        wm::WM_MBUTTONDOWN | wm::WM_MBUTTONDBLCLK if take => {
+            note_action();
             BUTTONS.fetch_or(MB_MIDDLE, Ordering::Relaxed);
             None
         }
@@ -761,18 +790,16 @@ pub fn handle_window_message(
             };
             if up {
                 BUTTONS.fetch_and(!button, Ordering::Relaxed);
-            } else {
-                if !crate::settings::menu_suppressed() {
-                    super::arbiter::note_mouse_action();
-                }
+            } else if take {
+                note_action();
                 BUTTONS.fetch_or(button, Ordering::Relaxed);
             }
             None
         }
-        wm::WM_MOUSEWHEEL => {
+        wm::WM_MOUSEWHEEL if take => {
             let delta = ((wparam >> 16) as u16) as i16;
-            if delta != 0 && !crate::settings::menu_suppressed() {
-                super::arbiter::note_mouse_action();
+            if delta != 0 {
+                note_action();
             }
             wheel_scroll(i32::from(delta));
             None
@@ -786,10 +813,11 @@ pub fn handle_window_message(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    /// Held by tests that touch the mouse state (`set_input_method` clears it).
+    pub(in crate::modules::gameinput) static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn camera_delta_is_linear_in_mouse_counts() {
