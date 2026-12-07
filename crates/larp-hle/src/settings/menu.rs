@@ -3,7 +3,9 @@
 //! arrows, Enter, Escape, Tab and the page keys (`crate::modules::gameinput`
 //! gives the buttons held at each of its polls). While it is open, and
 //! until everything is let go after it closes, the title is given no pad
-//! or keyboard input. Drawn by `larp_gpu::overlay`.
+//! or keyboard input. Drawn by `larp_gpu::overlay`. Its last page quits
+//! the game cleanly, as closing its window does (which a window manager's
+//! close cannot reach when the game runs inside gamescope).
 
 use std::time::{Duration, Instant};
 
@@ -46,14 +48,16 @@ pub(super) struct Menu {
     open: bool,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
-    cursor: [usize; 5],
-    top: [usize; 5],
+    cursor: [usize; PAGE_COUNT],
+    top: [usize; PAGE_COUNT],
     /// On the bindings page: the row and the control waiting for a key.
     bind_cursor: usize,
     bind_capture: Option<usize>,
     bind_last: Vec<u8>,
     /// The reset row asked for a second Enter.
     bind_reset_armed: bool,
+    /// The quit row asked for a second Enter.
+    quit_armed: bool,
     /// While a value is being chosen: its index in the option's picks
     /// (0 the default).
     edit: Option<usize>,
@@ -67,14 +71,23 @@ pub(super) struct Menu {
     note: Option<String>,
 }
 
-const PAGES: [Page; 5] = [Page::Picture, Page::Controls, Page::Bindings, Page::Dlc, Page::Untested];
-const PAGE_NAMES: [&str; 5] = ["Picture", "Controls", "Keys", "DLC", "Untested"];
-const TAB_START_COLUMN: u16 = 32;
+const PAGE_COUNT: usize = 6;
+/// The menu's pages: the settings file's, then the quit page (`None`).
+const PAGES: [Option<Page>; PAGE_COUNT] = [
+    Some(Page::Picture),
+    Some(Page::Controls),
+    Some(Page::Bindings),
+    Some(Page::Dlc),
+    Some(Page::Untested),
+    None,
+];
+const PAGE_NAMES: [&str; PAGE_COUNT] = ["Picture", "Controls", "Keys", "DLC", "Untested", "Quit"];
+const TAB_START_COLUMN: u16 = 12;
 
 /// The options of page `page`, by index into the state's.
 fn on_page(s: &State, page: usize) -> Vec<usize> {
     (0..s.opts.len())
-        .filter(|&i| s.opts[i].def.page == PAGES[page])
+        .filter(|&i| Some(s.opts[i].def.page) == PAGES[page])
         .collect()
 }
 
@@ -118,7 +131,7 @@ pub fn input(held: u32, anything: bool, raw: &[u8]) -> bool {
         super::MENU_SUPPRESSED.store(false, std::sync::atomic::Ordering::Relaxed);
         return false;
     }
-    if PAGES[s.menu.page] == Page::Bindings {
+    if PAGES[s.menu.page] == Some(Page::Bindings) {
         if let Some(at) = s.menu.bind_capture {
             if pressed & BACK != 0 {
                 s.menu.bind_capture = None;
@@ -183,13 +196,18 @@ fn close(s: &mut State) {
     s.menu.bind_capture = None;
     s.menu.bind_last.clear();
     s.menu.bind_reset_armed = false;
+    s.menu.quit_armed = false;
     s.menu.swallow = true;
     overlay::hide();
 }
 
 fn act_on(s: &mut State, act: u32) {
     let page = s.menu.page;
-    if PAGES[page] == Page::Bindings {
+    if PAGES[page].is_none() {
+        act_on_quit(s, act);
+        return;
+    }
+    if PAGES[page] == Some(Page::Bindings) {
         let list = bindings::menu_controls();
         if list.is_empty() {
             return;
@@ -293,12 +311,44 @@ fn act_on(s: &mut State, act: u32) {
     sync_scroll_for_active_page(&mut s.menu);
 }
 
+/// The quit page: Enter asks for a second Enter, which ends the game the
+/// way closing its window does (`lifecycle::end_title`: the title is
+/// suspended as the console suspends it, then the process ends).
+fn act_on_quit(s: &mut State, act: u32) {
+    let page = s.menu.page;
+    s.menu.note = None;
+    if act & (LEFT | PREV_PAGE) != 0 {
+        s.menu.page = (page + PAGES.len() - 1) % PAGES.len();
+        s.menu.quit_armed = false;
+    } else if act & (RIGHT | NEXT_PAGE) != 0 {
+        s.menu.page = (page + 1) % PAGES.len();
+        s.menu.quit_armed = false;
+    } else if act & CONFIRM != 0 {
+        if s.menu.quit_armed {
+            println!("settings       menu: quit game");
+            close(s);
+            crate::modules::lifecycle::end_title("quit from the menu", Box::new(|| {}));
+            return;
+        }
+        s.menu.quit_armed = true;
+        s.menu.note = Some("Press Enter again to quit the game.".to_owned());
+    } else if act & BACK != 0 {
+        if s.menu.quit_armed {
+            s.menu.quit_armed = false;
+        } else {
+            close(s);
+            return;
+        }
+    }
+    sync_scroll_for_active_page(&mut s.menu);
+}
+
 fn sync_scroll_for_active_page(menu: &mut Menu) {
     let page = menu.page;
-    let at = if PAGES[page] == Page::Bindings {
-        menu.bind_cursor
-    } else {
-        menu.cursor[page]
+    let at = match PAGES[page] {
+        Some(Page::Bindings) => menu.bind_cursor,
+        Some(_) => menu.cursor[page],
+        None => 0,
     };
     keep_row_in_view(menu, page, at);
 }
@@ -519,10 +569,56 @@ fn show_bindings(s: &State) {
     });
 }
 
+fn show_quit(s: &State) {
+    let page = s.menu.page;
+    let mut rows = Vec::new();
+    rows.push(title_row(page));
+    rows.push(row(
+        Band::Plain,
+        vec![span(1, "End the game the way closing its window does.", Tone::Dim)],
+    ));
+    rows.push(rule());
+    rows.push(row(
+        Band::Selected,
+        vec![
+            span(LABEL_AT, "Quit game", Tone::Heading),
+            span(VALUE_AT, if s.menu.quit_armed { "Enter again" } else { "Enter" }, Tone::Value),
+        ],
+    ));
+    for _ in 1..VISIBLE {
+        rows.push(row(Band::Plain, Vec::new()));
+    }
+    rows.push(rule());
+    let about = "The title is suspended as the console suspends it before it is ended, then the game closes. \
+                 Use this inside gamescope, where closing the window ends gamescope instead of the game.";
+    let mut lines = wrap(about, (COLUMNS - 2) as usize);
+    lines.resize(ABOUT_ROWS, String::new());
+    for line in lines.into_iter().take(ABOUT_ROWS) {
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
+    }
+    let note = s.menu.note.clone().unwrap_or_default();
+    rows.push(row(Band::Plain, vec![span(1, note, Tone::Later)]));
+    rows.push(rule());
+    let hints = if s.menu.quit_armed {
+        "A/Enter quit   B/Esc cancel   Left/Right page   F10 hide"
+    } else {
+        "A/Enter quit   Left/Right page   B/Esc close   F10 hide"
+    };
+    rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
+    overlay::show(Panel {
+        columns: COLUMNS,
+        rows,
+    });
+}
+
 /// The panel for the menu as it stands, shown from the next present.
 fn show(s: &State) {
     let page = s.menu.page;
-    if PAGES[page] == Page::Bindings {
+    let Some(this_page) = PAGES[page] else {
+        show_quit(s);
+        return;
+    };
+    if this_page == Page::Bindings {
         show_bindings(s);
         return;
     }
@@ -531,7 +627,7 @@ fn show(s: &State) {
     let top = s.menu.top[page];
     let mut rows = Vec::new();
     rows.push(title_row(page));
-    let about_page = match PAGES[page] {
+    let about_page = match this_page {
         Page::Picture => "Read in the title's code.",
         Page::Controls => "Native mouse, wheel, auto-centre, and live button prompts.",
         Page::Bindings => "Select a control, then press its new key or mouse button.",
@@ -731,12 +827,33 @@ mod tests {
     }
 
     #[test]
+    fn quit_page_needs_a_second_enter_and_back_disarms() {
+        let mut s = State {
+            path: std::env::temp_dir().join("larp-menu-quit-test-settings.ini"),
+            file: file::File::parse(""),
+            opts: Vec::new(),
+            menu: Menu { open: true, page: PAGE_COUNT - 1, ..Default::default() },
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        act_on(&mut s, CONFIRM);
+        assert!(s.menu.quit_armed && s.menu.open);
+        act_on(&mut s, BACK);
+        assert!(!s.menu.quit_armed && s.menu.open);
+        act_on(&mut s, CONFIRM);
+        act_on(&mut s, RIGHT);
+        assert_eq!(s.menu.page, 0);
+        assert!(!s.menu.quit_armed);
+    }
+
+    #[test]
     fn switching_from_bindings_does_not_corrupt_destination_scroll() {
         let mut menu = Menu {
             page: 2, // Bindings
             bind_cursor: 20,
-            cursor: [0, 0, 0, 0, 0],
-            top: [0, 0, 7, 0, 0],
+            cursor: [0; PAGE_COUNT],
+            top: [0, 0, 7, 0, 0, 0],
             ..Default::default()
         };
         menu.page = 4; // Untested

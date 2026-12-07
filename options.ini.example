@@ -15,6 +15,16 @@ owned_durables=
 intro=0
 gamemode=0
 mangohud=0
+; 1 runs the game in fullscreen gamescope with black bars where the monitor is wider or
+; taller than the picture (default picture: 16:9 at the monitor's height). --no-gamescope skips it once.
+gamescope=0
+; gamescope_resolution=2560x1440
+; gamescope_output=3440x1440
+; gamescope_refresh=165
+; Variable refresh (VRR/FreeSync) inside gamescope; needs it allowed for the monitor on the desktop.
+gamescope_vrr=1
+; Extra gamescope arguments, split on spaces, e.g. --force-grab-cursor -F fsr
+gamescope_args=
 
 [mesa]
 ; Select a different installed Mesa ICD without replacing system Mesa:
