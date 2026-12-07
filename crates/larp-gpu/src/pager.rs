@@ -468,8 +468,8 @@ impl State {
     }
 
     /// Whether a storage read still writes the block of 2^`order` pages at
-    /// `page`. Each ask walks the storage requests under the scheduler's
-    /// lock, with this allocator's held: counted, with its time.
+    /// `page`. Asks the scheduler's destination index with the allocator's
+    /// lock held: counted, with its time.
     fn written(&self, page: u32, order: usize) -> bool {
         let Some(f) = IN_FLIGHT.get() else { return false };
         let started = std::time::Instant::now();
