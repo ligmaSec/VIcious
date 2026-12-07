@@ -323,6 +323,14 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" | "auto" | "" => Some(2.0),
             _ => None,
         },
+        // on, off, or one of the two alone off; the mask's numbers too.
+        Target::Vignette => match text.trim().to_ascii_lowercase().as_str() {
+            "on" | "true" | "0" => Some(0.0),
+            "off" | "false" | "none" | "3" => Some(3.0),
+            "1" | "scene off" | "scene_off" => Some(1.0),
+            "2" | "final off" | "final_off" => Some(2.0),
+            _ => None,
+        },
         Target::HdrTonemapper => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "title" | "native" | "off" | "none" => Some(0.0),
             "1" | "psychov" | "psycho" => Some(1.0),
@@ -445,6 +453,7 @@ fn ours(target: Target, value: Option<f64>) {
             value.map(|v| v != 0.0),
         ),
         Target::FovScale => set_fov_scale(value.unwrap_or(1.0) as f32),
+        Target::Vignette => larp_gpu::vignette::ask(value.map_or(0, |v| v as u32)),
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
@@ -462,6 +471,7 @@ fn ours_status(target: Target) -> String {
         Target::SpeakerGain => larp_loader::haptics::speaker_status(),
         Target::HdrMode | Target::HdrTonemapper | Target::HdrPeak | Target::HdrPaperWhite => larp_gpu::hdr::status(),
         Target::Prompts => crate::modules::prompts::status(),
+        Target::Vignette => larp_gpu::vignette::status(),
         Target::DlcUltimateEdition => crate::modules::xstore::dlc_status(crate::modules::xstore::Dlc::UltimateEdition),
         Target::DlcViceCityPack => crate::modules::xstore::dlc_status(crate::modules::xstore::Dlc::ViceCityPack),
         Target::MouseSensitivity
@@ -863,7 +873,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Prompts
             | Target::DlcUltimateEdition
             | Target::DlcViceCityPack
-            | Target::FovScale => None,
+            | Target::FovScale
+            | Target::Vignette => None,
         }
     }
 }
@@ -902,7 +913,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Prompts
             | Target::DlcUltimateEdition
             | Target::DlcViceCityPack
-            | Target::FovScale => {}
+            | Target::FovScale
+            | Target::Vignette => {}
         }
     }
 }
