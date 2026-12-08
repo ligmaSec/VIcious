@@ -13630,7 +13630,7 @@ impl Host {
             let mut xess = p.xefg.as_mut().map(|x| (x, read_now || stretched || booting));
             let mut tag = |hudless: Option<crate::dlssfg::Hudless<'_>>| {
                 if let Some((x, plain)) = xess.take() {
-                    crate::dlssfg::tag_xess(x, copy, frame, [width, height], plain, hudless);
+                    crate::dlssfg::tag_xess(self, x, copy, frame, [width, height], plain, hudless);
                 }
             };
             let mut boot_buf = None;

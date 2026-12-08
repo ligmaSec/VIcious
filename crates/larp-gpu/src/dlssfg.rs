@@ -954,6 +954,7 @@ pub(crate) struct Hudless<'a> {
 /// not fit what XeSS is told at its creation (inverted depth, unjittered
 /// motion vectors at the render size).
 pub(crate) fn tag_xess(
+    host: &Host,
     presenter: &mut crate::xefg::Presentation,
     list: &HostList,
     frame: u64,
@@ -994,6 +995,9 @@ pub(crate) fn tag_xess(
         presenter.before_present(&list.list, frame, None);
         return;
     };
+    // As for ANR: the copies may have been written by a title list on the
+    // compute queue, and the present's list reads them on the graphics one.
+    host.graphics_after_compute();
     let textures = [&inputs.copies.depth, &inputs.copies.vectors];
     let copy_source = D3D12_RESOURCE_STATE_COPY_SOURCE;
     // SAFETY: the list is open; the copies rest in INPUT_REST between
