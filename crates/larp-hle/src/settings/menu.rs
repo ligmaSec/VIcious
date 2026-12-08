@@ -210,6 +210,9 @@ pub fn input(held: u32, anything: bool, raw: &[u8]) -> bool {
             close(s);
         } else {
             s.menu.open = true;
+            // Opened before the title's first settings apply: other makers'
+            // features are set aside first where the card is known.
+            super::gate(s);
             if s.launch.bindings.is_none()
                 && let Some(text) = bindings::file_text()
             {
@@ -1560,6 +1563,26 @@ mod tests {
         gate(&mut s);
         assert!(s.opts[o].env.is_none());
         assert_eq!(s.opts[fsr].env.as_ref().map(|e| e.0.as_str()), Some("fsr"));
+    }
+
+    #[test]
+    fn an_environment_value_set_aside_leaves_the_default_not_the_files_value() {
+        on_card(AMD, false);
+        let mut s = fresh("vendor-gate-env-over-file");
+        // The file says ANR, the environment DLSS frame generation.
+        let o = option(&s, "frame_generator");
+        let anr = s.opts[o].def.choices.iter().position(|c| c.text == "anr").unwrap();
+        s.opts[o].wanted = Some(anr);
+        s.opts[o].running = Some(anr);
+        s.launch.wanted[o] = (Some(anr), None);
+        s.opts[o].env = Some(("dlss".to_owned(), 1.0));
+        gate(&mut s);
+        let opt = &s.opts[o];
+        assert!(opt.env.is_none());
+        assert_eq!(opt.written(), None, "the default, not ANR");
+        assert_eq!(opt.wanted_text(), opt.running_text(), "the menu shows what runs");
+        assert!(changed(&s).is_empty(), "the restart page lists nothing");
+        let _ = std::fs::remove_file(&s.path);
     }
 
     #[test]

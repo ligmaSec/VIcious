@@ -304,6 +304,10 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
             }
         }
     }
+    // Readying them made the host device: the card is known, and the
+    // settings of other makers' cards are set aside before the frame
+    // generators are readied from them.
+    larp_hle::settings::card_known();
     if !ready {
         not_used("none of DLSS, FSR and XeSS is there");
         return Ok(());

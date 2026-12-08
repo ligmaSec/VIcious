@@ -238,13 +238,23 @@ fn gate(s: &mut State) {
         {
             let var = def.env.unwrap_or_default();
             println!(
-                "settings       {var}={text}: {why} (this card's vendor ID is {host:#06x}), not used for {}; \
-                 LARP_SHOW_ALL_VENDOR_FEATURES=1 offers it",
+                "settings       {var}={text}: {why} (this card's vendor ID is {host:#06x}), not used for {}, \
+                 which goes to its default; LARP_SHOW_ALL_VENDOR_FEATURES=1 offers it",
                 def.key
             );
+            // The variable stood over the file's value, which this run did
+            // not take: the option goes to its default, not to the file's.
             o.env = None;
+            o.running = None;
+            o.custom_running = None;
+            o.wanted = None;
+            o.custom_wanted = None;
+            if let Some(launch) = s.launch.wanted.get_mut(i) {
+                *launch = (None, None);
+            }
             changed = true;
         }
+        let o = &mut s.opts[i];
         if let Some(why) = why_not_offered(def, o.wanted.map(|p| def.choices[p].value), Some(host), all) {
             let text = o.wanted_text();
             println!(
@@ -274,6 +284,18 @@ fn gate(s: &mut State) {
 /// Not gated yet ([`gate`]): the title's per-frame hook looks once the card
 /// is known.
 static GATE_WAITS: AtomicBool = AtomicBool::new(true);
+
+/// The host device is made, and with it the card known: other makers'
+/// features are set aside now ([`gate`]), before the layer readies its
+/// frame generators and before the menu can show them, not at the title's
+/// first settings apply.
+pub fn card_known() {
+    if GATE_WAITS.load(Ordering::Acquire)
+        && let Some(s) = state().as_mut()
+    {
+        gate(s);
+    }
+}
 
 /// Why a change of `target` to `value` (`None`: its default) reaches this
 /// run only at the next start, where the layer cannot take it while the
