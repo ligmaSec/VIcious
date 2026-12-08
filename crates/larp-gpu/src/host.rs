@@ -1922,7 +1922,23 @@ fn create() -> windows::core::Result<Host> {
             .is_ok()
         {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
-            larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+            // `LARP_HOST_MAX_WAVE` (32 or 64) picks another width the card runs: 32 on a card
+            // of 32 and 64 lanes (AMD RDNA) translates with the forms for 32-lane waves, as
+            // NVIDIA does, without capping the device's own value (vkd3d-proton's
+            // VKD3D_FORCE_WAVE32). The shader cache keys translations on the result
+            // (`host_uses_wave32`), so the switch itself needs no key.
+            let wanted = std::env::var("LARP_HOST_MAX_WAVE").ok();
+            let lanes = wanted.as_deref().and_then(|v| v.trim().parse::<u32>().ok()).filter(|&n| {
+                matches!(n, 32 | 64) && (o1.WaveLaneCountMin..=o1.WaveLaneCountMax).contains(&n)
+            });
+            if let (Some(v), None) = (&wanted, lanes) {
+                tracing::warn!(value = %v, "LARP_HOST_MAX_WAVE: not 32 or 64 within the card's wave lanes; ignored");
+            }
+            let lanes = lanes.unwrap_or(o1.WaveLaneCountMax);
+            if lanes != o1.WaveLaneCountMax {
+                tracing::info!(lanes, "host device: shaders translated for waves of this many lanes (LARP_HOST_MAX_WAVE)");
+            }
+            larp_shader::emit::set_host_max_wave(lanes);
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
