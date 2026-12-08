@@ -747,6 +747,18 @@ static SUBMITTED: Mutex<Option<Inputs>> = Mutex::new(None);
 /// By generator ([`Generator::index`]).
 static GENERATED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static PRESENTED: AtomicU64 = AtomicU64::new(0);
+
+/// How long our Presents took to return and how late the pacer woke for a
+/// picture due, in µs, since the last pacing line ([`shown_pacing`]).
+struct Waits {
+    present: Vec<u32>,
+    pacer: Vec<u32>,
+}
+static WAITS: Mutex<Waits> = Mutex::new(Waits { present: Vec::new(), pacer: Vec::new() });
+
+fn micros(d: Duration) -> u32 {
+    d.as_micros().min(u128::from(u32::MAX)) as u32
+}
 static TITLE_FRAMES: AtomicU64 = AtomicU64::new(0);
 /// By generator.
 static FAILED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -1635,7 +1647,9 @@ impl Presenting {
     fn present(&self) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
+        let before = Instant::now();
         crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
+        held(&WAITS).present.push(micros(before.elapsed()));
         PRESENTED.fetch_add(1, Relaxed);
         shown_pacing();
     }
@@ -2784,10 +2798,23 @@ fn shown_pacing() {
     let over = |ms: u32| times.iter().filter(|&&t| t > ms * 1000).count();
     let late = LATE.load(Relaxed);
     let dropped = DROPPED.load(Relaxed);
+    let (mut present, mut pacer) = {
+        let mut w = WAITS.lock().unwrap_or_else(|e| e.into_inner());
+        (std::mem::take(&mut w.present), std::mem::take(&mut w.pacer))
+    };
+    let spread = |v: &mut Vec<u32>| {
+        if v.is_empty() {
+            return "none".to_owned();
+        }
+        v.sort_unstable();
+        let at = |share: f64| f64::from(v[((v.len() - 1) as f64 * share).round() as usize]) / 1e3;
+        format!("median {:.1} ms, 95th percentile {:.1}, longest {:.1}", at(0.5), at(0.95), at(1.0))
+    };
+    let (present, pacer) = (spread(&mut present), spread(&mut pacer));
     tracing::info!(
         "frame generation: pictures shown {:.1} a second; between them shortest {:.1} ms, median {:.1}, 95th \
          percentile {:.1}, longest {:.1}; {} of {} under 8 ms, {} over 25 ms; {} of the title's own shown late, {} \
-         generated let go",
+         generated let go; Present returned after {present}; the pacer woke late by {pacer}",
         times.len() as f64 / seconds,
         at(0.0),
         at(0.5),
@@ -2818,6 +2845,7 @@ fn pacer() {
                     if let Some(p) = presenting.as_mut()
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
                     {
+                        held(&WAITS).pacer.push(micros(now.duration_since(at)));
                         if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
                         p.show(host, shown);
