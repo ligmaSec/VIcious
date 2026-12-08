@@ -694,6 +694,16 @@ fn change(s: &mut State, o: usize, to: Pick) {
         (false, when) => when,
     };
     let when = match when {
+        // The layer takes it now all the same, to stop what cannot go on
+        // (the frame generator that ran), but what was chosen waits: this
+        // run goes on as it started, and the restart page lists it.
+        When::Now | When::Reset
+            if !def.target.in_block()
+                && let Some(why) = super::restart_bound(def.target, to.map(|i| def.choices[i].value)) =>
+        {
+            super::ours(def.target, to.map(|i| def.choices[i].value));
+            format!("after a restart ({why})")
+        }
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
             opt.custom_running = None;
@@ -1151,12 +1161,12 @@ fn show(s: &State) {
                 if step_at + step.len() as u16 <= WHEN_AT + 2 {
                     spans.push(span(step_at, step, Tone::Dim));
                 }
-                Some(when_badge(opt.when(s.live)))
+                Some(when_badge(opt.when_for(s.live, edited.unwrap_or(opt.wanted))))
             }
             (None, None) => {
                 let val_tone = if modified { Tone::Value } else { Tone::Dim };
                 spans.push(span(VALUE_AT, clip(&opt.wanted_text(), 24), val_tone));
-                Some(when_badge(opt.when(s.live)))
+                Some(when_badge(opt.when_for(s.live, opt.wanted)))
             }
         };
         rows.push(row(
@@ -1184,13 +1194,17 @@ fn show(s: &State) {
                 super::opt_status(&s.opts, o),
             ),
             _ => {
-                let when = o.when(s.live);
+                let when = o.when_for(s.live, o.wanted);
                 let tone = match when {
                     When::Now => Tone::Now,
                     When::Reset => Tone::Later,
                     When::Start(_) => Tone::Fixed,
                 };
-                let held = s.launch.safe || !matches!(when, When::Now | When::Reset);
+                // In safe mode not even a value that takes effect at once
+                // was given to the title. One that waits for a restart the
+                // layer took all the same says so in its own status.
+                let says_its_restart = !s.launch.safe && !matches!(o.when(s.live), When::Start(_));
+                let held = s.launch.safe || !matches!(when, When::Now | When::Reset) && !says_its_restart;
                 let running = if o.differs_from_running() && held {
                     format!("This run: {}.", o.running_text())
                 } else {

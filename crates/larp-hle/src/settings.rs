@@ -87,6 +87,15 @@ impl Opt {
         }
     }
 
+    /// When choosing `pick` takes effect in this run: as [`Opt::when`] says,
+    /// unless the layer can only take it at the next start ([`restart_bound`]).
+    fn when_for(&self, live: bool, pick: Pick) -> When {
+        match restart_bound(self.def.target, pick.map(|i| self.def.choices[i].value)) {
+            Some(why) => When::Start(why),
+            None => self.when(live),
+        }
+    }
+
     fn text(&self, pick: Pick) -> String {
         match pick {
             Some(i) => self.def.choices[i].text.to_owned(),
@@ -265,6 +274,18 @@ fn gate(s: &mut State) {
 /// Not gated yet ([`gate`]): the title's per-frame hook looks once the card
 /// is known.
 static GATE_WAITS: AtomicBool = AtomicBool::new(true);
+
+/// Why a change of `target` to `value` (`None`: its default) reaches this
+/// run only at the next start, where the layer cannot take it while the
+/// title runs: a frame generator of the other kind than the swap chain
+/// this run made (XeSS's own, or the host's), which stops the one that
+/// generates at once (`larp_gpu::dlssfg::needs_restart`).
+fn restart_bound(target: Target, value: Option<f64>) -> Option<&'static str> {
+    match target {
+        Target::FrameGenerator => larp_gpu::dlssfg::needs_restart(value.map(|v| v as u32)),
+        _ => None,
+    }
+}
 
 /// How this run started: what a restart from the menu goes back to, or
 /// leaves out.
