@@ -361,10 +361,23 @@ pub(crate) fn conflict(streamline: bool, proxy: bool) -> Result<(), String> {
 /// Whether XeSS-FG can be made in this run, else why not: nothing else that
 /// owns the swap chain, and the runtime's files where they belong.
 pub(crate) fn offered() -> Result<(), String> {
+    offered_beside(crate::streamline::active())
+}
+
+/// Whether a restart with XeSS as the generator would make XeSS-FG, else
+/// why not: as [`offered`], but Streamline set up in this run does not
+/// count, as a run that starts with XeSS leaves it out
+/// ([`crate::streamline::left_out`]).
+pub(crate) fn offered_at_restart() -> Result<(), String> {
+    offered_beside(false)
+}
+
+/// [`offered`], with Streamline set up (`streamline`) or not.
+fn offered_beside(streamline: bool) -> Result<(), String> {
     if GAVE_UP.load(Ordering::Acquire) {
         return Err(FAILED.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default());
     }
-    conflict(crate::streamline::active(), crate::fsrfg::proxy_asked())?;
+    conflict(streamline, crate::fsrfg::proxy_asked())?;
     if let Some(Err(why)) = API.get() {
         return Err(why.clone());
     }
@@ -1030,6 +1043,10 @@ mod tests {
         assert!(conflict(true, false).unwrap_err().contains("Streamline"));
         assert!(conflict(false, true).unwrap_err().contains("FSR_FG_PROXY"));
         assert!(conflict(true, true).is_err());
+        // Streamline in this run is no reason a restart with XeSS would
+        // fail (it is left out then); the runtime's files still are.
+        assert!(offered_beside(true).unwrap_err().contains("Streamline"));
+        assert!(offered_beside(false).is_err_and(|why| !why.contains("Streamline")));
     }
 
     #[test]

@@ -401,11 +401,12 @@ pub fn ask_generator(which: Option<u32>) {
 pub fn status() -> String {
     let value = ASKED_GENERATOR.load(Relaxed);
     let xess_run = crate::xefg::swap_chain_kind();
-    // XeSS that no restart would bring (not installed, or beside another
-    // owner of the swap chain) says why first.
+    // XeSS that no restart would bring (not installed, or beside AMD's
+    // swap chain) says why first. Streamline does not count: a run that
+    // starts with XeSS leaves it out.
     if value == XESS_ID
         && xess_run == Some(false)
-        && let Err(why) = crate::xefg::offered()
+        && let Err(why) = crate::xefg::offered_at_restart()
     {
         return format!("Not there: XeSS: {why}. Nothing generates while it is chosen.");
     }

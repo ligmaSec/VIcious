@@ -733,6 +733,35 @@ fn change(s: &mut State, o: usize, to: Pick) {
         start_only.then(|| "Saved for next start; restart before loading a save with DLCs enabled.".to_owned());
 }
 
+/// The rows under an option's description: `effect`, when its value
+/// takes effect, on up to [`EFFECT_ROWS`] rows, then `state`, how it
+/// stands, ending on the last row. A state longer than one row also takes
+/// the rows the effect leaves free, and is cut short (`...`) only past
+/// them: the overlay clips a row at the panel's edge. Each row's text, and
+/// whether it is the state's.
+fn effect_and_state(effect: &str, state: &str) -> Vec<(String, bool)> {
+    let width = (COLUMNS - 2) as usize;
+    let mut effect: Vec<String> = wrap(effect, width).into_iter().filter(|l| !l.is_empty()).collect();
+    effect.truncate(EFFECT_ROWS);
+    let room = EFFECT_ROWS + 1 - effect.len();
+    let mut state = wrap(state, width);
+    if state.len() > room {
+        state.truncate(room);
+        let last = state.last_mut().expect("one line at least");
+        while last.len() + 3 > width {
+            last.pop();
+        }
+        last.push_str("...");
+    }
+    let blank = EFFECT_ROWS + 1 - effect.len() - state.len();
+    effect
+        .into_iter()
+        .map(|l| (l, false))
+        .chain(std::iter::repeat_n((String::new(), false), blank))
+        .chain(state.into_iter().map(|l| (l, true)))
+        .collect()
+}
+
 /// Words of `text` in lines of at most `width` characters.
 fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut lines = vec![String::new()];
@@ -1215,23 +1244,17 @@ fn show(s: &State) {
         },
         None => (String::new(), Tone::Dim, String::new()),
     };
-    let mut effect = wrap(&effect, (COLUMNS - 2) as usize);
-    effect.resize(EFFECT_ROWS, String::new());
-    for line in effect.into_iter().take(EFFECT_ROWS) {
-        rows.push(row(Band::Inspector { top: false, bottom: false }, vec![span(1, line, effect_tone)]));
-    }
-    let line = s.menu.note.clone().unwrap_or(state_line);
-    rows.push(row(Band::Inspector { top: false, bottom: true }, vec![span(1, line, Tone::Value)]));
-    if s.manager.is_none() && selected.is_some_and(|o| o.def.target.in_block()) {
-        let last = rows.len() - 1;
-        rows[last] = row(
-            Band::Inspector { top: false, bottom: true },
-            vec![span(
-                1,
-                "No hooks for this build: the title's settings are not changed.",
-                Tone::Fixed,
-            )],
-        );
+    let no_hooks = s.manager.is_none() && selected.is_some_and(|o| o.def.target.in_block());
+    let (line, line_tone) = if no_hooks {
+        ("No hooks for this build: the title's settings are not changed.".to_owned(), Tone::Fixed)
+    } else {
+        (s.menu.note.clone().unwrap_or(state_line), Tone::Value)
+    };
+    let lines = effect_and_state(&effect, &line);
+    let last = lines.len() - 1;
+    for (i, (text, of_state)) in lines.into_iter().enumerate() {
+        let tone = if of_state { line_tone } else { effect_tone };
+        rows.push(row(Band::Inspector { top: false, bottom: i == last }, vec![span(1, text, tone)]));
     }
     rows.push(rule());
     let hints = if s.menu.edit.is_some() {
@@ -1537,6 +1560,30 @@ mod tests {
         gate(&mut s);
         assert!(s.opts[o].env.is_none());
         assert_eq!(s.opts[fsr].env.as_ref().map(|e| e.0.as_str()), Some("fsr"));
+    }
+
+    #[test]
+    fn a_long_status_wraps_into_the_rows_the_effect_leaves_free() {
+        let width = (COLUMNS - 2) as usize;
+        // Short: the effect on top, the status on the last row.
+        let rows = effect_and_state("Takes effect at once.", "XeSS: taken at the title's next present.");
+        assert_eq!(rows.len(), EFFECT_ROWS + 1);
+        assert_eq!(rows[0], ("Takes effect at once.".to_owned(), false));
+        assert_eq!(rows[EFFECT_ROWS], ("XeSS: taken at the title's next present.".to_owned(), true));
+        // A status of two rows' length: whole, on the rows the effect leaves.
+        let long = "Not there: XeSS: no libxess_fg.dll in C:\\games\\bin\\xess: copy it from Intel's SDK. Nothing generates.";
+        assert!(long.len() > width);
+        let rows = effect_and_state("Takes effect at once.", long);
+        let state: Vec<_> = rows.iter().filter(|r| r.1).map(|r| r.0.as_str()).collect();
+        assert_eq!(state.join(" "), long);
+        assert!(rows.iter().all(|r| r.0.len() <= width), "{rows:?}");
+        // Longer than every free row: cut short, never past the edge.
+        let rows = effect_and_state("Takes effect at once.", &long.repeat(3));
+        assert_eq!(rows.len(), EFFECT_ROWS + 1);
+        assert!(rows.iter().all(|r| r.0.len() <= width), "{rows:?}");
+        assert!(rows[EFFECT_ROWS].0.ends_with("..."));
+        // No effect: the status may take every row.
+        assert_eq!(effect_and_state("", "x"), [(String::new(), false), (String::new(), false), ("x".to_owned(), true)]);
     }
 
     #[test]
