@@ -1687,11 +1687,13 @@ if [ "$PROBE_MODE" = 0 ]; then
         echo "warning: ANR frame generation is asked for (LARP_FRAME_GENERATOR=$LARP_FRAME_GENERATOR), but $ANR_CHECK_DIR/nvngx_dlssg.dll is missing. It is not downloaded for you: get anr-fg-V.B20-addon.zip from https://github.com/apex-compute/ANR/releases/tag/FG-V.B20 (SHA-256 750885d982b0e58e815004da698999f3b85f20c84a28c33cc15ae54e555f70ae), and copy the 'Apex Neural Rendering FG/dlssg' folder from it, unchanged, to $ANR_CHECK_DIR." | tee -a "$LOG" >&2
       fi
       ;;
-    # XeSS: Intel's runtime in xess/ beside larp.exe (bin/), installed by hand.
+    # XeSS: Intel's runtime in xess/ beside the larp.exe that is run (the
+    # runtime looks there), installed by hand.
     [Xx][Ee][Ss][Ss]|4)
+      XESS_CHECK_DIR="$(dirname "$EXE_PATH")/xess"
       for XESS_DLL in libxess_fg.dll libxell.dll; do
-        if [ ! -f "$BIN/xess/$XESS_DLL" ]; then
-          echo "warning: XeSS frame generation is asked for (LARP_FRAME_GENERATOR=$LARP_FRAME_GENERATOR), but $BIN/xess/$XESS_DLL is missing. It is not downloaded for you: get XeSS_SDK_3.0.2.zip from https://github.com/intel/xess/releases/tag/v3.0.2, and copy libxess_fg.dll and libxell.dll from its bin folder, unchanged, with its LICENSE.txt, to $BIN/xess." | tee -a "$LOG" >&2
+        if [ ! -f "$XESS_CHECK_DIR/$XESS_DLL" ]; then
+          echo "warning: XeSS frame generation is asked for (LARP_FRAME_GENERATOR=$LARP_FRAME_GENERATOR), but $XESS_CHECK_DIR/$XESS_DLL is missing. It is not downloaded for you: get XeSS_SDK_3.0.2.zip from https://github.com/intel/xess/releases/tag/v3.0.2, and copy libxess_fg.dll and libxell.dll from its bin folder, unchanged, with its LICENSE.txt, to $XESS_CHECK_DIR." | tee -a "$LOG" >&2
           break
         fi
       done

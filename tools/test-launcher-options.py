@@ -143,11 +143,12 @@ class OptionsTests(unittest.TestCase):
         end=source.index('\nif [ -n "$USER_DSP_PASS" ]',start)
         with tempfile.TemporaryDirectory(dir=ROOT/'cache/build-work') as folder:
             bin_dir=Path(folder)/'bin'
-            script='PROBE_MODE=0; LOG=/dev/null; BIN="$1"; USER_ANR_PATH=; '+source[start:end]
+            script='PROBE_MODE=0; LOG=/dev/null; BIN="$1"; EXE_PATH="$2"; USER_ANR_PATH=; '+source[start:end]
             base={'PATH':os.environ['PATH'],'HOME':os.environ['HOME']}
-            def run(generator):
+            def run(generator,exe=None):
                 env={**base,**({'LARP_FRAME_GENERATOR':generator} if generator is not None else {})}
-                return subprocess.run(['bash','-euo','pipefail','-c',script,'test',str(bin_dir)],env=env,capture_output=True,text=True)
+                exe=exe or str(bin_dir/'larp.exe')
+                return subprocess.run(['bash','-euo','pipefail','-c',script,'test',str(bin_dir),exe],env=env,capture_output=True,text=True)
             for generator in ('xess','XeSS','4'):
                 r=run(generator)
                 self.assertEqual(r.returncode,0,r.stderr)
@@ -160,6 +161,9 @@ class OptionsTests(unittest.TestCase):
             self.assertIn(f'{runtime}/libxell.dll is missing',run('xess').stderr)
             (runtime/'libxell.dll').write_bytes(b'MZ')
             self.assertEqual(run('xess').stderr,'')
+            # The runtime is looked for beside the larp.exe that is run (LARP_EXE), not in bin/.
+            other=Path(folder)/'other'/'larp-test.exe'
+            self.assertIn(f'{other.parent}/xess/libxess_fg.dll is missing',run('xess',str(other)).stderr)
     def test_forwarded_ini_keys_do_not_depend_on_ifs(self):
         with tempfile.TemporaryDirectory(dir=ROOT/'cache/build-work') as folder:
             cfg=Path(folder)/'options.ini';cfg.write_text('sony_pad = 1\ndualsense_icons_path = /icons\n')
