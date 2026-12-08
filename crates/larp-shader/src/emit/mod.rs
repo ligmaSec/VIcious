@@ -125,7 +125,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use sampler::StaticSampler;
 pub use lower::{
     heap_first_lane, heap_nonuniform_programs, host_uses_wave32, set_host_amd, set_host_max_wave,
-    set_host_rdna2,
+    set_host_rdna2, wave32_fallback, with_forced_wave32,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -330,6 +330,26 @@ pub struct UserData {
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let first = translate_for_host(container);
+    // A host whose widest waves are 64 lanes (AMD RDNA) runs waves of 32 too: a console
+    // wave64 compute program that does not translate for 64 lanes is translated once more
+    // with the forms for 32 lanes, the ones tested on NVIDIA, which declare their wave size
+    // ([`wave32_fallback`]). Every program that translates stays as it was.
+    if matches!(first, Err(ShaderError::Unsupported { .. }))
+        && Container::parse(container)
+            .ok()
+            .and_then(|c| translated_program(&c).ok())
+            .is_some_and(|native| wave32_fallback(&native))
+        && let Ok(shader) = with_forced_wave32(|| translate_for_host(container))
+    {
+        return Ok(shader);
+    }
+    first
+}
+
+/// [`translate`] with the forms of the host's wave size (or those [`lower::with_forced_wave32`]
+/// asks for).
+fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
     let native = translated_program(&c)?;
