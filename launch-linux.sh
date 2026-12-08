@@ -1763,12 +1763,17 @@ if [ "$rc" -ne 0 ]; then
       echo "Last 12 lines of log:"
       printf '%s\n' "$RUN_LOG" | tail -n 12
     fi
-    if grep -qE 'c0000135|import_dll' <<< "$RUN_LOG"; then
+    # larp.exe prints its "build" line first: without one, Wine did not get it running.
+    # Once it runs, a missing DLL is not why it ended: Wine reports optional ones on every
+    # start (nvcuda.dll for NVIDIA's nvngx_dlssg.dll), so the hints below need that line absent.
+    LARP_STARTED=0
+    if grep -qE '^(larp|build)[[:space:]]' <<< "$RUN_LOG"; then LARP_STARTED=1; fi
+    if [ "$LARP_STARTED" = 0 ] && grep -qE 'c0000135|import_dll' <<< "$RUN_LOG"; then
       echo "----------------------------------------------------------------"
       echo "Hint: Missing Windows DLL (0xc0000135). See import_dll lines above."
-    elif [ "$NETNS_MODE" = "isolated" ] && [ "$ELAPSED" -lt 10 ] && ! grep -qE '^(larp|build)[[:space:]]' <<< "$RUN_LOG"; then
-      # larp.exe prints its "build" line first: without one, Wine did not get it running,
-      # which the namespace can cause. A crash after that line is not the namespace's.
+    elif [ "$NETNS_MODE" = "isolated" ] && [ "$ELAPSED" -lt 10 ] && [ "$LARP_STARTED" = 0 ]; then
+      # Wine not getting larp.exe running can be the namespace's doing.
+      # A crash after the "build" line is not the namespace's.
       echo "----------------------------------------------------------------"
       echo "Hint: larp.exe did not start. If Wine fails inside the network namespace here, run LARP_NO_NETNS=1 ./launch-linux.sh once to check. That turns the launcher's network isolation off, so do not keep it set."
     fi
