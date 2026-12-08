@@ -8421,13 +8421,13 @@ impl Host {
         submitted: &mut [u64; 2],
         queue: usize,
         lists: &[Option<ID3D12CommandList>],
+        own: Option<usize>,
     ) -> windows::core::Result<u64> {
         // (None where every list of the submission was left out: then only
         // the signal is sent.)
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
-            // SAFETY: closed lists and our queue.
-            unsafe { self.queues[queue].ExecuteCommandLists(lists) };
+            execute(&self.queues[queue], lists, own);
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -8456,18 +8456,18 @@ impl Host {
         queue: usize,
         lists: &[Option<ID3D12CommandList>],
         ends: &[usize],
+        own: Option<usize>,
     ) -> windows::core::Result<(Vec<u64>, u64)> {
         let mut marks = Vec::with_capacity(ends.len());
         let mut start = 0;
         for &end in ends {
             crate::cardzones::sending(self, queue);
-            // SAFETY: closed lists and our queue.
-            unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+            execute(&self.queues[queue], &lists[start..end], own.and_then(|at| at.checked_sub(start)));
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
             start = end;
         }
-        let last = self.send_lists(submitted, queue, &lists[start..])?;
+        let last = self.send_lists(submitted, queue, &lists[start..], own.and_then(|at| at.checked_sub(start)))?;
         Ok((marks, last))
     }
 
@@ -9267,7 +9267,14 @@ impl Host {
         crate::sparse::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let card = self.card_before(runs, flown);
+        // The compare goes in an ExecuteCommandLists call of its own
+        // ([`execute`]): it reads copies as root views that an earlier list
+        // of the submission may have promoted to COPY_DEST, which in the
+        // same call is an invalid state (the debug layer's id 538) that
+        // RDNA 2 loses the device on.
+        let mut check_at = None;
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
+            check_at = Some(lists.len());
             lists.push(Some(check));
         }
         self.sends_signal(&mut submitted, late);
@@ -9301,7 +9308,7 @@ impl Host {
                 // thread queued it: the lists may read what any of them
                 // copies.
                 self.behind_copies(queue);
-                self.send_groups(&mut submitted, queue, &lists, &ends)
+                self.send_groups(&mut submitted, queue, &lists, &ends, check_at)
             });
             self.card_sent(queue);
             crate::submitzones::to(crate::submitzones::Place::After);
@@ -9356,28 +9363,29 @@ impl Host {
         }
         // Diagnostics: each list on its own, timed (`LARP_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
-        let groups: Vec<&[Option<ID3D12CommandList>]> = if timing() {
+        let groups: Vec<(usize, &[Option<ID3D12CommandList>])> = if timing() {
             firsts
                 .iter()
                 .zip(firsts.iter().skip(1).chain([&lists.len()]))
-                .map(|(&a, &b)| &lists[a..b])
+                .map(|(&a, &b)| (a, &lists[a..b]))
                 .collect()
         } else {
-            vec![&lists[..]]
+            vec![(0, &lists[..])]
         };
         #[cfg(not(feature = "diagnostics"))]
-        let groups = [&lists[..]];
+        let groups = [(0, &lists[..])];
         crate::submitzones::to(crate::submitzones::Place::Sync);
         submitting(2, runs.len());
         crate::vmcalls::set(crate::vmcalls::Phase::Card);
         // Behind every copy the copy queue was sent so far, as above.
         self.behind_copies(crate::queues::GRAPHICS);
-        for (i, group) in groups.iter().enumerate() {
+        for (i, &(start, group)) in groups.iter().enumerate() {
             let _zone = larp_tracy::zone!("synchronous submission: run and wait");
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group).and_then(|value| {
+                let own = check_at.and_then(|at| at.checked_sub(start));
+                let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group, own).and_then(|value| {
                     self.card_sent(crate::queues::GRAPHICS);
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
                 });
@@ -11864,6 +11872,43 @@ fn read_pieces(src: *const u8, dst: *mut u8, len: usize, in_place: bool) {
             });
         }
     });
+}
+
+/// Puts `lists` on `queue`, the one at `own` (a place in `lists`), if any
+/// past the first, and those behind it in an ExecuteCommandLists call of
+/// their own after the call of the lists before it. A buffer an earlier
+/// list promoted to a write state stays in it to the end of the call
+/// (implicit state decay comes only between calls): the card's compare of
+/// copies reads such buffers as root views ([`Host::submit`]). No signal
+/// or wait goes between the two calls.
+fn execute(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>], own: Option<usize>) {
+    let at = own_call_at(lists.len(), own);
+    // SAFETY: closed lists and our queue.
+    unsafe {
+        if at > 0 {
+            queue.ExecuteCommandLists(&lists[..at]);
+        }
+        queue.ExecuteCommandLists(&lists[at..]);
+    }
+}
+
+/// Where [`execute`] splits `len` lists for a list at `own` to start a call
+/// of its own: 0 for one call (no such list, or it is the first already).
+fn own_call_at(len: usize, own: Option<usize>) -> usize {
+    own.filter(|&at| at > 0 && at < len).unwrap_or(0)
+}
+
+#[cfg(test)]
+#[test]
+fn the_compare_starts_a_call_of_its_own_only_inside_the_group() {
+    assert_eq!(own_call_at(5, Some(4)), 4);
+    assert_eq!(own_call_at(5, Some(0)), 0);
+    assert_eq!(own_call_at(5, Some(5)), 0);
+    assert_eq!(own_call_at(5, None), 0);
+    assert_eq!(own_call_at(1, Some(0)), 0);
+    // A group that ends before the compare: `checked_sub` gave `None` for
+    // one after it, and a place past its end splits nothing.
+    assert_eq!(own_call_at(3, Some(7)), 0);
 }
 
 /// The flights in `line`, oldest first.
