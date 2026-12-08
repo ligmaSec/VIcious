@@ -1433,13 +1433,13 @@ mod tests {
     fn another_makers_features_are_not_in_the_menu_unless_all_are_shown() {
         let s = fresh("vendor-menu");
         for (host, all, reflex, upscalers, generators) in [
-            (NVIDIA, false, true, vec!["default (DLSS where the card has it, else FSR)", "off", "dlss", "fsr"],
+            (NVIDIA, false, true, vec!["default (DLSS where the card has it, else FSR)", "off", "dlss", "fsr", "xess"],
              vec!["default (DLSS where the card has it, else FSR)", "dlss", "fsr", "anr", "xess"]),
-            (AMD, false, false, vec!["default (FSR)", "off", "fsr"], vec!["default (FSR)", "fsr", "anr", "xess"]),
-            (INTEL, false, false, vec!["default (FSR)", "off", "fsr"], vec!["default (FSR)", "fsr", "anr", "xess"]),
-            (AMD, true, true, vec!["default (DLSS where the card has it, else FSR)", "off", "dlss", "fsr"],
+            (AMD, false, false, vec!["default (FSR)", "off", "fsr", "xess"], vec!["default (FSR)", "fsr", "anr", "xess"]),
+            (INTEL, false, false, vec!["default (FSR)", "off", "fsr", "xess"], vec!["default (FSR)", "fsr", "anr", "xess"]),
+            (AMD, true, true, vec!["default (DLSS where the card has it, else FSR)", "off", "dlss", "fsr", "xess"],
              vec!["default (DLSS where the card has it, else FSR)", "dlss", "fsr", "anr", "xess"]),
-            (INTEL, true, true, vec!["default (DLSS where the card has it, else FSR)", "off", "dlss", "fsr"],
+            (INTEL, true, true, vec!["default (DLSS where the card has it, else FSR)", "off", "dlss", "fsr", "xess"],
              vec!["default (DLSS where the card has it, else FSR)", "dlss", "fsr", "anr", "xess"]),
         ] {
             on_card(host, all);
@@ -1463,16 +1463,16 @@ mod tests {
         act_on(&mut s, CONFIRM);
         assert_eq!(s.menu.edit, Some(0));
         let mut seen = Vec::new();
-        for _ in 0..3 {
+        for _ in 0..4 {
             seen.push(s.opts[o].text(pick_at(&s.opts[o], s.menu.edit.unwrap()).unwrap()));
             act_on(&mut s, RIGHT);
         }
-        assert_eq!(seen, ["default (FSR)", "off", "fsr"]);
-        assert_eq!(s.menu.edit, Some(0), "three picks, then round again");
-        // Left from the default goes to FSR, the last; Enter takes it.
+        assert_eq!(seen, ["default (FSR)", "off", "fsr", "xess"]);
+        assert_eq!(s.menu.edit, Some(0), "four picks, then round again");
+        // Left from the default goes to XeSS, the last; Enter takes it.
         act_on(&mut s, LEFT);
         act_on(&mut s, CONFIRM);
-        assert_eq!(s.opts[o].wanted_text(), "fsr");
+        assert_eq!(s.opts[o].wanted_text(), "xess");
         let _ = std::fs::remove_file(&s.path);
     }
 

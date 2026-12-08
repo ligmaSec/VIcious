@@ -965,15 +965,15 @@ mod tests {
     #[test]
     fn nvidia_only_features_are_offered_on_nvidia_cards_alone_unless_all_are_shown() {
         for (host, show_all, upscalers, generators, reflex) in [
-            (NVIDIA, false, vec!["off", "dlss", "fsr"], vec!["dlss", "fsr", "anr", "xess"], true),
-            (AMD, false, vec!["off", "fsr"], vec!["fsr", "anr", "xess"], false),
-            (INTEL, false, vec!["off", "fsr"], vec!["fsr", "anr", "xess"], false),
-            (Some(0x1414), false, vec!["off", "fsr"], vec!["fsr", "anr", "xess"], false),
-            (NVIDIA, true, vec!["off", "dlss", "fsr"], vec!["dlss", "fsr", "anr", "xess"], true),
-            (AMD, true, vec!["off", "dlss", "fsr"], vec!["dlss", "fsr", "anr", "xess"], true),
-            (INTEL, true, vec!["off", "dlss", "fsr"], vec!["dlss", "fsr", "anr", "xess"], true),
+            (NVIDIA, false, vec!["off", "dlss", "fsr", "xess"], vec!["dlss", "fsr", "anr", "xess"], true),
+            (AMD, false, vec!["off", "fsr", "xess"], vec!["fsr", "anr", "xess"], false),
+            (INTEL, false, vec!["off", "fsr", "xess"], vec!["fsr", "anr", "xess"], false),
+            (Some(0x1414), false, vec!["off", "fsr", "xess"], vec!["fsr", "anr", "xess"], false),
+            (NVIDIA, true, vec!["off", "dlss", "fsr", "xess"], vec!["dlss", "fsr", "anr", "xess"], true),
+            (AMD, true, vec!["off", "dlss", "fsr", "xess"], vec!["dlss", "fsr", "anr", "xess"], true),
+            (INTEL, true, vec!["off", "dlss", "fsr", "xess"], vec!["dlss", "fsr", "anr", "xess"], true),
             // No device made yet: nothing held back.
-            (None, false, vec!["off", "dlss", "fsr"], vec!["dlss", "fsr", "anr", "xess"], true),
+            (None, false, vec!["off", "dlss", "fsr", "xess"], vec!["dlss", "fsr", "anr", "xess"], true),
         ] {
             let at = format!("{host:x?} show_all={show_all}");
             assert_eq!(offered_texts("upscaler", host, show_all), upscalers, "{at}");
