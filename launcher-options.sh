@@ -395,7 +395,6 @@ larp_option_is_default() {
     STREAM_BUDGET) [[ $value == default ]] ;;
     INTRO|GAMEMODE|MANGOHUD|GAMESCOPE) [[ $value =~ ^(0|false|no|off)$ ]] ;;
     GAMESCOPE_VRR|VKD3D_FORCE_WAVE32) [[ $value =~ ^(1|true|yes|on)$ ]] ;;
-    VKD3D_CONFIG) [[ $value == dxr11,no_descriptor_heap ]] ;;
     VKD3D_DIR) [[ $2 == vkd3d-proton || $2 == "$HERE/vkd3d-proton" ]] ;;
     LARP_FSR_PATH) [[ $2 == bin/fsr || $2 == "$HERE/bin/fsr" ]] ;;
     *) return 1 ;;

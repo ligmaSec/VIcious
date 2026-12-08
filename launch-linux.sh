@@ -64,7 +64,7 @@ Optional environment variables:
   OWNED_DURABLES=none|ID1,ID2          Additional raw Xbox Store durable IDs (also LARP_OWNED)
   INTRO=1                              Play intro instead of -skipToIIS
   VKD3D_FORCE_WAVE32=1|0               Force Wave32 on AMD RADV (default: 1)
-  VKD3D_CONFIG=...                     Default: dxr11,no_descriptor_heap
+  VKD3D_CONFIG=...                     Default: dxr11 on NVIDIA, dxr11,no_descriptor_heap on AMD/other
   LARP_NO_NETNS=1                      Disable unshare -rn network namespace isolation
   LARP_STREAMLINE_DIR=/path/to/files   NVIDIA Streamline's files, which DLSS frame generation needs
                                        (default: bin/streamline, else the streamline folder beside larp.exe)
@@ -737,9 +737,25 @@ case "${NVIDIA:-auto}" in
     NVIDIA_WHY="NVIDIA=0"
     ;;
   auto)
+    _nv_icd="${VK_DRIVER_FILES:-${VK_ICD_FILENAMES:-}}"
+    _nv_icd="${_nv_icd,,}"
+    _nv_drv="${VK_LOADER_DRIVERS_SELECT:-}"
+    _nv_drv="${_nv_drv,,}"
     if [ ! -e /proc/driver/nvidia/version ]; then
       NVIDIA_WHY="no NVIDIA kernel driver"
-    elif [[ "$MESA_SELECT" =~ ^[0-9a-f]{1,4}: ]] && [[ ! "$MESA_SELECT" =~ ^0*10de: ]]; then
+    elif [ -n "$_nv_icd" ] && [[ "$_nv_icd" =~ radeon|amd|intel|nouveau|nvk ]] && [[ ! "$_nv_icd" =~ nvidia ]]; then
+      NVIDIA_WHY="Vulkan ICD selection excludes NVIDIA"
+    elif [ -n "$_nv_drv" ] && [[ "$_nv_drv" =~ radv|radeon|amd|intel|nouveau|nvk ]] && [[ ! "$_nv_drv" =~ nvidia ]]; then
+      NVIDIA_WHY="VK_LOADER_DRIVERS_SELECT excludes NVIDIA"
+    elif [ -n "${VKD3D_FILTER_DEVICE_NAME:-}" ] \
+      && [[ ! "${VKD3D_FILTER_DEVICE_NAME,,}" =~ nvidia|geforce|rtx|gtx|quadro|tesla|titan ]] \
+      && [[ "${VKD3D_FILTER_DEVICE_NAME,,}" =~ amd|radeon|radv|rx[[:space:]_-]?[0-9]|intel|arc|uhd|iris|xe|llvmpipe|lavapipe|nvk|nouveau|apple|mali|adreno|turnip|zink|swiftshader ]]; then
+      NVIDIA_WHY="VKD3D_FILTER_DEVICE_NAME names another vendor's card"
+    elif [ -z "${NODEVICE_SELECT:-}" ] && [ -n "${DRI_PRIME:-}" ] && [ "$DRI_PRIME" != "0" ] \
+      && [[ "${DRI_PRIME,,}" =~ ^(0x)?0*[0-9a-f]{1,4}: ]] && [[ ! "${DRI_PRIME,,}" =~ ^(0x)?0*10de: ]]; then
+      NVIDIA_WHY="DRI_PRIME names another vendor's card"
+    elif [ -z "${NODEVICE_SELECT:-}" ] && { [ -z "${DRI_PRIME:-}" ] || [ "$DRI_PRIME" = "0" ]; } \
+      && [[ "$MESA_SELECT" =~ ^(0x)?0*[0-9a-f]{1,4}: ]] && [[ ! "$MESA_SELECT" =~ ^(0x)?0*10de: ]]; then
       NVIDIA_WHY="MESA_VK_DEVICE_SELECT names another vendor's card"
     else
       NVIDIA_ON=1
@@ -1235,8 +1251,109 @@ export MESA_SHADER_CACHE_DIR="${MESA_SHADER_CACHE_DIR:-$HERE/cache/mesa}"
 export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-32G}"
 export VKD3D_DEBUG="${VKD3D_DEBUG:-err}"
 # no_descriptor_heap avoids a black screen in-world on vkd3d-proton 3.2 + RADV by using
-# VK_EXT_descriptor_buffer instead of VK_EXT_descriptor_heap.
-export VKD3D_CONFIG="${VKD3D_CONFIG:-dxr11,no_descriptor_heap}"
+# VK_EXT_descriptor_buffer instead of VK_EXT_descriptor_heap. On NVIDIA, the legacy
+# descriptor_buffer path triggers deterministic Xid 13 MMU faults in-world, so leave
+# VK_EXT_descriptor_heap active there unless VKD3D_CONFIG is explicitly overridden.
+# Resolve the selected Vulkan adapter in effective Vulkan precedence order before falling
+# back to NVIDIA_ON:
+#   1. Vulkan loader ICD restriction (VK_DRIVER_FILES / VK_ICD_FILENAMES / VK_LOADER_DRIVERS_SELECT)
+#   2. Explicit vendor tokens in VKD3D_FILTER_DEVICE_NAME (ambiguous substrings like "5090" fall through)
+#   3. Mesa device-select layer when NODEVICE_SELECT is empty: DRI_PRIME before MESA_VK_DEVICE_SELECT
+#      (matching has_rdna4_gpu and Mesa's device_select_layer.c)
+#   4. Fallback to NVIDIA_ON.
+VKD3D_USES_NVIDIA=""
+_vkd3d_icd="${VK_DRIVER_FILES:-${VK_ICD_FILENAMES:-}}"
+_vkd3d_icd="${_vkd3d_icd,,}"
+if [ -n "$_vkd3d_icd" ]; then
+  if [[ "$_vkd3d_icd" =~ nvidia ]] && [[ ! "$_vkd3d_icd" =~ radeon|amd|intel|nouveau|nvk ]]; then
+    VKD3D_USES_NVIDIA=1
+  elif [[ "$_vkd3d_icd" =~ radeon|amd|intel|nouveau|nvk ]] && [[ ! "$_vkd3d_icd" =~ nvidia ]]; then
+    VKD3D_USES_NVIDIA=0
+  fi
+fi
+if [ -z "$VKD3D_USES_NVIDIA" ] && [ -n "${VK_LOADER_DRIVERS_SELECT:-}" ]; then
+  _vkd3d_drv="${VK_LOADER_DRIVERS_SELECT,,}"
+  if [[ "$_vkd3d_drv" =~ nvidia ]] && [[ ! "$_vkd3d_drv" =~ radv|radeon|amd|intel|nouveau|nvk ]]; then
+    VKD3D_USES_NVIDIA=1
+  elif [[ "$_vkd3d_drv" =~ radv|radeon|amd|intel|nouveau|nvk ]] && [[ ! "$_vkd3d_drv" =~ nvidia ]]; then
+    VKD3D_USES_NVIDIA=0
+  fi
+fi
+if [ -z "$VKD3D_USES_NVIDIA" ] && [ -n "${VKD3D_FILTER_DEVICE_NAME:-}" ]; then
+  _vkd3d_filter="${VKD3D_FILTER_DEVICE_NAME,,}"
+  if [[ "$_vkd3d_filter" =~ nvidia|geforce|rtx|gtx|quadro|tesla|titan ]]; then
+    VKD3D_USES_NVIDIA=1
+  elif [[ "$_vkd3d_filter" =~ amd|radeon|radv|rx[[:space:]_-]?[0-9]|intel|arc|uhd|iris|xe|llvmpipe|lavapipe|nvk|nouveau|apple|mali|adreno|turnip|zink|swiftshader ]]; then
+    VKD3D_USES_NVIDIA=0
+  fi
+fi
+if [ -z "$VKD3D_USES_NVIDIA" ] && [ -z "${NODEVICE_SELECT:-}" ]; then
+  if [ -n "${DRI_PRIME:-}" ] && [ "${DRI_PRIME}" != "0" ]; then
+    _vkd3d_prime="${DRI_PRIME,,}"
+    _vkd3d_prime="${_vkd3d_prime%!}"
+    if [[ "$_vkd3d_prime" =~ ^(0x)?0*([0-9a-f]{1,4}): ]]; then
+      if [[ "${BASH_REMATCH[2]}" =~ ^0*10de$ ]]; then
+        VKD3D_USES_NVIDIA=1
+      else
+        VKD3D_USES_NVIDIA=0
+      fi
+    elif [[ "$_vkd3d_prime" =~ ^pci-([0-9a-f]{4})_([0-9a-f]{2})_([0-9a-f]{2})_([0-9a-f])$ ]]; then
+      _vkd3d_pci="${BASH_REMATCH[1]}:${BASH_REMATCH[2]}:${BASH_REMATCH[3]}.${BASH_REMATCH[4]}"
+      _vkd3d_vendor_file="${_VKD3D_SYS_PCI_DIR:-/sys/bus/pci/devices}/$_vkd3d_pci/vendor"
+      if [ -r "$_vkd3d_vendor_file" ]; then
+        _vkd3d_vendor="$(tr -d '[:space:]' < "$_vkd3d_vendor_file")"
+        if [ "${_vkd3d_vendor,,}" = "0x10de" ]; then
+          VKD3D_USES_NVIDIA=1
+        else
+          VKD3D_USES_NVIDIA=0
+        fi
+      fi
+    elif [[ "$_vkd3d_prime" =~ ^[1-9][0-9]*$ ]]; then
+      _vkd3d_drm="${_VKD3D_SYS_DRM_DIR:-/sys/class/drm}"
+      _vkd3d_idx=0
+      for _vkd3d_card in "$_vkd3d_drm"/card[0-9]*/device; do
+        [ -r "$_vkd3d_card/vendor" ] || continue
+        [[ "$(basename "${_vkd3d_card%/device}")" =~ ^card[0-9]+$ ]] || continue
+        _vkd3d_boot=0
+        if [ -r "$_vkd3d_card/boot_vga" ]; then
+          _vkd3d_boot="$(tr -d '[:space:]' < "$_vkd3d_card/boot_vga")"
+        fi
+        [ "$_vkd3d_boot" = "1" ] && continue
+        _vkd3d_idx=$((_vkd3d_idx + 1))
+        if [ "$_vkd3d_idx" -eq "$_vkd3d_prime" ]; then
+          _vkd3d_vendor="$(tr -d '[:space:]' < "$_vkd3d_card/vendor")"
+          if [ "${_vkd3d_vendor,,}" = "0x10de" ]; then
+            VKD3D_USES_NVIDIA=1
+          else
+            VKD3D_USES_NVIDIA=0
+          fi
+          break
+        fi
+      done
+    fi
+  elif [ -n "${MESA_VK_DEVICE_SELECT:-}" ]; then
+    _vkd3d_mesa="${MESA_VK_DEVICE_SELECT,,}"
+    if [[ "$_vkd3d_mesa" =~ ^(0x)?0*([0-9a-f]{1,4}): ]]; then
+      if [[ "${BASH_REMATCH[2]}" =~ ^0*10de$ ]]; then
+        VKD3D_USES_NVIDIA=1
+      else
+        VKD3D_USES_NVIDIA=0
+      fi
+    fi
+  fi
+fi
+if [ -z "$VKD3D_USES_NVIDIA" ]; then
+  VKD3D_USES_NVIDIA="$NVIDIA_ON"
+fi
+if [ "$VKD3D_USES_NVIDIA" -eq 1 ]; then
+  DEFAULT_VKD3D_CONFIG="dxr11"
+else
+  DEFAULT_VKD3D_CONFIG="dxr11,no_descriptor_heap"
+fi
+export VKD3D_CONFIG="${VKD3D_CONFIG:-$DEFAULT_VKD3D_CONFIG}"
+if [ "$VKD3D_USES_NVIDIA" -eq 1 ] && [[ ",${VKD3D_CONFIG,,}," == *",no_descriptor_heap,"* ]]; then
+  echo "warning: VKD3D_CONFIG includes no_descriptor_heap on NVIDIA (may cause Xid 13 MMU faults); remove VKD3D_CONFIG from options.ini to use the default (dxr11)" >&2
+fi
 # Cap WaveLaneCountMax to 32 (and force Wave32 subgroup size on RADV) so larp.exe uses its
 # Wave32 compute lowerings instead of dropping 4 compute shaders (including the face network).
 # Harmless on NVIDIA GPUs (already max=32). Set VKD3D_FORCE_WAVE32=0 to disable.
@@ -1580,7 +1697,7 @@ fi
   echo "[launcher] vkd3d_source=$VKD3D_DIR"
   echo "[launcher] proton=$PROTON"
   echo "[launcher] options frame_rate=${OPT_FRAME_RATE:-settings.ini} stream_budget=$OPT_STREAM_BUDGET licenses=${LICENSES:-none} owned_durables=$OPT_OWNED_DURABLES"
-  echo "[launcher] vkd3d-proton=$VKD3D_PROTON_USED"
+  echo "[launcher] vkd3d-proton=$VKD3D_PROTON_USED config=$VKD3D_CONFIG"
   echo "[launcher] dxgi=$DXGI_SRC"
   echo "[launcher] display=$WAYLAND_MODE hdr=${USER_HDR:-auto} peak=${USER_HDR_PEAK:-1000} paper_white=${USER_HDR_PAPER_WHITE:-203} tonemap=${USER_HDR_TONEMAP:-title} DXVK_HDR=${DXVK_HDR:-unset}"
   echo "[launcher] libvkd3d=${VKD3D_SRC:-none}"

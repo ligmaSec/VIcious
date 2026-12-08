@@ -259,8 +259,8 @@ class OptionsTests(unittest.TestCase):
             cfg=Path(folder)/'options.ini';cfg.write_text('proton=/opt/proton\nconsole=series-x\nmangohud=on\ngamemode=0\n[vkd3d]\nVKD3D_CONFIG=dxr11,no_descriptor_heap\nvkd3d_dir=vkd3d-proton\n[mesa]\nRADV_PERFTEST=sam\n')
             script='larp_capture_launch; LARP_CLI_OPTIONS=(--gamescope); larp_read_options "$1"; larp_validate_options; larp_custom_options; printf "%s\n" "${LARP_CUSTOM_OPTIONS[@]}"; larp_custom_options_line; printf "%s" "$REPLY"'
             out=self.bash(script,{'WAYLAND':'1','HDR':'on\twith tab','GAME_DIR':'/games/title','TERM':'xterm','GAMEMODE':'1','VKD3D_FORCE_WAVE32':'1'},[str(cfg)])
-        self.assertEqual(out.splitlines()[:-1],['mangohud=1','radv_perftest=sam','GAMEMODE=1','HDR=on\twith tab','WAYLAND=1','--gamescope'])
-        self.assertEqual(out.splitlines()[-1],'mangohud=1\tradv_perftest=sam\tGAMEMODE=1\tHDR=on with tab\tWAYLAND=1\t--gamescope')
+        self.assertEqual(out.splitlines()[:-1],['mangohud=1','vkd3d_config=dxr11,no_descriptor_heap','radv_perftest=sam','GAMEMODE=1','HDR=on\twith tab','WAYLAND=1','--gamescope'])
+        self.assertEqual(out.splitlines()[-1],'mangohud=1\tvkd3d_config=dxr11,no_descriptor_heap\tradv_perftest=sam\tGAMEMODE=1\tHDR=on with tab\tWAYLAND=1\t--gamescope')
         self.assertEqual(self.bash('larp_capture_launch; LARP_CLI_OPTIONS=(); larp_read_options /nonexistent; larp_validate_options; larp_custom_options; echo "${#LARP_CUSTOM_OPTIONS[@]}"'),'0\n')
     def test_every_short_option_name_is_one_safe_mode_clears(self):
         import re
@@ -909,5 +909,63 @@ sys.exit(0)
                     self.assertEqual(len(lines), 1, lines)
                     self.assertIn('RT_COPY_SRV=1', lines[0])
                     self.assertNotIn('major graphical issues', lines[0])
+
+    def test_vkd3d_config_default_depends_on_nvidia(self):
+        source = (ROOT / 'launch-linux.sh').read_text()
+        start = source.index('# no_descriptor_heap avoids a black screen')
+        end = source.index('# Cap WaveLaneCountMax to 32', start)
+        block = source[start:end]
+        with tempfile.TemporaryDirectory() as sysdir:
+            pci = Path(sysdir) / 'pci'
+            (pci / '0000:03:00.0').mkdir(parents=True)
+            (pci / '0000:03:00.0' / 'vendor').write_text('0x1002\n')
+            (pci / '0000:01:00.0').mkdir(parents=True)
+            (pci / '0000:01:00.0' / 'vendor').write_text('0x10de\n')
+            drm_nv_boot = Path(sysdir) / 'drm_nv_boot'
+            (drm_nv_boot / 'card0' / 'device').mkdir(parents=True)
+            (drm_nv_boot / 'card0' / 'device' / 'boot_vga').write_text('1\n')
+            (drm_nv_boot / 'card0' / 'device' / 'vendor').write_text('0x10de\n')
+            (drm_nv_boot / 'card1' / 'device').mkdir(parents=True)
+            (drm_nv_boot / 'card1' / 'device' / 'boot_vga').write_text('0\n')
+            (drm_nv_boot / 'card1' / 'device' / 'vendor').write_text('0x1002\n')
+            drm_amd_boot = Path(sysdir) / 'drm_amd_boot'
+            (drm_amd_boot / 'card0' / 'device').mkdir(parents=True)
+            (drm_amd_boot / 'card0' / 'device' / 'boot_vga').write_text('1\n')
+            (drm_amd_boot / 'card0' / 'device' / 'vendor').write_text('0x1002\n')
+            (drm_amd_boot / 'card1' / 'device').mkdir(parents=True)
+            (drm_amd_boot / 'card1' / 'device' / 'boot_vga').write_text('0\n')
+            (drm_amd_boot / 'card1' / 'device' / 'vendor').write_text('0x10de\n')
+            cases = [
+                ('amd-default', '0', {}, 'dxr11,no_descriptor_heap'),
+                ('nvidia-default', '1', {}, 'dxr11'),
+                ('explicit-override-amd', '0', {'VKD3D_CONFIG': 'dxr11,fault'}, 'dxr11,fault'),
+                ('explicit-override-nvidia', '1', {'VKD3D_CONFIG': 'dxr11,no_descriptor_heap,fault'}, 'dxr11,no_descriptor_heap,fault'),
+                ('hybrid-filter-amd-with-nv-driver', '1', {'VKD3D_FILTER_DEVICE_NAME': 'AMD Radeon RX 9070 XT'}, 'dxr11,no_descriptor_heap'),
+                ('hybrid-filter-nv-with-nvidia-0', '0', {'VKD3D_FILTER_DEVICE_NAME': 'NVIDIA GeForce RTX 5090'}, 'dxr11'),
+                ('hybrid-mesa-select-nv-with-nvidia-0', '0', {'MESA_VK_DEVICE_SELECT': '10de:2684!'}, 'dxr11'),
+                ('hybrid-mesa-select-amd-with-nv-driver', '1', {'MESA_VK_DEVICE_SELECT': '0x1002:744c!'}, 'dxr11,no_descriptor_heap'),
+                ('hybrid-mesa-select-ignored-when-nodevice', '1', {'MESA_VK_DEVICE_SELECT': '1002:744c!', 'NODEVICE_SELECT': '1'}, 'dxr11'),
+                ('hybrid-icd-radv-with-nv-driver', '1', {'VK_ICD_FILENAMES': '/usr/share/vulkan/icd.d/radeon_icd.x86_64.json'}, 'dxr11,no_descriptor_heap'),
+                ('hybrid-driver-files-nv-with-nvidia-0', '0', {'VK_DRIVER_FILES': '/usr/share/vulkan/icd.d/nvidia_icd.json'}, 'dxr11'),
+                ('hybrid-loader-select-radv', '1', {'VK_LOADER_DRIVERS_SELECT': '*radv*'}, 'dxr11,no_descriptor_heap'),
+                ('hybrid-dri-prime-vid-amd', '1', {'DRI_PRIME': '1002:744c!'}, 'dxr11,no_descriptor_heap'),
+                ('hybrid-dri-prime-vid-nv', '0', {'DRI_PRIME': '10de:2684'}, 'dxr11'),
+                ('hybrid-dri-prime-pci-amd', '1', {'DRI_PRIME': 'pci-0000_03_00_0', '_VKD3D_SYS_PCI_DIR': str(pci)}, 'dxr11,no_descriptor_heap'),
+                ('hybrid-dri-prime-pci-nv', '0', {'DRI_PRIME': 'pci-0000_01_00_0', '_VKD3D_SYS_PCI_DIR': str(pci)}, 'dxr11'),
+                ('hybrid-dri-prime-1-nv-boot-amd-sec', '1', {'DRI_PRIME': '1', '_VKD3D_SYS_DRM_DIR': str(drm_nv_boot)}, 'dxr11,no_descriptor_heap'),
+                ('hybrid-dri-prime-1-amd-boot-nv-sec', '0', {'DRI_PRIME': '1', '_VKD3D_SYS_DRM_DIR': str(drm_amd_boot)}, 'dxr11'),
+                ('combined-radv-icd-beats-stale-nv-mesa-select', '1', {'VK_DRIVER_FILES': '/usr/share/vulkan/icd.d/radeon_icd.x86_64.json', 'MESA_VK_DEVICE_SELECT': '10de:2684!'}, 'dxr11,no_descriptor_heap'),
+                ('combined-dri-prime-beats-mesa-select', '1', {'DRI_PRIME': '1002:744c!', 'MESA_VK_DEVICE_SELECT': '10de:2684!'}, 'dxr11,no_descriptor_heap'),
+                ('ambiguous-filter-5090-keeps-nvidia', '1', {'VKD3D_FILTER_DEVICE_NAME': '5090'}, 'dxr11'),
+                ('nodevice-select-any-value-disables-mesa', '1', {'MESA_VK_DEVICE_SELECT': '1002:744c!', 'NODEVICE_SELECT': 'true'}, 'dxr11'),
+            ]
+            for name, nvidia_on, extra_env, expected in cases:
+                with self.subTest(name=name):
+                    env = {'PATH': os.environ['PATH']}
+                    env.update(extra_env)
+                    script = f'NVIDIA_ON={nvidia_on}\n' + block + '\nprintf "%s\\n" "$VKD3D_CONFIG"\n'
+                    r = subprocess.run(['bash', '-euo', 'pipefail', '-c', script], env=env, text=True, capture_output=True)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertEqual(r.stdout.strip(), expected)
 
 if __name__=='__main__': unittest.main()

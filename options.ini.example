@@ -37,7 +37,8 @@ gamescope_args=
 vkd3d_dir=vkd3d-proton
 ; Use vkd3d_dir=proton for the runner's stock DLLs.
 VKD3D_FORCE_WAVE32=1
-VKD3D_CONFIG=dxr11,no_descriptor_heap
+; Default: dxr11 on NVIDIA (VK_EXT_descriptor_heap), dxr11,no_descriptor_heap on AMD/other.
+; VKD3D_CONFIG=dxr11,no_descriptor_heap
 ; VKD3D_SWAPCHAIN_LATENCY_FRAMES=3
 ; AMD Strix Halo graphics only: use the build in vkd3d-proton-strix-halo/ and its UMA
 ; patch, in place of vkd3d-proton/. Experimental: that build has not been run in the game.
