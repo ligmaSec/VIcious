@@ -210,7 +210,8 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 | `LARP_SKIP_PIPELINES` | unset | Skip pre-warming listed pipeline hashes. |
 | `LARP_WORKER_STACK_MB` | `64` under Wine, else system default | Stack reservation size in MiB for pipeline compilation worker threads (`0` uses the system default; capped at `1024`). |
 | `LARP_DXIL` | auto | Explicit path to `dxil.dll` for `larp translate --validate`. |
-| `LARP_HOST_MAX_WAVE` / `LARP_VIEW_LIMIT` / `LARP_EMIT_DUMP` / `LARP_WARP` | unset | Offline `larp translate` overrides (simulate wave size, view heap cap, dump emitted DXIL, or test pipelines on WARP). |
+| `LARP_HOST_MAX_WAVE` | the card's widest | `32` or `64`: the wave width shaders are translated for, if the card runs it (else ignored with a warning). `32` on AMD uses the 32-lane forms NVIDIA uses, without capping the device; under the Linux launcher it needs `VKD3D_FORCE_WAVE32=0`, since the default cap leaves the card at 32 (so `64` is ignored). With `32`, a console wave64 program that cannot be split exactly into 32-lane waves may take an approximate form that `64` translates exactly. Also read by offline `larp translate`. *(Shader-cache key through the host wave mode.)* |
+| `LARP_VIEW_LIMIT` / `LARP_EMIT_DUMP` / `LARP_WARP` | unset | Offline `larp translate` overrides (view heap cap, dump emitted DXIL, or test pipelines on WARP). |
 
 ### Input, Controllers & Audio DSP
 
