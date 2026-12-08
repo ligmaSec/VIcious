@@ -277,8 +277,8 @@ static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: 
 static CORNER: AtomicU8 = AtomicU8::new(Corner::TopLeft as u8);
 /// Which edge `Place::Bar` is drawn on (default: top).
 static BAR_EDGE: AtomicU8 = AtomicU8::new(BarEdge::Top as u8);
-/// Horizontal alignment of `Place::Bar` in Bar-only mode (default: left).
-static BAR_ALIGN: AtomicU8 = AtomicU8::new(BarAlign::Left as u8);
+/// Horizontal alignment of `Place::Bar` in Bar-only mode (default: centre).
+static BAR_ALIGN: AtomicU8 = AtomicU8::new(BarAlign::Center as u8);
 /// User scale multiplier for performance overlays in eighths (8 = 1.0x, range 4..=16 = 0.5x..=2.0x).
 static USER_SCALE_EIGHTHS: AtomicU32 = AtomicU32::new(8);
 /// Last rendered pixel height of `Place::Bar` (0 while hidden), so corner

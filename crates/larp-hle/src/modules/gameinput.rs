@@ -1760,7 +1760,7 @@ mod tests {
         perf::reset_scale();
         assert_eq!(perf::mode(), perf::Mode::Off);
         assert_eq!(perf::bar_edge(), BarEdge::Top);
-        assert_eq!(perf::bar_align(), BarAlign::Left);
+        assert_eq!(perf::bar_align(), BarAlign::Center);
         assert_eq!(perf::corner(), Corner::TopLeft);
 
         // Tap F9 -> Bar (default); F9 stripped, unrelated keys pass through.
@@ -1772,18 +1772,19 @@ mod tests {
 
         // In Bar mode: Left/Right move Left <-> Center <-> Right, Up/Down move Top <-> Bottom, no wrap/cycle.
         let _ = perf_key(vec![key(F9), key(RIGHT)]);
-        assert_eq!(perf::bar_align(), BarAlign::Center);
-        let _ = perf_key(vec![key(F9)]);
-        let _ = perf_key(vec![key(F9), key(RIGHT)]);
         assert_eq!(perf::bar_align(), BarAlign::Right);
         let _ = perf_key(vec![key(F9)]);
         let _ = perf_key(vec![key(F9), key(RIGHT)]);
         assert_eq!(perf::bar_align(), BarAlign::Right); // no wrap
         let _ = perf_key(vec![key(F9)]);
         let _ = perf_key(vec![key(F9), key(LEFT)]);
+        assert_eq!(perf::bar_align(), BarAlign::Center);
         let _ = perf_key(vec![key(F9)]);
         let _ = perf_key(vec![key(F9), key(LEFT)]);
         assert_eq!(perf::bar_align(), BarAlign::Left);
+        let _ = perf_key(vec![key(F9)]);
+        let _ = perf_key(vec![key(F9), key(LEFT)]);
+        assert_eq!(perf::bar_align(), BarAlign::Left); // no wrap
         let _ = perf_key(vec![key(F9), key(DOWN)]);
         assert_eq!(perf::bar_edge(), BarEdge::Bottom);
         let _ = perf_key(vec![key(F9), key(DOWN)]);
