@@ -838,6 +838,20 @@ struct Context {
     fsr: Option<crate::fsr::Context>,
     /// Made for XeSS: its side ([`crate::xess`]).
     xess: Option<crate::xess::Context>,
+    /// Made for none: XeSS was refused with neither FSR nor DLSS there.
+    none: bool,
+}
+
+/// What answers a context XeSS refused, by whether FSR and DLSS are ready:
+/// FSR, where it is (XeSS was asked for on a card of any maker), else DLSS,
+/// else none ([`OWN`]), and the title's own takes over at its next frame
+/// reset ([`asked_upscaler`]).
+fn xess_fallback(fsr: bool, dlss: bool) -> u32 {
+    match (fsr, dlss) {
+        (true, _) => FSR,
+        (false, true) => DLSS,
+        (false, false) => OWN,
+    }
 }
 
 /// Since the start: features made and released, the detour's answers that
@@ -955,16 +969,24 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
     let max_render = [read(desc, 0x14), read(desc, 0x18)];
     let max_upscale = [read(desc, 0x1C), read(desc, 0x20)];
     // XeSS's context is made and initialised here: one refused is said once
-    // and gives FSR's (or DLSS's) place to this context, and the next frame
-    // reset takes the fallback ([`asked_upscaler`]).
+    // and gives this context to FSR (or DLSS) where one is ready, and the
+    // next frame reset takes the fallback ([`asked_upscaler`]).
     let mut xess = None;
     if upscaler == XESS {
         match crate::xess::create(flags, max_render, max_upscale) {
             Ok(x) => xess = Some(x),
             Err(why) => {
-                tracing::error!(%why, "XeSS upscaler: refused; FSR answers in its place where it is there");
                 missing(XESS, &why);
-                upscaler = [FSR, DLSS].into_iter().find(|&u| ready(u)).unwrap_or(DLSS);
+                upscaler = xess_fallback(ready(FSR), ready(DLSS));
+                if upscaler == OWN {
+                    tracing::error!(
+                        %why,
+                        "XeSS upscaler: refused, and neither FSR nor DLSS is there; nothing upscales until the title's \
+                         next frame reset, asked for at its next frame, which takes the title's own"
+                    );
+                } else {
+                    tracing::error!(%why, fallback = name(upscaler), "XeSS upscaler: refused; another answers in its place");
+                }
             }
         }
     }
@@ -973,6 +995,9 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
             let (fsr, code) = crate::fsr::create(desc);
             (Some(fsr), code)
         }
+        // No upscaler of the layer's: the context answers its dispatches
+        // with an error until the reset ([`dispatch`]).
+        OWN => (None, FFX_ERROR),
         _ => (None, FFX_OK),
     };
     let ctx = Context {
@@ -983,6 +1008,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         refused: Mutex::new(None),
         fsr,
         xess,
+        none: upscaler == OWN,
     };
     tracing::info!(
         upscaler = name(upscaler),
@@ -1302,6 +1328,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let pre_exposure: f32 = read(desc, 0x194);
     let reset = read::<u8>(desc, 0x198) != 0;
     let dispatch_flags: u32 = read(desc, 0x1AC);
+    if ctx.none {
+        return FFX_ERROR;
+    }
     if dispatch_flags != 0 && ctx.fsr.is_none() {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -1575,5 +1604,13 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_refused_xess_context_falls_to_fsr_then_dlss_else_none() {
+        assert_eq!(xess_fallback(true, true), FSR);
+        assert_eq!(xess_fallback(true, false), FSR);
+        assert_eq!(xess_fallback(false, true), DLSS);
+        assert_eq!(xess_fallback(false, false), OWN, "no DLSS context without NGX");
     }
 }
