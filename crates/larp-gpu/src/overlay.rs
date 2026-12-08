@@ -277,7 +277,7 @@ static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: 
 static CORNER: AtomicU8 = AtomicU8::new(Corner::TopLeft as u8);
 /// Which edge `Place::Bar` is drawn on (default: top).
 static BAR_EDGE: AtomicU8 = AtomicU8::new(BarEdge::Top as u8);
-/// Horizontal alignment of `Place::Bar` in Bar-only mode (default: centre).
+/// Horizontal alignment of `Place::Bar` in every mode (default: centre).
 static BAR_ALIGN: AtomicU8 = AtomicU8::new(BarAlign::Center as u8);
 /// User scale multiplier for performance overlays in eighths (8 = 1.0x, range 4..=16 = 0.5x..=2.0x).
 static USER_SCALE_EIGHTHS: AtomicU32 = AtomicU32::new(8);
@@ -1473,16 +1473,9 @@ mod copy {
         let (x, y) = match place {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Bar => {
-                let corner_shown = SLOTS[Place::Corner as usize].shown.load(Ordering::Acquire);
-                let align = if corner_shown {
-                    match corner() {
-                        Corner::TopLeft | Corner::BottomLeft => BarAlign::Left,
-                        Corner::TopRight | Corner::BottomRight => BarAlign::Right,
-                    }
-                } else {
-                    bar_align()
-                };
-                let bx = match align {
+                // Where the user put it (F9 + arrows in Bar mode), in every
+                // mode: the Standard and Full cards do not move it.
+                let bx = match bar_align() {
                     BarAlign::Left => inset,
                     BarAlign::Center => width.saturating_sub(f.Width) / 2,
                     BarAlign::Right => width.saturating_sub(inset + f.Width),

@@ -2,7 +2,8 @@
 //! - Tap F9: cycle `Off -> Bar -> Standard -> Full -> Off`.
 //! - Hold F9 + Arrow keys:
 //!   - In `Bar` (default): `Up` / `Down` moves the single-row HUD bar between
-//!     Top and Bottom edge without looping (`Left` / `Right` are no-ops).
+//!     Top and Bottom edge, and `Left` / `Right` between left, centre and
+//!     right, without looping; it keeps that place in every mode.
 //!   - In `Standard` / `Full`: `Left` / `Right` / `Up` / `Down` moves the
 //!     telemetry card across all 4 corners without looping, automatically
 //!     clearing the top/bottom specs bar.
