@@ -1294,6 +1294,31 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        let key = (windows::core::Interface::as_raw(device) as usize, bytes.to_vec());
+        let roots = ROOTS.get_or_init(|| Roots(std::sync::Mutex::new(std::collections::HashMap::new())));
+        // Made under the map's lock, so each is made once: a few hundred
+        // in a run, against a lookup for every pipeline.
+        let mut map = roots.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(root) = map.get(&key) {
+            return Ok((root.clone(), key.1));
+        }
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+        map.insert(key.clone(), root.clone());
+        Ok((root, key.1))
     }
 }
+
+/// The host root signatures made, by device and serialized bytes: the
+/// title's tens of thousands of pipelines have a few hundred distinct ones,
+/// and each is made once instead of once per pipeline. Equal bytes are an
+/// equal layout, so pipelines that share one bind the same parameters (the
+/// draws' argument cache compares values, not root signatures). Entries are
+/// never removed: the map holds a reference to each signature for the
+/// process's life, a pipeline holds its own, and a signature holds its
+/// device, so no device address in a key can be reused by another device.
+struct Roots(std::sync::Mutex<std::collections::HashMap<(usize, Vec<u8>), ID3D12RootSignature>>);
+// SAFETY: D3D12 objects are free-threaded; the map is behind its lock.
+unsafe impl Send for Roots {}
+// SAFETY: as above.
+unsafe impl Sync for Roots {}
+static ROOTS: std::sync::OnceLock<Roots> = std::sync::OnceLock::new();
