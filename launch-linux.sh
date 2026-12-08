@@ -48,7 +48,7 @@ Optional environment variables:
   CONSOLE=series-x|series-s            Target console profile (default: series-x)
   RESOLUTION=auto|3440x1440|...        Override output resolution (LARP_RESOLUTION; auto or even WxH, 4:3..32:9)
   FOV_SCALE=1.0                        Override camera FOV multiplier 0.5-2.0 (LARP_FOV_SCALE)
-  UPSCALER=off|dlss|fsr                Override upscaler selection (LARP_UPSCALER)
+  UPSCALER=off|dlss|fsr|xess           Override upscaler selection (LARP_UPSCALER)
   FRAME_RATE=30|40|60                  Override options.ini frame_rate cap
   STREAM_BUDGET=default|<MB>           Override options.ini stream_budget
   LICENSES=ultimate,vice_city         Named offline add-ons from options.ini licenses (also LARP_LICENSES)
@@ -1672,7 +1672,7 @@ fi
 if [ "$PROBE_MODE" = 0 ]; then
   FSR_WANTED=1
   case "${USER_UPSCALER,,}" in
-    off|0|dlss|1) FSR_WANTED=0 ;;
+    off|0|dlss|1|xess|3) FSR_WANTED=0 ;;
     fsr|2) FSR_WANTED=1 ;;
     *) if [ "$NVIDIA_ON" -ne 0 ]; then FSR_WANTED=0; fi ;;
   esac
@@ -1682,6 +1682,18 @@ if [ "$PROBE_MODE" = 0 ]; then
       echo "warning: FSR is off: $FSR_CHECK_DIR/amd_fidelityfx_loader_dx12.dll is missing, so the game has no FSR upscaling or frame generation. Run ./build.sh and accept AMD's FidelityFX SDK licence to download it (add --prompt-licenses if you declined it before), or set LARP_FSR_PATH to a folder with amd_fidelityfx_loader_dx12.dll." | tee -a "$LOG" >&2
     fi
   fi
+fi
+# XeSS named as the upscaler in the environment, but its runtime is not in xess/ beside the
+# larp.exe that is run (the layer looks there): say where it comes from. FSR answers in its place.
+if [ "$PROBE_MODE" = 0 ]; then
+  case "${USER_UPSCALER:-}" in
+    [Xx][Ee][Ss][Ss]|3)
+      XESS_SR_CHECK_DIR="$(dirname "$EXE_PATH")/xess"
+      if [ ! -f "$XESS_SR_CHECK_DIR/libxess.dll" ]; then
+        echo "warning: XeSS upscaling is asked for (LARP_UPSCALER=$USER_UPSCALER), but $XESS_SR_CHECK_DIR/libxess.dll is missing, so FSR upscales in its place. It is not downloaded for you: get XeSS_SDK_3.0.2.zip from https://github.com/intel/xess/releases/tag/v3.0.2, and copy libxess.dll from its bin folder, unchanged, with its LICENSE.txt, to $XESS_SR_CHECK_DIR." | tee -a "$LOG" >&2
+      fi
+      ;;
+  esac
 fi
 # ANR or XeSS named as the frame generator in the environment, but not installed: say where it comes from.
 if [ "$PROBE_MODE" = 0 ]; then

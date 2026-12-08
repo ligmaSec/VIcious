@@ -453,12 +453,13 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             .map(f64::from),
         // One of the option's own values, by its text, or its number; off
         // also leaves the title's upscaler unhooked
-        // (`larp_gpu::dlss::wanted`). 3 is ANR and 4 XeSS, generators only.
+        // (`larp_gpu::dlss::wanted`). 3 is XeSS as the upscaler and ANR as
+        // the generator; 4 XeSS, a generator only.
         Target::Upscaler | Target::FrameGenerator => match text.trim() {
             "0" if s.target == Target::Upscaler => Some(0.0),
             "1" => Some(1.0),
             "2" => Some(2.0),
-            "3" if s.target == Target::FrameGenerator => Some(3.0),
+            "3" => Some(3.0),
             "4" if s.target == Target::FrameGenerator => Some(4.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
@@ -1578,7 +1579,10 @@ mod tests {
         for (text, value) in [("anr", Some(3.0)), (" ANR ", Some(3.0)), ("3", Some(3.0)), ("fsr", Some(2.0)), ("1", Some(1.0)), ("5", None), ("junk", None)] {
             assert_eq!(from_env(Target::FrameGenerator, text).map(|(_, v)| v), value, "{text:?}");
         }
-        assert_eq!(from_env(Target::Upscaler, "3"), None, "3 names no upscaler");
+        assert_eq!(from_env(Target::Upscaler, "3").map(|(_, v)| v), Some(3.0), "3 is XeSS as the upscaler");
+        for (text, value) in [("xess", Some(3.0)), (" XeSS ", Some(3.0)), ("fsr", Some(2.0)), ("0", Some(0.0)), ("xefg", None)] {
+            assert_eq!(from_env(Target::Upscaler, text).map(|(_, v)| v), value, "upscaler {text:?}");
+        }
         // XeSS, in the same test: the variable is the test's own.
         for (text, value) in [("xess", Some(4.0)), (" XeSS ", Some(4.0)), ("4", Some(4.0)), ("xefg", None)] {
             assert_eq!(from_env(Target::FrameGenerator, text).map(|(_, v)| v), value, "{text:?}");

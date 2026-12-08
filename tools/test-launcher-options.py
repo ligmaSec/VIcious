@@ -165,6 +165,30 @@ class OptionsTests(unittest.TestCase):
             # The runtime is looked for beside the larp.exe that is run (LARP_EXE), not in bin/.
             other=Path(folder)/'other'/'larp-test.exe'
             self.assertIn(f'{other.parent}/xess/libxess_fg.dll is missing',run('xess',str(other)).stderr)
+    def test_xess_upscaler_asked_without_its_runtime_says_where_to_get_it(self):
+        source=(ROOT/'launch-linux.sh').read_text()
+        start=source.index('# XeSS named as the upscaler in the environment')
+        end=source.index('# ANR or XeSS named as the frame generator in the environment',start)
+        with tempfile.TemporaryDirectory(dir=ROOT/'cache/build-work') as folder:
+            bin_dir=Path(folder)/'bin'
+            script='PROBE_MODE=0; LOG=/dev/null; EXE_PATH="$1"; USER_UPSCALER="${2:-}"; '+source[start:end]
+            base={'PATH':os.environ['PATH'],'HOME':os.environ['HOME']}
+            def run(upscaler,exe=None):
+                exe=exe or str(bin_dir/'larp.exe')
+                return subprocess.run(['bash','-euo','pipefail','-c',script,'test',exe,upscaler],env=base,capture_output=True,text=True)
+            for upscaler in ('xess','XeSS','3'):
+                r=run(upscaler)
+                self.assertEqual(r.returncode,0,r.stderr)
+                self.assertIn('XeSS_SDK_3.0.2.zip',r.stderr)
+                self.assertIn(f'{bin_dir}/xess/libxess.dll is missing',r.stderr)
+                self.assertIn('FSR upscales in its place',r.stderr)
+            for upscaler in ('','fsr','dlss','off','4'):
+                self.assertEqual(run(upscaler).stderr,'',upscaler)
+            runtime=bin_dir/'xess';runtime.mkdir(parents=True);(runtime/'libxess.dll').write_bytes(b'MZ')
+            self.assertEqual(run('xess').stderr,'')
+            # Looked for beside the larp.exe that is run (LARP_EXE), not in bin/.
+            other=Path(folder)/'other'/'larp-test.exe'
+            self.assertIn(f'{other.parent}/xess/libxess.dll is missing',run('xess',str(other)).stderr)
     def test_forwarded_ini_keys_do_not_depend_on_ifs(self):
         with tempfile.TemporaryDirectory(dir=ROOT/'cache/build-work') as folder:
             cfg=Path(folder)/'options.ini';cfg.write_text('sony_pad = 1\ndualsense_icons_path = /icons\n')
@@ -880,6 +904,7 @@ sys.exit(0)
             ('present_default', True, {}, False),
             ('missing_dlss_explicit', False, {'UPSCALER': 'dlss'}, False),
             ('missing_off_explicit', False, {'UPSCALER': 'off'}, False),
+            ('missing_xess_explicit', False, {'UPSCALER': 'xess'}, False),
         ]
         for name, with_fsr, extra_env, expect_warn in cases:
             with self.subTest(case=name):

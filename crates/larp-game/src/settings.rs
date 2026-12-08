@@ -34,7 +34,7 @@ pub enum Target {
     /// 2 on with boost. NVIDIA cards only ([`Target::only`]).
     Reflex,
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
-    /// title's own, 1 DLSS, 2 FSR.
+    /// title's own, 1 DLSS, 2 FSR, 3 XeSS.
     Upscaler,
     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
     /// to 1.
@@ -503,10 +503,10 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "What upscales the picture: NVIDIA DLSS (NVIDIA cards), or AMD FSR (any card: FSR 4 on the AMD cards that have it, else FSR 3.1); by default DLSS on NVIDIA, else FSR. Off: the title's own, at two thirds of the output size, which needs TAA on.",
+        about: "What upscales the picture: NVIDIA DLSS (NVIDIA cards), AMD FSR (any card: FSR 4 on the AMD cards that have it, else FSR 3.1), or Intel XeSS (xess: any card, installed by hand into bin/xess; FSR answers where it cannot start); by default DLSS on NVIDIA, else FSR. Off: the title's own, at two thirds of the output size, which needs TAA on.",
         target: Target::Upscaler,
-        // DLSS: NVIDIA's NGX, from NVIDIA's driver.
-        choices: &[c("off", 0.0), only(Vendor::Nvidia, "dlss", 1.0), c("fsr", 2.0)],
+        // DLSS: NVIDIA's NGX, from NVIDIA's driver. XeSS: any card.
+        choices: &[c("off", 0.0), only(Vendor::Nvidia, "dlss", 1.0), c("fsr", 2.0), c("xess", 3.0)],
         when: When::Reset,
         env: Some("LARP_UPSCALER"),
     },
@@ -662,7 +662,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "taa",
         page: Page::Picture,
         label: "Temporal anti-aliasing",
-        about: "The title's temporal anti-aliasing: 0 off, 1 or 2 on. Default: 0 while DLSS or FSR upscales (they smooth edges themselves), else the title's. Upscaler off needs it on.",
+        about: "The title's temporal anti-aliasing: 0 off, 1 or 2 on. Default: 0 while DLSS, FSR or XeSS upscales (they smooth edges themselves), else the title's. Upscaler off needs it on.",
         // graphics.taa: frame_settings_apply_sharpen_taa_fsr (> 0, == 1).
         target: field(0x4CC, Kind::I32),
         choices: &[c("0", 0.0), c("1", 1.0), c("2", 2.0)],
@@ -1005,6 +1005,14 @@ mod tests {
         assert_eq!(Target::Upscaler.layer_default_on(false), Some("FSR"));
         assert_eq!(Target::FrameGenerator.layer_default_on(true), Target::FrameGenerator.layer_default());
         assert_eq!(Target::Reflex.layer_default_on(false), Some("on"));
+    }
+
+    #[test]
+    fn xess_is_a_named_upscaler_and_the_default_stays() {
+        let upscaler = SETTINGS.iter().find(|s| s.key == "upscaler").unwrap();
+        let values: Vec<_> = upscaler.choices.iter().map(|c| (c.text, c.value)).collect();
+        assert_eq!(values, [("off", 0.0), ("dlss", 1.0), ("fsr", 2.0), ("xess", 3.0)]);
+        assert_eq!(Target::Upscaler.layer_default(), Some("DLSS where the card has it, else FSR"));
     }
 
     #[test]
