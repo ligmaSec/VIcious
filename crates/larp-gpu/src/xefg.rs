@@ -28,6 +28,13 @@
 //! failed setup are said once in the log and on the F10 status line, and
 //! the title's frames are presented as they are.
 //!
+//! XeLL runs in low latency mode, as XeSS-FG needs: its sleep and the
+//! simulation's and submission's markers come from [`crate::reflex`]'s
+//! places in the title's frame (the game tick, the origin event), with the
+//! frame's number there, which is also the present ID here; the end of the
+//! submission and the present's markers stand around the present's list
+//! and Present. NVIDIA's Reflex is off meanwhile.
+//!
 //! The SDK ABI and swap-chain setup are adapted from ReVIctory's
 //! GPL-3.0-or-later XeSS-FG integration and checked against the SDK 3.0.2
 //! headers (`xefg_swapchain.h`, `xefg_swapchain_d3d12.h`, `xell.h`).
@@ -36,7 +43,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
@@ -70,9 +77,6 @@ const RV_ONLY_NOW: u32 = 1;
 const UI_MODE_AUTO: u32 = 0;
 const UI_MODE_NONE: u32 = 1;
 const LOG_WARNING: u32 = 2;
-const XELL_SIMULATION_START: u32 = 0;
-const XELL_SIMULATION_END: u32 = 1;
-const XELL_RENDERSUBMIT_START: u32 = 2;
 const XELL_RENDERSUBMIT_END: u32 = 3;
 const XELL_PRESENT_START: u32 = 4;
 const XELL_PRESENT_END: u32 = 5;
@@ -171,6 +175,7 @@ struct Api {
     destroy: unsafe extern "C" fn(Handle) -> i32,
     xell_create: unsafe extern "C" fn(*mut c_void, *mut Handle) -> i32,
     xell_sleep_mode: unsafe extern "C" fn(Handle, *const SleepParams) -> i32,
+    xell_sleep: unsafe extern "C" fn(Handle, u32) -> i32,
     xell_marker: unsafe extern "C" fn(Handle, u32, u32) -> i32,
     xell_destroy: unsafe extern "C" fn(Handle) -> i32,
 }
@@ -248,6 +253,7 @@ fn load(dir: &Path) -> Result<Api, String> {
             destroy: t(find(&fg, c"xefgSwapChainDestroy")?),
             xell_create: t(find(&xell, c"xellD3D12CreateContext")?),
             xell_sleep_mode: t(find(&xell, c"xellSetSleepMode")?),
+            xell_sleep: t(find(&xell, c"xellSleep")?),
             xell_marker: t(find(&xell, c"xellAddMarkerData")?),
             xell_destroy: t(find(&xell, c"xellDestroyContext")?),
             _fg_module: fg,
@@ -288,6 +294,40 @@ const MADE_XESS: u32 = 2;
 static FAILED: Mutex<Option<String>> = Mutex::new(None);
 /// XeSS-FG was given up for the rest of the run ([`give_up`]).
 static GAVE_UP: AtomicBool = AtomicBool::new(false);
+
+/// The XeLL context of the live presentation (0: none), for the calls the
+/// title's threads make through [`crate::reflex`]: [`xell_sleep`] and
+/// [`xell_mark`]. Taken for writing before the context is destroyed.
+static XELL: RwLock<usize> = RwLock::new(0);
+
+/// XeLL's frame ID for a frame number of [`crate::reflex`]'s, which is
+/// also XeSS-FG's present ID for it.
+pub(crate) fn frame_id(frame: u64) -> u32 {
+    frame as u32
+}
+
+fn with_xell(call: impl FnOnce(&Api, Handle) -> i32) -> bool {
+    let context = XELL.read().unwrap_or_else(|e| e.into_inner());
+    match API.get() {
+        // SAFETY (the callers'): a live context, not destroyed while read.
+        Some(Ok(api)) if *context != 0 => succeeded(call(api, *context as Handle)),
+        _ => false,
+    }
+}
+
+/// XeLL's sleep before `frame`'s simulation begins (the title's update
+/// thread, before the game tick reads the pads): the first call for the
+/// frame, as Intel's guide asks with low latency mode on.
+pub(crate) fn xell_sleep(frame: u64) -> bool {
+    // SAFETY: the live context; one call for each new frame number.
+    with_xell(|api, context| unsafe { (api.xell_sleep)(context, frame_id(frame)) })
+}
+
+/// XeLL's marker `kind` (`xell_latency_marker_type_t`) for `frame`.
+pub(crate) fn xell_mark(frame: u64, kind: u32) -> bool {
+    // SAFETY: the live context.
+    with_xell(|api, context| unsafe { (api.xell_marker)(context, frame_id(frame), kind) })
+}
 
 /// XeSS-FG presents through the swap chain now.
 pub(crate) fn live() -> bool {
@@ -579,6 +619,9 @@ pub(crate) struct Presentation {
     last_diagnostic: Option<(&'static str, i32)>,
     /// The warning codes said.
     warned: Vec<i32>,
+    /// XeLL slept before the frame being presented ([`crate::reflex`]): its
+    /// markers go to XeLL under [`Self::id`].
+    slept: bool,
     /// Why the last frame with an interface plane was given no generated
     /// frame, while that is so ([`hud_handling`]).
     hud_skipped: Option<&'static str>,
@@ -672,6 +715,7 @@ impl Presentation {
             last_diagnostic: None,
             warned: Vec::new(),
             hud_skipped: None,
+            slept: false,
         };
         let params = InitParams {
             application_swap_chain: null_mut(),
@@ -711,6 +755,7 @@ impl Presentation {
         let proxy = unsafe { IDXGISwapChain4::from_raw(chain) }
             .cast::<IDXGISwapChain3>()
             .map_err(|e| format!("its swap chain is no IDXGISwapChain3 ({e})"))?;
+        *XELL.write().unwrap_or_else(|e| e.into_inner()) = made.xell as usize;
         LIVE.store(true, Ordering::Release);
         tracing::info!(
             width = desc.Width,
@@ -789,6 +834,11 @@ impl Presentation {
         self.fg = null_mut();
         LIVE.store(false, Ordering::Release);
         GENERATED.store(0, Ordering::Relaxed);
+        // No thread of the title's calls it any more once this is held.
+        let mut shared = XELL.write().unwrap_or_else(|e| e.into_inner());
+        if *shared == self.xell as usize {
+            *shared = 0;
+        }
         // SAFETY: XeSS-FG no longer uses this owned XeLL context.
         unsafe { (self.api.xell_destroy)(self.xell) };
         Some(())
@@ -801,12 +851,12 @@ impl Presentation {
         self.completion.work_added();
         let now = Instant::now();
         let interval = self.last_present.replace(now).map(|last| now.duration_since(last));
-        // SAFETY: marker IDs match the frame then presented through this proxy.
-        unsafe {
-            for marker in [XELL_SIMULATION_START, XELL_SIMULATION_END, XELL_RENDERSUBMIT_START] {
-                (self.api.xell_marker)(self.xell, self.id, marker);
-            }
-        }
+        // The present ID is XeLL's frame ID for the frame ([`crate::reflex`]
+        // numbers it at its game tick, where XeLL sleeps and its simulation
+        // and submission are marked); one of its own where it has none.
+        let (number, slept) = crate::reflex::presenting();
+        self.id = if number != 0 { frame_id(number) } else { self.id.wrapping_add(1) };
+        self.slept = slept && number != 0;
         // A frame whose interface would be interpolated (its HUD-less
         // colour cannot be used) is shown without a generated frame.
         let input = input.and_then(|input| {
@@ -898,10 +948,7 @@ impl Presentation {
             self.enable(false);
         }
         // SAFETY: the frame ID of the resources tagged above.
-        let code = unsafe {
-            (self.api.xell_marker)(self.xell, self.id, XELL_RENDERSUBMIT_END);
-            (self.api.set_present_id)(self.fg, self.id)
-        };
+        let code = unsafe { (self.api.set_present_id)(self.fg, self.id) };
         if !self.result("present ID", code) {
             self.enable(false);
         }
@@ -927,22 +974,32 @@ impl Presentation {
         }
     }
 
+    /// XeLL's marker `kind` for the frame being presented, where XeLL slept
+    /// before it (its first call for a frame ID must be the sleep).
+    fn mark(&self, kind: u32) {
+        if self.slept {
+            // SAFETY: the live context, under the presenter's lock.
+            unsafe { (self.api.xell_marker)(self.xell, self.id, kind) };
+        }
+    }
+
+    /// The present's list, the frame's last, has been sent to the queue.
+    pub(crate) fn submitted(&mut self) {
+        self.mark(XELL_RENDERSUBMIT_END);
+    }
+
     /// Right before Present on the proxy.
     pub(crate) fn present_starting(&mut self) {
-        // SAFETY: the next call is Present on this proxy.
-        unsafe { (self.api.xell_marker)(self.xell, self.id, XELL_PRESENT_START) };
+        self.mark(XELL_PRESENT_START);
     }
 
     /// Right after Present on the proxy (`success`: it returned S_OK); the
     /// frames generated to this one.
     pub(crate) fn presented(&mut self, success: bool) -> u32 {
         let mut status = PresentStatus::default();
+        self.mark(XELL_PRESENT_END);
         // SAFETY: the present for this ID has returned.
-        let code = unsafe {
-            (self.api.xell_marker)(self.xell, self.id, XELL_PRESENT_END);
-            (self.api.last_status)(self.fg, &mut status)
-        };
-        self.id = self.id.wrapping_add(1).max(1);
+        let code = unsafe { (self.api.last_status)(self.fg, &mut status) };
         let status_read = self.result("present status", code);
         let generated = if success && status_read && succeeded(status.frame_gen_result) && status.is_frame_gen_enabled != 0 {
             status.frames_presented.saturating_sub(1).min(INTERPOLATED_FRAMES)

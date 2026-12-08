@@ -13723,6 +13723,11 @@ impl Host {
                     0
                 }
             };
+            // The frame's submission ends with the present's list (XeLL's
+            // marker, `crate::xefg`).
+            if let Some(xefg) = p.xefg.as_mut() {
+                xefg.submitted();
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
             if let Some(buf) = boot_buf {
