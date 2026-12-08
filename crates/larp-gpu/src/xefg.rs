@@ -282,8 +282,11 @@ static MADE: AtomicU32 = AtomicU32::new(MADE_NONE);
 const MADE_NONE: u32 = 0;
 const MADE_PLAIN: u32 = 1;
 const MADE_XESS: u32 = 2;
-/// Why XeSS-FG was not made for the swap chain, when it was asked for.
+/// Why XeSS-FG was not made for the swap chain, when it was asked for, or
+/// was given up after it was ([`give_up`]).
 static FAILED: Mutex<Option<String>> = Mutex::new(None);
+/// XeSS-FG was given up for the rest of the run ([`give_up`]).
+static GAVE_UP: AtomicBool = AtomicBool::new(false);
 
 /// XeSS-FG presents through the swap chain now.
 pub(crate) fn live() -> bool {
@@ -315,6 +318,9 @@ pub(crate) fn conflict(streamline: bool, proxy: bool) -> Result<(), String> {
 /// Whether XeSS-FG can be made in this run, else why not: nothing else that
 /// owns the swap chain, and the runtime's files where they belong.
 pub(crate) fn offered() -> Result<(), String> {
+    if GAVE_UP.load(Ordering::Acquire) {
+        return Err(FAILED.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default());
+    }
     conflict(crate::streamline::active(), crate::fsrfg::proxy_asked())?;
     if let Some(Err(why)) = API.get() {
         return Err(why.clone());
@@ -325,6 +331,17 @@ pub(crate) fn offered() -> Result<(), String> {
 /// The host made the swap chain, with XeSS-FG under it (`xess`) or not.
 pub(crate) fn swap_chain_made(xess: bool) {
     MADE.store(if xess { MADE_XESS } else { MADE_PLAIN }, Ordering::Release);
+}
+
+/// XeSS-FG is given up for the rest of the run: its swap chain goes, and the
+/// next one is made without it (the title's frames shown as they are).
+pub(crate) fn give_up(why: &str) {
+    let why = format!("given up for the rest of the run: {why}");
+    tracing::error!("XeSS frame generation: {why}; a plain swap chain is made, and the title's frames are presented as they are");
+    *FAILED.lock().unwrap_or_else(|e| e.into_inner()) = Some(why);
+    GAVE_UP.store(true, Ordering::Release);
+    LIVE.store(false, Ordering::Release);
+    GENERATED.store(0, Ordering::Relaxed);
 }
 
 fn failed(why: String) {
@@ -678,15 +695,16 @@ impl Presentation {
     }
 
     fn after_queue_completion<T>(&mut self, action: impl FnOnce() -> T) -> Option<T> {
-        if !self.enable(false) {
-            return None;
-        }
+        // Generation starts anew after; a refusal (said) does not hold the
+        // wait up: Intel asks only for the wait.
+        self.enable(false);
         self.last_present = None;
         // Intel's sample fences the initialization queue before the proxy's
         // ResizeBuffers and before releasing the proxy and destroying the
-        // context (samples/basic_sample_frame_generation, v3.0.2). This
-        // covers the present lists that tag resources and the SDK's work on
-        // that queue; the SDK owns its internal queue's work.
+        // context (samples/basic_sample_frame_generation, v3.0.2); the guide
+        // asks that the lists that tag resources have run. This covers those
+        // and the SDK's work on that queue; the SDK owns its internal
+        // queue's work.
         let queue = &self.queue;
         let fence = &self.fence;
         self.completion.after_wait(
@@ -699,7 +717,9 @@ impl Presentation {
     }
 
     /// Runs `resize_proxy` (the proxy's ResizeBuffers) once the queue work
-    /// that involves it has completed; None if that could not be confirmed.
+    /// that involves it has completed; None if that could not be confirmed
+    /// (the card did not finish it in time): the caller then gives XeSS-FG
+    /// up ([`give_up`]) and makes a swap chain without it.
     pub(crate) fn resize<T>(&mut self, resize_proxy: impl FnOnce() -> T) -> Option<T> {
         let result = self.after_queue_completion(resize_proxy)?;
         self.completion.work_added();

@@ -13478,7 +13478,21 @@ impl Host {
             let swap_chain = &p.swap_chain;
             let resize = || unsafe { swap_chain.ResizeBuffers(BUFFERS, width, height, format, swap_chain_flags()) };
             let resized = match p.xefg.as_mut() {
-                Some(xefg) => xefg.resize(resize)?,
+                Some(xefg) => match xefg.resize(resize) {
+                    Some(resized) => resized,
+                    None => {
+                        // Retrying would hold every present back: XeSS goes
+                        // for the run, with its swap chain (released once the
+                        // card's work is done, else kept), and the next
+                        // present makes a plain one.
+                        crate::xefg::give_up(
+                            "the card did not finish the work on its swap chain in time for its buffers to be made \
+                             again for another size",
+                        );
+                        *presenter = None;
+                        return None;
+                    }
+                },
                 None => resize(),
             };
             match resized {
