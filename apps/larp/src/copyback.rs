@@ -16,8 +16,8 @@
 //! - `tex_water_uav_target_create_cpu_view_q`: a water set A or B target's
 //!   CPU pointer;
 //! - `tex_water_targets_a_clear_cpu_q`: set A's ten targets zeroed through
-//!   their pointers; replaced by nothing, a buffer is zeros until its first
-//!   copy;
+//!   their pointers; replaced by zeroing the card's textures, the buffers
+//!   being zeros until their first copy;
 //! - `tex_water_query_item_create`: a water query item, whose target has
 //!   its buffer from its making (the step below reads it two calls after
 //!   the first dispatch into it);
@@ -262,11 +262,80 @@ extern "system" fn target_create(object: u64, format: u64, width: u64, height: u
     0
 }
 
-/// In place of `tex_water_targets_a_clear_cpu_q()` 0x145EBEA10: nothing.
-/// The title zeroes set A's ten targets through their CPU pointers once,
-/// when it has made them; those pointers are readback buffers, zeros
-/// until their first copy. Its one caller tail-jumps to it.
+/// Whether set A's target objects are where the table says
+/// ([`set_a_checked`]): checked at [`install`].
+static SET_A_KNOWN: AtomicBool = AtomicBool::new(false);
+
+/// `LARP_WATER_CLEAR` (on; `=0`: set A is not zeroed, as before).
+fn water_clear_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_WATER_CLEAR").is_none_or(|v| v != "0"))
+}
+
+/// What a `mov rcx, [rip+disp32]` (`48 8B 0D`) at `at` loads from, as an
+/// offset in the image; `None` if `code` is not one.
+fn rip_load(at: usize, code: &[u8]) -> Option<usize> {
+    let [0x48, 0x8B, 0x0D, d0, d1, d2, d3] = *code else { return None };
+    (at + 7).checked_add_signed(i32::from_le_bytes([d0, d1, d2, d3]) as isize)
+}
+
+#[cfg(test)]
+#[test]
+fn rip_load_reads_only_the_load_of_rcx() {
+    assert_eq!(rip_load(0x5EB_EA22, &[0x48, 0x8B, 0x0D, 0x37, 0x58, 0x7F, 0x01]), Some(0x76B_4260));
+    assert_eq!(rip_load(0x100, &[0x48, 0x8B, 0x0D, 0xF0, 0xFF, 0xFF, 0xFF]), Some(0xF7));
+    assert_eq!(rip_load(0x100, &[0x48, 0x8B, 0x05, 0, 0, 0, 0]), None);
+    assert_eq!(rip_load(0x100, &[0x48, 0x8B, 0x0D]), None);
+}
+
+/// Whether the clear at title+`c.targets_a_clear` loads the CPU pointer
+/// (`+0x10`) of each of set A's objects the table names, at the place it
+/// names: then those objects are set A's.
+fn set_a_checked(c: &CopyBack, base: usize) -> bool {
+    c.set_a_loads.iter().zip(c.set_a_objects).all(|(&load, object)| {
+        // SAFETY: the image is mapped at `base`; seven bytes of its code.
+        let code = unsafe { std::slice::from_raw_parts((base + load) as *const u8, 7) };
+        rip_load(load, code) == Some(object + 0x10)
+    })
+}
+
+/// In place of `tex_water_targets_a_clear_cpu_q()` 0x145EBEA10. The title
+/// zeroes set A's ten targets (the shallow-water simulation around the
+/// player) through their CPU pointers once, when it has made them: its one
+/// caller, `tex_water_targets_a_create_q`, tail-jumps to it. On the console
+/// that zeroes the textures the card simulates in. Here those pointers are
+/// readback buffers, zeros until their first copy, so the card's textures
+/// are zeroed instead (`larp_hle::texevents::zeroed`), each found through
+/// its set A object as the title has it now (the object's made target, its
+/// texture, its resource object). Left as they were, the card's textures
+/// held whatever their memory had, and the simulation ran from that (foam
+/// in a ring around the player from the start). `LARP_WATER_CLEAR=0`, or
+/// set A's objects not where the table says: nothing is zeroed, as before.
 extern "system" fn targets_a_clear() -> u64 {
+    if !water_clear_on() || !SET_A_KNOWN.load(Ordering::Acquire) {
+        return 0;
+    }
+    let t = at();
+    let (mut zeroed, mut bytes) = (0, 0u64);
+    for object in t.c.set_a_objects {
+        // SAFETY: set A's object (a title global, checked at `install`)
+        // and what it points at, made by the caller just before: the chain
+        // `target_create` reads.
+        let resource = unsafe {
+            let made = get::<usize>(t.g(object));
+            let texture = if made != 0 { get::<usize>(made + 8) } else { 0 };
+            if texture != 0 { get::<usize>(texture + 0x20) } else { 0 }
+        };
+        if resource == 0 {
+            tracing::warn!(object = format_args!("title+{object:#x}"), "copies back: a water set A target has no resource; not zeroed");
+            continue;
+        }
+        match larp_hle::texevents::zeroed(resource) {
+            Ok(n) => (zeroed, bytes) = (zeroed + 1, bytes + n),
+            Err(why) => tracing::warn!(resource, why, "copies back: a water set A target not zeroed"),
+        }
+    }
+    tracing::info!(targets = zeroed, bytes, "copies back: water set A zeroed on the card");
     0
 }
 
@@ -547,6 +616,16 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
              (copies back)",
             site.rva
         ));
+    }
+    if water_clear_on() {
+        let known = set_a_checked(&c, base);
+        if !known {
+            tracing::warn!(
+                "copies back: tex_water_targets_a_clear_cpu_q does not load set A's pointers where the table says; \
+                 set A is not zeroed on the card"
+            );
+        }
+        SET_A_KNOWN.store(known, Ordering::Release);
     }
     let _ = AT.set(At { c, base });
     // SAFETY: a direct call of this exact image, compared above; the hook

@@ -486,6 +486,13 @@ pub struct CopyBack {
     pub set_b: WaterSetB,
     pub set_a_sample: Function,
     pub set_a_pointers: &'static [usize],
+    /// Water set A's ten target objects (title globals; `+0` the made
+    /// target, whose `+8` texture has its resource object at `+0x20`), in
+    /// the order `tex_water_targets_a_clear_cpu_q` zeroes them, and the
+    /// `mov rcx, [rip+disp32]` in that function that loads each one's CPU
+    /// pointer (`+0x10`), checked before the objects are trusted.
+    pub set_a_objects: [usize; 10],
+    pub set_a_loads: [usize; 10],
 }
 
 /// A direct call in title code: where it is and its five bytes.
@@ -1976,6 +1983,16 @@ const HOOKS: &[Hooks] = &[Hooks {
         // push r15, r14, r13.
         set_a_sample: Function { rva: 0x124_E100, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
         set_a_pointers: &[0x20, 0x38, 0x60, 0x78, 0xA0, 0xB8],
+        // `tex_water_targets_a_create_q` (title+0x1D9_57B0) makes these,
+        // then tail-jumps to the clear.
+        set_a_objects: [
+            0x76B_4250, 0x76B_42F0, 0x76B_4270, 0x76B_4310, 0x76B_4290, 0x76B_4330, 0x76B_42B0, 0x76B_4350, 0x76B_42D0,
+            0x76B_4370,
+        ],
+        set_a_loads: [
+            0x5EB_EA22, 0x5EB_EA46, 0x5EB_EA6A, 0x5EB_EA8E, 0x5EB_EAB2, 0x5EB_EAD6, 0x5EB_EAFA, 0x5EB_EB1E, 0x5EB_EB42,
+            0x5EB_EB66,
+        ],
     }),
     mip_counts: Some(MipCounts {
         // push r15, r14, r13.
