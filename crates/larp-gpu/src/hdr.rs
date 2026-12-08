@@ -708,6 +708,35 @@ pub(crate) fn record(
     format: DXGI_FORMAT,
     planes: &[Plane],
 ) -> bool {
+    draw(host, list, back, size, format, planes, true)
+}
+
+/// [`record`] of the picture alone (`picture`), for the scene without the
+/// title's interface (XeSS frame generation's HUD-less colour,
+/// `crate::xefg`) before the present's [`record`] of all planes: its colour
+/// space is not logged as the present's.
+pub(crate) fn record_scene(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    picture: Plane,
+) -> bool {
+    draw(host, list, back, size, format, &[picture], false)
+}
+
+/// [`record`]; `say_spaces`: the planes are the present's, whose colour
+/// spaces are logged when they change.
+fn draw(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    planes: &[Plane],
+    say_spaces: bool,
+) -> bool {
     let Some((base, overs)) = planes.split_first() else { return false };
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format) else { return false };
@@ -717,7 +746,9 @@ pub(crate) fn record(
             tracing::warn!(planes = planes.len(), "HDR: more than three planes; the later ones are not shown (said once)");
         }
     }
-    spaces_said(planes);
+    if say_spaces {
+        spaces_said(planes);
+    }
     let c = look();
     let hdr10 = HDR10.load(Ordering::Relaxed);
     if overs.iter().take(2).any(|o| decode(o.2, o.1) & (DECODE_STUDIO | DECODE_STUDIO8) != 0) {

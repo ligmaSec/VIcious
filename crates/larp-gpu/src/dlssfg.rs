@@ -947,6 +947,13 @@ pub(crate) struct Hudless<'a> {
     pub state: D3D12_RESOURCE_STATES,
 }
 
+/// A present through XeSS's swap chain would hand it a dispatch's inputs
+/// ([`tag_xess`]): frames are asked for and a dispatch's are waiting. Only
+/// then is the scene drawn without the interface for it.
+pub(crate) fn xess_inputs_waiting() -> bool {
+    asked() > 0 && held(&SUBMITTED).is_some()
+}
+
 /// At a present through XeSS's swap chain: hands `presenter` the inputs of
 /// the dispatch last submitted, on `list` (the present's, open) for the
 /// title's `frame`, presented at `output`; or nothing to generate where

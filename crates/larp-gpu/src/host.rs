@@ -13625,9 +13625,11 @@ impl Host {
             // laid over the generated frame, not generated. Once a frame; a
             // frame read back at once, or stretched to the window's shape,
             // or the boot screen, is given none.
-            let has_xess = p.xefg.is_some();
             let stretched = u64::from(own.0) * u64::from(height) != u64::from(own.1) * u64::from(width);
-            let mut xess = p.xefg.as_mut().map(|x| (x, read_now || stretched || booting));
+            let plain = read_now || stretched || booting;
+            // The scene drawn alone first, only for a frame XeSS generates to.
+            let scene_for_xess = p.xefg.is_some() && !plain && crate::dlssfg::xess_inputs_waiting();
+            let mut xess = p.xefg.as_mut().map(|x| (x, plain));
             // An interface plane is laid over the picture: a frame tagged
             // without the scene before it gets no generated frame.
             let hud = !over.is_empty();
@@ -13659,8 +13661,8 @@ impl Host {
                         // The HDR pass draws all planes at once: for XeSS the
                         // scene alone first, then all of them over it.
                         if !over.is_empty()
-                            && has_xess
-                            && crate::hdr::record(self, list, &back, [width, height], format, &planes[..1])
+                            && scene_for_xess
+                            && crate::hdr::record_scene(self, list, &back, [width, height], format, planes[0])
                         {
                             tag(Some(scene()));
                         }
