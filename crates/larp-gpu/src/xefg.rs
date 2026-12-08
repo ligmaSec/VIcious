@@ -433,7 +433,10 @@ pub(crate) fn dispatch_matrices(render: [u32; 2], planes: [f32; 2], fov: f32) ->
 pub(crate) struct Frame<'a> {
     pub depth: &'a ID3D12Resource,
     pub motion: &'a ID3D12Resource,
-    /// The scene without the title's interface, its size and what it is.
+    /// The title lays an interface plane over the scene.
+    pub hud: bool,
+    /// The scene without the title's interface, its size and what it is;
+    /// None with `hud` where it could not be drawn.
     pub hudless: Option<(&'a ID3D12Resource, [u32; 2], &'static str)>,
     pub render: [u32; 2],
     pub view: [f32; 16],
@@ -802,7 +805,7 @@ impl Presentation {
         // colour cannot be used) is shown without a generated frame.
         let input = input.and_then(|input| {
             let compose = self.api.set_ui_composition.is_some();
-            let hud = hud_handling(input.hudless.is_some(), compose, || {
+            let hud = hud_handling(input.hud, compose, || {
                 let Some((resource, size, _)) = input.hudless else { return false };
                 // SAFETY: the caller transitioned and holds this texture for
                 // the list; RV_ONLY_NOW: the SDK records its copy on it.

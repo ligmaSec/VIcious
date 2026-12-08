@@ -13628,9 +13628,12 @@ impl Host {
             let has_xess = p.xefg.is_some();
             let stretched = u64::from(own.0) * u64::from(height) != u64::from(own.1) * u64::from(width);
             let mut xess = p.xefg.as_mut().map(|x| (x, read_now || stretched || booting));
+            // An interface plane is laid over the picture: a frame tagged
+            // without the scene before it gets no generated frame.
+            let hud = !over.is_empty();
             let mut tag = |hudless: Option<crate::dlssfg::Hudless<'_>>| {
                 if let Some((x, plain)) = xess.take() {
-                    crate::dlssfg::tag_xess(self, x, copy, frame, [width, height], plain, hudless);
+                    crate::dlssfg::tag_xess(self, x, copy, frame, [width, height], plain, hud, hudless);
                 }
             };
             let mut boot_buf = None;

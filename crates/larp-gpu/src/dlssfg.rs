@@ -952,7 +952,9 @@ pub(crate) struct Hudless<'a> {
 /// title's `frame`, presented at `output`; or nothing to generate where
 /// there are none, the frame is `plain` (read back, stretched), or they do
 /// not fit what XeSS is told at its creation (inverted depth, unjittered
-/// motion vectors at the render size).
+/// motion vectors at the render size). `hud`: the title lays an interface
+/// plane over the picture, kept out where `hudless` is the scene before it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn tag_xess(
     host: &Host,
     presenter: &mut crate::xefg::Presentation,
@@ -960,6 +962,7 @@ pub(crate) fn tag_xess(
     frame: u64,
     output: [u32; 2],
     plain: bool,
+    hud: bool,
     hudless: Option<Hudless<'_>>,
 ) {
     let inputs = held(&SUBMITTED).take();
@@ -1013,6 +1016,7 @@ pub(crate) fn tag_xess(
         Some(crate::xefg::Frame {
             depth: textures[0],
             motion: textures[1],
+            hud,
             hudless: hudless.as_ref().map(|h| (h.back, output, "the scene before the title's interface plane")),
             render: inputs.render,
             view,
