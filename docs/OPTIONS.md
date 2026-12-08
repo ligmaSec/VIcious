@@ -35,7 +35,7 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 | Flag | Purpose |
 |---|---|
 | `--diag` | Build the `diag` profile (`--features diagnostics`, enables `F7`/`F8` capture/recording and extra debug checks) into `target/x86_64-pc-windows-msvc/diag/larp.exe`. |
-| `--deploy <dir>` | Install `larp.exe` (plus `d3dcompiler_47.dll` and fetched `fsr/`, `dlss/`, `streamline/` folders if present) into `<dir>`. |
+| `--deploy <dir>` | Install `larp.exe`, its replacement shaders (`shader-replace/`, replaced as a whole) and `d3dcompiler_47.dll` and fetched `fsr/`, `dlss/`, `streamline/` folders if present into `<dir>`. |
 | `--reinstall` | Re-download/reinstall the optional FSR, DLSS, and Streamline DLLs. |
 | `--prompt-licenses` | Ask interactive license prompts again, even if previously declined in `deps/.licenses`. |
 | `-h`, `--help` | Print build script usage and exit. |
