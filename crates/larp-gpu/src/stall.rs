@@ -267,7 +267,13 @@ pub(crate) fn start() {
                     (frame, since, said) = (now, std::time::Instant::now(), 0);
                     continue;
                 }
-                let s = since.elapsed().as_secs();
+                // A removed device stops frames for good: said within a
+                // second, before the title's own watchdog ends the run.
+                let stalled = since.elapsed();
+                if stalled >= std::time::Duration::from_secs(1) {
+                    crate::host::end_if_removed(stalled);
+                }
+                let s = stalled.as_secs();
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
                     said += 1;
                     say(&format!("no frame begun for {s} s (frame {frame})"));
