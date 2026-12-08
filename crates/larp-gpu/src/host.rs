@@ -13047,8 +13047,13 @@ impl Host {
         // For custom/ultrawide outputs, keep the swap chain at the scene's own
         // dimensions rather than scaling it up to a supersampled UI overlay
         // plane (avoids double-resampling the 3D scene and running frame
-        // generation at 5160x2160+ for a 3440x1440 output).
-        let (width, height) = if crate::dxgi::custom_output().is_some() {
+        // generation at 5160x2160+ for a 3440x1440 output). Likewise under
+        // AMD's frame generation swap chain (`FSR_FG_PROXY=1`): it generates
+        // at the picture's size and its present callback copies each picture
+        // whole into the swap chain's buffer, so a buffer of the 4K UI
+        // plane's size under a smaller output got black generated frames.
+        // The callback scales the planes down to the buffer itself.
+        let (width, height) = if crate::dxgi::custom_output().is_some() || crate::fsrfg::proxy_asked() {
             own
         } else {
             over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)))
