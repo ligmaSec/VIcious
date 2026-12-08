@@ -310,13 +310,26 @@ pub fn answers() -> bool {
     upscaler_of(taken()) != OWN
 }
 
-/// The render size on the path DLSS or FSR answers for an output of `width` x
-/// `height`: each side the scale taken of the output's, to the nearest
-/// line of the title's grid ([`GRID`]) that is not past the output's.
+/// The render size on the path DLSS, FSR or XeSS answers for an output of
+/// `width` x `height`: each side the scale taken of the output's, to the
+/// nearest line of the title's grid ([`GRID`]) that is not past the
+/// output's. For XeSS not below a line holding the output's side over
+/// [`crate::xess::MOST_SCALING`]: no preset of XeSS's takes a smaller one
+/// (2560x1440 at a third would round to 848x480, past ultra performance).
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = f64::from(f32::from_bits(taken() as u32));
+    let taken = taken();
+    let most = (upscaler_of(taken) == XESS).then_some(crate::xess::MOST_SCALING);
+    render_size_of(width, height, f64::from(f32::from_bits(taken as u32)), most)
+}
+
+/// [`render_size`] for a scale of `scale` and the most the upscaler takes
+/// a render size smaller by (`None`: any).
+fn render_size_of(width: i32, height: i32, scale: f64, most: Option<f64>) -> (i32, i32) {
     let side = |output: i32| {
-        let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
+        let mut lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
+        if let Some(most) = most {
+            lines = lines.max((f64::from(output) / most / f64::from(GRID)).ceil() as i32);
+        }
         lines.min(output / GRID).max(1) * GRID
     };
     (side(width), side(height))
@@ -1335,12 +1348,16 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
     }
     if let Some(xess) = &ctx.xess {
+        // `FfxApiResource`'s state, after its resource and description.
+        const _: () = assert!(std::mem::offset_of!(crate::ffx::Resource, state) == 0x28);
+        let state = |offset: usize| read::<u32>(desc, offset + 0x28);
         let inputs = crate::xess::Inputs {
             color,
             depth,
             vectors,
             exposure,
             output: out,
+            states: [state(0x18), state(0x48), state(0x78), state(0xA8), state(0x138)],
             jitter,
             vectors_scale: scale,
             render,
@@ -1350,7 +1367,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             planes: [read(desc, 0x19C), read(desc, 0x1A0)],
             fov: read(desc, 0x1A4),
         };
-        return crate::xess::dispatch(xess, ctx.flags, ctx.max_render, &inputs, title_list);
+        return crate::xess::dispatch(xess, ctx.flags, &inputs, title_list);
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
     let mut code = FFX_ERROR;
@@ -1533,4 +1550,30 @@ pub(crate) fn report(frames: f64) {
         RELEASED.load(Relaxed),
         FORCED.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xess_render_sizes_stay_in_its_presets_range() {
+        // A third of 2560x1440 rounds to 848x480 on the grid: 3.02 times
+        // smaller across, which no XeSS preset takes; XeSS's path asks the
+        // next line up.
+        assert_eq!(render_size_of(2560, 1440, 1.0 / 3.0, None), (848, 480));
+        assert_eq!(render_size_of(2560, 1440, 1.0 / 3.0, Some(3.0)), (864, 480));
+        for (w, h) in [(2560, 1440), (3840, 2160), (1920, 1080), (3440, 1440), (1280, 720)] {
+            for scale in [1.0 / 3.0, 0.4, 0.5, 0.59, 2.0 / 3.0, 1.0] {
+                let (rw, rh) = render_size_of(w, h, scale, Some(3.0));
+                assert!(f64::from(w) / f64::from(rw) <= 3.0 && f64::from(h) / f64::from(rh) <= 3.0, "{w}x{h} at {scale}");
+                assert!(rw <= w && rh <= h, "{w}x{h} at {scale}");
+                // Where the nearest line is in range, it is kept.
+                let plain = render_size_of(w, h, scale, None);
+                if f64::from(w) / f64::from(plain.0) <= 3.0 && f64::from(h) / f64::from(plain.1) <= 3.0 {
+                    assert_eq!((rw, rh), plain, "{w}x{h} at {scale}");
+                }
+            }
+        }
+    }
 }

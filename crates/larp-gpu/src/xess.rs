@@ -19,23 +19,40 @@
 //! pre-exposure divided out by XeSS's exposure multiplier, the context's
 //! flags as XeSS's init flags ([`init_flags`]), the title's reset as a
 //! history reset, and the title's render and output sizes as the input and
-//! output sizes. XeSS's quality preset is the one whose range of input
-//! sizes holds the render size ([`presets_for`], checked with the runtime's
-//! own `xessGetOptimalInputResolution`). XeSS has no sharpening: the
-//! layer's ([`crate::sharpen`]) runs on its picture as on DLSS's.
+//! output sizes. Each resource the title states in another state than XeSS
+//! reads or writes it in (inputs non-pixel shader resources, the output
+//! unordered access) is moved for the execution and back, as FSR's
+//! dispatch does (`crate::fsr`). XeSS's quality preset is the first whose
+//! range of input sizes holds the render size ([`presets_for`], checked
+//! with the runtime's own `xessGetOptimalInputResolution`); the render
+//! size on XeSS's path is never below the widest range's least
+//! ([`MOST_SCALING`], `crate::dlss::render_size`), and a size no preset
+//! takes is refused, not tried. XeSS has no sharpening: the layer's
+//! ([`crate::sharpen`]) runs on its picture as on DLSS's.
 //!
 //! An XeSS context is made and initialised for one output size, render
 //! range and set of flags ([`Feature`]); a change makes another, and the
 //! one before is destroyed when the last host list that recorded it has
-//! run ([`crate::host::HostList::hold`]), as XeSS asks. The SDK is not
-//! thread-safe: every call goes under one lock. A runtime that is missing,
-//! refuses the adapter or fails to initialise is said once in the log and
-//! on the F10 status line, and FSR answers in its place (`crate::dlss`).
+//! run ([`crate::host::HostList::hold`]), as XeSS asks.
+//!
+//! XeSS-SR is not thread-safe, and its guide asks every call to be made on
+//! the thread that initialised it (`xess_sr_developer_guide_english.md`,
+//! "Thread safety"). The title makes its context, dispatches and destroys
+//! it on threads of its own, and a context's last share goes with a host
+//! list recycled on any thread. So every call into the runtime is made on
+//! one thread of the layer's ([`call`], [`later`]): the caller waits for the
+//! answer (loading and probing, making a context, an execution recorded
+//! into the caller's open list), except a context's destruction, which is
+//! queued behind every call before it.
+//!
+//! A runtime that is missing, refuses the adapter or fails to initialise is
+//! said once in the log and on the F10 status line, and FSR answers in its
+//! place (`crate::dlss`).
 
 use std::ffi::{CStr, c_char, c_void};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 use windows::core::Interface;
 
@@ -43,6 +60,10 @@ use crate::object::This;
 
 /// The runtime's DLL, by the SDK's own name.
 pub(crate) const DLL: &str = "libxess.dll";
+
+/// The most any quality preset scales by (ultra performance, XeSS 1.3+):
+/// no preset takes a render size smaller than the output's by more.
+pub(crate) const MOST_SCALING: f64 = 3.0;
 
 // xess.h (XeSS SDK 3.0.2).
 const SUCCESS: i32 = 0;
@@ -166,21 +187,98 @@ struct Api {
 }
 
 // SAFETY: function pointers into a module loaded for the run; every call
-// is made under [`LOCK`].
+// is made on XeSS's thread ([`call`]).
 unsafe impl Send for Api {}
 // SAFETY: as above.
 unsafe impl Sync for Api {}
 
-/// The runtime, at the first ask ([`prepare`]): loaded and a context made
-/// on the host device, or why not.
+/// The runtime, at the first ask ([`prepare`], on XeSS's thread), or why
+/// not.
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 
-/// XeSS-SR is not thread-safe (`xess_sr_developer_guide_english.md`,
-/// "Thread safety"): every call into it goes under this.
-static LOCK: Mutex<()> = Mutex::new(());
+/// [`prepare`] made a context on the host device: XeSS can answer.
+static READY: AtomicBool = AtomicBool::new(false);
 
-fn lock() -> MutexGuard<'static, ()> {
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+fn api() -> Option<&'static Api> {
+    API.get().and_then(|a| a.as_ref().ok())
+}
+
+/// A value handed to XeSS's thread for a call the sender waits for (or, for
+/// a context's destruction, one nothing else uses again): raw pointers the
+/// runtime takes. Taken out whole ([`Sent::get`]) so a closure moves the
+/// wrapper, not the pointer.
+#[derive(Clone, Copy)]
+struct Sent<T>(T);
+
+// SAFETY: see the type's comment: each is used by one thread at a time.
+unsafe impl<T> Send for Sent<T> {}
+
+impl<T> Sent<T> {
+    fn get(self) -> T {
+        self.0
+    }
+}
+
+type Job = Box<dyn FnOnce() + Send>;
+
+/// The one thread every call into the runtime is made on (module comment).
+struct Worker {
+    jobs: mpsc::Sender<Job>,
+    id: std::thread::ThreadId,
+}
+
+static WORKER: OnceLock<Result<Worker, String>> = OnceLock::new();
+
+fn worker() -> Result<&'static Worker, String> {
+    WORKER
+        .get_or_init(|| {
+            let (jobs, queue) = mpsc::channel::<Job>();
+            std::thread::Builder::new()
+                .name("larp XeSS".to_owned())
+                .spawn(move || {
+                    // It records into the title's lists, as a frame thread.
+                    crate::host::frame_thread();
+                    for job in queue {
+                        job();
+                    }
+                })
+                .map(|thread| Worker { jobs, id: thread.thread().id() })
+                .map_err(|e| format!("XeSS's thread did not start ({e})"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+fn on_worker() -> bool {
+    WORKER.get().and_then(|w| w.as_ref().ok()).is_some_and(|w| w.id == std::thread::current().id())
+}
+
+const GONE: &str = "XeSS's thread has ended";
+
+/// Runs `job` on XeSS's thread and waits for its answer.
+fn call<R: Send + 'static>(job: impl FnOnce() -> R + Send + 'static) -> Result<R, String> {
+    if on_worker() {
+        return Ok(job());
+    }
+    let (answer, answered) = mpsc::sync_channel(1);
+    worker()?
+        .jobs
+        .send(Box::new(move || {
+            let _ = answer.send(job());
+        }))
+        .map_err(|_| GONE.to_owned())?;
+    answered.recv().map_err(|_| GONE.to_owned())
+}
+
+/// Runs `job` on XeSS's thread after every call sent before it, not
+/// waiting.
+fn later(job: impl FnOnce() + Send + 'static) {
+    if on_worker() {
+        return job();
+    }
+    if let Ok(w) = worker() {
+        let _ = w.jobs.send(Box::new(job));
+    }
 }
 
 /// Since the start: contexts made, destroyed and refused; since the last
@@ -296,29 +394,38 @@ fn describe(call: &str, code: i32) -> String {
     format!("{call} returned {code} ({})", result_name(code))
 }
 
-/// A context of the runtime's, destroyed with this.
+/// A context of the runtime's, destroyed with this on XeSS's thread, after
+/// every call sent there before.
 struct Handled(Handle);
 
 impl Drop for Handled {
     fn drop(&mut self) {
-        let Some(Ok(api)) = API.get() else { return };
-        let _held = lock();
-        // SAFETY: a context of the runtime's, used by nothing still to run.
-        let code = unsafe { (api.destroy)(self.0) };
-        if !succeeded(code) {
-            tracing::warn!(code, "XeSS upscaler: a context could not be destroyed");
-        }
-        DESTROYED.fetch_add(1, Relaxed);
+        let handle = Sent(self.0);
+        later(move || {
+            let Some(api) = api() else { return };
+            // SAFETY: a context of the runtime's, used by nothing still to
+            // run (its lists have run, its calls were sent before this).
+            let code = unsafe { (api.destroy)(handle.get()) };
+            if !succeeded(code) {
+                tracing::warn!(code, "XeSS upscaler: a context could not be destroyed");
+            }
+            DESTROYED.fetch_add(1, Relaxed);
+        });
     }
 }
 
-/// A context made on the host device, not initialised.
-fn create_context(api: &Api) -> Result<Handled, String> {
+/// The host device, as the runtime takes it.
+fn device() -> Result<Sent<*mut c_void>, String> {
     let host = crate::host::host().ok_or("no host D3D12 device")?;
+    Ok(Sent(host.device.as_raw()))
+}
+
+/// A context made on the host device `device`, not initialised. On XeSS's
+/// thread.
+fn create_context(api: &Api, device: *mut c_void) -> Result<Handled, String> {
     let mut handle = std::ptr::null_mut();
-    let _held = lock();
     // SAFETY: the export, the live host device and an out pointer.
-    let code = unsafe { (api.create)(host.device.as_raw(), &mut handle) };
+    let code = unsafe { (api.create)(device, &mut handle) };
     if !succeeded(code) || handle.is_null() {
         REFUSED.fetch_add(1, Relaxed);
         return Err(describe("xessD3D12CreateContext", code));
@@ -332,53 +439,55 @@ fn create_context(api: &Api) -> Result<Handled, String> {
 
 /// Loads the runtime and makes a context on the host device, before the
 /// title runs; the context is destroyed again. Ok: the line to print; Err:
-/// why XeSS is not used.
+/// why XeSS is not used. [`ready`] from then on says which.
 pub fn prepare() -> Result<String, String> {
     let _zone = larp_tracy::zone!("upscaler: XeSS prepare");
-    let api = API.get_or_init(|| load(&crate::xefg::folder()?)).as_ref().map_err(Clone::clone)?;
-    let probe = create_context(api)?;
-    let driver = {
-        let _held = lock();
+    // The host device on this thread: it is made where the others are.
+    let device = device()?;
+    let line = call(move || -> Result<String, String> {
+        let api = API.get_or_init(|| load(&crate::xefg::folder()?)).as_ref().map_err(Clone::clone)?;
+        let probe = create_context(api, device.get())?;
         // SAFETY: a live context.
-        unsafe { (api.optimal_driver)(probe.0) }
-    };
-    drop(probe);
-    let v = &api.version;
-    Ok(format!(
-        "{} {}.{}.{}{}",
-        api.path,
-        v.major,
-        v.minor,
-        v.patch,
-        if driver == SUCCESS { String::new() } else { format!(" ({})", result_name(driver)) }
-    ))
+        let driver = unsafe { (api.optimal_driver)(probe.0) };
+        drop(probe);
+        let v = &api.version;
+        Ok(format!(
+            "{} {}.{}.{}{}",
+            api.path,
+            v.major,
+            v.minor,
+            v.patch,
+            if driver == SUCCESS { String::new() } else { format!(" ({})", result_name(driver)) }
+        ))
+    })??;
+    READY.store(true, Relaxed);
+    Ok(line)
 }
 
-/// XeSS can answer: [`prepare`] loaded the runtime and made a context.
+/// XeSS can answer: [`prepare`] loaded the runtime and made a context on
+/// the host device.
 pub fn ready() -> bool {
-    API.get().is_some_and(Result::is_ok)
+    READY.load(Relaxed)
 }
 
 /// The runtime's version, once loaded.
 pub fn version() -> Option<String> {
-    match API.get() {
-        Some(Ok(api)) => Some(format!("{}.{}.{}", api.version.major, api.version.minor, api.version.patch)),
-        _ => None,
-    }
+    api().map(|api| format!("{}.{}.{}", api.version.major, api.version.minor, api.version.patch))
 }
 
 /// The quality presets in the order they are tried for a render size of
 /// `ratio` of the output's (output over render): native anti-aliasing at
 /// 1:1, else the presets whose range of input sizes reaches down to it
-/// (XeSS 1.3+: up to 1.5, 1.7, 2.0, 2.3 and 3.0 times smaller), the
-/// nearest first, then the rest from the smallest input up.
+/// (XeSS 1.3+: from the output size down to 1.5, 1.7, 2.0, 2.3 and 3.0
+/// times smaller), the nearest first, then the rest from the smallest input
+/// up. The runtime's answer for each decides ([`make_feature`]).
 fn presets_for(ratio: f32) -> Vec<u32> {
     const RANGES: [(u32, f32); 5] = [
         (QUALITY_ULTRA_QUALITY, 1.5),
         (QUALITY_QUALITY, 1.7),
         (QUALITY_BALANCED, 2.0),
         (QUALITY_PERFORMANCE, 2.3),
-        (QUALITY_ULTRA_PERFORMANCE, 3.0),
+        (QUALITY_ULTRA_PERFORMANCE, MOST_SCALING as f32),
     ];
     // A size on the title's grid lies a little to either side of its mode.
     const SLACK: f32 = 0.01;
@@ -446,6 +555,9 @@ pub(crate) struct Inputs {
     pub(crate) vectors: This,
     pub(crate) exposure: This,
     pub(crate) output: This,
+    /// The states the title gives colour, depth, motion vectors, exposure
+    /// and output in (`FfxApiResourceState` bits).
+    pub(crate) states: [u32; 5],
     pub(crate) jitter: [f32; 2],
     pub(crate) vectors_scale: [f32; 2],
     pub(crate) render: [u32; 2],
@@ -471,6 +583,17 @@ impl Made {
     fn takes(&self, render: [u32; 2]) -> bool {
         (0..2).all(|i| (self.least[i]..=self.most[i]).contains(&render[i]))
     }
+
+    /// The exposure texture is read: XeSS was told so at its init.
+    fn reads_exposure_texture(&self) -> bool {
+        self.flags & INIT_EXPOSURE_SCALE_TEXTURE != 0
+    }
+}
+
+/// Of the presets' answers in the order tried, the first whose range takes
+/// `render`; none where no preset does (XeSS would refuse the execution).
+fn first_taking(answers: impl IntoIterator<Item = Made>, render: [u32; 2]) -> Option<Made> {
+    answers.into_iter().find(|made| made.takes(render))
 }
 
 /// An initialised XeSS context. Destroyed when the last share goes: the
@@ -484,47 +607,42 @@ struct Feature {
     set: Mutex<Option<[u32; 3]>>,
 }
 
-// SAFETY: a runtime context used only under [`LOCK`].
+// SAFETY: a runtime context used only on XeSS's thread.
 unsafe impl Send for Feature {}
 // SAFETY: as above.
 unsafe impl Sync for Feature {}
 
-/// Makes and initialises a context for an output of `output`, render sizes
-/// up to `render` and `flags`: the first preset ([`presets_for`]) whose
-/// range of input sizes (the runtime's own answer) holds `render`.
-fn make_feature(api: &Api, render: [u32; 2], output: [u32; 2], flags: u32) -> Result<Feature, String> {
+/// Makes and initialises a context for an output of `output`, a render
+/// size of `render` and `flags`: the first preset ([`presets_for`]) whose
+/// range of input sizes (the runtime's own answer) holds `render`. None
+/// holding it is refused: the size would be refused at every execution.
+fn make_feature(render: [u32; 2], output: [u32; 2], flags: u32) -> Result<Feature, String> {
     let _zone = larp_tracy::zone!("upscaler: make the XeSS context");
-    let handle = create_context(api)?;
+    let device = device()?;
+    // Init compiles XeSS's kernels and blocks: the watchdog is fed.
+    let _fed = crate::pipeline::Feeding::new();
+    call(move || make_feature_here(device.get(), render, output, flags))?
+}
+
+/// [`make_feature`], on XeSS's thread.
+fn make_feature_here(device: *mut c_void, render: [u32; 2], output: [u32; 2], flags: u32) -> Result<Feature, String> {
+    let api = api().ok_or("the runtime is not loaded")?;
+    let handle = create_context(api, device)?;
     let out = Size { x: output[0], y: output[1] };
     let ratio = output[0] as f32 / render[0].max(1) as f32;
-    let mut chosen = None;
-    {
-        let _held = lock();
-        for quality in presets_for(ratio) {
-            let (mut optimal, mut least, mut most) = (Size::default(), Size::default(), Size::default());
-            // SAFETY: a live context and writable sizes.
-            let code = unsafe { (api.optimal_input)(handle.0, &out, quality, &mut optimal, &mut least, &mut most) };
-            if !succeeded(code) {
-                continue;
-            }
-            let made = Made { output, flags, quality, least: [least.x, least.y], most: [most.x, most.y] };
-            if made.takes(render) {
-                chosen = Some(made);
-                break;
-            }
-            chosen.get_or_insert(made);
-        }
-    }
-    let Some(made) = chosen else { return Err("xessGetOptimalInputResolution gave no preset".to_owned()) };
-    if !made.takes(render) {
-        tracing::warn!(
-            render = format_args!("{}x{}", render[0], render[1]),
-            output = format_args!("{}x{}", output[0], output[1]),
-            least = format_args!("{}x{}", made.least[0], made.least[1]),
-            most = format_args!("{}x{}", made.most[0], made.most[1]),
-            "XeSS upscaler: no preset's input range holds the render size; the nearest is tried"
-        );
-    }
+    let answers = presets_for(ratio).into_iter().filter_map(|quality| {
+        let (mut optimal, mut least, mut most) = (Size::default(), Size::default(), Size::default());
+        // SAFETY: a live context and writable sizes.
+        let code = unsafe { (api.optimal_input)(handle.0, &out, quality, &mut optimal, &mut least, &mut most) };
+        succeeded(code).then_some(Made { output, flags, quality, least: [least.x, least.y], most: [most.x, most.y] })
+    });
+    let Some(made) = first_taking(answers, render) else {
+        REFUSED.fetch_add(1, Relaxed);
+        return Err(format!(
+            "no XeSS quality preset takes a render size of {}x{} for {}x{} (xessGetOptimalInputResolution)",
+            render[0], render[1], output[0], output[1]
+        ));
+    };
     let params = InitParams {
         output: out,
         quality: made.quality,
@@ -537,13 +655,8 @@ fn make_feature(api: &Api, render: [u32; 2], output: [u32; 2], flags: u32) -> Re
         texture_heap_offset: 0,
         pipeline_library: std::ptr::null_mut(),
     };
-    let code = {
-        let _held = lock();
-        // Init compiles XeSS's kernels and blocks: the watchdog is fed.
-        let _fed = crate::pipeline::Feeding::new();
-        // SAFETY: a live, new context and parameters of the header's layout.
-        unsafe { (api.init)(handle.0, &params) }
-    };
+    // SAFETY: a live, new context and parameters of the header's layout.
+    let code = unsafe { (api.init)(handle.0, &params) };
     if !succeeded(code) {
         REFUSED.fetch_add(1, Relaxed);
         return Err(describe("xessD3D12Init", code));
@@ -563,8 +676,9 @@ fn make_feature(api: &Api, render: [u32; 2], output: [u32; 2], flags: u32) -> Re
 /// The XeSS side of a FidelityFX context the title made.
 pub(crate) struct Context {
     feature: Mutex<Option<Arc<Feature>>>,
-    /// What the last feature that could not be made was asked for: not
-    /// tried again as long as the title asks the same.
+    /// What the last feature that could not be made was asked for (the
+    /// render size, the output size, the flags, as [`make_feature`] was
+    /// given them): not tried again as long as the title asks the same.
     refused: Mutex<Option<([u32; 2], [u32; 2], u32)>>,
 }
 
@@ -580,10 +694,12 @@ fn exposure_kind(ffx_flags: u32, texture: bool) -> (bool, bool) {
 /// known before the title dispatches. Err: why, and the title's context is
 /// then made for another upscaler.
 pub(crate) fn create(ffx_flags: u32, max_render: [u32; 2], max_upscale: [u32; 2]) -> Result<Context, String> {
-    let Some(Ok(api)) = API.get() else { return Err("the runtime is not loaded".to_owned()) };
+    if !ready() {
+        return Err("the runtime is not loaded".to_owned());
+    }
     // The title gives an exposure texture unless it asks for auto exposure.
     let (auto, texture) = exposure_kind(ffx_flags, ffx_flags & crate::dlss::FFX_AUTO_EXPOSURE == 0);
-    let feature = make_feature(api, max_render, max_upscale, init_flags(ffx_flags, auto, texture))?;
+    let feature = make_feature(max_render, max_upscale, init_flags(ffx_flags, auto, texture))?;
     Ok(Context { feature: Mutex::new(Some(Arc::new(feature))), refused: Mutex::new(None) })
 }
 
@@ -637,19 +753,37 @@ fn execute_params(
 
 /// The velocity scale and exposure multiplier for a dispatch: the motion
 /// vectors' scale (1 where the title gives 0, as DLSS) and the inverse of
-/// the pre-exposure (1 where it is 0 or not finite), which XeSS applies on
-/// top of the exposure (`xessSetExposureMultiplier`).
+/// the pre-exposure (1 where it is not a finite number above 0, as DLSS
+/// passes it), which XeSS applies on top of the exposure
+/// (`xessSetExposureMultiplier`).
 fn scales(inputs: &Inputs) -> [f32; 3] {
     let one = |v: f32| if v == 0.0 || !v.is_finite() { 1.0 } else { v };
-    [one(inputs.vectors_scale[0]), one(inputs.vectors_scale[1]), 1.0 / one(inputs.pre_exposure)]
+    let pre = inputs.pre_exposure;
+    [one(inputs.vectors_scale[0]), one(inputs.vectors_scale[1]), if pre.is_finite() && pre > 0.0 { 1.0 / pre } else { 1.0 }]
+}
+
+/// Which of the title's resources (by [`Inputs::states`]' places) are moved
+/// for the execution, from the title's state to the one XeSS uses them in
+/// and back, as legacy D3D12 states: those the title states in none of the
+/// states XeSS needs (inputs a compute read, the output unordered access),
+/// among those `used` and named with a host copy (`hosted`).
+fn moves(states: [u32; 5], used: [bool; 5], hosted: [bool; 5]) -> Vec<(usize, u32, u32)> {
+    const OUTPUT: usize = 4;
+    let needs = |i: usize| if i == OUTPUT { crate::ffx::STATE_UNORDERED_ACCESS } else { crate::ffx::STATE_COMPUTE_READ };
+    (0..5)
+        .filter(|&i| used[i] && hosted[i] && states[i] & needs(i) == 0)
+        .map(|i| (i, crate::fsr::legacy_state(states[i]), crate::fsr::legacy_state(needs(i))))
+        .collect()
 }
 
 /// `ffxDispatch` on an XeSS context: `xessD3D12Execute` recorded into the
 /// title's host list where the dispatch stands, then the layer's
 /// sharpening.
-pub(crate) fn dispatch(ctx: &Context, ffx_flags: u32, max_render: [u32; 2], inputs: &Inputs, title_list: This) -> u32 {
+pub(crate) fn dispatch(ctx: &Context, ffx_flags: u32, inputs: &Inputs, title_list: This) -> u32 {
     let _zone = larp_tracy::zone!("upscaler: XeSS execute");
-    let Some(Ok(api)) = API.get() else { return crate::dlss::FFX_ERROR };
+    if !ready() {
+        return crate::dlss::FFX_ERROR;
+    }
     let mut code = crate::dlss::FFX_ERROR;
     let mut ran = false;
     crate::list::with_state(title_list, |list, state| {
@@ -678,13 +812,12 @@ pub(crate) fn dispatch(ctx: &Context, ffx_flags: u32, max_render: [u32; 2], inpu
         let exposure = crate::dlss::input_resource(list, inputs.exposure);
         let (auto, texture) = exposure_kind(ffx_flags, exposure.is_some());
         let flags = init_flags(ffx_flags, auto, texture);
-        let wanted_render = [max_render[0].max(inputs.render[0]), max_render[1].max(inputs.render[1])];
         let (feature, old) = {
             let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
             let fits = slot
                 .as_ref()
                 .is_some_and(|f| f.made.output == inputs.upscale && f.made.flags == flags && f.made.takes(inputs.render));
-            let asked = (wanted_render, inputs.upscale, flags);
+            let asked = (inputs.render, inputs.upscale, flags);
             let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
             if fits {
                 (slot.clone(), None)
@@ -693,7 +826,7 @@ pub(crate) fn dispatch(ctx: &Context, ffx_flags: u32, max_render: [u32; 2], inpu
             } else {
                 // A new context: the one before stays with the lists that
                 // recorded it until they have run.
-                let made = match make_feature(api, inputs.render, inputs.upscale, flags) {
+                let made = match make_feature(inputs.render, inputs.upscale, flags) {
                     Ok(f) => Some(Arc::new(f)),
                     Err(why) => {
                         once_failed(&why);
@@ -707,39 +840,67 @@ pub(crate) fn dispatch(ctx: &Context, ffx_flags: u32, max_render: [u32; 2], inpu
         };
         drop(old);
         let Some(feature) = feature else { return };
+        // The exposure texture only where XeSS was told at its init it reads
+        // one (HDR colour without its own exposure).
+        let exposure = exposure.filter(|_| feature.made.reads_exposure_texture());
         let params = execute_params(
             inputs,
             color.as_raw(),
             depth.as_raw(),
             vectors.as_raw(),
-            texture.then(|| exposure.as_ref().map(|e| e.as_raw())).flatten(),
+            exposure.as_ref().map(|e| e.as_raw()),
             out.as_raw(),
         );
-        let [sx, sy, multiplier] = scales(inputs);
-        let result = {
-            let _held = lock();
-            let mut set = feature.set.lock().unwrap_or_else(|e| e.into_inner());
-            let now = [sx.to_bits(), sy.to_bits(), multiplier.to_bits()];
+        // Each resource in the state XeSS uses it in, for the execution.
+        let named = [inputs.color, inputs.depth, inputs.vectors, inputs.exposure, inputs.output];
+        let used = [true, true, true, exposure.is_some(), true];
+        let hosted = named.map(|r| !r.is_null() && crate::resource::host_side(r).is_some());
+        let moved = moves(inputs.states, used, hosted);
+        for &(i, from, to) in &moved {
+            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
+        }
+        let scales = scales(inputs);
+        let (on, params, recording) = (feature.clone(), Sent(params), Sent(list.list.as_raw()));
+        let result = call(move || {
+            let Some(api) = api() else { return Err("the runtime is not loaded".to_owned()) };
+            let [sx, sy, multiplier] = scales;
+            let now = scales.map(f32::to_bits);
+            let mut set = on.set.lock().unwrap_or_else(|e| e.into_inner());
             if *set != Some(now) {
                 // SAFETY: a live, initialised context.
-                unsafe {
-                    (api.set_velocity_scale)(feature.handle.0, sx, sy);
-                    (api.set_exposure_multiplier)(feature.handle.0, multiplier);
+                let (velocity, exposure) = unsafe {
+                    ((api.set_velocity_scale)(on.handle.0, sx, sy), (api.set_exposure_multiplier)(on.handle.0, multiplier))
+                };
+                if succeeded(velocity) && succeeded(exposure) {
+                    *set = Some(now);
+                } else {
+                    // Tried again at the next dispatch.
+                    static SAID: AtomicBool = AtomicBool::new(false);
+                    if !SAID.swap(true, Relaxed) {
+                        tracing::warn!(
+                            velocity_scale = %describe("xessSetVelocityScale", velocity),
+                            exposure_multiplier = %describe("xessSetExposureMultiplier", exposure),
+                            "XeSS upscaler: a scale was not set; asked again at the next dispatch (said once)"
+                        );
+                    }
                 }
-                *set = Some(now);
             }
-            // SAFETY: a live context, an open host list and live host
-            // resources in the states XeSS asks (inputs non-pixel shader
-            // resources, the output unordered access: `crate::dlss`).
-            unsafe { (api.execute)(feature.handle.0, list.list.as_raw(), &params) }
-        };
+            // SAFETY: a live context, the caller's open host list (it waits
+            // for this) and live host resources in the states XeSS asks.
+            Ok(unsafe { (api.execute)(on.handle.0, recording.get(), &params.get()) })
+        })
+        .and_then(|r| r);
+        for &(i, from, to) in &moved {
+            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
+        }
         // XeSS left its own heaps, root signature and pipeline on the list.
         state.after_foreign(list);
         // The list's run needs the context: destroyed only after it.
         list.hold(Box::new(feature));
-        if !succeeded(result) {
-            once_failed(&describe("xessD3D12Execute", result));
-            return;
+        match result {
+            Ok(result) if succeeded(result) => {}
+            Ok(result) => return once_failed(&describe("xessD3D12Execute", result)),
+            Err(why) => return once_failed(&why),
         }
         EXECUTED.fetch_add(1, Relaxed);
         code = crate::dlss::FFX_OK;
@@ -831,6 +992,7 @@ mod tests {
             vectors: none,
             exposure: none,
             output: none,
+            states: [0; 5],
             jitter,
             vectors_scale: scale,
             render: [1280, 720],
@@ -861,6 +1023,37 @@ mod tests {
         assert_eq!(scales(&inputs([0.0; 2], [1280.0, -720.0], 2.0, false)), [1280.0, -720.0, 0.5]);
         assert_eq!(scales(&inputs([0.0; 2], [0.0, 0.0], 0.0, false)), [1.0, 1.0, 1.0], "0 is 1, as DLSS");
         assert_eq!(scales(&inputs([0.0; 2], [1.0, 1.0], f32::NAN, false))[2], 1.0);
+        assert_eq!(scales(&inputs([0.0; 2], [1.0, 1.0], -2.0, false))[2], 1.0, "a pre-exposure below 0 is not used");
+        assert_eq!(scales(&inputs([0.0; 2], [1.0, 1.0], f32::INFINITY, false))[2], 1.0);
+    }
+
+    #[test]
+    fn the_exposure_texture_goes_only_where_the_init_said_so() {
+        let made = |flags| Made { output: [2560, 1440], flags, quality: QUALITY_BALANCED, least: [1280, 720], most: [2560, 1440] };
+        // LDR colour: the title may name a texture, XeSS is not told of one.
+        let ldr = init_flags(0, false, true);
+        assert!(!made(ldr).reads_exposure_texture());
+        assert!(made(init_flags(FFX_HDR, false, true)).reads_exposure_texture());
+        assert!(!made(init_flags(FFX_HDR, true, false)).reads_exposure_texture());
+    }
+
+    #[test]
+    fn inputs_and_output_are_moved_to_xess_states_and_back() {
+        use crate::ffx::{STATE_COMPUTE_READ, STATE_PIXEL_COMPUTE_READ, STATE_UNORDERED_ACCESS};
+        const PIXEL_READ: u32 = 1 << 3;
+        const RENDER_TARGET: u32 = 1 << 8;
+        let all = [true; 5];
+        // Already as XeSS uses them: nothing moves.
+        let ready = [STATE_COMPUTE_READ, STATE_PIXEL_COMPUTE_READ, STATE_COMPUTE_READ, STATE_COMPUTE_READ, STATE_UNORDERED_ACCESS];
+        assert!(moves(ready, all, all).is_empty());
+        // Colour a pixel read, the output a render target: both moved, to
+        // a non-pixel shader resource (0x40) and unordered access (0x8).
+        let given = [PIXEL_READ, STATE_COMPUTE_READ, STATE_COMPUTE_READ, STATE_COMPUTE_READ, RENDER_TARGET];
+        assert_eq!(moves(given, all, all), [(0, 0x80, 0x40), (4, 0x4, 0x8)]);
+        // Not passed, or no host copy: left alone.
+        let given = [PIXEL_READ, STATE_COMPUTE_READ, STATE_COMPUTE_READ, PIXEL_READ, STATE_UNORDERED_ACCESS];
+        assert_eq!(moves(given, [true, true, true, false, true], all), [(0, 0x80, 0x40)]);
+        assert!(moves(given, [true, true, true, false, true], [false, true, true, true, true]).is_empty());
     }
 
     #[test]
@@ -882,6 +1075,37 @@ mod tests {
         let made = Made { output: [2560, 1440], flags: 0, quality: QUALITY_BALANCED, least: [1280, 720], most: [2560, 1440] };
         assert!(made.takes([1280, 720]));
         assert!(!made.takes([1264, 720]));
+    }
+
+    #[test]
+    fn a_render_size_no_preset_takes_is_refused_not_tried() {
+        // 2560x1440 at a third, on the grid of 16 rounded to the nearest
+        // line: 848x480, 3.02 times smaller across, past ultra performance.
+        let preset = |quality, least: [u32; 2]| Made { output: [2560, 1440], flags: 0, quality, least, most: [2560, 1440] };
+        let answers = [
+            preset(QUALITY_ULTRA_PERFORMANCE, [854, 480]),
+            preset(QUALITY_PERFORMANCE, [1113, 626]),
+            preset(QUALITY_AA, [2560, 1440]),
+        ];
+        assert_eq!(first_taking(answers, [848, 480]), None);
+        // The size XeSS's path asks instead (`crate::dlss::render_size`).
+        assert_eq!(first_taking(answers, [864, 480]).map(|m| m.quality), Some(QUALITY_ULTRA_PERFORMANCE));
+        assert_eq!(first_taking(answers, [1280, 720]).map(|m| m.quality), Some(QUALITY_ULTRA_PERFORMANCE));
+        assert_eq!(first_taking(answers[1..].iter().copied(), [1280, 720]).map(|m| m.quality), Some(QUALITY_PERFORMANCE));
+    }
+
+    #[test]
+    fn calls_run_on_one_thread_whichever_thread_asks() {
+        let here = call(|| std::thread::current().id()).unwrap();
+        assert_ne!(here, std::thread::current().id());
+        let elsewhere = std::thread::spawn(|| call(|| std::thread::current().id()).unwrap()).join().unwrap();
+        assert_eq!(here, elsewhere);
+        // A call from XeSS's thread runs there at once, and one queued for
+        // later runs after the calls before it.
+        assert_eq!(call(|| call(|| std::thread::current().id()).unwrap()).unwrap(), here);
+        let (tx, rx) = mpsc::channel();
+        later(move || tx.send(std::thread::current().id()).unwrap());
+        assert_eq!(rx.recv().unwrap(), here);
     }
 
     /// On the system's first D3D12 adapter, with the runtime from
