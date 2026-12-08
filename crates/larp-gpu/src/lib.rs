@@ -53,6 +53,7 @@ pub mod bvh;
 mod anrfg;
 /// Intel XeSS frame generation, through its SDK's own swap chain.
 mod xefg;
+pub mod xess;
 pub mod dlss;
 pub mod dlssfg;
 pub mod ffx;

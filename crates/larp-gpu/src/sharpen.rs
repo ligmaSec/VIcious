@@ -479,6 +479,7 @@ pub fn status() -> String {
         }
         crate::dlss::DLSS => "NVIDIA Image Scaling on DLSS's picture.".to_owned(),
         crate::dlss::FSR => "FSR's own sharpening (RCAS).".to_owned(),
+        crate::dlss::XESS => "NVIDIA Image Scaling on XeSS's picture.".to_owned(),
         _ => "The title's own upscaler is not sharpened.".to_owned(),
     }
 }
