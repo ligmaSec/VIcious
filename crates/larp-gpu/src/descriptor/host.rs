@@ -1342,6 +1342,13 @@ impl HostHeap {
     /// Makes slot `index` (a single slot of a list) from `view`, a null view if the host cannot: the host resource it
     /// shows, for the list to hold.
     pub(crate) fn make_held(&self, index: u32, view: &View) -> Option<ID3D12Resource> {
+        if !self.sampler && sampler_in_views(view, "a slot held by a list") {
+            self.make_null_for(index, view);
+            // Not the reason the slot's last view had.
+            #[cfg(feature = "diagnostics")]
+            self.set_null_why(index, crate::nullviews::REFUSED);
+            return None;
+        }
         #[cfg(feature = "diagnostics")]
         {
             crate::nullviews::clear();
@@ -1832,6 +1839,9 @@ impl HostHeap {
                     (Some(_), None) => {}
                 }
                 event.map(|(kept, _)| (kept, 0))
+            } else if !self.sampler && sampler_in_views(&view, "a title slot mirrored") {
+                crate::rt::unshow(handle);
+                None
             } else {
                 crate::rt::unshow(handle);
                 make(&view, self.cpu(index))
@@ -3043,6 +3053,33 @@ fn twin_uav(
 fn constant_bytes(size: u32) -> u32 {
     const LARGEST: u32 = 64 << 10;
     size.min(LARGEST).next_multiple_of(256)
+}
+
+/// Whether `view` is a sampler's record, found in a heap of views (said,
+/// the first 16 and then at powers of two): such a record is stray, left
+/// in reused frame-allocator memory, and a `CreateSampler` into a
+/// CBV/SRV/UAV heap slot corrupts the driver's descriptors there (an
+/// access violation in AMD's driver or a device removal). The caller puts
+/// a null view there instead: the 2D one that fills every view heap slot
+/// that names nothing, as the slot's binding kind is not known here.
+fn sampler_in_views(view: &View, place: &'static str) -> bool {
+    if !matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
+        return false;
+    }
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seen = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if seen <= 16 || seen.is_power_of_two() {
+        tracing::warn!(seen, place, "a sampler's record in a heap of views: a null view there instead");
+    }
+    true
+}
+
+#[cfg(test)]
+#[test]
+fn only_sampler_records_are_kept_out_of_view_heaps() {
+    assert!(sampler_in_views(&View::Sampler([0; 13]), "test"));
+    assert!(sampler_in_views(&View::ConsoleSampler([0; 27]), "test"));
+    assert!(!sampler_in_views(&View::Constant(0x1000, 256), "test"));
 }
 
 /// Makes the host descriptor for `view` at `at`: the host resource it
