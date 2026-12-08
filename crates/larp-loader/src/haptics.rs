@@ -237,7 +237,10 @@ unsafe fn take(group: usize, target: Target) {
                 const SILENCE: [f32; FRAME] = [0.0; FRAME];
                 rings.haptics.push(&SILENCE, &SILENCE);
             }
-            Target::Haptics => rings.haptics.push(left, right),
+            Target::Haptics => {
+                crate::pad_trace::haptics(left, right);
+                rings.haptics.push(left, right)
+            }
             Target::Speaker => {
                 let slot = match rings.speaker.iter().position(|(g, _)| *g == group) {
                     Some(slot) => Some(slot),

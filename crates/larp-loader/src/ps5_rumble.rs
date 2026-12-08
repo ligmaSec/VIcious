@@ -79,9 +79,11 @@ extern "system" fn single(this: *const u8, arg: usize, sink: usize) {
     unsafe {
         let strength = std::ptr::read_unaligned(this.add(0x10) as *const f32);
         let (large, small) = split(strength);
+        let id = std::ptr::read_unaligned(this.add(8) as *const u32);
+        crate::pad_trace::split(strength, id, large, small);
         let dual = Dual {
             table: base + DUAL_TABLE,
-            id: std::ptr::read_unaligned(this.add(8) as *const u32),
+            id,
             unused: 0,
             small,
             large,

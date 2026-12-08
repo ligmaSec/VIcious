@@ -29,6 +29,7 @@ pub mod haptics;
 mod hooks;
 mod pad_audio;
 pub mod pad_effects;
+pub mod pad_trace;
 pub mod prepare;
 mod ps5_rumble;
 mod after;
