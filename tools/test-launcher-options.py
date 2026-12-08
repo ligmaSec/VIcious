@@ -93,27 +93,50 @@ class OptionsTests(unittest.TestCase):
         source=(ROOT/'launch-linux.sh').read_text()
         start=source.index('# Save supported user overrides before cleaning inherited LARP_* variables')
         end=source.index('\nTITLE_WIN=',start)
-        names=['LARP_SONY_PAD','LARP_SHADER_OPT','LARP_DSP_LOG','LARP_DUALSENSE_ICONS','LARP_DUALSENSE_ICONS_PATH','LARP_FSR_PATH','LARP_DLSS_PATH','LARP_STREAMLINE_DIR']
+        names=['LARP_SONY_PAD','LARP_SHADER_OPT','LARP_DSP_LOG','LARP_DUALSENSE_ICONS','LARP_DUALSENSE_ICONS_PATH','LARP_FSR_PATH','LARP_DLSS_PATH','LARP_STREAMLINE_DIR','LARP_ANR_PATH']
         with tempfile.TemporaryDirectory(dir=ROOT/'cache/build-work') as folder:
             icons=Path(folder)/'icons';icons.mkdir()
             cfg=Path(folder)/'options.ini'
             cfg.write_text('sony_pad = 0\nshader_opt = fast\ndsp_log = 0\ndualsense_icons = 0\ndualsense_icons_path = /ini/icons\n'
-                           'fsr_path = /ini/fsr\ndlss_path = /ini/dlss\nstreamline_dir = /ini/sl\n')
+                           'fsr_path = /ini/fsr\ndlss_path = /ini/dlss\nstreamline_dir = /ini/sl\nanr_path = /ini/anr\n')
             script=('source "$1/launcher-options.sh"; HERE="$1"; larp_read_options "$2"; larp_validate_options; '
                     'win_path() { printf "Z:%s" "$1"; }; BIN=/nonexistent; NVIDIA_ON=1; MESA_SELECT=; PROBE_MODE=0; WAYLAND_MODE=x11; GAME_DIR=/game; '
                     +source[start:end]+'\nfor v in '+' '.join(names)+'; do printf "%s=<%s>\\n" "$v" "${!v-unset}"; done')
             base={'PATH':os.environ['PATH'],'HOME':os.environ['HOME']}
             cases=[({'LARP_SONY_PAD':'1','LARP_SHADER_OPT':'none','LARP_DUALSENSE_ICONS':'on','LARP_DUALSENSE_ICONS_PATH':str(icons),
-                     'FSR_PATH':'/env/fsr','DLSS_PATH':'rel/dlss','STREAMLINE_DIR':'/env/sl'},
-                    ['<1>','<none>','<0>','<1>',f'<Z:{icons}>','<Z:/env/fsr>',f'<Z:{folder}/rel/dlss>','<Z:/env/sl>']),
-                   ({'LARP_FSR_PATH':'/larp/fsr','LARP_DUALSENSE_ICONS':''},
-                    ['<0>','<fast>','<0>','<auto>','<unset>','<Z:/larp/fsr>','<Z:/ini/dlss>','<Z:/ini/sl>']),
-                   ({},['<0>','<fast>','<0>','<0>','<unset>','<Z:/ini/fsr>','<Z:/ini/dlss>','<Z:/ini/sl>'])]
+                     'FSR_PATH':'/env/fsr','DLSS_PATH':'rel/dlss','STREAMLINE_DIR':'/env/sl','ANR_PATH':'/env/anr'},
+                    ['<1>','<none>','<0>','<1>',f'<Z:{icons}>','<Z:/env/fsr>',f'<Z:{folder}/rel/dlss>','<Z:/env/sl>','<Z:/env/anr>']),
+                   ({'LARP_FSR_PATH':'/larp/fsr','LARP_DUALSENSE_ICONS':'','LARP_ANR_PATH':'/larp/anr'},
+                    ['<0>','<fast>','<0>','<auto>','<unset>','<Z:/larp/fsr>','<Z:/ini/dlss>','<Z:/ini/sl>','<Z:/larp/anr>']),
+                   ({},['<0>','<fast>','<0>','<0>','<unset>','<Z:/ini/fsr>','<Z:/ini/dlss>','<Z:/ini/sl>','<Z:/ini/anr>'])]
             for env,expected in cases:
                 with self.subTest(env=env):
                     r=subprocess.run(['bash','-euo','pipefail','-c',script,'test',str(ROOT),str(cfg)],env={**base,**env},cwd=folder,capture_output=True,text=True)
                     self.assertEqual(r.returncode,0,r.stderr)
                     self.assertEqual(r.stdout,''.join(f'{n}={e}\n' for n,e in zip(names,expected)))
+    def test_anr_asked_without_its_provider_says_where_to_get_it(self):
+        source=(ROOT/'launch-linux.sh').read_text()
+        start=source.index('# ANR named as the frame generator in the environment')
+        end=source.index('\nif [ -n "$USER_DSP_PASS" ]',start)
+        with tempfile.TemporaryDirectory(dir=ROOT/'cache/build-work') as folder:
+            bin_dir=Path(folder)/'bin'
+            script='PROBE_MODE=0; LOG=/dev/null; BIN="$1"; USER_ANR_PATH="${2:-}"; '+source[start:end]
+            base={'PATH':os.environ['PATH'],'HOME':os.environ['HOME']}
+            def run(generator,anr_path=''):
+                env={**base,**({'LARP_FRAME_GENERATOR':generator} if generator is not None else {})}
+                return subprocess.run(['bash','-euo','pipefail','-c',script,'test',str(bin_dir),anr_path],env=env,capture_output=True,text=True)
+            for generator in ('anr','ANR','3'):
+                r=run(generator)
+                self.assertEqual(r.returncode,0,r.stderr)
+                self.assertIn('anr-fg-V.B20-addon.zip',r.stderr)
+                self.assertIn(f'{bin_dir}/anr/dlssg/nvngx_dlssg.dll is missing',r.stderr)
+            for generator in (None,'fsr','dlss','1'):
+                r=run(generator)
+                self.assertEqual((r.returncode,r.stderr),(0,''),generator)
+            provider=bin_dir/'anr'/'dlssg';provider.mkdir(parents=True);(provider/'nvngx_dlssg.dll').write_bytes(b'MZ')
+            self.assertEqual(run('anr').stderr,'')
+            self.assertIn('/elsewhere/nvngx_dlssg.dll is missing',run('anr','/elsewhere').stderr)
+            self.assertEqual(run('anr','C:\\anr').stderr,'','a Windows path is not checked from Linux')
     def test_forwarded_ini_keys_do_not_depend_on_ifs(self):
         with tempfile.TemporaryDirectory(dir=ROOT/'cache/build-work') as folder:
             cfg=Path(folder)/'options.ini';cfg.write_text('sony_pad = 1\ndualsense_icons_path = /icons\n')

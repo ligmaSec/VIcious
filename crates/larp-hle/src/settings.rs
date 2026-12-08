@@ -323,11 +323,12 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             .map(f64::from),
         // One of the option's own values, by its text, or its number; off
         // also leaves the title's upscaler unhooked
-        // (`larp_gpu::dlss::wanted`).
+        // (`larp_gpu::dlss::wanted`). 3 is ANR, a generator only.
         Target::Upscaler | Target::FrameGenerator => match text.trim() {
             "0" if s.target == Target::Upscaler => Some(0.0),
             "1" => Some(1.0),
             "2" => Some(2.0),
+            "3" if s.target == Target::FrameGenerator => Some(3.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -1414,4 +1415,31 @@ fn thread() -> String {
     // SAFETY: a plain query.
     let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     format!("thread {id}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `target`'s option read from a variable of the test's own, so no
+    /// other test or the user's environment races it.
+    fn from_env(target: Target, value: &str) -> Option<(String, f64)> {
+        const VAR: &str = "LARP_TEST_ANR_FRAME_GENERATOR";
+        let def = SETTINGS.iter().find(|s| s.target == target).unwrap();
+        let s = Setting { env: Some(VAR), ..*def };
+        // SAFETY: only this test reads or writes the variable.
+        unsafe { std::env::set_var(VAR, value) };
+        let got = env(&s);
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(VAR) };
+        got
+    }
+
+    #[test]
+    fn the_generator_variable_takes_anr_by_name_or_number() {
+        for (text, value) in [("anr", Some(3.0)), (" ANR ", Some(3.0)), ("3", Some(3.0)), ("fsr", Some(2.0)), ("1", Some(1.0)), ("4", None), ("junk", None)] {
+            assert_eq!(from_env(Target::FrameGenerator, text).map(|(_, v)| v), value, "{text:?}");
+        }
+        assert_eq!(from_env(Target::Upscaler, "3"), None, "3 names no upscaler");
+    }
 }

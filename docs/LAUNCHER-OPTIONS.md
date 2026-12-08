@@ -55,6 +55,7 @@ contains a comment marker.
 | `mesa_icd` | Alias for `VK_DRIVER_FILES`; selects an installed Vulkan ICD. |
 | `vkd3d_dir` | Folder with x64 `d3d12.dll` and `d3d12core.dll`; default project `vkd3d-proton/`. `proton` explicitly selects the runner's stock DLLs. With `VKD3D_STRIX_HALO_UMA=1` and no other folder chosen, `vkd3d-proton-strix-halo/`. |
 | `fsr_path` | Alias for `LARP_FSR_PATH`; folder of `amd_fidelityfx_loader_dx12.dll`, `amd_fidelityfx_upscaler_dx12.dll` and `amd_fidelityfx_framegeneration_dx12.dll`; default `bin/fsr/` when present. A bare `./build.sh` offers to fetch these. |
+| `anr_path` | Alias for `LARP_ANR_PATH`; folder of Apex Neural Rendering's `nvngx_dlssg.dll` (the `dlssg` folder of `anr-fg-V.B20-addon.zip`, copied unchanged); default `bin/anr/dlssg/` when present. Installed by hand, never fetched; see the Linux guide. |
 | `fsr4_fg` | `1` turns on FSR 4 frame generation, like `--fsr4-fg` or `FSR4_FG=1`. |
 | `dlss_path` | Alias for `LARP_DLSS_PATH`; folder of the DLSS model `nvngx_dlss.dll`; default `bin/dlss/` when present. A bare `./build.sh` offers to fetch it. |
 | `streamline_dir` | Alias for `LARP_STREAMLINE_DIR`: the folder with NVIDIA Streamline's files, which DLSS frame generation needs; default `bin/streamline/` when present, else `streamline/` beside larp.exe. A bare `./build.sh` offers to fetch these. |
@@ -201,15 +202,15 @@ option's short name is set to a non-empty value in the environment (`SONY_PAD`
 wins over `LARP_SONY_PAD`), or the launcher replaces it itself
 (`LARP_CACHE_DIR`, `LARP_DATA_DIR`, the path variables it converts to Windows
 form: `LARP_DLSS_PATH`, `LARP_STREAMLINE_DIR`, `LARP_FSR_PATH`,
-`LARP_SDL_PATH`, `LARP_BINDINGS`, `LARP_DUALSENSE_ICONS_PATH`, plus
+`LARP_ANR_PATH`, `LARP_SDL_PATH`, `LARP_BINDINGS`, `LARP_DUALSENSE_ICONS_PATH`, plus
 `LARP_DUALSENSE_ICONS`, `LARP_OWNED_DURABLES`, `LARP_FRAME_RATE` and the
 internal `LARP_RELAUNCHED_FROM` / `LARP_RELAUNCH_ARGS_FILE` /
 `LARP_RELAUNCH_CWD`). For example,
 `LARP_LOG=debug ./launch-linux.sh` sets the title's log filter. Unmanaged path
 variables (such as `LARP_AFTERMATH_PATH` or `LARP_INPUT_SCRIPT`) are passed
 verbatim and must already be Windows-usable paths. `SDL_PATH`, `FSR_PATH`,
-`DLSS_PATH` and `STREAMLINE_DIR` are read as Linux paths like their `LARP_*`
-names.
+`ANR_PATH`, `DLSS_PATH` and `STREAMLINE_DIR` are read as Linux paths like their
+`LARP_*` names.
 
 `options.ini` never overrides an inherited `LARP_*` variable. For the
 short-name options the launcher hands to the title as `LARP_<name>`

@@ -1450,13 +1450,14 @@ USER_BINDINGS="${BINDINGS:-${LARP_BINDINGS:-}}"
 USER_BINDINGS_ONLY="${BINDINGS_ONLY:-${LARP_BINDINGS_ONLY:-}}"
 USER_SDL_PATH="${SDL_PATH:-${LARP_SDL_PATH:-}}"
 USER_FSR_PATH="${FSR_PATH:-${LARP_FSR_PATH:-}}"
+USER_ANR_PATH="${ANR_PATH:-${LARP_ANR_PATH:-}}"
 USER_DLSS_PATH="${DLSS_PATH:-${LARP_DLSS_PATH:-}}"
 USER_STREAMLINE_DIR="${STREAMLINE_DIR:-${LARP_STREAMLINE_DIR:-}}"
 
 # Clear only what the launcher sets below (paths it converts to Windows form, values it
 # decides, and the internal relaunch handle), so a stale one cannot win. Every other
 # LARP_* override reaches the title unless overridden by a short-name option.
-unset LARP_CACHE_DIR LARP_DATA_DIR LARP_DLSS_PATH LARP_STREAMLINE_DIR LARP_FSR_PATH LARP_SDL_PATH \
+unset LARP_CACHE_DIR LARP_DATA_DIR LARP_DLSS_PATH LARP_STREAMLINE_DIR LARP_FSR_PATH LARP_ANR_PATH LARP_SDL_PATH \
   LARP_FRAME_RATE LARP_OWNED_DURABLES LARP_BINDINGS LARP_DUALSENSE_ICONS LARP_DUALSENSE_ICONS_PATH \
   LARP_RELAUNCHED_FROM LARP_RELAUNCH_ARGS_FILE LARP_RELAUNCH_CWD LARP_RESTART_FILE LARP_SAFE_MODE LARP_LAUNCH_CUSTOM \
   LARP_F10_RESTARTED LARP_BARRIER_PFP_SYNC
@@ -1469,6 +1470,10 @@ if [ -n "$USER_STREAMLINE_DIR" ]; then LARP_STREAMLINE_DIR="$(win_path "$USER_ST
 elif [ -d "$BIN/streamline" ]; then LARP_STREAMLINE_DIR="$(win_path "$BIN/streamline")"; export LARP_STREAMLINE_DIR; fi
 if [ -n "$USER_FSR_PATH" ]; then LARP_FSR_PATH="$(win_path "$USER_FSR_PATH")"; export LARP_FSR_PATH;
 elif [ -d "$BIN/fsr" ]; then LARP_FSR_PATH="$(win_path "$BIN/fsr")"; export LARP_FSR_PATH; fi
+# Apex Neural Rendering's frame generation, installed by hand (never fetched):
+# the folder of its nvngx_dlssg.dll. Without it larp.exe looks in anr/dlssg beside itself.
+if [ -n "$USER_ANR_PATH" ]; then LARP_ANR_PATH="$(win_path "$USER_ANR_PATH")"; export LARP_ANR_PATH;
+elif [ -d "$BIN/anr/dlssg" ]; then LARP_ANR_PATH="$(win_path "$BIN/anr/dlssg")"; export LARP_ANR_PATH; fi
 if [ -n "$USER_SDL_PATH" ]; then LARP_SDL_PATH="$(win_path "$USER_SDL_PATH")"; export LARP_SDL_PATH;
 elif [ -f "$BIN/SDL3.dll" ]; then LARP_SDL_PATH="$(win_path "$BIN")"; export LARP_SDL_PATH; fi
 if [ -n "$USER_RESOLUTION" ]; then export LARP_RESOLUTION="$USER_RESOLUTION"; fi
@@ -1672,6 +1677,17 @@ if [ "$PROBE_MODE" = 0 ]; then
       echo "warning: FSR is off: $FSR_CHECK_DIR/amd_fidelityfx_loader_dx12.dll is missing, so the game has no FSR upscaling or frame generation. Run ./build.sh and accept AMD's FidelityFX SDK licence to download it (add --prompt-licenses if you declined it before), or set LARP_FSR_PATH to a folder with amd_fidelityfx_loader_dx12.dll." | tee -a "$LOG" >&2
     fi
   fi
+fi
+# ANR named as the frame generator in the environment, but not installed: say where it comes from.
+if [ "$PROBE_MODE" = 0 ]; then
+  case "${LARP_FRAME_GENERATOR:-}" in
+    [Aa][Nn][Rr]|3)
+      ANR_CHECK_DIR="${USER_ANR_PATH:-$BIN/anr/dlssg}"
+      if [[ ! "$ANR_CHECK_DIR" =~ ^[A-Za-z]:\\ ]] && [ ! -f "$ANR_CHECK_DIR/nvngx_dlssg.dll" ]; then
+        echo "warning: ANR frame generation is asked for (LARP_FRAME_GENERATOR=$LARP_FRAME_GENERATOR), but $ANR_CHECK_DIR/nvngx_dlssg.dll is missing. It is not downloaded for you: get anr-fg-V.B20-addon.zip from https://github.com/apex-compute/ANR/releases/tag/FG-V.B20 (SHA-256 750885d982b0e58e815004da698999f3b85f20c84a28c33cc15ae54e555f70ae), and copy the 'Apex Neural Rendering FG/dlssg' folder from it, unchanged, to $ANR_CHECK_DIR." | tee -a "$LOG" >&2
+      fi
+      ;;
+  esac
 fi
 if [ -n "$USER_DSP_PASS" ]; then export LARP_DSP_PASS="$USER_DSP_PASS"; fi
 if [ -n "$USER_DSP_PASS_GAIN" ]; then export LARP_DSP_PASS_GAIN="$USER_DSP_PASS_GAIN"; fi

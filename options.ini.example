@@ -50,6 +50,9 @@ vkd3d_dir=vkd3d-proton
 
 [fsr]
 fsr_path=bin/fsr
+; Apex Neural Rendering frame generation (F10 frame generator "anr"), installed by hand:
+; the folder holding its nvngx_dlssg.dll. Default bin/anr/dlssg (docs/LINUX-GUIDE.md).
+; anr_path=bin/anr/dlssg
 ; FSR4_MODEL=int8_lite
 ; FSR4_UPGRADE=1
 ; MLFG_UPGRADE=1
