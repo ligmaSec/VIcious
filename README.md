@@ -53,10 +53,7 @@ VIctory (Marvisak)  ──►  larp (cnf)  ──►  mythical - larp (this repo
    ```bash
    GAME_DIR="/path/to/your/game" ./start.sh
    ```
-4. **Update & rebuild in one step:**
-   ```bash
-   ./start.sh --rebuild
-   ```
+4. **Update to the newest version and build it:** run `./update.sh` (or open it from your file manager) and pick an option with the arrow keys and Enter, or skip the menu with `./update.sh --yes`. It pulls from Radicle, or over git when Radicle is not reachable, only fast-forwards (your own edits are kept), and builds when `larp.exe` is not a build of the newest commit. `./update.sh --help` lists the other options. To rebuild the source you have and launch it in one step: `./start.sh --rebuild`.
 
 > [!NOTE]
 > The first run translates and caches shaders under `cache/`, so initial loading is slower than later runs.

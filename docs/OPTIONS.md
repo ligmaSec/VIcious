@@ -63,6 +63,18 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 | `FSR_DIR` / `DLSS_DIR` / `STREAMLINE_DIR` | `./bin/fsr`, `./bin/dlss`, `./bin/streamline` | Build-time fetch destinations for AMD FidelityFX (`2.4.0`), NVIDIA DLSS (`310.9.16`), and NVIDIA Streamline (`2.14.16`) DLLs. *(Note: `STREAMLINE_DIR` in the environment is also the folder the launcher loads Streamline from.)* |
 | `FSR_VERSION` / `DLSS_VERSION` / `STREAMLINE_VERSION` | `2.4.0` / `310.9.16` / `2.14.16` | Override fetched SDK release versions (matching SHA-256 overrides required if changed). |
 
+### `update.sh`
+
+`./update.sh` fetches the checked-out branch from Radicle (falling back to git over HTTPS from a seed when `rad` cannot reach it), fast-forwards it, checks that the updated files match the new commit, and runs `build.sh` when `larp.exe` is not a build of that commit (deploying into `bin/` when `bin/larp.exe` exists). It never rebases, resets or stashes: a diverged branch, or a local or ignored file in the way of the update, stops it with nothing changed. Without arguments it shows a menu (arrow keys and Enter); started from a file manager, it opens a terminal for that menu.
+
+| Flag / Variable | Purpose |
+|---|---|
+| `--yes` | Update and build without the menu. |
+| `--check` | Only report whether an update is waiting (exit `0` up to date, `10` update waiting). |
+| `--no-build` | Update the source only. |
+| `--rebuild` | Build even when `larp.exe` already matches. |
+| `LARP_UPDATE_RID` / `LARP_UPDATE_NID` / `LARP_UPDATE_URL` | Radicle repository id, delegate whose copy of a test branch is used, and the git fallback URL (default `https://iris.radicle.network/<RID>.git`). |
+
 ---
 
 ## 3. `start.sh` / `launch-linux.sh` Flags & `options.ini`

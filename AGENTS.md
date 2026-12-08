@@ -51,6 +51,7 @@ Follow this file as the single source of truth for agents working in this reposi
 | [`shaders/replace/`](shaders/replace/) | Hand-written HLSL replacement shaders and `.views`/`.interface` manifests (read [`shaders/replace/README.md`](shaders/replace/README.md) before touching any file here). |
 | [`start.sh`](start.sh), [`launch-linux.sh`](launch-linux.sh), [`launcher-options.sh`](launcher-options.sh), [`launcher-preload.sh`](launcher-preload.sh), [`gamemode-session.sh`](gamemode-session.sh), [`gamescope-session.sh`](gamescope-session.sh), [`radv-rdna2.sh`](radv-rdna2.sh), [`radv-build.sh`](radv-build.sh) | Linux Proton launcher, `options.ini` parser, Steam preload sanitizer, GameMode/gamescope session helpers, and RDNA 2 Mesa 26.3+ RADV detection/builder. |
 | [`build.sh`](build.sh) | Linux → `x86_64-pc-windows-msvc` cross-compiler and license-gated SDK/DLL fetcher. |
+| [`update.sh`](update.sh) | Fast-forward-only updater (Radicle, falling back to git over HTTPS) that builds when `larp.exe` is not a build of the newest commit. |
 | [`patches/`](patches/), [`vkd3d-proton/`](vkd3d-proton/), [`vkd3d-proton-strix-halo/`](vkd3d-proton-strix-halo/) | AMD RADV / Strix Halo `vkd3d-proton` & `dxil-spirv` patches and prebuilt DLLs. |
 | [`tools/`](tools/) | Python unit tests for scripts (`test-*.py`) and C hardware probes (`tools/probe/`). |
 | [`docs/`](docs/) | [`OPTIONS.md`](docs/OPTIONS.md) (all flags/switches), [`LINUX-GUIDE.md`](docs/LINUX-GUIDE.md), [`LAUNCHER-OPTIONS.md`](docs/LAUNCHER-OPTIONS.md), [`LINUX-UMA-MLFG.md`](docs/LINUX-UMA-MLFG.md). |
@@ -76,8 +77,8 @@ python3 tools/test-radv-rdna2.py
 python3 tools/test-build-dxc.py
 
 # 4. Shell syntax & lint
-bash -n build.sh start.sh launch-linux.sh launcher-options.sh launcher-preload.sh gamemode-session.sh gamescope-session.sh radv-rdna2.sh radv-build.sh
-shellcheck build.sh start.sh launch-linux.sh launcher-options.sh launcher-preload.sh gamemode-session.sh gamescope-session.sh radv-rdna2.sh radv-build.sh
+bash -n build.sh start.sh launch-linux.sh launcher-options.sh launcher-preload.sh gamemode-session.sh gamescope-session.sh radv-rdna2.sh radv-build.sh update.sh
+shellcheck build.sh start.sh launch-linux.sh launcher-options.sh launcher-preload.sh gamemode-session.sh gamescope-session.sh radv-rdna2.sh radv-build.sh update.sh
 
 # 5. Config dry-run (no Wine / no game required)
 ./start.sh --check-config
