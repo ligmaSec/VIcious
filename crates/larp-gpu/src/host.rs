@@ -786,6 +786,10 @@ fn sweep_lists() {
     const KEEP_SMALL: usize = 16;
     const KEEP_COPY: usize = 8;
     let finished = FINISHED.load(Ordering::Acquire);
+    // What is let go is dropped after the pool's lock (a lease's drop
+    // takes the allocators' lock).
+    let mut leases: Vec<crate::allocators::Lease> = Vec::new();
+    let mut held = Vec::new();
     let dropped_small: Vec<SmallList> = {
         let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
         let mut kept = 0usize;
@@ -793,8 +797,8 @@ fn sweep_lists() {
         let mut i = 0;
         while i < pool.len() {
             if pool[i].0 <= finished {
-                pool[i].1 = None;
-                pool[i].3.clear();
+                leases.extend(pool[i].1.take());
+                held.push(std::mem::take(&mut pool[i].3));
                 if kept < KEEP_SMALL {
                     kept += 1;
                     i += 1;
@@ -815,7 +819,7 @@ fn sweep_lists() {
         let mut i = 0;
         while i < pool.len() {
             if pool[i].0 <= finished {
-                pool[i].1 = None;
+                leases.extend(pool[i].1.take());
                 if kept < KEEP_COPY {
                     kept += 1;
                     i += 1;
@@ -829,6 +833,8 @@ fn sweep_lists() {
         dropped
     };
     drop(dropped_copy);
+    drop(held);
+    drop(leases);
 }
 
 /// Once a second, before a submission starts: lets go of what nothing
@@ -854,6 +860,7 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::shadow::trim_staging();
     crate::heapfeed::trim_staging();
+    crate::dlssfg::reap();
     crate::rt::sweep();
     crate::resource::reclaim_placed();
 }

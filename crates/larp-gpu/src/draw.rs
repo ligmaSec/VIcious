@@ -3780,7 +3780,13 @@ impl State {
         static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
         let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
         let whole = whole.get_or_insert_with(Default::default);
-        if whole.len() > 256 && frame.is_multiple_of(600) {
+        // Once in the frame (passes run several times a frame), under the
+        // lock that orders it with the passes.
+        static PRUNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+        if whole.len() > 256
+            && frame.is_multiple_of(600)
+            && PRUNED.swap(frame, std::sync::atomic::Ordering::Relaxed) != frame
+        {
             whole.retain(|_, &mut last| frame.saturating_sub(last) <= 120);
         }
         for (shadow, from, to) in &spans {

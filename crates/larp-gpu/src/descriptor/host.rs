@@ -314,6 +314,17 @@ pub(crate) static DEVICE_WRITES: [std::sync::atomic::AtomicU64; 2] =
 /// computed sampler index to.
 const SAMPLERS: u32 = 2048;
 
+/// Which ended slots [`HostHeap::sweep_ended`] nulls.
+#[derive(Clone, Copy)]
+pub(crate) enum SweepFilter<'a> {
+    /// Those whose record is one of these `(generation << 32) | entry` keys.
+    Keys(&'a crate::host::FastSet<u64>),
+    /// Those of `keys`, and those whose generation is not their entry's in
+    /// `generations` (by entry), a snapshot old enough that every release
+    /// before it has waited.
+    Generations { generations: &'a [u32], keys: &'a crate::host::FastSet<u64> },
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
@@ -1217,19 +1228,23 @@ impl HostHeap {
     }
 
     /// Nulls host slots whose `VIEWS` table entry has ended (the title released
-    /// the `Resource`), retiring their `kept[index]` host resources so released
-    /// textures (including alias-pool textures) and buffers do not remain pinned
-    /// in non-pooled or copied descriptor slots.
+    /// the `Resource`) and that `filter` names, retiring their `kept[index]`
+    /// host resources so released textures (including alias-pool textures)
+    /// and buffers do not remain pinned in non-pooled or copied descriptor
+    /// slots. Slots a transient owner keeps ([`crate::texevents::sweep_keeps`])
+    /// go into `kept` as `(index, key)`, for a later [`HostHeap::sweep_slots`].
     ///
     /// Scans `made` in bounded chunks so recording threads are never stalled
     /// behind a full-heap lock hold, and revalidates every candidate live via
     /// `view_at` under `self.made` so newly created or reused views are never
-    /// nulled.
-    pub(crate) fn sweep_ended(
+    /// nulled. Stops when `live` says the title heap this host heap is behind
+    /// is gone: its handles may name a replacement's slots.
+    pub(crate) fn sweep_ended<L>(
         &self,
-        ended: Option<&crate::host::FastSet<u64>>,
-        generations: &[u32],
+        filter: SweepFilter<'_>,
         handle_at: impl Fn(u32) -> Option<u64>,
+        live: impl Fn() -> Option<L>,
+        kept: &mut Vec<(u32, u64)>,
     ) {
         if self.sampler {
             return;
@@ -1237,6 +1252,9 @@ impl HostHeap {
         const CHUNK: usize = 4096;
         let total = self.count as usize;
         for start in (0..total).step_by(CHUNK) {
+            if live().is_none() {
+                return;
+            }
             let end = (start + CHUNK).min(total);
             let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
             let Some(slice) = made.get_mut(start..end) else { break };
@@ -1250,32 +1268,91 @@ impl HostHeap {
                     continue;
                 }
                 let entry = key as u32;
-                let candidate = match ended {
-                    Some(keys) => keys.contains(&key),
-                    None => generations.get(entry as usize).copied() != Some(generation),
+                let candidate = match filter {
+                    SweepFilter::Keys(keys) => keys.contains(&key),
+                    SweepFilter::Generations { generations, keys } => {
+                        // Entries made after the snapshot are none of its;
+                        // a generation the snapshot is not past is not ended
+                        // by then.
+                        keys.contains(&key)
+                            || generations.get(entry as usize).is_some_and(|&g| super::generation_before(generation, g))
+                    }
                 };
-                if !candidate {
-                    continue;
-                }
-                // Revalidate live under `self.made`: a view created or reused
-                // after the pre-filter is still live and must not be nulled.
-                if view_at(entry, generation).is_some() {
-                    continue;
-                }
-                let index = (start + offset) as u32;
-                let handle = handle_at(index);
-                if handle.is_some_and(crate::texevents::sweep_keeps) {
-                    continue;
-                }
-                *slot = 0;
-                self.make_null(index);
-                self.note_buffer(index, None);
-                if let Some(h) = handle {
-                    crate::texevents::not_shown(h);
-                    crate::rt::unshow(h);
+                if candidate && !self.sweep_slot(slot, (start + offset) as u32, &handle_at, &live, kept) {
+                    return;
                 }
             }
         }
+    }
+
+    /// [`HostHeap::sweep_ended`] for the slots a sweep kept, by index, each
+    /// if it still holds the key it held then (`made` taken per chunk, as
+    /// there).
+    pub(crate) fn sweep_slots<L>(
+        &self,
+        slots: &[(u32, u64)],
+        handle_at: impl Fn(u32) -> Option<u64>,
+        live: impl Fn() -> Option<L>,
+        kept: &mut Vec<(u32, u64)>,
+    ) {
+        if self.sampler {
+            return;
+        }
+        for chunk in slots.chunks(4096) {
+            if live().is_none() {
+                return;
+            }
+            let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+            for &(index, key) in chunk {
+                if let Some(slot) = made.get_mut(index as usize)
+                    && *slot == key
+                    && !self.sweep_slot(slot, index, &handle_at, &live, kept)
+                {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Nulls slot `index`, whose record `slot` (under `self.made`) names an
+    /// ended view, unless the view is live again or an owner keeps it
+    /// (then into `kept`). The owners' bookkeeping by handle is told under
+    /// `self.made`, so a view made into the slot after this is not undone,
+    /// and under `live`'s guard (`SHADER_HEAPS`, read), which says the title
+    /// heap is still this host heap's and keeps it so until the owners are
+    /// told: no other heap can take its handles meanwhile. (`SHADER_HEAPS` is
+    /// taken under `made` here: no holder of it takes `made`, the owners'
+    /// locks or `RETIRED`.) False when it is not: the sweep of this heap stops.
+    fn sweep_slot<L>(
+        &self,
+        slot: &mut u64,
+        index: u32,
+        handle_at: &impl Fn(u32) -> Option<u64>,
+        live: &impl Fn() -> Option<L>,
+        kept: &mut Vec<(u32, u64)>,
+    ) -> bool {
+        let key = *slot;
+        // Revalidate live under `self.made`: a view created or reused after
+        // the pre-filter is still live and must not be nulled.
+        if view_at(key as u32, (key >> 32) as u32).is_some() {
+            return true;
+        }
+        let handle = handle_at(index);
+        if handle.is_some_and(crate::texevents::sweep_keeps) {
+            kept.push((index, key));
+            return true;
+        }
+        let Some(_heaps) = live() else {
+            return false;
+        };
+        *slot = 0;
+        self.make_null(index);
+        self.note_buffer(index, None);
+        if let Some(h) = handle {
+            crate::texevents::not_shown(h);
+            crate::rt::unshow(h);
+        }
+        true
     }
 
     /// Makes host slot `index` null again, as it is before its view is

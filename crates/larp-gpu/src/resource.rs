@@ -1350,9 +1350,21 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
 /// title places in that memory in another format shows ([`alias_of`]). A
 /// texture leaves the table before it is freed. Stored as a list per address
 /// (like [`ADDRESSED`]) so aliased render targets sharing a base address do not
-/// overwrite each other and orphan placed textures.
-static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<usize>>> =
+/// overwrite each other and orphan placed textures. Only the one made last
+/// at an address answers ([`Targets::answers`]), and none once it is freed,
+/// as when one entry was kept: which of several the memory holds now is the
+/// title's aliasing barriers', not the creation order or a shape that fits.
+static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, Targets>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The title textures [`TARGETS_AT`] has at an address.
+#[derive(Default)]
+struct Targets {
+    /// All of them, oldest first.
+    all: Vec<usize>,
+    /// The one made last, while it lives.
+    answers: Option<usize>,
+}
 
 /// For `this`, a texture made for a view the title placed in memory
 /// ([`texture_at`]): the title texture the host writes that lies in the
@@ -1386,12 +1398,8 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
     }
     // Under the table's lock: a texture leaves it before it is freed.
     let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-    let list = targets.get(&(r.data() as u64))?;
-    list.iter()
-        .rev()
-        .copied()
-        .map(|o| o as This)
-        .find(|&other| same_shape(&resource(other).desc, &r.desc))
+    let other = targets.get(&(r.data() as u64))?.answers? as This;
+    same_shape(&resource(other).desc, &r.desc).then_some(other)
 }
 
 /// Whether `d` describes a texture of a counted level chain and layers
@@ -1448,28 +1456,15 @@ pub(crate) fn cast_at(
     let written = {
         // Under the table's lock: a texture leaves it before it is freed.
         let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-        let list = targets.get(&address)?;
-        let mut saw_pair = false;
-        let mut matched = None;
-        for &cand in list.iter().rev() {
-            let cand = cand as This;
-            let w = &resource(cand).desc;
-            if !crate::formatviews::pair(w.format, format) {
-                continue;
-            }
-            saw_pair = true;
-            if fills(&read) && one_texture(&read) && same_shape(w, &read) {
-                matched = Some(cand);
-                break;
-            }
-        }
-        if let Some(written) = matched {
-            written
-        } else if saw_pair {
-            return Some(Err(Left::Shape));
-        } else {
+        let written = targets.get(&address)?.answers? as This;
+        let w = &resource(written).desc;
+        if !crate::formatviews::pair(w.format, format) {
             return None;
         }
+        if !fills(&read) || !one_texture(&read) || !same_shape(w, &read) {
+            return Some(Err(Left::Shape));
+        }
+        written
     };
     // shortcut: as for `alias_of`'s answer, the texture is used after the
     // table's lock is let go: the title releases a texture only after the
@@ -2471,8 +2466,11 @@ fn hand_out_resource(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .entry(resource.data() as u64)
-                .or_default()
-                .push(at);
+                .and_modify(|t| {
+                    t.all.push(at);
+                    t.answers = Some(at);
+                })
+                .or_insert_with(|| Targets { all: vec![at], answers: Some(at) });
             object_changed(resource.data() as u64);
         }
     }
@@ -2584,12 +2582,15 @@ impl Drop for Resource {
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
-                if let Some(objects) = targets.get_mut(&at) {
+                if let Some(t) = targets.get_mut(&at) {
                     let this = std::ptr::from_ref::<Resource>(self) as usize;
-                    let before = objects.len();
-                    objects.retain(|&o| o != this);
-                    let removed = objects.len() != before;
-                    if objects.is_empty() {
+                    let before = t.all.len();
+                    t.all.retain(|&o| o != this);
+                    let removed = t.all.len() != before;
+                    if t.answers == Some(this) {
+                        t.answers = None;
+                    }
+                    if t.all.is_empty() {
                         targets.remove(&at);
                         removed_at = Some(at);
                     }

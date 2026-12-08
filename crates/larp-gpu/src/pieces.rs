@@ -262,14 +262,55 @@ impl Buffer {
     }
 }
 
-/// A queued upload to a piece, carrying the piece's id (so releasing the piece
-/// cancels any pending copy before it is submitted) and the backing reserved
-/// buffer (kept alive until the copy's submission finishes so its sparse tile
-/// mappings cannot be torn down ahead of the copy).
+/// A queued upload to a piece, carrying the backing reserved buffer (kept
+/// alive until the copy's submission finishes so its sparse tile mappings
+/// cannot be torn down ahead of the copy). A released piece's uploads still
+/// go: lists recorded before the release may read its range, which rests
+/// for that ([`REUSE_FRAMES`]).
 struct QueuedCopy {
     copy: crate::host::CopyUp,
-    piece_id: u64,
     sparse: Option<Arc<crate::sparse::Sparse>>,
+}
+
+/// What [`State::settle`] let go of, for the caller to forget and retire
+/// outside the pieces' locks: the buffers' shadows, the buffers, and their
+/// slots (`(first, n)`), free again only after.
+#[derive(Default)]
+struct Settled {
+    shadows: Vec<Arc<crate::shadow::Shadow>>,
+    buffers: Vec<Buffer>,
+    slots: Vec<(u32, u32)>,
+}
+
+impl Settled {
+    /// Forgets the shadows in `crate::memory` and retires them and the
+    /// buffers (their resources and reserved backing) behind any running
+    /// submission, then frees the slots: a piece made there after cannot
+    /// meet the old shadow's directory pages.
+    fn retire(self) {
+        if self.shadows.is_empty() && self.buffers.is_empty() && self.slots.is_empty() {
+            return;
+        }
+        for shadow in self.shadows {
+            crate::memory::forget_shadow(&shadow);
+            crate::host::retire(shadow);
+        }
+        for b in self.buffers {
+            crate::host::retire(b.resource);
+            if let Some(sparse) = b.sparse {
+                crate::host::retire(sparse);
+            }
+        }
+        if !self.slots.is_empty()
+            && let Some(s) = state().as_mut()
+        {
+            for (first, n) in self.slots {
+                for t in &mut s.taken[first as usize..(first + n) as usize] {
+                    *t = false;
+                }
+            }
+        }
+    }
 }
 
 /// Frames a released piece's buffer units and sparse span wait before reuse,
@@ -356,10 +397,10 @@ impl State {
     }
 
     /// What waited for frames and submissions that have now finished is free again.
-    /// Returns any removed buffers' `Shadow`s so the caller can forget them
-    /// from `crate::memory` and retire them outside `STATE`/`SHADOWS` locks.
-    fn settle(&mut self) -> Vec<Arc<crate::shadow::Shadow>> {
-        let mut forgotten = Vec::new();
+    /// Returns what it removed ([`Settled`]) for the caller to retire outside
+    /// the `STATE`/`SHADOWS` locks.
+    fn settle(&mut self) -> Settled {
+        let mut forgotten = Settled::default();
         if self.resting.is_empty() {
             return forgotten;
         }
@@ -393,32 +434,30 @@ impl State {
                     if emptied && self.buffers.iter().any(|(&k, b)| k != slot && b.is_empty_large())
                         && let Some(b) = self.buffers.remove(&slot)
                     {
-                        self.drop_copies_for(&b.resource);
                         let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+                        forgotten.slots.push((slot, b.slots));
                         for s in slot..slot + b.slots {
-                            self.taken[s as usize] = false;
                             if let Some(old) = shadows.get_mut(s as usize).and_then(Option::take)
                                 && s == slot
                             {
-                                forgotten.push(old);
+                                forgotten.shadows.push(old);
                             }
                         }
                         drop(shadows);
                         let start = slot_address(slot);
                         crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
-                        drop(b);
+                        forgotten.buffers.push(b);
                     }
                 }
                 Rest::Own(slot) => {
                     if let Some(b) = self.buffers.remove(&slot) {
-                        self.drop_copies_for(&b.resource);
                         let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+                        forgotten.slots.push((slot, b.slots));
                         for s in slot..slot + b.slots {
-                            self.taken[s as usize] = false;
                             if let Some(old) = shadows.get_mut(s as usize).and_then(Option::take)
                                 && s == slot
                             {
-                                forgotten.push(old);
+                                forgotten.shadows.push(old);
                             }
                         }
                         drop(shadows);
@@ -427,21 +466,26 @@ impl State {
                         crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
                         // Lists not yet run that still hold the host copy
                         // keep the buffer.
-                        drop(b);
+                        forgotten.buffers.push(b);
                     }
                 }
             }
         }
+        if !forgotten.buffers.is_empty() && !self.copies.is_empty() {
+            self.drop_copies_for(&forgotten.buffers);
+        }
         forgotten
     }
 
-    /// Drops any queued uploads targeting `resource` before its buffer is removed.
-    fn drop_copies_for(&mut self, resource: &ID3D12Resource) {
+    /// Drops any queued uploads targeting the removed `buffers`, in one pass.
+    /// (None are expected: a buffer settles only after a submission started
+    /// since its last release, and each takes the queued uploads first.)
+    fn drop_copies_for(&mut self, buffers: &[Buffer]) {
         use windows::core::Interface;
-        let raw = resource.as_raw();
+        let raw: crate::host::FastSet<usize> = buffers.iter().map(|b| b.resource.as_raw() as usize).collect();
         let mut dropped_bytes = 0u64;
         self.copies.retain(|q| {
-            if q.copy.to.as_raw() == raw {
+            if raw.contains(&(q.copy.to.as_raw() as usize)) {
                 dropped_bytes += q.copy.len;
                 false
             } else {
@@ -594,21 +638,6 @@ impl State {
         }
         if self.by_object.get(&p.object) == Some(&address) {
             self.by_object.remove(&p.object);
-        }
-        // Cancel any unsubmitted uploads for this released piece so neither a
-        // dropped sparse buffer nor a reused range receives an orphaned copy.
-        let mut dropped_bytes = 0u64;
-        self.copies.retain(|q| {
-            if q.piece_id == p.id {
-                dropped_bytes += q.copy.len;
-                false
-            } else {
-                true
-            }
-        });
-        if dropped_bytes != 0 {
-            self.bytes = self.bytes.saturating_sub(dropped_bytes);
-            DRAINED.notify_all();
         }
         let ready_frame = crate::frame::current().saturating_add(REUSE_FRAMES);
         let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
@@ -765,10 +794,13 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     let began = std::time::Instant::now();
     let kind = kind_of(vtable);
     let plen = (len as u64).max(1).next_multiple_of(UNIT);
-    let (forgotten, made) = {
+    // What settles is retired (its shadows forgotten in `crate::memory`)
+    // before a piece can be made in its place.
+    let settled = state().get_or_insert_with(State::default).settle();
+    settled.retire();
+    let made = {
         let mut g = state();
         let s = g.get_or_insert_with(State::default);
-        let forgotten = s.settle();
         // The same object made again with no end between: its piece is
         // not the title's any more.
         if let Some(&old) = s.by_object.get(&object) {
@@ -819,16 +851,12 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 s.by_system.entry(part).or_default().push(address);
             }
             s.by_object.insert(object, address);
-            (forgotten, Some((address, id)))
+            Some((address, id))
         } else {
             add(REFUSED, 1);
-            (forgotten, None)
+            None
         }
     };
-    for shadow in forgotten {
-        crate::memory::forget_shadow(&shadow);
-        crate::host::retire(shadow);
-    }
     let (address, id) = made?;
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
@@ -907,7 +935,6 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
             at: offset_in + at,
             len: len as u64,
         },
-        piece_id: id,
         sparse,
     });
 }
@@ -949,10 +976,7 @@ pub(crate) fn take() -> (Vec<crate::host::CopyUp>, Vec<Arc<crate::sparse::Sparse
     s.bytes = 0;
     let forgotten = s.settle();
     drop(g);
-    for shadow in forgotten {
-        crate::memory::forget_shadow(&shadow);
-        crate::host::retire(shadow);
-    }
+    forgotten.retire();
     if had != 0 {
         DRAINED.notify_all();
     }

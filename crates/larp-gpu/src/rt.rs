@@ -1969,7 +1969,8 @@ pub(crate) fn sweep() {
         }
     }
     // Prune `HEAP_SLOTS.built` entries whose top-level structure is no longer
-    // in `MAP` (e.g. removed by a build/copy refusal path that bypassed `ended`).
+    // in `MAP`, or is at another GPU address (e.g. removed by a build/copy
+    // refusal path that bypassed `ended`).
     // Any live heap slots still showing those dead top levels are queued on
     // `pending_ended` (matching `ended()`) so their descriptors and `Shown`
     // backings stay coupled until `reclaim_ended()` remakes them at a GPU-idle
@@ -1979,28 +1980,32 @@ pub(crate) fn sweep() {
         let mut s = heap_slots();
         let mut retired = Vec::new();
         if let Some(s) = s.as_mut() {
+            // Dead, or a top level made again at the address at another GPU
+            // address (as `Remake::drop` tells them apart).
             let dead: Vec<u64> = s
                 .built
-                .keys()
-                .copied()
-                .filter(|k| m.as_ref().and_then(|m| m.get(k)).is_none_or(|st| !st.top))
+                .iter()
+                .filter(|(k, b)| m.as_ref().and_then(|m| m.get(k)).is_none_or(|st| !st.top || st.gpu != b.gpu))
+                .map(|(&k, _)| k)
                 .collect();
             let ready_frame = crate::frame::current().saturating_add(REUSE_FRAMES);
-            for k in dead {
-                if let Some(old) = s.built.remove(&k) {
-                    retired.push(old);
-                }
-                let ended_slots: Vec<(u64, u64)> = s
+            let dead: crate::host::FastSet<u64> =
+                dead.into_iter().filter(|k| s.built.remove(k).map(|old| retired.push(old)).is_some()).collect();
+            if !dead.is_empty() {
+                // One pass over the shown slots and one over what waits, not
+                // one per dead top level.
+                let waiting: crate::host::FastSet<(u64, u64, u64)> =
+                    s.pending_ended.iter().filter(|p| dead.contains(&p.title)).map(|p| (p.handle, p.title, p.gpu)).collect();
+                let ended_slots: Vec<(u64, u64, u64)> = s
                     .by_handle
                     .iter()
                     .filter_map(|(&h, (title, now))| {
-                        (*title == k).then(|| now.as_ref().map(|n| (h, n.gpu))).flatten()
+                        dead.contains(title).then(|| now.as_ref().map(|n| (h, *title, n.gpu))).flatten()
                     })
+                    .filter(|e| !waiting.contains(e))
                     .collect();
-                for (handle, gpu) in ended_slots {
-                    if !s.pending_ended.iter().any(|p| p.handle == handle && p.title == k && p.gpu == gpu) {
-                        s.pending_ended.push_back(PendingEnded { handle, title: k, gpu, ready_frame, stamp: 0 });
-                    }
+                for (handle, title, gpu) in ended_slots {
+                    s.pending_ended.push_back(PendingEnded { handle, title, gpu, ready_frame, stamp: 0 });
                 }
             }
             PENDING_ENDED_COUNT.store(s.pending_ended.len(), Ordering::Release);

@@ -147,8 +147,9 @@ pub(crate) fn test_view_heap() -> Box<Heap> {
 }
 
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
-/// start, end, heap. Changed when a heap is made or dropped, and held by
-/// [`release_dynamic`] over its use of one.
+/// start, end, heap. Changed when a heap is made or dropped. Lock order:
+/// [`sweep`] reads it under a host heap's `made`, so whoever holds it must
+/// not take `made` (every reader takes what it needs and lets it go first).
 static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
 
 /// [`SHADER_HEAPS`] as of its last change, for [`shader_slot`]: every
@@ -382,61 +383,266 @@ pub(crate) fn null_dynamic(heap: usize, index: u32) {
     }
 }
 
-/// Once a second (`crate::host::sweep`): nulls shader-visible host slots whose
-/// title `Resource` has been released (`VIEWS` generation advanced), releasing
-/// any `ID3D12Resource` pinned in `HostHeap::kept`. Skips work when no resource
-/// views have ended since the last sweep.
+/// Frames that must begin after a release before [`sweep`] may null a slot
+/// showing the released view (as `crate::slotfree::FRAMES`): lists recorded
+/// before the release are submitted by then.
+const SWEEP_FRAMES: u64 = 3;
+/// Sweeps a slot a transient owner kept ([`crate::texevents::sweep_keeps`])
+/// is looked at again before [`sweep`] leaves it to that owner.
+const SWEEP_TRIES: u32 = 120;
+/// Ended views [`sweep`] keeps waiting by key; past this a generation pass
+/// takes them all.
+const SWEEP_WAITS: usize = 1 << 16;
+/// Generation passes waiting at once: the oldest, which is never replaced so
+/// it comes due, and the newest, which covers every one after the oldest.
+const SWEEP_PASSES: usize = 2;
+
+/// Waits for [`SWEEP_FRAMES`] frames from `ready_frame` back, then for the
+/// submission started then (`stamp`, 0 until then) to finish.
+#[derive(Clone, Copy)]
+struct SweepAge {
+    ready_frame: u64,
+    stamp: u64,
+}
+
+impl SweepAge {
+    fn new(frame: u64) -> Self {
+        SweepAge { ready_frame: frame.saturating_add(SWEEP_FRAMES), stamp: 0 }
+    }
+
+    /// Stamps it once its frames are over; whether it is over.
+    fn ready(&mut self, frame: u64, started: u64, finished: u64) -> bool {
+        if self.stamp == 0 && frame >= self.ready_frame {
+            self.stamp = started.max(1);
+        }
+        self.stamp != 0 && finished >= self.stamp
+    }
+}
+
+/// A pass over every slot for views that ended at or before `generations`
+/// (every entry's generation, snapshot under `VIEWS` when the release log
+/// lost entries), once those releases have aged.
+struct SweepPass {
+    age: SweepAge,
+    generations: Vec<u32>,
+}
+
+/// Slots owners kept in one heap: the title heap and host heap (weakly: a
+/// heap dropped meanwhile is not kept for them), how its handles are found,
+/// and the slots, `(index, key)`, each with the sweeps it was kept at.
+struct SweepRetry {
+    heap: usize,
+    host: std::sync::Weak<host::HostHeap>,
+    start: u64,
+    step: Option<u64>,
+    count: u32,
+    slots: crate::host::FastMap<(u32, u64), u32>,
+}
+
+/// What [`sweep`] waits for: ended views by key, generation passes, and slots
+/// owners kept; and the kept slots it gave up on (by title heap, host heap,
+/// index and key), which a pass that finds them again leaves to their owner
+/// (forgotten past [`SWEEP_TRIES_FORGOTTEN`] of them).
+struct SweepPending {
+    last: u64,
+    waits: std::collections::VecDeque<(u64, SweepAge)>,
+    passes: std::collections::VecDeque<SweepPass>,
+    retries: Vec<SweepRetry>,
+    given_up: Option<crate::host::FastSet<(usize, usize, u32, u64)>>,
+}
+
+/// Given-up slots [`SweepPending`] remembers before it starts again.
+const SWEEP_TRIES_FORGOTTEN: usize = 1 << 16;
+
+static SWEEP_PENDING: std::sync::Mutex<SweepPending> = std::sync::Mutex::new(SweepPending {
+    last: 0,
+    waits: std::collections::VecDeque::new(),
+    passes: std::collections::VecDeque::new(),
+    retries: Vec::new(),
+    given_up: None,
+});
+
+impl SweepPending {
+    /// A generation pass for every release so far: the snapshot, the count
+    /// it covers and the frame it ages from are taken under `VIEWS`, which
+    /// `forget` holds while it ends views and counts them.
+    fn pass_from_now(&mut self) {
+        let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+        let generations = views.list.iter().map(|(_, g)| *g).collect();
+        self.last = ENDED_COUNT.load(std::sync::atomic::Ordering::Acquire);
+        let frame = crate::frame::current();
+        drop(views);
+        // Releases up to `last` are in the snapshot: the waits for them by
+        // key are not needed.
+        self.waits.clear();
+        let pass = SweepPass { age: SweepAge::new(frame), generations };
+        if self.passes.len() >= SWEEP_PASSES {
+            *self.passes.back_mut().expect("passes") = pass;
+        } else {
+            self.passes.push_back(pass);
+        }
+    }
+}
+
+/// The host heaps behind the shader-visible title heaps: title heap, host
+/// heap, first handle, handle step, slot count.
+fn sweep_targets() -> Vec<(usize, std::sync::Arc<host::HostHeap>, u64, Option<u64>, u32)> {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    heaps
+        .iter()
+        .filter_map(|&(_, _, h)| {
+            // SAFETY: registered heaps are live while `SHADER_HEAPS` read lock is
+            // held (`Heap::drop` removes itself under `SHADER_HEAPS` write lock).
+            let heap = unsafe { &*(h as *const Heap) };
+            let host = heap.host.get().and_then(|h| h.as_ref()).cloned()?;
+            let step = increment(heap.desc.kind).map(u64::from);
+            Some((h, host, heap.start, step, heap.desc.count))
+        })
+        .collect()
+}
+
+/// If title heap `h` is still registered with host heap `host` behind it,
+/// the registry's read guard, which keeps it so: one dropped since may have
+/// been replaced at the same handles, whose slots' owners the handles now
+/// name.
+fn sweep_live(
+    h: usize,
+    host: &std::sync::Arc<host::HostHeap>,
+) -> Option<std::sync::RwLockReadGuard<'static, Vec<(u64, u64, usize)>>> {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    heaps
+        .iter()
+        .any(|&(_, _, at)| {
+            // SAFETY: as in `sweep_targets`.
+            at == h
+                && unsafe { &*(at as *const Heap) }
+                    .host
+                    .get()
+                    .and_then(|x| x.as_ref())
+                    .is_some_and(|x| std::sync::Arc::ptr_eq(x, host))
+        })
+        .then_some(heaps)
+}
+
+/// Whether table generation `older` came before `newer` (both in
+/// `1..=GENERATIONS`, which wraps): less than half the cycle behind it.
+fn generation_before(older: u32, newer: u32) -> bool {
+    let cycle = i64::from(GENERATIONS);
+    let distance = (i64::from(newer) - i64::from(older)).rem_euclid(cycle);
+    distance != 0 && distance * 2 < cycle
+}
+
+/// Once a second (`crate::host::sweep`, with nothing in the air): nulls
+/// shader-visible host slots whose title `Resource` has been released
+/// (`VIEWS` generation advanced), releasing any `ID3D12Resource` pinned in
+/// `HostHeap::kept`. A slot is nulled only once [`SWEEP_FRAMES`] frames have
+/// begun since the release and the submission started then has finished,
+/// so lists recorded before the release have run. Slots a transient owner
+/// kept are looked at again, by index, at later sweeps.
 pub(crate) fn sweep() {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static LAST_ENDED: AtomicU64 = AtomicU64::new(0);
-    let last = LAST_ENDED.load(Ordering::Relaxed);
-    if ENDED_COUNT.load(Ordering::Acquire) == last {
-        return;
-    }
-    enum SweepFilter {
-        Exact(crate::host::FastSet<u64>),
-        Fallback(Vec<u32>),
-    }
-    let (next_last, filter) = match ended_keys_in(last) {
-        Some((upto, keys)) => {
-            if keys.is_empty() {
-                LAST_ENDED.store(upto, Ordering::Relaxed);
-                return;
+    use std::sync::atomic::Ordering;
+    let frame = crate::frame::current();
+    let (started, finished) = crate::host::submissions();
+    let (keys, pass, retries, mut given_up) = {
+        let mut p = SWEEP_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        // Ready ones first: they do not count against `SWEEP_WAITS`. (Releases
+        // taken in below wait at least to the next sweep.)
+        let mut keys: crate::host::FastSet<u64> = Default::default();
+        p.waits.retain_mut(|(key, age)| {
+            if age.ready(frame, started, finished) {
+                keys.insert(*key);
+                false
+            } else {
+                true
             }
-            (upto, SweepFilter::Exact(keys.into_iter().collect()))
+        });
+        if ENDED_COUNT.load(Ordering::Acquire) != p.last {
+            match ended_keys_in(p.last) {
+                Some((upto, ended)) if p.waits.len() + ended.len() <= SWEEP_WAITS => {
+                    p.last = upto;
+                    p.waits.extend(ended.into_iter().map(|(key, at)| (key, SweepAge::new(at))));
+                }
+                // `ENDED` wrapped since the last sweep (> ENDED_LOG
+                // releases), or too many wait: a generation pass.
+                _ => p.pass_from_now(),
+            }
         }
-        None => {
-            // `ENDED` wrapped since the last sweep (> ENDED_LOG releases):
-            // snapshot current generations under `VIEWS` as a pre-filter; every
-            // candidate is revalidated live via `view_at` under `HostHeap::made`.
-            let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-            let upto = ENDED_COUNT.load(Ordering::Acquire);
-            let gens = views.list.iter().map(|(_, g)| *g).collect();
-            (upto, SweepFilter::Fallback(gens))
+        let front_ready = p.passes.front_mut().is_some_and(|front| front.age.ready(frame, started, finished));
+        let pass = if front_ready { p.passes.pop_front() } else { None };
+        // The newest pass ages too while the oldest waits.
+        if let Some(back) = p.passes.back_mut() {
+            back.age.ready(frame, started, finished);
+        }
+        (keys, pass, std::mem::take(&mut p.retries), p.given_up.take().unwrap_or_default())
+    };
+    // Slots kept again, one batch per heap (by title and host heap), each
+    // slot once with the most sweeps it was kept at: a pass may find again a
+    // slot a retry holds, which does not start its count over, and one given
+    // up on stays given up.
+    let mut again: crate::host::FastMap<(usize, usize), SweepRetry> = Default::default();
+    let mut keep_again = |r: &SweepRetry, kept: Vec<(u32, u64)>, tries: &dyn Fn(&(u32, u64)) -> u32| {
+        if kept.is_empty() {
+            return;
+        }
+        let heap = (r.heap, r.host.as_ptr() as usize);
+        let batch = again.entry(heap).or_insert_with(|| SweepRetry {
+            heap: r.heap,
+            host: r.host.clone(),
+            start: r.start,
+            step: r.step,
+            count: r.count,
+            slots: Default::default(),
+        });
+        for slot in kept {
+            let id = (heap.0, heap.1, slot.0, slot.1);
+            if given_up.contains(&id) {
+                continue;
+            }
+            let n = tries(&slot);
+            if n < SWEEP_TRIES {
+                let at = batch.slots.entry(slot).or_insert(n);
+                *at = (*at).max(n);
+            } else {
+                batch.slots.remove(&slot);
+                given_up.insert(id);
+            }
         }
     };
-    LAST_ENDED.store(next_last, Ordering::Relaxed);
-    let targets: Vec<(std::sync::Arc<host::HostHeap>, u64, Option<u64>, u32)> = {
-        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-        heaps
-            .iter()
-            .filter_map(|&(_, _, h)| {
-                // SAFETY: registered heaps are live while `SHADER_HEAPS` read lock is
-                // held (`Heap::drop` removes itself under `SHADER_HEAPS` write lock).
-                let heap = unsafe { &*(h as *const Heap) };
-                let host = heap.host.get().and_then(|h| h.as_ref()).cloned()?;
-                let step = increment(heap.desc.kind).map(u64::from);
-                Some((host, heap.start, step, heap.desc.count))
-            })
-            .collect()
-    };
-    for (host, start, step, count) in targets {
+    for r in retries {
+        let Some(host) = r.host.upgrade() else { continue };
+        let (start, step, count) = (r.start, r.step, r.count);
         let handle_at = |index: u32| step.and_then(|s| (index < count).then(|| start + u64::from(index) * s));
-        match &filter {
-            SweepFilter::Exact(keys) => host.sweep_ended(Some(keys), &[], handle_at),
-            SweepFilter::Fallback(gens) => host.sweep_ended(None, gens, handle_at),
+        let slots: Vec<(u32, u64)> = r.slots.keys().copied().collect();
+        let mut kept = Vec::new();
+        host.sweep_slots(&slots, handle_at, || sweep_live(r.heap, &host), &mut kept);
+        keep_again(&r, kept, &|slot| r.slots.get(slot).copied().unwrap_or(0) + 1);
+    }
+    if !keys.is_empty() || pass.is_some() {
+        for (h, host, start, step, count) in sweep_targets() {
+            let handle_at = |index: u32| step.and_then(|s| (index < count).then(|| start + u64::from(index) * s));
+            let filter = match &pass {
+                Some(pass) => host::SweepFilter::Generations { generations: &pass.generations, keys: &keys },
+                None => host::SweepFilter::Keys(&keys),
+            };
+            let mut kept = Vec::new();
+            host.sweep_ended(filter, handle_at, || sweep_live(h, &host), &mut kept);
+            let r = SweepRetry {
+                heap: h,
+                host: std::sync::Arc::downgrade(&host),
+                start,
+                step,
+                count,
+                slots: Default::default(),
+            };
+            keep_again(&r, kept, &|_| 1);
         }
     }
+    if given_up.len() > SWEEP_TRIES_FORGOTTEN {
+        given_up.clear();
+    }
+    let mut p = SWEEP_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    p.retries.extend(again.into_values().filter(|r| !r.slots.is_empty()));
+    p.given_up = Some(given_up);
 }
 
 /// Gives back dynamic slots of the host heap behind the title heap at
@@ -1442,12 +1648,13 @@ pub(crate) fn records_line(frames: f64) {
 }
 
 /// Table entries whose view a release ended ([`forget`]): the last
-/// [`ENDED_LOG`] of them as (count after it, entry, ended generation), and in
+/// [`ENDED_LOG`] of them as (count after it, entry, ended generation, frame
+/// of the release), and in
 /// [`ENDED_COUNT`] how many there were. For what keeps, from one frame to the
 /// next, what a slot's view reads without a draw naming the slot
 /// (`crate::draw`'s pass over the buffer views shaders pick by index): it hears
 /// of a release here. A table's entry hears of it at once (`stage::forgot`).
-static ENDED: std::sync::Mutex<std::collections::VecDeque<(u64, u32, u32)>> =
+static ENDED: std::sync::Mutex<std::collections::VecDeque<(u64, u32, u32, u64)>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 static ENDED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Entries [`ENDED`] keeps: after more releases than this between two asks,
@@ -1474,9 +1681,10 @@ pub(crate) fn ended_in(after: u64, upto: u64) -> Option<Vec<u32>> {
 }
 
 /// The `(generation << 32) | entry` keys whose views releases ended after
-/// `after`, along with the `ENDED_COUNT` observed under the log lock; `None` if
-/// the log wrapped and no longer holds all entries since `after`.
-fn ended_keys_in(after: u64) -> Option<(u64, Vec<u64>)> {
+/// `after`, each with the frame of its release, along with the
+/// `ENDED_COUNT` observed under the log lock; `None` if the log wrapped and
+/// no longer holds all entries since `after`.
+fn ended_keys_in(after: u64) -> Option<(u64, Vec<(u64, u64)>)> {
     let log = ENDED.lock().unwrap_or_else(|e| e.into_inner());
     let upto = ENDED_COUNT.load(std::sync::atomic::Ordering::Acquire);
     if upto <= after {
@@ -1489,7 +1697,7 @@ fn ended_keys_in(after: u64) -> Option<(u64, Vec<u64>)> {
         .iter()
         .rev()
         .take_while(|e| e.0 > after)
-        .map(|e| u64::from(e.2) << 32 | u64::from(e.1))
+        .map(|e| (u64::from(e.2) << 32 | u64::from(e.1), e.3))
         .collect();
     Some((upto, keys))
 }
@@ -1539,6 +1747,7 @@ pub(crate) fn forget(resource: usize) {
             ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1,
             i,
             generation,
+            crate::frame::current(),
         ));
         // Under the lock: a staged view made of the entry after this asks
         // for its generation and finds the new one.
@@ -1985,6 +2194,20 @@ mod tests {
     use super::*;
     use std::mem::{offset_of, size_of};
     use windows::Win32::Graphics::Direct3D12::*;
+
+    #[test]
+    fn generation_before_orders_across_the_wrap() {
+        assert!(generation_before(1, 2));
+        assert!(!generation_before(2, 1));
+        assert!(!generation_before(5, 5));
+        // `forget` steps GENERATIONS to 1, skipping 0.
+        assert!(generation_before(GENERATIONS, 1));
+        assert!(generation_before(GENERATIONS - 1, 2));
+        assert!(!generation_before(1, GENERATIONS));
+        // Less than half the (odd) cycle behind is before; more reads as ahead.
+        assert!(generation_before(1, 1 + GENERATIONS / 2));
+        assert!(!generation_before(1, 2 + GENERATIONS / 2));
+    }
 
     #[test]
     fn placed_desc_padding_layout_matches_d3d12() {

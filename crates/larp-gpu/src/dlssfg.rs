@@ -833,6 +833,9 @@ struct Presenting {
     fence: ID3D12Fence,
     /// The value last signalled behind a list of ours.
     sent: u64,
+    /// A list of ours failed after it may have been sent (its fence value
+    /// not signalled): `sent` does not tell when everything has run.
+    unsure: bool,
     lists: Vec<OwnList>,
     pictures: Option<Arc<Pictures>>,
     feature: Option<Arc<Feature>>,
@@ -874,6 +877,7 @@ impl Presenting {
             spaces: Vec::new(),
             fence,
             sent: 0,
+            unsure: false,
             lists: Vec::new(),
             pictures: None,
             feature: None,
@@ -924,23 +928,19 @@ impl Presenting {
         };
         // Drop excess finished spike allocators/lists beyond a small steady-state pool.
         const KEEP_OWN_LISTS: usize = 4;
-        let mut idle_kept = 0usize;
-        let mut i = 0;
-        while i < self.lists.len() {
-            if i != index && self.lists[i].sent <= finished {
-                if idle_kept < KEEP_OWN_LISTS {
-                    idle_kept += 1;
-                    i += 1;
-                } else {
-                    self.lists.remove(i);
-                    if i < index {
-                        index -= 1;
-                    }
-                }
-            } else {
-                i += 1;
+        // In one pass: a backlog's lists can all finish at once.
+        let (mut idle_kept, mut at, mut gone_before) = (0usize, 0usize, 0usize);
+        self.lists.retain(|l| {
+            let i = at;
+            at += 1;
+            if i == index || l.sent > finished || idle_kept < KEEP_OWN_LISTS {
+                idle_kept += usize::from(i != index && l.sent <= finished);
+                return true;
             }
-        }
+            gone_before += usize::from(i < index);
+            false
+        });
+        index -= gone_before;
         let own = &mut self.lists[index];
         // SAFETY: the list's last run has finished; `record` records into
         // an open list; the list is closed before it runs.
@@ -961,9 +961,19 @@ impl Presenting {
             }
             Err(e) => {
                 tracing::warn!(error = %e, "frame generation: a list of ours did not run");
+                // The queue may have taken the list before its signal failed.
+                self.unsure = true;
                 false
             }
         }
+    }
+
+    /// Whether every list of ours has run, as far as can be known: the fence
+    /// at `sent`, or the device removed (its fences read all ones).
+    fn done(&self) -> bool {
+        // SAFETY: our fence.
+        let completed = unsafe { self.fence.GetCompletedValue() };
+        completed == u64::MAX || (!self.unsure && completed >= self.sent)
     }
 
     /// Keeps `thing` until the list of ours run last has finished.
@@ -1102,11 +1112,17 @@ impl Presenting {
     }
 
     /// Waits until every list of ours has run (bounded: a removed device
-    /// never signals).
-    fn wait(&self) {
+    /// never signals). True if they have; never while [`Presenting::unsure`]
+    /// on a live device.
+    fn wait(&self) -> bool {
         let until = Instant::now() + Duration::from_secs(2);
-        // SAFETY: our fence.
-        while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
+        loop {
+            if self.done() {
+                return true;
+            }
+            if Instant::now() >= until {
+                return false;
+            }
             std::thread::sleep(Duration::from_micros(200));
         }
     }
@@ -1572,6 +1588,22 @@ static SL_EACH: AtomicU32 = AtomicU32::new(0);
 static SL_EARLIER: Mutex<Option<View>> = Mutex::new(None);
 static SL_SIDE: Mutex<Option<Presenting>> = Mutex::new(None);
 static SL_STRETCHED: Mutex<Option<(ID3D12Resource, [u32; 2], i32)>> = Mutex::new(None);
+/// What [`streamline_off`] could not drop because its side lists had not
+/// run: dropped by [`reap`] once they have (one whose signal failed, only
+/// with the device: nothing tells when its lists ran).
+static SL_REAP: Mutex<Vec<(Presenting, Option<(ID3D12Resource, [u32; 2], i32)>)>> = Mutex::new(Vec::new());
+
+/// Once a second (`crate::host::sweep`): drops what [`streamline_off`] left
+/// whose side lists have run since (or whose device is gone).
+pub(crate) fn reap() {
+    let mut reap = held(&SL_REAP);
+    if reap.is_empty() {
+        return;
+    }
+    let gone: Vec<_> = reap.extract_if(.., |(p, _)| p.done()).collect();
+    drop(reap);
+    drop(gone);
+}
 
 /// Streamline's frame generation off; waits for our helper side lists on
 /// `Presenting::fence` before dropping `SL_SIDE` and `SL_STRETCHED`.
@@ -1582,18 +1614,22 @@ fn streamline_off() {
     RUNNING.store(0, Relaxed);
     forget_inputs();
     *held(&SL_EARLIER) = None;
-    let side = held(&SL_SIDE).take();
-    let stretched = held(&SL_STRETCHED).take();
-    if let Some(p) = side {
-        // `SL_SIDE` runs via `Host::run_own` and signals `Presenting::fence`,
-        // not the title submission counter tracked by `host::retire()`. Wait on
-        // `Presenting::fence` (matching FSR teardown in `switch()`) so in-flight
-        // lists and Streamline tag copies finish before dropping allocators,
-        // lists, and `SL_STRETCHED`.
-        p.wait();
-        drop(p);
+    let mut side = held(&SL_SIDE);
+    // `SL_SIDE` runs via `Host::run_own` and signals `Presenting::fence`,
+    // not the title submission counter tracked by `host::retire()`. Wait on
+    // `Presenting::fence` (matching FSR teardown in `switch()`) so in-flight
+    // lists and Streamline tag copies finish before dropping allocators,
+    // lists, and `SL_STRETCHED`. If they have not finished by the wait's end,
+    // both wait in `SL_REAP` until they have.
+    let waited = side.as_ref().is_none_or(Presenting::wait);
+    let gone = (side.take(), held(&SL_STRETCHED).take());
+    drop(side);
+    if waited {
+        drop(gone);
+    } else if let (Some(p), stretched) = gone {
+        tracing::warn!("DLSS frame generation: off; its side lists had not run after 2 s, their memory goes once they have");
+        held(&SL_REAP).push((p, stretched));
     }
-    drop(stretched);
     tracing::info!("DLSS frame generation: off; the title's frames are presented as they are");
 }
 
