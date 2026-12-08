@@ -23,7 +23,8 @@
 //! (its copies of what the title gave its upscaler, [`crate::dlssfg`]) and
 //! the scene before the title's interface plane is blended over it (the
 //! HUD-less colour), so the interface is composed over the generated frame
-//! rather than interpolated. Missing DLLs, an adapter the SDK refuses or a
+//! rather than interpolated; a frame with an interface plane whose HUD-less
+//! colour cannot be used is shown without a generated frame. Missing DLLs, an adapter the SDK refuses or a
 //! failed setup are said once in the log and on the F10 status line, and
 //! the title's frames are presented as they are.
 //!
@@ -449,6 +450,38 @@ fn ui_mode(can_toggle_composition: bool) -> u32 {
     if can_toggle_composition { UI_MODE_AUTO } else { UI_MODE_NONE }
 }
 
+/// A frame's input for `kind`: `resource` in COPY_SOURCE, of `size`, read
+/// on the present's list only (RV_ONLY_NOW).
+fn tag(kind: u32, resource: &ID3D12Resource, size: [u32; 2]) -> ResourceData {
+    ResourceData {
+        kind,
+        validity: RV_ONLY_NOW,
+        base: [0, 0],
+        size,
+        resource: resource.as_raw(),
+        incoming_state: D3D12_RESOURCE_STATE_COPY_SOURCE.0,
+    }
+}
+
+/// How a frame's interface is handled: with no interface plane (`hud`
+/// false) nothing to keep out, Ok(false); with one, its HUD-less colour
+/// tagged (`tag_hudless`) for the SDK to compose the interface over the
+/// generated frame, Ok(true), where it can (`can_compose`: the SDK has
+/// xefgSwapChainSetUiCompositionState). Else Err(why): the frame gets no
+/// generated frame rather than one with the interface interpolated.
+fn hud_handling(hud: bool, can_compose: bool, tag_hudless: impl FnOnce() -> bool) -> Result<bool, &'static str> {
+    if !hud {
+        return Ok(false);
+    }
+    if !can_compose {
+        return Err("this XeSS runtime has no xefgSwapChainSetUiCompositionState");
+    }
+    if !tag_hudless() {
+        return Err("the SDK refused the HUD-less colour");
+    }
+    Ok(true)
+}
+
 /// On a rejected toggle, keeps the last known SDK state; tried again on the
 /// next frame. Some(true): changed; Some(false): unchanged; None: refused.
 fn update_ui_composition(current: &mut bool, wanted: bool, set: impl FnOnce(bool) -> bool) -> Option<bool> {
@@ -537,6 +570,9 @@ pub(crate) struct Presentation {
     last_diagnostic: Option<(&'static str, i32)>,
     /// The warning codes said.
     warned: Vec<i32>,
+    /// Why the last frame with an interface plane was given no generated
+    /// frame, while that is so ([`hud_handling`]).
+    hud_skipped: Option<&'static str>,
 }
 
 // SAFETY: the host presenter's mutex owns and serializes the SDK handles.
@@ -626,6 +662,7 @@ impl Presentation {
             logged_inputs: false,
             last_diagnostic: None,
             warned: Vec::new(),
+            hud_skipped: None,
         };
         let params = InitParams {
             application_swap_chain: null_mut(),
@@ -761,24 +798,39 @@ impl Presentation {
                 (self.api.xell_marker)(self.xell, self.id, marker);
             }
         }
-        if let Some(input) = input {
-            let frame_ms = interval.map_or(0.0, |elapsed| elapsed.as_secs_f32() * 1000.0);
-            let tag = |kind, resource: &ID3D12Resource, size| ResourceData {
-                kind,
-                validity: RV_ONLY_NOW,
-                base: [0, 0],
-                size,
-                resource: resource.as_raw(),
-                incoming_state: D3D12_RESOURCE_STATE_COPY_SOURCE.0,
-            };
-            // RV_ONLY_NOW: the SDK records its copy of the texture on this list.
-            let has_hudless = input.hudless.is_some_and(|(resource, size, _)| {
-                // SAFETY: the caller transitioned and holds this texture for the list.
+        // A frame whose interface would be interpolated (its HUD-less
+        // colour cannot be used) is shown without a generated frame.
+        let input = input.and_then(|input| {
+            let compose = self.api.set_ui_composition.is_some();
+            let hud = hud_handling(input.hudless.is_some(), compose, || {
+                let Some((resource, size, _)) = input.hudless else { return false };
+                // SAFETY: the caller transitioned and holds this texture for
+                // the list; RV_ONLY_NOW: the SDK records its copy on it.
                 let code = unsafe {
                     (self.api.tag_resource)(self.fg, list.as_raw(), self.id, &tag(RES_HUDLESS_COLOR, resource, size))
                 };
                 self.result("HUD-less input", code)
             });
+            match hud {
+                Ok(has_hudless) => {
+                    self.hud_skipped = None;
+                    Some((input, has_hudless))
+                }
+                Err(why) => {
+                    if self.hud_skipped != Some(why) {
+                        tracing::warn!(
+                            why,
+                            "XeSS frame generation: the title's interface cannot be kept out of the generated frame; \
+                             frames with it are shown without generation (said again when the reason changes)"
+                        );
+                        self.hud_skipped = Some(why);
+                    }
+                    None
+                }
+            }
+        });
+        if let Some((input, has_hudless)) = input {
+            let frame_ms = interval.map_or(0.0, |elapsed| elapsed.as_secs_f32() * 1000.0);
             let (api, fg) = (self.api, self.fg);
             let ui_changed = update_ui_composition(&mut self.ui_composition, has_hudless, |on| {
                 // SAFETY: the initialized context, owned here.
@@ -818,7 +870,7 @@ impl Presentation {
                 if ui_changed == Some(true) {
                     let source = input.hudless.filter(|_| has_hudless).map(|(_, _, source)| source);
                     tracing::info!(
-                        source = source.unwrap_or("none: the interface is interpolated with the scene"),
+                        source = source.unwrap_or("none: no interface plane over the scene"),
                         "XeSS frame generation: HUD-less input changed"
                     );
                 }
@@ -999,6 +1051,15 @@ mod tests {
     fn hudless_init_allows_frames_without_a_hudless_tag() {
         assert_eq!(ui_mode(true), 0); // XEFG_SWAPCHAIN_UI_MODE_AUTO
         assert_eq!(ui_mode(false), 1); // XEFG_SWAPCHAIN_UI_MODE_NONE
+    }
+
+    #[test]
+    fn a_frame_whose_interface_would_be_interpolated_is_not_generated_to() {
+        assert_eq!(hud_handling(false, true, || unreachable!()), Ok(false));
+        assert_eq!(hud_handling(false, false, || unreachable!()), Ok(false), "no interface: nothing to keep out");
+        assert_eq!(hud_handling(true, true, || true), Ok(true));
+        assert!(hud_handling(true, true, || false).unwrap_err().contains("refused"));
+        assert!(hud_handling(true, false, || unreachable!()).unwrap_err().contains("SetUiCompositionState"));
     }
 
     #[test]
