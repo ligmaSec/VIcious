@@ -334,10 +334,18 @@ extern "system" fn window_proc(
     }
 }
 
+/// Set once the title is being ended (closed, quit or restarted).
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the title is being ended: its suspend routines may already be
+/// tearing down what it runs (audio, streaming), which is no fault then.
+pub fn ending() -> bool {
+    ENDING.load(Ordering::SeqCst)
+}
+
 /// Suspends the title as the console does when it ends it, runs `then`
 /// (once), then ends the process. Returns at once; later calls do nothing.
 pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
-    static ENDING: AtomicBool = AtomicBool::new(false);
     if ENDING.swap(true, Ordering::SeqCst) {
         return;
     }
