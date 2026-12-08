@@ -172,6 +172,8 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 | `LARP_BCPACK_OLD_BC7` | `0` | Set `1` to decode BC7 dictionary blocks the old (wrong) way, for A/B comparison. Kept apart in the decoded-texture cache. |
 | `LARP_CORES` | `fast` | CPU thread placement mode: `fast` (default), `title`, or `free` (unbound). |
 | `LARP_SUBRENDER_WORKERS` | auto (host max, `6`–`8`) | Number of command-list recording worker threads (`5` up to the host maximum of `6`–`8`; `5` leaves the title's default unchanged). |
+| `LARP_WEATHER_FIX` | on | Set `0` to turn off the dynamic weather fixes (stuck or rapidly switching weather after missions). |
+| `LARP_WEATHER_SEASON_SYNC` | `0` | Set `1` to move a save's weather season forward to match story progress. The next save keeps the new season. |
 
 ### Display, GPU, Upscaling & Shaders
 

@@ -1365,6 +1365,7 @@ pub struct Hooks {
     pub video_planes: Option<VideoPlanes>,
     pub heap_events: Option<HeapEvents>,
     pub rain_height_range: Option<RainHeightRange>,
+    pub weather: Option<Weather>,
     pub speech: Option<Speech>,
     /// Native 1:1 mouse camera look and title HUD/pause/seat readers.
     pub native_mouse: Option<NativeMouse>,
@@ -2144,9 +2145,273 @@ const HOOKS: &[Hooks] = &[Hooks {
         as3_release_1: 0x528_2AF0,
         as3_release_2: 0x1A1_BBD0,
     }),
+    weather: Some(Weather {
+        // `mov r8b, 1` -> `mov r8b, bl` inside SET_WEATHER_TYPE (honors bPersist=0 on overtime transitions).
+        overtime_persist_patch: Load {
+            rva: 0x3E9_5141,
+            old: &[0x41, 0xB0, 0x01],
+            new: &[0x41, 0x88, 0xD8],
+        },
+        // mov ecx, [rip + 0x06C8DCB6] (m_forceTypeIndex).
+        clear_weather_persist: Function {
+            rva: 0x3EB_8510,
+            entry: &[0x8B, 0x0D, 0xB6, 0xDC, 0xC8, 0x06],
+            rip_relative: &[2],
+        },
+        // push rsi; sub rsp, 20h.
+        reset_weather_overrides: Function {
+            rva: 0x3E8_FC40,
+            entry: &[0x56, 0x48, 0x83, 0xEC, 0x20],
+            rip_relative: &[],
+        },
+        // push r15, r14, r13.
+        find_weather_in_season: Function {
+            rva: 0x237_0A60,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55],
+            rip_relative: &[],
+        },
+        // push rsi, rdi, rbx; sub rsp, 40h.
+        handoff_to_dynamic: Function {
+            rva: 0x237_0C10,
+            entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40],
+            rip_relative: &[],
+        },
+        // sub rsp, 38h; mov r8, rdx.
+        eval_offset_hours: Function {
+            rva: 0x237_0E40,
+            entry: &[0x48, 0x83, 0xEC, 0x38, 0x49, 0x89, 0xD0],
+            rip_relative: &[],
+        },
+        // mov edx, [rcx]; mov rax, [rip + 0x087D562F] (m_weatherSetsPtr).
+        get_prev_day_pattern: Function {
+            rva: 0x237_0F00,
+            entry: &[0x8B, 0x11, 0x48, 0x8B, 0x05, 0x2F, 0x56, 0x7D, 0x08],
+            rip_relative: &[5],
+        },
+        // push rsi; sub rsp, 50h.
+        update_dynamic: Function {
+            rva: 0x237_0F50,
+            entry: &[0x56, 0x48, 0x83, 0xEC, 0x50],
+            rip_relative: &[],
+        },
+        // push r14, rsi, rdi, rbx.
+        update_overtime: Function {
+            rva: 0x237_1B40,
+            entry: &[0x41, 0x56, 0x56, 0x57, 0x53],
+            rip_relative: &[],
+        },
+        // push rsi, rdi; sub rsp, 28h.
+        weather_clock_save: Function {
+            rva: 0x288_0CB0,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28],
+            rip_relative: &[],
+        },
+        // push rsi; sub rsp, 20h.
+        weather_clock_load: Function {
+            rva: 0x288_0D50,
+            entry: &[0x56, 0x48, 0x83, 0xEC, 0x20],
+            rip_relative: &[],
+        },
+        calls: WeatherCalls {
+            lock_mutex: 0x000_4B40,
+            unlock_mutex: 0x4D9_DAB0,
+            condition_is_active: 0x00F_CE80,
+            get_ms_per_game_min: 0x036_39B0,
+            eval_dynamic_at_date: 0x158_12E0,
+            set_weather_cycle_season: 0x237_0890,
+            clear_forced_weather: 0x237_0E70,
+            start_overtime_weather: 0x237_0EB0,
+            find_segment_end_time: 0x237_1ED0,
+            find_segment_start_time: 0x237_1F30,
+            get_time_scale_for_tod: 0x434_5340,
+            frac_day_to_hms: 0x4EB_B950,
+            diff_seconds: 0x51A_CF50,
+            add_seconds: 0x51A_CFB0,
+            add_days: 0x51A_D0A0,
+            epoch_seconds: 0x535_1DC0,
+            days_since_year: 0x535_1DF0,
+        },
+        globals: WeatherGlobals {
+            story_cond_slots: 0x9DF_7A28,
+            story_cond_table_ptr: 0x9DF_7A30,
+            script_mutex: 0xAAD_44E0,
+            atmos_preset_mgr_ptr: 0x856_E340,
+            on_mission_flag: 0x9E4_0E38,
+            clock_paused_flag: 0x7F0_28B3,
+            clock: 0xAB5_CDC0,
+            frame_dt: 0xABB_EF4C,
+            clock_time_scale: 0xAB4_9E78,
+            day_offset: 0xAB4_6140,
+            time_offset: 0xAB4_6144,
+            over_type_idx: 0xAB4_61B0,
+            over_dur_ms: 0xAB4_61B4,
+            over_rem_ms: 0xAB4_61B8,
+            release_dur: 0xAB4_61C0,
+            persist_after_over: 0xAB4_61C5,
+            release_pending: 0xAB4_61C6,
+            hold_until_epoch_sec: 0xAB4_61C8,
+            force_type_idx: 0xAB4_61CC,
+            freeze_weather: 0xAB4_61D0,
+            script_trans_prev: 0xAB4_61E8,
+            script_trans_next: 0xAB4_61EC,
+            override_type_idx: 0xAB4_6418,
+            transition_frac: 0xAB4_651C,
+            day_patterns_ptr: 0xAB4_6528,
+            day_patterns_count: 0xAB4_6530,
+            weather_sets_ptr: 0xAB4_6538,
+            weather_set_count: 0xAB4_6540,
+            active_cycle_idx: 0xAB4_6548,
+            active_season_idx: 0xAB4_654C,
+        },
+        // Opaque progression condition hashes -> minimum (cycle_idx, season_idx), checked highest first.
+        story_stages: [
+            (0x9817_5B29, 3, 0),
+            (0x47B0_3A5C, 2, 0),
+            (0x35C1_167E, 1, 1),
+            (0x63F7_F2EB, 1, 0),
+            (0x0161_2DBB, 0, 1),
+        ],
+    }),
 }];
+
+/// Dynamic weather progression and seasonal schedule fixes (`apps/larp`
+/// `weather.rs`). Addresses the build's compounding weather-lock, seasonal
+/// lookup, overtime release clock-domain, day-0 wraparound, cleanup stub,
+/// and progression-season desync bugs at runtime without modifying any
+/// title files. The season sync (opt-in, `LARP_WEATHER_SEASON_SYNC=1`)
+/// changes the season the next save records.
+#[derive(Debug, Clone, Copy)]
+pub struct Weather {
+    /// Inside `SET_WEATHER_TYPE`: replaces hardcoded `mov r8b, 1` with
+    /// `mov r8b, bl` so temporary (`bPersist == 0`) overtime transitions do
+    /// not leave a permanent forced-weather lock behind.
+    pub overtime_persist_patch: Load,
+    /// `CLEAR_WEATHER_TYPE_PERSIST()`: clears mid-overtime persist flags
+    /// before delegating to the title's release path.
+    pub clear_weather_persist: Function,
+    /// `_RESET_WEATHER_OVERRIDES(ctx)`: no-op lock/unlock stub in this build;
+    /// clears residual forced/frozen weather state when invoked by scripts.
+    pub reset_weather_overrides: Function,
+    /// `FindWeatherInCurrentSeason(type_idx, out_day_off, out_time_off) -> u8`:
+    /// resolves generic or cross-season weather indices through the active
+    /// subseason's loaded in-memory `DayPattern` tables and normalizes
+    /// `out_day_off >= 0`.
+    pub find_weather_in_season: Function,
+    /// `HandoffToDynamic(type_idx, allow_fallback)`: falls back smoothly to
+    /// dynamic weather instead of leaving `force_type_idx` set when lookup
+    /// fails with `allow_fallback == 0`.
+    pub handoff_to_dynamic: Function,
+    /// `EvalOffsetHoursWrapper(hours_ahead, out)`: includes `time_offset`
+    /// (in hours) so forecast queries align with the shifted weather clock.
+    pub eval_offset_hours: Function,
+    /// `GetPrevDayPattern(state) -> *const DayPattern`: fixes unsigned
+    /// `(day_idx - 1) % num_days` wraparound on day 0.
+    pub get_prev_day_pattern: Function,
+    /// `CWeather::UpdateDynamic()`: clears expired/mismatched hold timers,
+    /// reconciles progression-stage seasons monotonically (preserving
+    /// subseasons), and runs a free-roam orphaned-lock watchdog (strictly
+    /// hands-off during missions and active presets).
+    pub update_dynamic: Function,
+    /// `CWeather::UpdateOvertime(allow_complete) -> u8`: aligns Stage-2
+    /// dynamic probe and `hold_until_epoch_sec` to the shifted
+    /// `(clock + day_offset + time_offset)` domain.
+    pub update_overtime: Function,
+    /// Save/load observers for the weather/clock block so post-save grace
+    /// and save-load season reconciliation trigger cleanly.
+    pub weather_clock_save: Function,
+    pub weather_clock_load: Function,
+    pub calls: WeatherCalls,
+    pub globals: WeatherGlobals,
+    /// Progression condition hashes mapped to minimum `(cycle_idx, season_idx)`
+    /// rank, ordered highest stage first.
+    pub story_stages: [(u32, u32, u32); 5],
+}
+
+/// Title functions called by `apps/larp/src/weather.rs`, by offset in the image.
+#[derive(Debug, Clone, Copy)]
+pub struct WeatherCalls {
+    pub lock_mutex: usize,
+    pub unlock_mutex: usize,
+    pub condition_is_active: usize,
+    pub get_ms_per_game_min: usize,
+    pub eval_dynamic_at_date: usize,
+    pub set_weather_cycle_season: usize,
+    pub clear_forced_weather: usize,
+    pub start_overtime_weather: usize,
+    pub find_segment_end_time: usize,
+    pub find_segment_start_time: usize,
+    pub get_time_scale_for_tod: usize,
+    pub frac_day_to_hms: usize,
+    pub diff_seconds: usize,
+    pub add_seconds: usize,
+    pub add_days: usize,
+    pub epoch_seconds: usize,
+    pub days_since_year: usize,
+}
+
+/// Title globals read or updated by `apps/larp/src/weather.rs`, by offset in the image.
+#[derive(Debug, Clone, Copy)]
+pub struct WeatherGlobals {
+    pub story_cond_slots: usize,
+    pub story_cond_table_ptr: usize,
+    pub script_mutex: usize,
+    pub atmos_preset_mgr_ptr: usize,
+    pub on_mission_flag: usize,
+    pub clock_paused_flag: usize,
+    pub clock: usize,
+    pub frame_dt: usize,
+    pub clock_time_scale: usize,
+    pub day_offset: usize,
+    pub time_offset: usize,
+    pub over_type_idx: usize,
+    pub over_dur_ms: usize,
+    pub over_rem_ms: usize,
+    pub release_dur: usize,
+    pub persist_after_over: usize,
+    pub release_pending: usize,
+    pub hold_until_epoch_sec: usize,
+    pub force_type_idx: usize,
+    pub freeze_weather: usize,
+    pub script_trans_prev: usize,
+    pub script_trans_next: usize,
+    pub override_type_idx: usize,
+    pub transition_frac: usize,
+    pub day_patterns_ptr: usize,
+    pub day_patterns_count: usize,
+    pub weather_sets_ptr: usize,
+    pub weather_set_count: usize,
+    pub active_cycle_idx: usize,
+    pub active_season_idx: usize,
+}
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
 pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
     HOOKS.iter().find(|h| h.blake3.eq_ignore_ascii_case(blake3_hex))
+}
+
+#[cfg(test)]
+mod weather_tests {
+    use super::*;
+
+    /// Weather detours' RIP-relative displacements point at the globals they
+    /// name, and the overtime persist patch is a same-length 3-byte rewrite.
+    #[test]
+    fn weather_hook_table_is_consistent() {
+        let w = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.weather)
+            .expect("the build's weather entry");
+        assert_eq!(w.overtime_persist_patch.old.len(), w.overtime_persist_patch.new.len());
+        assert_eq!(w.overtime_persist_patch.old, &[0x41, 0xB0, 0x01]);
+        assert_eq!(w.overtime_persist_patch.new, &[0x41, 0x88, 0xD8]);
+
+        // CLEAR_WEATHER_TYPE_PERSIST loads force_type_idx at entry+2.
+        let disp = i32::from_le_bytes(w.clear_weather_persist.entry[2..6].try_into().unwrap()) as isize;
+        let target = (w.clear_weather_persist.rva + 6).wrapping_add_signed(disp);
+        assert_eq!(target, w.globals.force_type_idx);
+
+        // GetPrevDayPattern loads weather_sets_ptr at entry+5.
+        let disp = i32::from_le_bytes(w.get_prev_day_pattern.entry[5..9].try_into().unwrap()) as isize;
+        let target = (w.get_prev_day_pattern.rva + 9).wrapping_add_signed(disp);
+        assert_eq!(target, w.globals.weather_sets_ptr);
+    }
 }

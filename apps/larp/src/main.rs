@@ -19,6 +19,7 @@ mod stamp;
 mod subrender;
 mod translate;
 mod widescreen;
+mod weather;
 
 use std::path::PathBuf;
 
