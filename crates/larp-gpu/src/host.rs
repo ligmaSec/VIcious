@@ -7725,7 +7725,7 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
-                WaitForSingleObject(event, INFINITE);
+                wait_card(event, "a level read back");
                 Ok(())
             })()
         };
@@ -7881,7 +7881,7 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let waiting = larp_tracy::zone!("wait: the card (card copies fetched)");
-                WaitForSingleObject(event, INFINITE);
+                wait_card(event, "the relay's fetch of card copies");
                 drop(waiting);
                 Ok(after)
             })()
@@ -9411,7 +9411,7 @@ impl Host {
                         #[cfg(not(feature = "diagnostics"))]
                         {
                             let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
-                            WaitForSingleObject(self.event, INFINITE);
+                            wait_long(self.event, "a host submission");
                         }
                         stood(started);
                         working(true);
@@ -11939,13 +11939,17 @@ fn unfinished_flights() {
     say_flights(&flights, "unfinished", 1, false);
 }
 
-/// Diagnostics: the rest of a wait for the card that already took long, in
-/// 1 s slices; a removed host device ends the run here. With vkd3d-proton's
-/// fault report or breadcrumbs on (`VKD3D_CONFIG=fault`, `breadcrumbs`) a
-/// removed device's fences stay where they were (its `command.c`,
-/// `d3d12_device_removed_unblocks_fences`), so the wait would never end.
-#[cfg(feature = "diagnostics")]
+/// The rest of a wait for the card that already took long, in 1 s slices; a
+/// removed host device ends the run here. With vkd3d-proton's fault report or
+/// breadcrumbs on (`VKD3D_CONFIG=fault`, `breadcrumbs`) a removed device's
+/// fences stay where they were (its `command.c`,
+/// `d3d12_device_removed_unblocks_fences`), so an infinite wait would never end.
 fn wait_long(event: HANDLE, what: &str) {
+    // Release builds: a wait still going after 10 more slices with the
+    // device working is said once, with the queues' fences (diagnostics
+    // builds say theirs in `wait_card`).
+    #[cfg(not(feature = "diagnostics"))]
+    let mut slices = 0u32;
     loop {
         // SAFETY: an event of ours.
         if unsafe { WaitForSingleObject(event, 1000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
@@ -11956,6 +11960,25 @@ fn wait_long(event: HANDLE, what: &str) {
             && unsafe { host.device.GetDeviceRemovedReason() }.is_err()
         {
             fail(format_args!("host GPU device removed while {what} waited for the card"));
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            slices += 1;
+            if slices == 10
+                && let Some(host) = host()
+            {
+                // SAFETY: plain queries.
+                let done = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
+                let sent = host.signalled.each_ref().map(|v| v.load(Ordering::Acquire));
+                tracing::warn!(
+                    what,
+                    graphics_done = done[0],
+                    compute_done = done[1],
+                    graphics_signalled = sent[0],
+                    compute_signalled = sent[1],
+                    "card wait: not ended after 10 s more, the device working"
+                );
+            }
         }
     }
 }
@@ -11982,9 +12005,11 @@ fn wait_card(event: HANDLE, what: &'static str) {
     }
     #[cfg(not(feature = "diagnostics"))]
     {
-        let _ = what;
         // SAFETY: an event of ours.
-        unsafe { WaitForSingleObject(event, INFINITE) };
+        if unsafe { WaitForSingleObject(event, 2000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
+            return;
+        }
+        wait_long(event, what);
     }
 }
 
