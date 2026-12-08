@@ -913,10 +913,32 @@ deploy_dlls() {
   [ "$found" = 0 ] || echo "Deployed to: $dest"
 }
 
+# Makes folder $2 an exact copy of the compiled replacement shaders in $1.
+# larp.exe reads shader-replace beside itself before target/shader-replace, so
+# a set left there by an earlier build would be used instead of this one's.
+deploy_shaders() {
+  local src="$1" dest="$2" tmp
+  [ -d "$src" ] || return 1
+  if [ -d "$dest" ] && [ "$(cd "$src" && pwd -P)" = "$(cd "$dest" && pwd -P)" ]; then
+    return 0
+  fi
+  tmp="$dest.new.$$"
+  rm -rf -- "$tmp"
+  mkdir -p "$tmp" || return 1
+  if ! cp -p -- "$src"/* "$tmp"/; then
+    rm -rf -- "$tmp"
+    return 1
+  fi
+  rm -rf -- "$dest" && mv -- "$tmp" "$dest" || return 1
+  echo "Deployed to: $dest"
+}
+
 if [ -n "$DEPLOY_DIR" ]; then
   mkdir -p "$DEPLOY_DIR"
   install -m 0755 "$OUT_BIN" "$DEPLOY_DIR/larp.exe"
   echo "Deployed to: $DEPLOY_DIR/larp.exe"
+  deploy_shaders "$SHADER_OUT" "$DEPLOY_DIR/shader-replace" \
+    || echo "warning: could not deploy the replacement shaders to $DEPLOY_DIR/shader-replace; larp.exe may use an older set" >&2
   if [ -n "${D3DCOMPILER_DLL:-}" ] && [ -f "$D3DCOMPILER_DLL" ]; then
     if [ ! "$D3DCOMPILER_DLL" -ef "$DEPLOY_DIR/d3dcompiler_47.dll" ]; then
       install -m 0644 "$D3DCOMPILER_DLL" "$DEPLOY_DIR/d3dcompiler_47.dll"

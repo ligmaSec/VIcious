@@ -13,7 +13,7 @@ Detailed Linux/Proton guide for **mythical - larp** covering controllers, HDR10,
 # Diagnostics build -> target/x86_64-pc-windows-msvc/diag/larp.exe
 ./build.sh --diag
 
-# Build and deploy larp.exe (+ d3dcompiler_47.dll and fetched fsr/dlss/streamline) into an extracted bin/
+# Build and deploy larp.exe (+ shader-replace, d3dcompiler_47.dll and fetched fsr/dlss/streamline) into an extracted bin/
 ./build.sh --deploy /path/to/larp/bin
 ```
 
