@@ -41,3 +41,32 @@ pub fn show_all() -> bool {
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
     })
 }
+
+/// Whether NVIDIA's features (NVAPI's low latency mode) are tried in this
+/// run: on an NVIDIA card, with every maker's features shown, or while the
+/// card is not known yet (nothing is held back before the host device is
+/// made).
+pub fn nvidia_features() -> bool {
+    nvidia_features_on(host(), show_all())
+}
+
+fn nvidia_features_on(host: Option<u32>, show_all: bool) -> bool {
+    show_all || host.is_none_or(|id| id == NVIDIA)
+}
+
+/// NVIDIA's PCI vendor ID.
+const NVIDIA: u32 = 0x10DE;
+
+#[cfg(test)]
+mod tests {
+    use super::nvidia_features_on;
+
+    #[test]
+    fn nvidia_features_are_tried_on_nvidia_cards_alone_unless_all_are_shown() {
+        assert!(nvidia_features_on(Some(0x10DE), false));
+        assert!(!nvidia_features_on(Some(0x1002), false), "AMD");
+        assert!(!nvidia_features_on(Some(0x8086), false), "Intel");
+        assert!(nvidia_features_on(Some(0x1002), true), "LARP_SHOW_ALL_VENDOR_FEATURES=1");
+        assert!(nvidia_features_on(None, false), "no card known yet");
+    }
+}

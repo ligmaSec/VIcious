@@ -157,6 +157,18 @@ pub fn set(mode: Mode) {
     WANTED.store(mode as u8, Relaxed);
 }
 
+/// The mode given to the driver: the one asked for on an NVIDIA card; off
+/// on another maker's (the menu does not offer it there, and its default,
+/// on, is not tried), unless every maker's features are shown
+/// (`crate::vendor::nvidia_features`).
+fn wanted() -> u8 {
+    wanted_on(WANTED.load(Relaxed), crate::vendor::nvidia_features())
+}
+
+fn wanted_on(asked: u8, nvidia: bool) -> u8 {
+    if nvidia { asked } else { Mode::Off as u8 }
+}
+
 /// For the settings menu: how the mode stands now.
 pub fn status() -> String {
     if crate::xefg::live() {
@@ -164,7 +176,7 @@ pub fn status() -> String {
                 reduction may run beside it."
             .to_owned();
     }
-    let wanted = WANTED.load(Relaxed);
+    let wanted = wanted();
     if GIVEN.load(Relaxed) != wanted {
         return "Given to the driver at the title's next frame.".to_owned();
     }
@@ -193,7 +205,7 @@ fn api() -> Option<Backend> {
         nvapi_off_for_xell();
         return Some(Backend::Xell);
     }
-    let wanted = WANTED.load(Relaxed);
+    let wanted = wanted();
     if GIVEN.load(Relaxed) != wanted {
         give(wanted);
     }
@@ -594,4 +606,17 @@ pub(crate) fn line() {
         NOT_RUN.swap(0, Relaxed),
         REFUSED.swap(0, Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Mode, wanted_on};
+
+    #[test]
+    fn the_mode_is_off_on_another_makers_card() {
+        for mode in [Mode::Off, Mode::On, Mode::Boost] {
+            assert_eq!(wanted_on(mode as u8, true), mode as u8);
+            assert_eq!(wanted_on(mode as u8, false), Mode::Off as u8, "{mode:?}: not tried off NVIDIA");
+        }
+    }
 }
