@@ -217,15 +217,18 @@ pub fn parse_output_size(text: &str) -> Option<(u32, u32)> {
 
 /// Computes the aspect-matched UI overlay plane dimensions for output `(w, h)`.
 ///
-/// Returns `None` for zero dimensions or `3840x2160` (overlay off),
-/// `Some((3840, 2160))` for 16:9 outputs below 4K or any out-of-range saved
+/// Returns `None` for zero dimensions (overlay off), `Some((3840, 2160))`
+/// for 16:9 outputs up to and including 4K or any out-of-range saved
 /// output (keeping stock 4K overlay bounds so invalid saved sizes such as
 /// `640x2160`, `4096x720`, or `4096x2160` match the previous overlay policy),
 /// and an aspect-matched size with at least 2160 px height and 3840 px width
 /// (even dimensions, capped at 16384 px) for validated non-16:9 outputs so HUD
-/// and menus preserve 4K proportions without stretching.
+/// and menus preserve 4K proportions without stretching. At 4K the plane
+/// stays on (the output's own size) so the HUD reaches the presenter apart
+/// from the picture, as below 4K: frame generation keeps it out of what it
+/// interpolates and DLSS-G gets a HUD-less picture.
 pub fn ui_overlay_size(width: u32, height: u32) -> Option<(u32, u32)> {
-    if width == 0 || height == 0 || (width == 3840 && height == 2160) {
+    if width == 0 || height == 0 {
         return None;
     }
     if validate_output_size(width, height).is_none() {
@@ -868,7 +871,10 @@ mod tests {
 
     #[test]
     fn ui_overlay_sizes_preserve_aspect_and_4k_proportions() {
-        assert_eq!(ui_overlay_size(3840, 2160), None);
+        // On at 4K too: the title then hands its HUD over as a plane of its
+        // own, which frame generation keeps out of what it interpolates.
+        assert_eq!(ui_overlay_size(3840, 2160), Some((3840, 2160)));
+        assert_eq!(ui_overlay_size(0, 2160), None);
         assert_eq!(ui_overlay_size(2560, 1440), Some((3840, 2160)));
         assert_eq!(ui_overlay_size(1920, 1080), Some((3840, 2160)));
         assert_eq!(ui_overlay_size(1664, 936), Some((3840, 2160)));

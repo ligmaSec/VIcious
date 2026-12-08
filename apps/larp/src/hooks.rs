@@ -181,13 +181,15 @@ static BACKBUFFER_DEVCFG_UI_OVERLAY: AtomicUsize = AtomicUsize::new(0);
 /// and optional UI overlay plane `(ui_w, ui_h)`, 64 KiB aligned and clamped to
 /// `[BACKBUFFER_POOL, BACKBUFFER_POOL_MAX]`. Returns `(bytes, clamped)`.
 ///
-/// Stock 16:9 console modes keep the 192 MiB floor unchanged. For custom
-/// outputs, the console allocates ~16.2 B/px across the active planes (triple-
+/// Stock 16:9 console modes keep the 192 MiB floor unchanged, except 4K with
+/// its UI plane on (two 4K planes, ~256 MiB at the rate below, where the
+/// floor holds a 4K plane beside a 1440p one at most). For custom outputs,
+/// the console allocates ~16.2 B/px across the active planes (triple-
 /// buffered 4 B/px targets plus alignment padding); budgeting 20 B/px + 16 MiB
 /// leaves headroom and stays below 512 MiB for every resolution accepted by
 /// `validate_output_size` (4:3..=32:9, max ~442 MiB at 4096x1152 + 7680x2160).
 fn dynamic_backbuffer_pool_bytes(out_w: u32, out_h: u32, ui_on: bool, ui_w: u32, ui_h: u32) -> (u64, bool) {
-    if larp_game::settings::is_stock_output_size(out_w, out_h) {
+    if larp_game::settings::is_stock_output_size(out_w, out_h) && !(ui_on && (out_w, out_h) == (3840, 2160)) {
         return (u64::from(BACKBUFFER_POOL), false);
     }
     let out_px = u64::from(out_w).saturating_mul(u64::from(out_h));
