@@ -329,6 +329,12 @@ pub(crate) fn offered() -> Result<(), String> {
     missing(&folder()?)
 }
 
+/// The swap chain was made without XeSS-FG under it: XeSS asked for now
+/// takes effect at the next start.
+pub(crate) fn made_plain() -> bool {
+    MADE.load(Ordering::Acquire) == MADE_PLAIN
+}
+
 /// The host made the swap chain, with XeSS-FG under it (`xess`) or not.
 pub(crate) fn swap_chain_made(xess: bool) {
     MADE.store(if xess { MADE_XESS } else { MADE_PLAIN }, Ordering::Release);
@@ -402,7 +408,7 @@ fn status_of(
 pub(crate) fn restart_for(name: &str) -> String {
     format!(
         "{name}: takes effect after a restart (XeSS frame generation presents through its own swap chain in this \
-         run; XeSS generates nothing meanwhile)."
+         run, and keeps generating until then)."
     )
 }
 
