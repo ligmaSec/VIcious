@@ -96,8 +96,23 @@ pub(crate) enum Kind {
 }
 
 const KINDS: usize = 7;
+const ALL: [Kind; KINDS] =
+    [Kind::Card, Kind::CardMedium, Kind::CardScratch, Kind::CardSmall, Kind::Upload, Kind::ReadBack, Kind::Shared];
 
 impl Kind {
+    /// Its key in [`census`].
+    fn key(self) -> &'static str {
+        match self {
+            Kind::Card => "card",
+            Kind::CardMedium => "card_medium",
+            Kind::CardScratch => "card_scratch",
+            Kind::CardSmall => "card_small",
+            Kind::Upload => "upload",
+            Kind::ReadBack => "read_back",
+            Kind::Shared => "shared",
+        }
+    }
+
     /// Where its heaps lie, for `crate::hostmem`.
     fn place(self) -> crate::hostmem::Place {
         match self {
@@ -156,6 +171,16 @@ static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 fn pools() -> std::sync::MutexGuard<'static, [Pool; KINDS]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The heaps there are of each kind now, as `kind:count` joined by commas
+/// (`crate::hostmem`'s `vram:` line; a heap is [`Kind::heap_size`] bytes).
+pub(crate) fn census() -> String {
+    let pools = pools();
+    ALL.iter()
+        .map(|&k| format!("{}:{}", k.key(), pools[k as usize].heaps.iter().flatten().count()))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the

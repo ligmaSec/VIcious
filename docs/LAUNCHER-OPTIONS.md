@@ -191,6 +191,11 @@ keys. Every page has the same size.
 `LARP_PERF_OVERLAY` (alias `perf_overlay`) accepts a boolean and shows the
 layer performance panel at startup. F9 toggles it while playing.
 
+`LARP_VRAM_LOG` (alias `vram_log`) accepts a boolean and logs the card's
+memory to the play log: a `vram:` line of `key=value` figures every 10 seconds
+and the layer's memory by pool every 30 (`docs/OPTIONS.md`). For following VRAM
+growth over a long session; `grep 'vram:' logs/play-*.log` gives the samples.
+
 Any `LARP_*` variable in the environment reaches the title unless the same
 option's short name is set to a non-empty value in the environment (`SONY_PAD`
 wins over `LARP_SONY_PAD`), or the launcher replaces it itself

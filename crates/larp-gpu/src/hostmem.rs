@@ -28,6 +28,11 @@
 //! What is done with the account, the card's budget and what each pool
 //! gives up for it, is `crate::cardmem`; its figures end the line.
 //!
+//! The line is written at DEBUG, or at INFO with `LARP_VRAM_LOG=1`
+//! (`vram_log=1` in options.ini), which also writes a short `vram:` line of
+//! `key=value` figures every [`VRAM_EVERY`] ([`vram_line`]), to follow the
+//! card's memory over a long run and compare runs.
+//!
 //! So the pools on the card and the free space of the layer's heaps there
 //! are the card's memory the layer took. The system's count of the card's
 //! memory in use (`Host::video_memory_groups`) less that is memory nothing
@@ -119,6 +124,25 @@ const N: usize = POOLS.len();
 
 impl Pool {
     /// Its name in the log line and on the panel (20 characters at most).
+    /// Its key in the `vram:` line ([`vram_line`]).
+    fn key(self) -> &'static str {
+        match self {
+            Pool::Streamed => "streamed",
+            Pool::Textures => "textures",
+            Pool::Copies => "copies",
+            Pool::FedHeap => "fed_heap",
+            Pool::Geometry => "geometry",
+            Pool::RayTracing => "ray_tracing",
+            Pool::Bind => "bind",
+            Pool::FrameGen => "frame_gen",
+            Pool::Sharpen => "sharpen",
+            Pool::Upload => "upload",
+            Pool::ReadBack => "read_back",
+            Pool::Diagnostics => "diagnostics",
+            Pool::AliasPool => "alias_pool",
+        }
+    }
+
     pub(crate) fn name(self) -> &'static str {
         match self {
             Pool::Streamed => "streamed textures",
@@ -381,6 +405,18 @@ fn title_wc_heap_use() -> Option<[u64; 3]> {
 
 /// How often the line is written.
 const EVERY: Duration = Duration::from_secs(30);
+/// How often [`vram_line`] is written, with `LARP_VRAM_LOG`.
+const VRAM_EVERY: Duration = Duration::from_secs(10);
+
+/// Whether `LARP_VRAM_LOG` asks for the account's lines at INFO (set and not
+/// `0`): read once.
+fn vram_log() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_VRAM_LOG").is_ok_and(|v| !matches!(v.trim(), "" | "0")))
+}
+
+/// When [`vram_line`] was last written, in milliseconds from [`START`].
+static VRAM_WRITTEN: AtomicU64 = AtomicU64::new(0);
 
 /// When the line was last written, in milliseconds from [`START`]; whether
 /// the card's use was above its budget at the last look.
@@ -389,12 +425,20 @@ static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static OVER: AtomicBool = AtomicBool::new(false);
 
 /// Once a second (the frame line's): writes the account's line every
-/// [`EVERY`], and at once when the card's use first passes its budget.
+/// [`EVERY`], and at once when the card's use first passes its budget; with
+/// `LARP_VRAM_LOG`, at INFO, and [`vram_line`] every [`VRAM_EVERY`].
 pub(crate) fn second() {
-    if !tracing::enabled!(tracing::Level::DEBUG) { return; }
+    let info = vram_log();
+    if !info && !tracing::enabled!(tracing::Level::DEBUG) {
+        return;
+    }
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
     let groups = crate::host::host().and_then(|h| h.video_memory_groups());
+    if info && now >= VRAM_WRITTEN.load(Ordering::Relaxed) + VRAM_EVERY.as_millis() as u64 {
+        VRAM_WRITTEN.store(now, Ordering::Relaxed);
+        vram_line(now, groups);
+    }
     let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
     let was_over = OVER.swap(over, Ordering::Relaxed);
     let passed = over && !was_over;
@@ -402,13 +446,56 @@ pub(crate) fn second() {
         return;
     }
     WRITTEN.store(now, Ordering::Relaxed);
-    line(groups, passed);
+    line(groups, passed, info);
+}
+
+/// The `vram:` line: seconds since the first, the frame, the system's count
+/// of the card's memory (used and budget, MB) and the PC's shared with it,
+/// what the layer holds on the card (`layer_card`, with the free space of its
+/// heaps there) and in the PC's memory, what is on the card and in no pool
+/// (`other_card`: the runtime's, the driver's, the swap chain, pipelines),
+/// each pool's bytes on the card (`card.<pool>`, MB), and the heaps of
+/// `crate::heaps` by kind. Every figure is `key=value`, one line a sample.
+fn vram_line(ms: u64, groups: Option<[[u64; 4]; 2]>) {
+    use std::fmt::Write;
+    let mb = |b: u64| b >> 20;
+    let a = now();
+    let card = a.total(Place::Card);
+    let mut text = format!("vram: t={} frame={}", ms / 1000, crate::frame::current());
+    if let Some([own, shared]) = groups {
+        let _ = write!(
+            text,
+            " card_used={} card_budget={} shared_used={} shared_budget={} other_card={}",
+            mb(own[1]),
+            mb(own[0]),
+            mb(shared[1]),
+            mb(shared[0]),
+            (own[1] as i64 - card as i64) / (1 << 20)
+        );
+    }
+    let _ = write!(
+        text,
+        " layer_card={} layer_card_free={} streamed_free={} layer_pc={} mip_kept={}",
+        mb(card),
+        mb(a.free[0]),
+        mb(a.streamed_free),
+        mb(a.total(Place::Pc)),
+        mb(crate::mips::kept_bytes())
+    );
+    for p in POOLS {
+        let bytes = a.pools[p as usize][Place::Card as usize];
+        if bytes > 0 {
+            let _ = write!(text, " card.{}={}", p.key(), mb(bytes));
+        }
+    }
+    let _ = write!(text, " heaps={}", crate::heaps::census());
+    tracing::info!("{text}");
 }
 
 /// The account's line. The kept mip textures' bytes in it are read under
 /// the mip handles' lock (`crate::mips::kept_bytes`): once a line, not by
 /// the panel.
-fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
+fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, info: bool) {
     let mb = |b: u64| b >> 20;
     let a = now();
     let kept = crate::mips::kept_bytes();
@@ -441,7 +528,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             )
         },
     );
-    tracing::debug!(
+    let text = format!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
          streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
         if passed { ", as the card's use passes its budget" } else { "" },
@@ -478,4 +565,9 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         },
         crate::cardmem::line(&a, kept)
     );
+    if info {
+        tracing::info!("{text}");
+    } else {
+        tracing::debug!("{text}");
+    }
 }

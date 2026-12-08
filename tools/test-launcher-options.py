@@ -139,6 +139,14 @@ class OptionsTests(unittest.TestCase):
         r,_=self.run_options('gamemode=yes\nmangohud=off\nfsr4_model=INT8_LITE\nmlfg_upgrade=true\n')
         self.assertEqual(r.returncode,0,r.stderr)
         for expected in ['GAMEMODE=1','MANGOHUD=0','FSR4_MODEL=int8_lite','MLFG_UPGRADE=1']:self.assertIn(expected,r.stdout)
+    def test_vram_log_option_is_a_boolean_for_the_title(self):
+        for text,value in [('vram_log=on\n','1'),('VRAM_LOG=no\n','0'),('larp_vram_log=1\n','1')]:
+            with self.subTest(text=text):
+                r,_=self.run_options(text);self.assertEqual(r.returncode,0,r.stderr);self.assertIn(f'LARP_VRAM_LOG={value}',r.stdout)
+        r,_=self.run_options('vram_log=sometimes\n');self.assertNotEqual(r.returncode,0)
+        r,_=self.run_options('vram_log=0\n',env={'LARP_VRAM_LOG':'1'});self.assertEqual(r.returncode,0,r.stderr);self.assertIn('LARP_VRAM_LOG=1',r.stdout)
+        script='larp_option_is_default LARP_VRAM_LOG 0 && echo default; larp_option_is_default LARP_VRAM_LOG 1 || echo custom'
+        self.assertEqual(self.bash(script),'default\ncustom\n')
     def test_no_frame_cap_is_forced_when_omitted(self):
         r,_=self.run_options('console=series-x\n');self.assertEqual(r.returncode,0,r.stderr);self.assertIn('FRAME_RATE=(game settings)',r.stdout)
 
