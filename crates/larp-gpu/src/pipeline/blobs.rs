@@ -342,10 +342,29 @@ thread_local! {
 /// nothing of it ([`passed_over`]). For a pipeline made at the menu for
 /// its blob alone (`super::make`): at a start after the first, every one.
 pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, bool) {
+    /// Clears this thread's state when `make` returns or unwinds (a panic
+    /// caught by `super::make` must not leave the next pipeline warming).
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            WARMING.set((false, false));
+        }
+    }
     WARMING.set((warming, false));
+    let clear = Clear;
     let made = make();
-    let (_, passed) = WARMING.replace((false, false));
+    let (_, passed) = WARMING.get();
+    drop(clear);
     (made, passed)
+}
+
+#[cfg(test)]
+#[test]
+fn a_panic_while_warming_leaves_the_thread_not_warming() {
+    let unwound = std::panic::catch_unwind(|| unless_on_disk(true, || panic!("a pipeline build panics (test)")));
+    assert!(unwound.is_err());
+    assert_eq!(WARMING.get(), (false, false));
+    assert_eq!(unless_on_disk(false, || 7), (7, false));
 }
 
 /// Whether [`pipeline`] passed over the creation it was last asked for on

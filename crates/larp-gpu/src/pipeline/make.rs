@@ -120,7 +120,30 @@ impl Pending {
     /// choice is made under the queue's lock, where a first ask queues it
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
+    ///
+    /// A panic while it is made (in the translation, the host's creation
+    /// or the blob cache) refuses it ([`Pending::guarded`]).
     fn make(&self) {
+        self.guarded(|| self.make_unguarded());
+    }
+
+    /// Runs `make`; if it panics, the pipeline is refused (made as `None`,
+    /// as one the host cannot make) and its waiters are woken. Without this
+    /// the panic ended the worker thread (or unwound into the title's
+    /// frames on a title thread) and every draw waiting for the pipeline
+    /// waited for good.
+    fn guarded(&self, make: impl FnOnce()) {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).is_ok() {
+            return;
+        }
+        tracing::warn!(key = %self.key, shaders = ?self.shaders, "pipeline: making the host pipeline panicked; refused");
+        let _ = self.made.set(None);
+        let (lock, done) = &DONE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
+    }
+
+    fn make_unguarded(&self) {
         if self.made.get().is_some() {
             return;
         }
@@ -1332,5 +1355,29 @@ fn say_drained() {
                 super::TRANSLATION_NS[1].load(Ordering::Relaxed) / 1_000_000_000,
             "host pipelines: all made"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A panic while a pipeline is made refuses it, and the thread that
+    /// made it goes on to the next.
+    #[test]
+    fn a_panicking_pipeline_is_refused_and_the_worker_goes_on() {
+        let failed = Arc::new(Pending::new(Vec::new(), None));
+        let next = Arc::new(Pending::new(Vec::new(), None));
+        let (failed_job, next_job) = (failed.clone(), next.clone());
+        std::thread::spawn(move || {
+            failed_job.guarded(|| panic!("a pipeline build panics (test)"));
+            next_job.guarded(|| {
+                let _ = next_job.made.set(None);
+            });
+        })
+        .join()
+        .expect("the worker survives the panic");
+        assert!(matches!(failed.made.get(), Some(None)));
+        assert!(matches!(next.made.get(), Some(None)));
     }
 }
