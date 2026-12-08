@@ -63,7 +63,7 @@ Optional environment variables:
   LICENSES=ultimate,vice_city         Named offline add-ons from options.ini licenses (also LARP_LICENSES)
   OWNED_DURABLES=none|ID1,ID2          Additional raw Xbox Store durable IDs (also LARP_OWNED)
   INTRO=1                              Play intro instead of -skipToIIS
-  VKD3D_FORCE_WAVE32=1|0               Force Wave32 on AMD RADV (default: 1)
+  VKD3D_FORCE_WAVE32=1|0               Force Wave32 on AMD RADV (default: unset, the card's widest wave)
   VKD3D_CONFIG=...                     Default: dxr11 on NVIDIA, dxr11,no_descriptor_heap on AMD/other
   LARP_NO_NETNS=1                      Disable unshare -rn network namespace isolation
   LARP_STREAMLINE_DIR=/path/to/files   NVIDIA Streamline's files, which DLSS frame generation needs
@@ -1354,14 +1354,14 @@ export VKD3D_CONFIG="${VKD3D_CONFIG:-$DEFAULT_VKD3D_CONFIG}"
 if [ "$VKD3D_USES_NVIDIA" -eq 1 ] && [[ ",${VKD3D_CONFIG,,}," == *",no_descriptor_heap,"* ]]; then
   echo "warning: VKD3D_CONFIG includes no_descriptor_heap on NVIDIA (may cause Xid 13 MMU faults); remove VKD3D_CONFIG from options.ini to use the default (dxr11)" >&2
 fi
-# Cap WaveLaneCountMax to 32 (and force Wave32 subgroup size on RADV) so larp.exe uses its
-# Wave32 compute lowerings instead of dropping 4 compute shaders (including the face network).
-# Harmless on NVIDIA GPUs (already max=32). Set VKD3D_FORCE_WAVE32=0 to disable.
-export VKD3D_FORCE_WAVE32="${VKD3D_FORCE_WAVE32:-1}"
+# vkd3d-proton reports the card's own wave widths and larp.exe translates for the widest:
+# 64 on AMD RDNA, the console's own width, and 32 on NVIDIA. VKD3D_FORCE_WAVE32=1 forces
+# 32 instead: it caps WaveLaneCountMax to 32 and forces Wave32 subgroups on RADV.
+if [ -n "${VKD3D_FORCE_WAVE32:-}" ]; then export VKD3D_FORCE_WAVE32; fi
 # Only the patched build reads it.
-WAVE32_SHOWN="$VKD3D_FORCE_WAVE32"
+WAVE32_SHOWN="${VKD3D_FORCE_WAVE32:-auto}"
 if [ "$HAS_PATCHED_VKD3D" -ne 1 ]; then
-  WAVE32_SHOWN="$VKD3D_FORCE_WAVE32 (no effect: vkd3d-proton is not the patched build)"
+  WAVE32_SHOWN="$WAVE32_SHOWN (no effect: vkd3d-proton is not the patched build)"
 fi
 
 # Wine's Wayland driver (WAYLAND=1), as Proton's own script sets it up for PROTON_ENABLE_WAYLAND:
