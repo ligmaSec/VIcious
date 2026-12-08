@@ -472,6 +472,32 @@ pub(crate) fn fg_summary() -> Option<(Generator, u32, Option<String>)> {
     Some((generator, each + 1, ver))
 }
 
+/// Presents vkd3d-proton lets be in flight on a swap chain made while frame
+/// generation is asked for, unless `VKD3D_SWAPCHAIN_LATENCY_FRAMES` is set.
+const GENERATION_PRESENT_LATENCY: &str = "8";
+
+/// Called right before the host's own swap chain is made. vkd3d-proton
+/// lets 3 presents be in flight by default: at 3x and 4x that is one of the
+/// title's frames, so our Presents waited (median 5 ms, up to 25) and the
+/// pictures came in bunches; with 8, ANR 4x showed one picture per 120 Hz
+/// refresh and Present no longer waited. Only while generation is asked for
+/// at the start: more frames in flight add latency where the card is the
+/// limit. vkd3d-proton reads the variable when it makes the swap chain.
+pub(crate) fn present_latency_for_generation() {
+    const NAME: &str = "VKD3D_SWAPCHAIN_LATENCY_FRAMES";
+    if asked() == 0 || !crate::host::on_wine() || std::env::var_os(NAME).is_some() {
+        return;
+    }
+    // SAFETY: on Windows the standard library sets the variable under its
+    // own lock with SetEnvironmentVariableW, which is safe to call while
+    // other threads run; nothing holds a pointer into the environment.
+    unsafe { std::env::set_var(NAME, GENERATION_PRESENT_LATENCY) };
+    tracing::info!(
+        frames = GENERATION_PRESENT_LATENCY,
+        "frame generation: vkd3d-proton's swap chain lets more presents be in flight, so generated pictures are not held back"
+    );
+}
+
 /// What was asked for.
 fn asked() -> u32 {
     ASKED.load(Relaxed)

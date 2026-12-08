@@ -13831,6 +13831,9 @@ impl Host {
                 })
                 .flatten();
             crate::xefg::swap_chain_made(xess.is_some());
+            if xess.is_none() {
+                crate::dlssfg::present_latency_for_generation();
+            }
             let (swap_chain, xefg) = match xess {
                 Some((proxy, xefg)) => (proxy, Some(xefg)),
                 None => (
