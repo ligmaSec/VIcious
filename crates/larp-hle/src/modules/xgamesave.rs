@@ -316,21 +316,69 @@ fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
     let dir = container_dir(root, name);
     let done = current_named(&dir, name).ok()?.is_some(); // a crash after the commit
     if !done {
-        let display = std::fs::read_to_string(old.join(".display")).unwrap_or_default();
-        let mut blobs: Vec<(String, Vec<u8>)> = std::fs::read_dir(old)
-            .ok()?
-            .flatten()
-            .filter_map(|e| {
-                let blob = decode(e.file_name().to_str()?)?;
-                Some((blob, std::fs::read(e.path()).ok()?))
-            })
-            .collect();
+        // Every blob is read or nothing is moved: a blob left out here would
+        // be deleted with the old folder below, now or at a later open. What
+        // cannot be read now (another program holds it) stays where it is.
+        let refused = |what: &Path, e: std::io::Error| -> Option<PathBuf> {
+            tracing::warn!(
+                container = name,
+                file = %what.display(),
+                %e,
+                "game save: not moved to the versioned layout yet"
+            );
+            None
+        };
+        let display = match std::fs::read_to_string(old.join(".display")) {
+            Ok(display) => display,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return refused(&old.join(".display"), e),
+        };
+        let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
+        let entries = match std::fs::read_dir(old) {
+            Ok(entries) => entries,
+            Err(e) => return refused(old, e),
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => return refused(old, e),
+            };
+            let Some(blob) = entry.file_name().to_str().and_then(decode) else { continue };
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            match std::fs::read(entry.path()) {
+                Ok(data) => blobs.push((blob, data)),
+                Err(e) => return refused(&entry.path(), e),
+            }
+        }
         blobs.sort();
         let sources: Vec<_> = blobs
             .iter()
             .map(|(n, d)| (n.as_str(), Source::Data(d)))
             .collect();
         commit(&dir, 1, name, &display, &sources).ok()?;
+    } else {
+        // A committed version already exists. That is a crash after the
+        // commit, or a move refused above after which the title made a new
+        // save under the same name: then the old folder holds blobs the new
+        // version never got. Set it aside (a name with a `.` is never read
+        // as a container) instead of removing it.
+        let aside = old.with_file_name(format!(
+            "{}.unmoved",
+            old.file_name()?.to_string_lossy()
+        ));
+        if let Err(e) = std::fs::rename(old, &aside) {
+            tracing::warn!(container = name, %e, "game save: old-layout folder not set aside yet");
+            return None;
+        }
+        tracing::warn!(
+            container = name,
+            folder = %aside.display(),
+            "game save: old-layout folder kept aside, a newer version already exists"
+        );
+        // The committed version is listed under its own folder.
+        return None;
     }
     std::fs::remove_dir_all(old).ok()?;
     tracing::debug!(container = name, "game save: moved to the versioned layout");
@@ -519,6 +567,70 @@ fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
     assert_eq!(read(&c, None).unwrap()[0].1, b"next");
     assert!(dir.join("v09").is_dir());
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A blob of the old layout that cannot be read now (another program
+/// holds it open) stops the move: the old folder stays as it is, and the
+/// move is made whole at a later open. Before, the blob was left out of the
+/// new version, and the next open deleted the old folder with it.
+#[cfg(all(test, windows))]
+#[test]
+fn a_blob_that_cannot_be_read_is_not_lost_when_the_old_layout_is_moved() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-migrate-{}-{unique}", std::process::id()));
+    let old = root.join(file_name("slot"));
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join(file_name("a")), b"first").unwrap();
+    std::fs::write(old.join(file_name("b")), b"second").unwrap();
+    std::fs::write(old.join(".display"), b"Slot").unwrap();
+    {
+        // Open with no sharing, as a scanner or a backup tool may hold it.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(old.join(file_name("b")));
+        let _held = held.unwrap();
+        let _ = migrate(&root, "slot", &old);
+    }
+    let found = containers(&root);
+    let c = Container { dir: container_dir(&root, "slot"), name: "slot".into() };
+    let blobs = read(&c, None);
+    let _ = std::fs::remove_dir_all(&root);
+    let blobs = blobs.expect("the container is there");
+    let names: Vec<&str> = blobs.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["a", "b"]);
+    assert_eq!(blobs[1].1, b"second");
+    assert_eq!(found.len(), 1, "{found:?}");
+}
+
+/// A move refused while a blob is held, then a new save made under the same
+/// name: the next open finds a committed version and must not remove the old
+/// folder, whose blobs the new version never got. It is set aside instead.
+#[cfg(all(test, windows))]
+#[test]
+fn an_old_layout_folder_is_kept_when_a_newer_save_took_its_name() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-migrate-aside-{}-{unique}", std::process::id()));
+    let old = root.join(file_name("slot"));
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join(file_name("a")), b"first").unwrap();
+    std::fs::write(old.join(file_name("b")), b"second").unwrap();
+    {
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(old.join(file_name("b")));
+        let _held = held.unwrap();
+        assert!(migrate(&root, "slot", &old).is_none());
+    }
+    // The title saw no container and made a new one with only blob "a".
+    let dir = container_dir(&root, "slot");
+    std::fs::create_dir_all(&dir).unwrap();
+    commit(&dir, 1, "slot", "", &[("a", Source::Data(b"new"))]).unwrap();
+    let found = containers(&root);
+    let aside = old.with_file_name(format!("{}.unmoved", old.file_name().unwrap().to_string_lossy()));
+    let kept = std::fs::read(aside.join(file_name("b")));
+    let old_gone = !old.exists();
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(old_gone);
+    assert_eq!(kept.expect("the old blob is kept aside"), b"second");
 }
 
 /// Deletes a container: renamed away (one step), then removed.
