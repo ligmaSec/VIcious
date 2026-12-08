@@ -8,12 +8,24 @@
 //! SDR (said at build and at run time): the build needed no dxc before the pass was there, and a
 //! dxc that happens to be on the path must not break it. A compiler named in `DXC`, or one that
 //! compiles the probe, fails the build on the pass's own errors.
+//!
+//! And `LARP_SHADER_CACHE_SOURCE`: the digest of `src/shader_cache.rs`'s code without
+//! comments, doc comments and tests (`../larp-shader/src_hash.rs`), part of the shader cache's
+//! key (the entries' encoding).
+
+#[path = "../larp-shader/src_hash.rs"]
+mod src_hash;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=d3d12ma");
+    println!("cargo:rerun-if-changed=src/shader_cache.rs");
+    println!("cargo:rerun-if-changed=../larp-shader/src_hash.rs");
+    let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let digest = src_hash::digest(&root, &[PathBuf::from("src/shader_cache.rs")]).expect("src/shader_cache.rs read");
+    println!("cargo:rustc-env=LARP_SHADER_CACHE_SOURCE={digest}");
     hdr();
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
