@@ -9214,6 +9214,14 @@ impl Host {
         drop(submitted);
     }
 
+    /// Puts the graphics queue behind everything sent to the compute queue
+    /// so far: frame generation's next list (ANR's, `crate::dlssfg`) reads
+    /// depth and motion copies a title list may have written there.
+    pub(crate) fn graphics_after_compute(&self) {
+        use crate::queues::{COMPUTE, GRAPHICS};
+        self.order(GRAPHICS, self.signalled[COMPUTE].load(Ordering::Acquire), crate::queues::WHY_SHARED);
+    }
+
     /// Runs `list`, a closed list of frame generation's
     /// (`crate::dlssfg`), on the graphics queue, behind everything sent to
     /// it so far, and signals `fence` with `value` behind it. The list

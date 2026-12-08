@@ -1135,6 +1135,7 @@ mod sampler {
                 (Generator::Fsr, Some(v)) => format!("FG{mult}x {v}"),
                 (Generator::Fsr, None) => format!("FG{mult}x FSR"),
                 (Generator::Dlss, _) => format!("FG{mult}x DLSS"),
+                (Generator::Anr, _) => format!("FG{mult}x ANR"),
             };
             sig.push('|');
             sig.push_str(&fg_text);

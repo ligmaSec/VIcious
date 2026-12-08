@@ -186,6 +186,13 @@ pub(crate) fn flags(
 }
 
 /// Whether a picture of this format, presented by the title in the colour
+/// space `space`, is high dynamic range ([`transfer`]); ANR's frame
+/// generation (`crate::anrfg`) is told the same.
+pub(crate) fn hdr_picture(picture: DXGI_FORMAT, space: u32) -> bool {
+    transfer(picture, space).0
+}
+
+/// Whether a picture of this format, presented by the title in the colour
 /// space `space` (`DXGI_COLOR_SPACE_TYPE`), is high dynamic range, with the
 /// transfer function and the luminance range (least, most, in nits) the
 /// generation is told for it. A half-float picture is linear scRGB; under
