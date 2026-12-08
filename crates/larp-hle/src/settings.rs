@@ -70,6 +70,7 @@ impl Opt {
             .map(|e| e.1)
             .or_else(|| self.custom_running.as_ref().map(|c| c.1))
             .or_else(|| self.running.map(|i| self.def.choices[i].value))
+            .or_else(|| (self.def.key == TAA && taa_default_off()).then_some(0.0))
     }
 
     /// When a change takes effect in this run. One of the layer's own
@@ -89,6 +90,7 @@ impl Opt {
     fn text(&self, pick: Pick) -> String {
         match pick {
             Some(i) => self.def.choices[i].text.to_owned(),
+            None if self.def.key == TAA && taa_default_off() => "default (0)".to_owned(),
             None if let Some(ours) = self.def.target.layer_default() => {
                 if self.def.target.default_is_a_mode() {
                     ours.to_owned()
@@ -507,6 +509,67 @@ fn ours(target: Target, value: Option<f64>) {
         ),
         Target::FovScale => set_fov_scale(value.unwrap_or(1.0) as f32),
         Target::Field { .. } | Target::OutputSize { .. } => {}
+    }
+}
+
+/// The title's TAA option (`larp_game::settings`).
+const TAA: &str = "taa";
+
+/// What the TAA option's default is this run: not decided yet, 0 (DLSS
+/// or FSR upscales), or the title's own value.
+const TAA_DEFAULT_UNDECIDED: u8 = 0;
+const TAA_DEFAULT_OFF: u8 = 1;
+const TAA_DEFAULT_TITLE: u8 = 2;
+static TAA_DEFAULT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(TAA_DEFAULT_UNDECIDED);
+
+/// Whether the TAA option's default is 0 this run: DLSS or FSR upscaled
+/// at the title's first settings apply ([`applying`] decides it once; a
+/// change of the upscaler takes it at the next start). Turning TAA off
+/// while the title runs costs some 100 ms a frame on the GPU, so the
+/// default never goes to 0 in a run, only back to the title's
+/// ([`taa_back_on`]).
+fn taa_default_off() -> bool {
+    TAA_DEFAULT.load(Ordering::Relaxed) == TAA_DEFAULT_OFF
+}
+
+/// Decides the TAA default for the run, once, as the title first applies
+/// its settings.
+fn decide_taa_default() {
+    let decided = if larp_gpu::dlss::external_active() { TAA_DEFAULT_OFF } else { TAA_DEFAULT_TITLE };
+    let _ = TAA_DEFAULT.compare_exchange(TAA_DEFAULT_UNDECIDED, decided, Ordering::Relaxed, Ordering::Relaxed);
+}
+
+/// The upscaler went to the title's own while the title runs, which needs
+/// its TAA: a TAA left at its default that was 0 for DLSS or FSR is given
+/// the title's value back at once (turning it on while the title runs is
+/// not the slow way). Whether it was.
+fn taa_back_on(opts: &mut [Opt]) -> bool {
+    if larp_gpu::dlss::external_active() || !taa_default_off() {
+        return false;
+    }
+    let Some(taa) = opts.iter_mut().find(|o| o.def.key == TAA) else { return false };
+    if taa.running.is_some() || taa.env.is_some() || taa.custom_running.is_some() {
+        return false;
+    }
+    TAA_DEFAULT.store(TAA_DEFAULT_TITLE, Ordering::Relaxed);
+    taa.queued = Some(None);
+    QUEUED.store(true, Ordering::Release);
+    true
+}
+
+/// The menu's line under an option: a warning where the upscaler is the
+/// title's own while TAA is off, the TAA default's reason, else what
+/// [`ours_status`] says.
+fn opt_status(opts: &[Opt], o: &Opt) -> String {
+    let taa_off = opts.iter().find(|t| t.def.key == TAA).is_some_and(|t| t.written() == Some(0.0));
+    let own = !larp_gpu::dlss::external_active();
+    match o.def.key {
+        "upscaler" if own && taa_off => {
+            "Warning: off needs TAA on; set TAA to 1 or 2 (next start).".to_owned()
+        }
+        TAA if own && taa_off => "Warning: no DLSS or FSR, so TAA off leaves jagged edges.".to_owned(),
+        TAA if taa_default_off() => "Default 0 here: DLSS or FSR smooths the edges instead.".to_owned(),
+        _ => ours_status(o.def.target),
     }
 }
 
@@ -1076,6 +1139,9 @@ pub unsafe fn applying(block: *mut u8) {
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
+    if first {
+        decide_taa_default();
+    }
     // Until a block holds them: one applied before the title has read its
     // own settings may not (said for the first only).
     // SAFETY: the caller's block.

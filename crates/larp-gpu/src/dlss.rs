@@ -134,6 +134,14 @@ fn asked_for() -> u64 {
     u64::from(ASKED_SCALE.load(Relaxed)) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
 }
 
+/// Whether DLSS or FSR is asked for and can answer in this run (the
+/// default picks DLSS where it is there, else FSR), in place of the
+/// title's own TAA2. The title's TAA is off by default then
+/// (`larp_hle::settings`).
+pub fn external_active() -> bool {
+    NOT_USED.get().is_none() && asked_upscaler() != OWN
+}
+
 /// Asks for an upscaler: [`OWN`], [`DLSS`] or [`FSR`]; `None` (or any other
 /// number) for the default. From any thread, taken at the title's frame
 /// reset (module comment).
