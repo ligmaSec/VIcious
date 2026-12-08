@@ -391,6 +391,9 @@ pub fn ask(count: u32) -> u32 {
 /// the next start ([`crate::xefg`]).
 pub fn ask_generator(which: Option<u32>) {
     ASKED_GENERATOR.store(generator_value(which), Relaxed);
+    // The pacer lets go of the generated pictures still waiting where
+    // nothing of this module's generates from now on ([`pacer`]).
+    WAITING.notify_all();
 }
 
 /// For the settings menu: how frame generation stands against what was
@@ -1218,7 +1221,7 @@ enum Of {
 }
 
 /// One of our pictures to show.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Shown {
     Generated(usize),
     Kept,
@@ -1239,9 +1242,31 @@ fn take_due(waiting: &mut VecDeque<(Instant, Shown)>, now: Instant) -> Option<(S
     None
 }
 
+/// Nothing of this module's generates any more (a generator chosen that
+/// waits for a restart, [`generates_now`]): the generated pictures still
+/// waiting are let go at once, the title's own kept for their time. How
+/// many were let go.
+fn let_go_generated(waiting: &mut VecDeque<(Instant, Shown)>) -> u64 {
+    let before = waiting.len();
+    waiting.retain(|&(_, shown)| shown == Shown::Kept);
+    (before - waiting.len()) as u64
+}
+
 #[cfg(test)]
 mod xess_tests {
     use super::{ANR_ID, Generates, XESS_ID, generates, generator_of, generator_value, restart_line, restart_status, waits_for_restart};
+
+    #[test]
+    fn a_switch_lets_go_of_the_generated_pictures_still_waiting() {
+        use super::{Shown, let_go_generated};
+        let now = std::time::Instant::now();
+        let step = std::time::Duration::from_millis(4);
+        let mut waiting: std::collections::VecDeque<_> =
+            [(now, Shown::Generated(1)), (now + step, Shown::Generated(2)), (now + step * 2, Shown::Kept)].into();
+        assert_eq!(let_go_generated(&mut waiting), 2);
+        assert_eq!(waiting, [(now + step * 2, Shown::Kept)], "the title's own is shown at its time");
+        assert_eq!(let_go_generated(&mut waiting), 0);
+    }
 
     #[test]
     fn what_generates_and_what_the_status_says_after_a_switch_to_or_from_xess() {
@@ -2834,6 +2859,16 @@ fn pacer() {
     let Some(host) = crate::host::host() else { return };
     let mut presenting = held(&PRESENTING);
     loop {
+        // A switch to a generator that waits for a restart stops generation
+        // now, not at the title's next present.
+        if generates_now() != Generates::Host
+            && let Some(p) = presenting.as_mut()
+        {
+            let gone = let_go_generated(&mut p.waiting);
+            if gone != 0 {
+                DROPPED.fetch_add(gone, Relaxed);
+            }
+        }
         let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
         presenting = match due {
             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
