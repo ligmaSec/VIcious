@@ -14,7 +14,9 @@
 //! swap chain the layer presents to is then the SDK's proxy, which shows
 //! the generated frame and the title's own, each at its time. It cannot be
 //! put under or taken from a swap chain already made, so choosing it, or
-//! another generator after it, takes effect at the next start. It is not
+//! another generator after it, takes effect at the next start; meanwhile
+//! nothing generates (a run that started with XeSS has it told to generate
+//! nothing, `crate::dlssfg`). It is not
 //! made beside AMD's swap chain (`LARP_FSR_FG_PROXY`), and Streamline is
 //! left out of a run that starts with it ([`crate::streamline::left_out`]):
 //! each of them owns the swap chain too.
@@ -369,10 +371,15 @@ pub(crate) fn offered() -> Result<(), String> {
     missing(&folder()?)
 }
 
-/// The swap chain was made without XeSS-FG under it: XeSS asked for now
-/// takes effect at the next start.
-pub(crate) fn made_plain() -> bool {
-    MADE.load(Ordering::Acquire) == MADE_PLAIN
+/// How this run's swap chain was made: with XeSS-FG under it (`Some(true)`),
+/// without (`Some(false)`), or not yet (`None`). A generator of the other
+/// kind waits for a restart (`crate::dlssfg`).
+pub(crate) fn swap_chain_kind() -> Option<bool> {
+    match MADE.load(Ordering::Acquire) {
+        MADE_XESS => Some(true),
+        MADE_PLAIN => Some(false),
+        _ => None,
+    }
 }
 
 /// The host made the swap chain, with XeSS-FG under it (`xess`) or not.
@@ -424,9 +431,8 @@ fn status_of(
             return format!("Not there: XeSS: {why}.");
         }
         if made == MADE_PLAIN {
-            return "XeSS: takes effect after a restart (it presents through a swap chain of its own, made at the \
-                    start)."
-                .to_owned();
+            // `crate::dlssfg::status` says it first, with the same words.
+            return "XeSS frame generation needs a restart; not available in this run.".to_owned();
         }
     }
     if !upscaler {
@@ -441,15 +447,6 @@ fn status_of(
         said.push_str(&format!(" Its most is {}x.", INTERPOLATED_FRAMES + 1));
     }
     said
-}
-
-/// The status line of another generator while XeSS-FG presents: it takes
-/// effect at the next start.
-pub(crate) fn restart_for(name: &str) -> String {
-    format!(
-        "{name}: takes effect after a restart (XeSS frame generation presents through its own swap chain in this \
-         run, and keeps generating until then)."
-    )
 }
 
 /// Rebuild the unjittered, reverse-Z projection solely from the upscaler
@@ -1062,7 +1059,6 @@ mod tests {
         let conflict = status_of(1, MADE_NONE, false, 0, None, Err("FSR_FG_PROXY".into()), true);
         assert!(conflict.contains("FSR_FG_PROXY"));
         assert!(status_of(1, MADE_XESS, true, 1, None, Ok(()), false).contains("upscaler"));
-        assert!(restart_for("FSR").contains("restart"));
     }
 
     /// With Intel's runtime in the folder `LARP_XESS_TEST_DIR` names: both
