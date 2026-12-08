@@ -148,7 +148,7 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 | **Picture** | `upscaler_mode` | `native` (`1.0`), `quality` (`0.667`), `balanced` (`0.58`), `performance` (`0.5`), `ultra performance` (`0.333`) | Frame reset | `LARP_UPSCALER_SCALE` (mode name, any case, or `0.33`–`1.0`) |
 | **Picture** | `upscaler_sharpening` | `off`, `0.1`–`1` | Live | `LARP_SHARPENING` |
 | **Picture** | `frame_generation` | `off`, `2x`, `3x`, `4x` (requires DLSS/FSR upscaling; FSR generates `2x`) | Live | `LARP_FRAME_GENERATION` |
-| **Picture** | `frame_generator` | `dlss`, `fsr`, `anr` (Apex Neural Rendering, installed by hand, see `LARP_ANR_PATH`; also `1`, `2`, `3` in the variable) | Live | `LARP_FRAME_GENERATOR` |
+| **Picture** | `frame_generator` | `dlss`, `fsr`, `anr` (Apex Neural Rendering, installed by hand, see `LARP_ANR_PATH`), `xess` (Intel XeSS, 2x, installed by hand into `bin/xess/`; it presents through its own swap chain, so switching to or from it takes effect at the next start; not beside `FSR_FG_PROXY=1`, and Streamline is left out of a run that starts with it); also `1`–`4` in the variable | Live (`xess`: next start) | `LARP_FRAME_GENERATOR` |
 | **Picture** | `reflex` | `off`, `on`, `boost` (NVIDIA) | Live | `LARP_REFLEX` |
 | **Picture** | `texture_detail` | `full`, `1 level down`, `2 levels down` | Live | `LARP_TEXTURE_DETAIL` |
 | **Picture** | `hdr` | `off`, `on`, `auto` | Next start | `LARP_HDR` (env: `HDR`) |

@@ -116,7 +116,7 @@ class OptionsTests(unittest.TestCase):
                     self.assertEqual(r.stdout,''.join(f'{n}={e}\n' for n,e in zip(names,expected)))
     def test_anr_asked_without_its_provider_says_where_to_get_it(self):
         source=(ROOT/'launch-linux.sh').read_text()
-        start=source.index('# ANR named as the frame generator in the environment')
+        start=source.index('# ANR or XeSS named as the frame generator in the environment')
         end=source.index('\nif [ -n "$USER_DSP_PASS" ]',start)
         with tempfile.TemporaryDirectory(dir=ROOT/'cache/build-work') as folder:
             bin_dir=Path(folder)/'bin'
@@ -137,6 +137,29 @@ class OptionsTests(unittest.TestCase):
             self.assertEqual(run('anr').stderr,'')
             self.assertIn('/elsewhere/nvngx_dlssg.dll is missing',run('anr','/elsewhere').stderr)
             self.assertEqual(run('anr','C:\\anr').stderr,'','a Windows path is not checked from Linux')
+    def test_xess_asked_without_its_runtime_says_where_to_get_it(self):
+        source=(ROOT/'launch-linux.sh').read_text()
+        start=source.index('# ANR or XeSS named as the frame generator in the environment')
+        end=source.index('\nif [ -n "$USER_DSP_PASS" ]',start)
+        with tempfile.TemporaryDirectory(dir=ROOT/'cache/build-work') as folder:
+            bin_dir=Path(folder)/'bin'
+            script='PROBE_MODE=0; LOG=/dev/null; BIN="$1"; USER_ANR_PATH=; '+source[start:end]
+            base={'PATH':os.environ['PATH'],'HOME':os.environ['HOME']}
+            def run(generator):
+                env={**base,**({'LARP_FRAME_GENERATOR':generator} if generator is not None else {})}
+                return subprocess.run(['bash','-euo','pipefail','-c',script,'test',str(bin_dir)],env=env,capture_output=True,text=True)
+            for generator in ('xess','XeSS','4'):
+                r=run(generator)
+                self.assertEqual(r.returncode,0,r.stderr)
+                self.assertIn('XeSS_SDK_3.0.2.zip',r.stderr)
+                self.assertIn(f'{bin_dir}/xess/libxess_fg.dll is missing',r.stderr)
+                self.assertEqual(r.stderr.count('warning:'),1)
+            for generator in (None,'fsr','anr','5'):
+                self.assertNotIn('XeSS',run(generator).stderr,generator)
+            runtime=bin_dir/'xess';runtime.mkdir(parents=True);(runtime/'libxess_fg.dll').write_bytes(b'MZ')
+            self.assertIn(f'{runtime}/libxell.dll is missing',run('xess').stderr)
+            (runtime/'libxell.dll').write_bytes(b'MZ')
+            self.assertEqual(run('xess').stderr,'')
     def test_forwarded_ini_keys_do_not_depend_on_ifs(self):
         with tempfile.TemporaryDirectory(dir=ROOT/'cache/build-work') as folder:
             cfg=Path(folder)/'options.ini';cfg.write_text('sony_pad = 1\ndualsense_icons_path = /icons\n')

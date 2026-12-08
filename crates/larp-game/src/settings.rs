@@ -474,9 +474,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, or Apex Neural Rendering's (anr: installed by hand into bin/anr/dlssg, shown and paced by the layer, any card). Each works with either upscaler.",
+        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, Apex Neural Rendering's (anr: installed by hand into bin/anr/dlssg, shown and paced by the layer, any card), or Intel XeSS's (xess: 2x, installed by hand into bin/xess, presents through a swap chain of its own, so switching to or from it takes effect at the next start). Each works with either upscaler.",
         target: Target::FrameGenerator,
-        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("anr", 3.0)],
+        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("anr", 3.0), c("xess", 4.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
     },
@@ -852,10 +852,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn anr_is_a_named_generator_and_the_defaults_stay() {
+    fn anr_and_xess_are_named_generators_and_the_defaults_stay() {
         let generator = SETTINGS.iter().find(|s| s.key == "frame_generator").unwrap();
         let values: Vec<_> = generator.choices.iter().map(|c| (c.text, c.value)).collect();
-        assert_eq!(values, [("dlss", 1.0), ("fsr", 2.0), ("anr", 3.0)]);
+        assert_eq!(values, [("dlss", 1.0), ("fsr", 2.0), ("anr", 3.0), ("xess", 4.0)]);
         assert_eq!(Target::FrameGenerator.layer_default(), Some("DLSS where the card has it, else FSR"));
         assert_eq!(Target::FrameGeneration.layer_default(), Some("off"));
     }
