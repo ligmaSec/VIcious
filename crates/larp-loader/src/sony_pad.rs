@@ -254,6 +254,57 @@ fn parse_rumble_gain(text: Option<&str>) -> f32 {
         .clamp(0.5, 8.0)
 }
 
+/// `LARP_DS_RUMBLE_HOLD_MS` (0..500, default 100): a motor level that rises is
+/// held at least this long before it may fall. The title's short shakes (a
+/// popped tyre's is 35 ms) otherwise reach the pad as one report, too short
+/// for its motors to spin up. Steady rumble is not changed.
+fn rumble_hold() -> Duration {
+    static HOLD: LazyLock<Duration> = LazyLock::new(|| {
+        let ms = env_var("DS_RUMBLE_HOLD_MS")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(100)
+            .min(500);
+        Duration::from_millis(ms)
+    });
+    *HOLD
+}
+
+/// `LARP_DS_RUMBLE_POWER` (0..7, unset = not sent): the motor power the PS5
+/// sets from Vibration Intensity. Each step takes 12.5% off (0 = full).
+fn rumble_power() -> Option<u8> {
+    static POWER: LazyLock<Option<u8>> =
+        LazyLock::new(|| env_var("DS_RUMBLE_POWER").and_then(|v| v.trim().parse::<u8>().ok()).map(|v| v.min(7)));
+    *POWER
+}
+
+/// One motor's level after the hold. `held` is the level being held and until
+/// when. A rise is held for `hold`; a fall waits until that has passed.
+fn hold_level(held: &mut (u8, Option<Instant>), level: u8, now: Instant, hold: Duration) -> u8 {
+    if hold.is_zero() {
+        return level;
+    }
+    if level >= held.0 {
+        *held = (level, Some(now + hold));
+        return level;
+    }
+    match held.1 {
+        Some(until) if now < until => held.0,
+        _ => {
+            *held = (level, None);
+            level
+        }
+    }
+}
+
+/// Sets the report's motor-power field when `reduction` is given: flag 1 bit 6
+/// and the high half of byte 36, as the PS5 does (triggers keep full power).
+fn apply_power(c: &mut [u8; 47], reduction: Option<u8>) {
+    if let Some(reduction) = reduction {
+        c[1] |= 0x40;
+        c[36] = reduction << 4;
+    }
+}
+
 /// A motor level scaled by [`rumble_gain`].
 fn scaled(level: u8, gain: f32) -> u8 {
     (f32::from(level) * gain).round().clamp(0.0, 255.0) as u8
@@ -368,6 +419,13 @@ pub fn live_dualsense() -> Option<HidPadState> {
         return None;
     }
     read_state()
+}
+
+/// The PS5's pad-shake byte for the title's raw motor request: both motors get
+/// the same `254 * x + 1` for strength `x` in (0, 1], and 0 for no shake.
+pub fn shake_level(low: u16, high: u16) -> u8 {
+    let x = f32::from(low.max(high)) / 65535.0;
+    if x <= 0.0 { 0 } else { (x.min(1.0) * 254.0 + 1.0) as u8 }
 }
 
 pub fn set_rumble(low: u8, high: u8) {
@@ -598,6 +656,7 @@ fn build_dualsense_common(
         c[0] |= 0x08;
         c[21..32].copy_from_slice(&encode_trigger(l2));
     }
+    apply_power(&mut c, rumble_power());
     if let Some([r, g, b]) = out.light_bar {
         c[1] |= 0x04;
         c[44] = r;
@@ -690,6 +749,9 @@ fn write_hid_report(
     speaker: bool,
     seq: &mut u8,
 ) -> bool {
+    if crate::pad_trace::on() {
+        crate::pad_trace::wire(out, low, high, send_rumble);
+    }
     match kind {
         PadKind::DualShock4 => {
             if bluetooth {
@@ -1089,12 +1151,24 @@ fn writer_thread() {
     let mut last_low = 0u8;
     let mut last_high = 0u8;
     let mut need_initial_stop = false;
+    let mut held: [(u8, Option<Instant>); 2] = [(0, None); 2];
+    let mut hold_deadline: Option<Instant> = None;
 
     loop {
         let (out, stopping, target_dev, cur_gen) = {
             let (lock, cv) = &*OUT;
             let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
             while taken == s.asked && !s.stopping {
+                // A held fall must be sent when its hold runs out, even if the
+                // title sends nothing more.
+                if let Some(due) = hold_deadline.filter(|_| handle.is_some()) {
+                    let left = due.saturating_duration_since(Instant::now());
+                    if !left.is_zero() {
+                        let (guard, _) = cv.wait_timeout(s, left).unwrap_or_else(|e| e.into_inner());
+                        s = guard;
+                    }
+                    break;
+                }
                 if handle.is_none() && s.active.is_some() && s.asked > 0 {
                     let (guard, _) = cv
                         .wait_timeout(s, Duration::from_secs(2))
@@ -1167,8 +1241,22 @@ fn writer_thread() {
             let speaker = dev.kind == PadKind::DualSense
                 && !dev.bluetooth
                 && SPEAKER_ROUTING.load(Ordering::Relaxed);
-            let low = if stopping { 0 } else { ((r >> 8) & 0xFF) as u8 };
-            let high = if stopping { 0 } else { (r & 0xFF) as u8 };
+            let now = Instant::now();
+            let wanted = [((r >> 8) & 0xFF) as u8, (r & 0xFF) as u8];
+            let hold = rumble_hold();
+            let (low, high) = if stopping {
+                held = [(0, None); 2];
+                (0, 0)
+            } else {
+                (
+                    hold_level(&mut held[0], wanted[0], now, hold),
+                    hold_level(&mut held[1], wanted[1], now, hold),
+                )
+            };
+            hold_deadline = (0..2)
+                .filter(|&i| held[i].0 > wanted[i])
+                .filter_map(|i| held[i].1)
+                .min();
             let was_rumbling = last_low != 0 || last_high != 0;
             let rumble_changed = low != last_low || high != last_high || need_initial_stop;
             let force_stop = need_initial_stop || stopping || (was_rumbling && low == 0 && high == 0);
@@ -1295,6 +1383,46 @@ mod tests {
         assert_eq!((bt[6], bt[7]), (0x55, 0xAA));
         assert_eq!(&bt[8..11], &[0x11, 0x22, 0x33]);
         assert_eq!(u32::from_le_bytes(bt[74..78].try_into().unwrap()), crc32_bt(&bt[..74]));
+    }
+
+    #[test]
+    fn hold_keeps_a_rise_until_the_hold_has_passed() {
+        let hold = Duration::from_millis(100);
+        let t0 = Instant::now();
+        let mut held = (0u8, None);
+        assert_eq!(hold_level(&mut held, 200, t0, hold), 200);
+        assert_eq!(hold_level(&mut held, 0, t0 + Duration::from_millis(30), hold), 200);
+        assert_eq!(hold_level(&mut held, 0, t0 + Duration::from_millis(99), hold), 200);
+        assert_eq!(hold_level(&mut held, 0, t0 + Duration::from_millis(101), hold), 0);
+        assert_eq!(hold_level(&mut held, 50, t0 + Duration::from_millis(200), hold), 50);
+    }
+
+    #[test]
+    fn zero_hold_passes_levels_through() {
+        let t0 = Instant::now();
+        let mut held = (0u8, None);
+        assert_eq!(hold_level(&mut held, 200, t0, Duration::ZERO), 200);
+        assert_eq!(hold_level(&mut held, 0, t0, Duration::ZERO), 0);
+    }
+
+    #[test]
+    fn motor_power_sets_flag_and_high_nibble_only_when_asked() {
+        let mut c = [0u8; 47];
+        apply_power(&mut c, None);
+        assert_eq!(c, [0u8; 47]);
+        apply_power(&mut c, Some(3));
+        assert_eq!(c[1] & 0x40, 0x40);
+        assert_eq!(c[36], 0x30);
+    }
+
+    #[test]
+    fn shake_level_matches_the_ps5_pad_shake() {
+        assert_eq!(shake_level(0, 0), 0);
+        assert_eq!(shake_level(1, 0), 1);
+        assert_eq!(shake_level(0, 6400), 25);
+        assert_eq!(shake_level(65535, 0), 255);
+        assert_eq!(shake_level(0, 65535), 255);
+        assert_eq!(shake_level(20000, 3000), shake_level(20000, 0));
     }
 
     #[test]

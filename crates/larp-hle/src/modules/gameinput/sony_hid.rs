@@ -54,12 +54,17 @@ impl Source for SonyHid {
         let mut inner = self.inner.rumbler();
         let mut prev_sony = false;
         Box::new(move |slot, low, high| {
+            if slot == 0 {
+                larp_loader::pad_trace::title(low as u16, high as u16);
+            }
             if slot == 0 && larp_loader::sony_pad::read_state().is_some() {
                 if !prev_sony {
                     inner(0, 0, 0);
                     prev_sony = true;
                 }
-                larp_loader::sony_pad::set_rumble((low >> 8) as u8, (high >> 8) as u8);
+                // The PS5 pad shake: both motors at one level (see shake_level).
+                let level = larp_loader::sony_pad::shake_level(low as u16, high as u16);
+                larp_loader::sony_pad::set_rumble(level, level);
             } else {
                 if slot == 0 && prev_sony {
                     larp_loader::sony_pad::set_rumble(0, 0);
