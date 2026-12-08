@@ -99,7 +99,7 @@ Changes in `F10` save immediately to `settings.ini` (`data/<title-id>/settings.i
 | Symptom | What to check |
 |---|---|
 | **Black screen in-world on AMD RADV** | Keep `no_descriptor_heap` in `VKD3D_CONFIG` (default: `dxr11,no_descriptor_heap`). |
-| **Broken character faces or missing compute effects on AMD** | Check `[launcher] vkd3d-proton=patched` in `logs/play.log` and `VKD3D_FORCE_WAVE32=1`. |
+| **Broken character faces or missing compute effects on AMD** | Check `[launcher] vkd3d-proton=patched` in `logs/play.log`; if it persists, try `VKD3D_FORCE_WAVE32=1` (Wave32). |
 | **Degraded lighting / host ray tracing disabled on Wine** | Watch terminal `stderr` for a `d3dcompiler_47.dll` warning and provide a native 64-bit copy (see [docs/LINUX-GUIDE.md](docs/LINUX-GUIDE.md#native-d3dcompiler_47dll-host-ray-tracing)). |
 | **Ray tracing artifacts on AMD RDNA 2 (RX 6000)** | Try `RT_COPY_SRV=1 ./start.sh` (experimental RADV workaround). |
 | **HDR does not activate on Linux** | Run `WAYLAND=1 ./start.sh` with compositor HDR enabled and a `dxc`-built binary; if colors look wrong from a pipeline error, set `HDR=off`. |

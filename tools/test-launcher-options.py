@@ -258,7 +258,7 @@ class OptionsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=ROOT / 'cache/build-work', prefix='options-test-') as folder:
             cfg=Path(folder)/'options.ini';cfg.write_text('proton=/opt/proton\nconsole=series-x\nmangohud=on\ngamemode=0\n[vkd3d]\nVKD3D_CONFIG=dxr11,no_descriptor_heap\nvkd3d_dir=vkd3d-proton\n[mesa]\nRADV_PERFTEST=sam\n')
             script='larp_capture_launch; LARP_CLI_OPTIONS=(--gamescope); larp_read_options "$1"; larp_validate_options; larp_custom_options; printf "%s\n" "${LARP_CUSTOM_OPTIONS[@]}"; larp_custom_options_line; printf "%s" "$REPLY"'
-            out=self.bash(script,{'WAYLAND':'1','HDR':'on\twith tab','GAME_DIR':'/games/title','TERM':'xterm','GAMEMODE':'1','VKD3D_FORCE_WAVE32':'1'},[str(cfg)])
+            out=self.bash(script,{'WAYLAND':'1','HDR':'on\twith tab','GAME_DIR':'/games/title','TERM':'xterm','GAMEMODE':'1','VKD3D_FORCE_WAVE32':'0'},[str(cfg)])
         self.assertEqual(out.splitlines()[:-1],['mangohud=1','vkd3d_config=dxr11,no_descriptor_heap','radv_perftest=sam','GAMEMODE=1','HDR=on\twith tab','WAYLAND=1','--gamescope'])
         self.assertEqual(out.splitlines()[-1],'mangohud=1\tvkd3d_config=dxr11,no_descriptor_heap\tradv_perftest=sam\tGAMEMODE=1\tHDR=on with tab\tWAYLAND=1\t--gamescope')
         self.assertEqual(self.bash('larp_capture_launch; LARP_CLI_OPTIONS=(); larp_read_options /nonexistent; larp_validate_options; larp_custom_options; echo "${#LARP_CUSTOM_OPTIONS[@]}"'),'0\n')
@@ -913,7 +913,7 @@ sys.exit(0)
     def test_vkd3d_config_default_depends_on_nvidia(self):
         source = (ROOT / 'launch-linux.sh').read_text()
         start = source.index('# no_descriptor_heap avoids a black screen')
-        end = source.index('# Cap WaveLaneCountMax to 32', start)
+        end = source.index("# vkd3d-proton reports the card's own wave widths", start)
         block = source[start:end]
         with tempfile.TemporaryDirectory() as sysdir:
             pci = Path(sysdir) / 'pci'
