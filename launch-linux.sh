@@ -94,6 +94,8 @@ Optional environment variables:
   BINDINGS=/path/to/bindings.ini       Custom keyboard/mouse bindings file
   BINDINGS_ONLY=1|0                    Disable legacy hardcoded fallback keys (default: 0)
   PHONE_PHOTO_BACK=0                   Disable 960x536 phone-camera GPU->CPU copy-back
+  SHOW_ALL_VENDOR_FEATURES=1           F10 offers every GPU maker's features on any card (default: 0,
+                                       DLSS and Reflex on NVIDIA cards only)
   RT_COPY_SRV=1                        Experimental workaround for wrong ray tracing on AMD RDNA2
                                        (RX 6000) with RADV: read copies of positions through an SRV
                                        (default: 0; unset on such a card, the launcher names it
@@ -1426,6 +1428,7 @@ USER_PAD_EFFECTS_LOG="${PAD_EFFECTS_LOG:-${LARP_PAD_EFFECTS_LOG:-}}"
 USER_DUALSENSE_ICONS="${DUALSENSE_ICONS:-${LARP_DUALSENSE_ICONS:-auto}}"
 USER_DUALSENSE_ICONS_PATH="${DUALSENSE_ICONS_PATH:-${LARP_DUALSENSE_ICONS_PATH:-}}"
 USER_PHONE_PHOTO_BACK="${PHONE_PHOTO_BACK:-${LARP_PHONE_PHOTO_BACK:-}}"
+USER_SHOW_ALL_VENDOR_FEATURES="${SHOW_ALL_VENDOR_FEATURES:-${LARP_SHOW_ALL_VENDOR_FEATURES:-}}"
 USER_RT_COPY_SRV="${RT_COPY_SRV:-${LARP_RT_COPY_SRV:-}}"
 USER_BARRIER_PFP_SYNC="${BARRIER_PFP_SYNC:-${LARP_BARRIER_PFP_SYNC:-}}"
 RDNA2_F10_RESTARTED="${LARP_F10_RESTARTED:-0}"
@@ -1497,6 +1500,8 @@ if [ -n "$USER_SPEAKER_GAIN_DB" ]; then export LARP_SPEAKER_GAIN_DB="$USER_SPEAK
 if [ -n "$USER_SPEAKER_SCANNER" ]; then export LARP_SPEAKER_SCANNER="$USER_SPEAKER_SCANNER"; fi
 if [ -n "$USER_PAD_EFFECTS_LOG" ]; then export LARP_PAD_EFFECTS_LOG="$USER_PAD_EFFECTS_LOG"; fi
 if [ -n "$USER_PHONE_PHOTO_BACK" ]; then export LARP_PHONE_PHOTO_BACK="$USER_PHONE_PHOTO_BACK"; fi
+# F10 offers every GPU maker's features (DLSS, Reflex) on any card: SHOW_ALL_VENDOR_FEATURES=1
+if [ -n "$USER_SHOW_ALL_VENDOR_FEATURES" ]; then export LARP_SHOW_ALL_VENDOR_FEATURES="$USER_SHOW_ALL_VENDOR_FEATURES"; fi
 if [ -n "$USER_RT_COPY_SRV" ]; then export LARP_RT_COPY_SRV="$USER_RT_COPY_SRV"; fi
 if [ -n "$USER_BARRIER_PFP_SYNC" ]; then
   case "$USER_BARRIER_PFP_SYNC" in

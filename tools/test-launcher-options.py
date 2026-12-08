@@ -64,7 +64,8 @@ class OptionsTests(unittest.TestCase):
                'PAD_EFFECTS_LOG':('0','on','1'),'DUALSENSE_ICONS':('0','auto','auto'),
                'DUALSENSE_ICONS_PATH':('/ini/icons','/env/icons','/env/icons'),'PHONE_PHOTO_BACK':('1','false','0'),
                'DSP_PASS':('4','0','0'),'DSP_PASS_GAIN':('5.0','2.5','2.5'),'DSP_PASS_MAX_IR':('65536','4096','4096'),
-               'DSP_PHONE':('300,3400','0','0'),'DSP_LOG':('0','1','1')}
+               'DSP_PHONE':('300,3400','0','0'),'DSP_LOG':('0','1','1'),
+               'SHOW_ALL_VENDOR_FEATURES':('1','off','0')}
     def test_forwarded_options_cover_the_launcher_list(self):
         script='source "$1/launcher-options.sh"; printf "%s\\n" "${LARP_FORWARDED_OPTIONS[@]}"'
         r=subprocess.run(['bash','-euo','pipefail','-c',script,'test',str(ROOT)],env={'PATH':os.environ['PATH']},capture_output=True,text=True)

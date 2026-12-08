@@ -18,7 +18,7 @@ use larp_gpu::overlay::{self, Badge, Band, Panel, Row, Span, Tone};
 
 use crate::modules::gameinput::bindings;
 
-use super::{Pick, QUEUED, State, file, save, state};
+use super::{Opt, Pick, QUEUED, State, file, save, state};
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -171,20 +171,27 @@ const GROUP_AT: u16 = 4;
 const OPTION_AT: u16 = 14;
 const CHANGE_AT: u16 = 40;
 
-/// The options of page `page`, by index into the state's.
+/// The options of page `page`, by index into the state's: not one of
+/// another maker's cards alone (`super::shown`).
 fn on_page(s: &State, page: usize) -> Vec<usize> {
     (0..s.opts.len())
-        .filter(|&i| Some(s.opts[i].def.page) == PAGES[page])
+        .filter(|&i| Some(s.opts[i].def.page) == PAGES[page] && super::shown(s.opts[i].def))
         .collect()
 }
 
-/// Where `pick` stands in an option's picks: the default first.
-fn index(pick: Pick) -> usize {
-    pick.map_or(0, |i| i + 1)
+/// The picks the menu offers for option `o`, in its order: the default,
+/// then each choice this card is offered (`super::choice_shown`).
+fn picks(o: &Opt) -> Vec<Pick> {
+    std::iter::once(None)
+        .chain((0..o.def.choices.len()).filter(|&i| super::choice_shown(o.def, i)).map(Some))
+        .collect()
 }
 
-fn pick(index: usize) -> Pick {
-    index.checked_sub(1)
+/// The pick at place `e` of the editor of option `o`: its picks, after its
+/// custom value where it has one (`None` there: the custom value stays).
+fn pick_at(o: &Opt, e: usize) -> Option<Pick> {
+    let e = if o.custom_wanted.is_some() { e.checked_sub(1)? } else { e };
+    picks(o).get(e).copied()
 }
 
 /// The menu's share of a poll of the input: `held`, the actions held now,
@@ -352,21 +359,17 @@ fn act_on(s: &mut State, act: u32) {
     s.menu.note = None;
     if let Some(e) = s.menu.edit {
         let has_custom = s.opts[o].custom_wanted.is_some();
-        let n = s.opts[o].def.choices.len() + 1 + usize::from(has_custom);
+        let n = picks(&s.opts[o]).len() + usize::from(has_custom);
         if act & (UP | LEFT) != 0 {
             s.menu.edit = Some((e + n - 1) % n);
         } else if act & (DOWN | RIGHT) != 0 {
             s.menu.edit = Some((e + 1) % n);
         } else if act & CONFIRM != 0 {
             s.menu.edit = None;
-            if has_custom {
-                // Slot 0 keeps the current custom value untouched; slots >= 1
-                // explicitly replace it with `default` or a listed preset.
-                if let Some(idx) = e.checked_sub(1) {
-                    change(s, o, pick(idx));
-                }
-            } else {
-                change(s, o, pick(e));
+            // Slot 0 of an option with a custom value keeps it untouched; the
+            // others replace it with `default` or a listed preset.
+            if let Some(to) = pick_at(&s.opts[o], e) {
+                change(s, o, to);
             }
         } else if act & BACK != 0 {
             s.menu.edit = None;
@@ -392,7 +395,7 @@ fn act_on(s: &mut State, act: u32) {
                 let start = if s.opts[o].custom_wanted.is_some() {
                     0
                 } else {
-                    index(s.opts[o].wanted)
+                    picks(&s.opts[o]).iter().position(|&p| p == s.opts[o].wanted).unwrap_or(0)
                 };
                 s.menu.edit = Some(start);
             }
@@ -1132,13 +1135,10 @@ fn show(s: &State) {
                 Some(BADGE_ENV)
             }
             (None, Some(e)) => {
-                let edit_text = if opt.custom_wanted.is_some() {
-                    match e.checked_sub(1) {
-                        None => opt.wanted_text(),
-                        Some(idx) => opt.text(pick(idx)),
-                    }
-                } else {
-                    opt.text(pick(e))
+                let edited = pick_at(opt, e);
+                let edit_text = match edited {
+                    None => opt.wanted_text(),
+                    Some(p) => opt.text(p),
                 };
                 let total_choices = opt.def.choices.len() + 1 + usize::from(opt.custom_wanted.is_some());
                 let val_clipped = clip(&edit_text, 18);
@@ -1234,6 +1234,7 @@ fn show(s: &State) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::gate;
     use super::*;
 
     #[test]
@@ -1278,6 +1279,7 @@ mod tests {
             live: false,
             applied: false,
             launch: Default::default(),
+            gated: false,
         };
         let o = s.opts.iter().position(|o| o.def.key == "ultimate_edition").unwrap();
         change(&mut s, o, Some(1));
@@ -1326,7 +1328,7 @@ mod tests {
             title: None,
             env: None,
         };
-        let picks: Vec<String> = (0..=def.choices.len()).map(|i| opt.text(pick(i))).collect();
+        let picks: Vec<String> = picks(&opt).into_iter().map(|p| opt.text(p)).collect();
         assert_eq!(picks, ["auto", "controller", "mouse and keyboard"]);
         for text in &picks {
             let editing = format!("< {text} >");
@@ -1385,11 +1387,142 @@ mod tests {
             manager: None,
             live: false,
             applied: false,
+            gated: false,
         }
     }
 
     fn option(s: &State, key: &str) -> usize {
         s.opts.iter().position(|o| o.def.key == key).unwrap()
+    }
+
+    /// Plays the menu on a card of PCI vendor `host`, every maker's features
+    /// shown or not.
+    fn on_card(host: u32, all: bool) {
+        super::super::TEST_CARD.set(Some((Some(host), all)));
+    }
+
+    const NVIDIA: u32 = 0x10DE;
+    const AMD: u32 = 0x1002;
+    const INTEL: u32 = 0x8086;
+
+    fn texts(s: &State, key: &str) -> Vec<String> {
+        let o = &s.opts[option(s, key)];
+        picks(o).into_iter().map(|p| o.text(p)).collect()
+    }
+
+    fn picture_keys(s: &State) -> Vec<&'static str> {
+        let page = PAGES.iter().position(|p| *p == Some(Page::Picture)).unwrap();
+        on_page(s, page).into_iter().map(|o| s.opts[o].def.key).collect()
+    }
+
+    #[test]
+    fn another_makers_features_are_not_in_the_menu_unless_all_are_shown() {
+        let s = fresh("vendor-menu");
+        for (host, all, reflex, upscalers, generators) in [
+            (NVIDIA, false, true, vec!["default (DLSS where the card has it, else FSR)", "off", "dlss", "fsr"],
+             vec!["default (DLSS where the card has it, else FSR)", "dlss", "fsr", "anr", "xess"]),
+            (AMD, false, false, vec!["default (FSR)", "off", "fsr"], vec!["default (FSR)", "fsr", "anr", "xess"]),
+            (INTEL, false, false, vec!["default (FSR)", "off", "fsr"], vec!["default (FSR)", "fsr", "anr", "xess"]),
+            (AMD, true, true, vec!["default (DLSS where the card has it, else FSR)", "off", "dlss", "fsr"],
+             vec!["default (DLSS where the card has it, else FSR)", "dlss", "fsr", "anr", "xess"]),
+            (INTEL, true, true, vec!["default (DLSS where the card has it, else FSR)", "off", "dlss", "fsr"],
+             vec!["default (DLSS where the card has it, else FSR)", "dlss", "fsr", "anr", "xess"]),
+        ] {
+            on_card(host, all);
+            let at = format!("{host:#06x} all={all}");
+            assert_eq!(picture_keys(&s).contains(&"reflex"), reflex, "{at}");
+            assert!(picture_keys(&s).contains(&"frame_generation"), "{at}");
+            assert_eq!(texts(&s, "upscaler"), upscalers, "{at}");
+            assert_eq!(texts(&s, "frame_generator"), generators, "{at}");
+        }
+    }
+
+    #[test]
+    fn the_editor_cycles_only_through_what_the_card_is_offered() {
+        on_card(AMD, false);
+        let mut s = fresh("vendor-cycle");
+        let page = PAGES.iter().position(|p| *p == Some(Page::Picture)).unwrap();
+        s.menu.page = page;
+        let list = on_page(&s, page);
+        let o = option(&s, "upscaler");
+        s.menu.cursor[page] = list.iter().position(|&i| i == o).unwrap();
+        act_on(&mut s, CONFIRM);
+        assert_eq!(s.menu.edit, Some(0));
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            seen.push(s.opts[o].text(pick_at(&s.opts[o], s.menu.edit.unwrap()).unwrap()));
+            act_on(&mut s, RIGHT);
+        }
+        assert_eq!(seen, ["default (FSR)", "off", "fsr"]);
+        assert_eq!(s.menu.edit, Some(0), "three picks, then round again");
+        // Left from the default goes to FSR, the last; Enter takes it.
+        act_on(&mut s, LEFT);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(s.opts[o].wanted_text(), "fsr");
+        let _ = std::fs::remove_file(&s.path);
+    }
+
+    /// A state whose file set DLSS upscaling and generation, Reflex boost and
+    /// FSR's own choice, as a run read it.
+    fn with_vendor_values(name: &str) -> State {
+        let mut s = fresh(name);
+        s.gated = false;
+        for (key, text) in [("upscaler", "dlss"), ("frame_generator", "dlss"), ("reflex", "boost"), ("upscaler_mode", "quality")] {
+            let o = option(&s, key);
+            let i = s.opts[o].def.choices.iter().position(|c| c.text == text).unwrap();
+            s.opts[o].wanted = Some(i);
+            s.opts[o].running = Some(i);
+            s.launch.wanted[o] = (Some(i), None);
+        }
+        s
+    }
+
+    #[test]
+    fn a_saved_value_of_another_makers_feature_falls_back_to_the_default() {
+        on_card(AMD, false);
+        let mut s = with_vendor_values("vendor-gate-amd");
+        gate(&mut s);
+        for key in ["upscaler", "frame_generator", "reflex"] {
+            let o = &s.opts[option(&s, key)];
+            assert_eq!((o.wanted, o.running), (None, None), "{key}");
+            assert_eq!(s.launch.wanted[option(&s, key)], (None, None), "{key}: no change of the menu's");
+        }
+        let mode = &s.opts[option(&s, "upscaler_mode")];
+        assert_eq!(mode.wanted_text(), "quality", "any card's option stays");
+        assert!(changed(&s).is_empty(), "the restart page lists nothing");
+        // Once: a later value is the menu's own.
+        assert!(s.gated);
+
+        // On NVIDIA's card, or with every maker's shown, nothing is set aside.
+        for (host, all) in [(NVIDIA, false), (AMD, true), (INTEL, true)] {
+            on_card(host, all);
+            let mut s = with_vendor_values("vendor-gate-kept");
+            gate(&mut s);
+            assert!(s.gated);
+            for (key, text) in [("upscaler", "dlss"), ("frame_generator", "dlss"), ("reflex", "boost")] {
+                assert_eq!(s.opts[option(&s, key)].wanted_text(), text, "{host:#06x} all={all} {key}");
+            }
+        }
+
+        // Before the card is known nothing is decided.
+        super::super::TEST_CARD.set(Some((None, false)));
+        let mut s = with_vendor_values("vendor-gate-unknown");
+        gate(&mut s);
+        assert!(!s.gated);
+        assert_eq!(s.opts[option(&s, "upscaler")].wanted_text(), "dlss");
+    }
+
+    #[test]
+    fn an_environment_value_of_another_makers_feature_is_not_used() {
+        on_card(INTEL, false);
+        let mut s = fresh("vendor-gate-env");
+        let o = option(&s, "upscaler");
+        s.opts[o].env = Some(("dlss".to_owned(), 1.0));
+        let fsr = option(&s, "frame_generator");
+        s.opts[fsr].env = Some(("fsr".to_owned(), 2.0));
+        gate(&mut s);
+        assert!(s.opts[o].env.is_none());
+        assert_eq!(s.opts[fsr].env.as_ref().map(|e| e.0.as_str()), Some("fsr"));
     }
 
     #[test]
@@ -1623,6 +1756,7 @@ mod tests {
             live: false,
             applied: false,
             launch: Default::default(),
+            gated: false,
         };
         // Open edit picker on the custom value (slot 0) and confirm immediately.
         act_on(&mut s, CONFIRM);

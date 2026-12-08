@@ -44,6 +44,7 @@ contains a comment marker.
 | `licenses` | Offline add-on licences by name: `ultimate` (Ultimate Edition Upgrade, `9PN4LLBR8RCH`) and `vice_city` (Vintage Vice City Pack, `9PLVSSH8849X`), comma-separated; empty or `none` = none. These are allowlist entries, not real entitlement checks. |
 | `owned_durables` | Raw Xbox Store durable IDs, comma-separated; added to `licenses`. Empty or `none` = none. |
 | `intro` | `0` skips the intro; `1` plays it. |
+| `show_all_vendor_features` | `0` by default: the F10 menu lists DLSS upscaling, DLSS frame generation and Reflex only on an NVIDIA card, and a saved value for one of them goes to its default on another maker's card (one line in the log). `1` lists and uses every maker's features on any card. Same as `SHOW_ALL_VENDOR_FEATURES=1` or `LARP_SHOW_ALL_VENDOR_FEATURES=1`. |
 | `gamemode` / `gamemoderun` | `0` by default; `1` wraps Wine in `gamemoderun`. |
 | `mangohud` | `0` by default; `1` wraps Wine in `mangohud`. |
 | `gamescope` | `0` by default; `1` runs the game in a fullscreen [gamescope](https://github.com/ValveSoftware/gamescope) window (`-S fit -f`), which keeps the picture's shape: black bars at the sides on a wider monitor (pillarbox), at the top and bottom on a taller one. `--gamescope` / `--no-gamescope` override it for one launch. |
@@ -111,7 +112,7 @@ The existing controller/DSP aliases are also accepted: `sony_pad`,
 `dualsense_rumble`, `haptics_gain_db`, `haptics_log`, `pad_effects_log`,
 `dualsense_icons`, `dualsense_icons_path`, `phone_photo_back`, `dsp_pass`,
 `dsp_pass_gain`, `dsp_pass_max_ir`, `dsp_phone`, `dsp_log`, `shader_opt`,
-`mesh_edge_flags`.
+`mesh_edge_flags`, `show_all_vendor_features`.
 
 Personal `options.ini` is ignored by Git. Keep changes to the launcher/parser
 in a separate commit when rebasing upstream. Do not copy a Linux launch script
@@ -217,7 +218,7 @@ short-name options the launcher hands to the title as `LARP_<name>`
 (`shader_opt`, `mesh_edge_flags`, `sony_pad`, `dualsense_rumble`,
 `haptics_gain_db`, `haptics_log`, `pad_effects_log`, `dualsense_icons`,
 `dualsense_icons_path`, `phone_photo_back`, `dsp_pass`, `dsp_pass_gain`,
-`dsp_pass_max_ir`, `dsp_phone`, `dsp_log`), an inherited `LARP_<name>` counts
+`dsp_pass_max_ir`, `dsp_phone`, `dsp_log`, `show_all_vendor_features`), an inherited `LARP_<name>` counts
 as the environment setting the option: it wins over `options.ini` and is
 checked and normalized like the short name (`LARP_SONY_PAD=true` reaches the
 title as `1`; an invalid value stops the launch). An empty one counts as set,

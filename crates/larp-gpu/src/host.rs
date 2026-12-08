@@ -2206,6 +2206,9 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
         let adapter_desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
+        if let Some(desc) = &adapter_desc {
+            crate::vendor::set_host(desc.VendorId);
+        }
         let is_amd = adapter_desc.is_some_and(|d| d.VendorId == 0x1002);
         larp_shader::emit::set_host_amd(is_amd);
         // AMD RDNA 2 (GFX10.3): matched by PCI device ID (covers Linux/RADV where

@@ -91,7 +91,7 @@ impl Opt {
         match pick {
             Some(i) => self.def.choices[i].text.to_owned(),
             None if self.def.key == TAA && taa_default_off() => "default (0)".to_owned(),
-            None if let Some(ours) = self.def.target.layer_default() => {
+            None if let Some(ours) = self.def.target.layer_default_on(every_choice_shown(self.def)) => {
                 if self.def.target.default_is_a_mode() {
                     ours.to_owned()
                 } else {
@@ -155,7 +155,116 @@ struct State {
     applied: bool,
     /// How this run started, for the menu's restart page.
     launch: Launch,
+    /// The values of other makers' features were set aside ([`gate`]), once
+    /// the card was known.
+    gated: bool,
 }
+
+/// The card the game plays on (its PCI vendor ID; `None` before the host
+/// device is made) and whether every maker's features are offered on it
+/// all the same (`larp_gpu::vendor`).
+fn card() -> (Option<u32>, bool) {
+    #[cfg(test)]
+    if let Some(card) = TEST_CARD.get() {
+        return card;
+    }
+    (larp_gpu::vendor::host(), larp_gpu::vendor::show_all())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's card, in place of the host device's.
+    static TEST_CARD: std::cell::Cell<Option<(Option<u32>, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the menu shows option `def` on this card: not where it is
+/// another maker's feature alone (`larp_game::settings::offered_on`).
+fn shown(def: &Setting) -> bool {
+    let (host, all) = card();
+    def.offered(host, all).is_ok()
+}
+
+/// Whether the menu offers choice `i` of option `def` on this card.
+fn choice_shown(def: &Setting, i: usize) -> bool {
+    let (host, all) = card();
+    def.choice_offered(i, host, all).is_ok()
+}
+
+/// Whether every choice of `def` is offered on this card.
+fn every_choice_shown(def: &Setting) -> bool {
+    (0..def.choices.len()).all(|i| choice_shown(def, i))
+}
+
+/// Why value `value` of option `def` is not used on this card (`host`), if
+/// it is another maker's feature alone: the whole option's, or the choice
+/// with that number's. Its default is always used.
+fn why_not_offered(def: &Setting, value: Option<f64>, host: Option<u32>, all: bool) -> Option<String> {
+    let value = value?;
+    if let Err(why) = def.offered(host, all) {
+        return Some(why);
+    }
+    let i = def.choices.iter().position(|c| (c.value - value).abs() < 1e-4)?;
+    def.choice_offered(i, host, all).err()
+}
+
+/// Once the card the game plays on is known, a value of the settings file
+/// or of the environment for another maker's feature (DLSS on an AMD card,
+/// Reflex on any but NVIDIA's) is set aside for this run: the option goes
+/// to its default, with one line in the log. The file keeps the value,
+/// for a run on a card that has it. Nothing is set aside while
+/// `LARP_SHOW_ALL_VENDOR_FEATURES=1`.
+fn gate(s: &mut State) {
+    if s.gated {
+        return;
+    }
+    let (Some(host), all) = card() else { return };
+    s.gated = true;
+    GATE_WAITS.store(false, Ordering::Release);
+    for i in 0..s.opts.len() {
+        let o = &mut s.opts[i];
+        let def = o.def;
+        let mut changed = false;
+        if let Some((text, v)) = o.env.clone()
+            && let Some(why) = why_not_offered(def, Some(v), Some(host), all)
+        {
+            let var = def.env.unwrap_or_default();
+            println!(
+                "settings       {var}={text}: {why} (this card's vendor ID is {host:#06x}), not used for {}; \
+                 LARP_SHOW_ALL_VENDOR_FEATURES=1 offers it",
+                def.key
+            );
+            o.env = None;
+            changed = true;
+        }
+        if let Some(why) = why_not_offered(def, o.wanted.map(|p| def.choices[p].value), Some(host), all) {
+            let text = o.wanted_text();
+            println!(
+                "settings       {} = {text} in {}: {why} (this card's vendor ID is {host:#06x}), so the default is used; \
+                 the file keeps it, and LARP_SHOW_ALL_VENDOR_FEATURES=1 offers it",
+                def.key,
+                s.path.display()
+            );
+            let o = &mut s.opts[i];
+            if o.running == o.wanted {
+                o.running = None;
+                changed = true;
+            }
+            o.wanted = None;
+            // Not a change of the menu's: the restart page does not list it.
+            if let Some(launch) = s.launch.wanted.get_mut(i) {
+                *launch = (None, None);
+            }
+        }
+        if changed && !s.launch.safe {
+            let o = &s.opts[i];
+            ours(def.target, o.written());
+        }
+    }
+}
+
+/// Not gated yet ([`gate`]): the title's per-frame hook looks once the card
+/// is known.
+static GATE_WAITS: AtomicBool = AtomicBool::new(true);
 
 /// How this run started: what a restart from the menu goes back to, or
 /// leaves out.
@@ -842,6 +951,7 @@ pub fn load(path: PathBuf) {
         live: false,
         applied: false,
         launch,
+        gated: false,
     });
 }
 
@@ -1139,6 +1249,7 @@ unsafe fn put_title_peak(block: *mut u8) -> Option<u32> {
 pub unsafe fn applying(block: *mut u8) {
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
+    gate(s);
     let first = !s.applied;
     s.applied = true;
     if first {
@@ -1295,6 +1406,11 @@ pub unsafe fn updating(manager: usize) {
 pub unsafe fn asking(manager: usize) {
     #[cfg(feature = "diagnostics")]
     count::asked();
+    if GATE_WAITS.load(Ordering::Acquire) && larp_gpu::vendor::host().is_some() {
+        if let Some(s) = state().as_mut() {
+            gate(s);
+        }
+    }
     if !QUEUED.load(Ordering::Acquire) {
         return;
     }

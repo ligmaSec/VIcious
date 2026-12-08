@@ -13,6 +13,9 @@ licenses=
 ; Raw Xbox Store durable IDs, in addition to licenses=.
 owned_durables=
 intro=0
+; 1 offers every GPU maker's features in the F10 menu on any card. Default 0: DLSS upscaling,
+; DLSS frame generation and Reflex only on an NVIDIA card (XeSS, FSR and ANR on any).
+show_all_vendor_features=0
 gamemode=0
 mangohud=0
 ; 1 logs the card's memory to logs/play-*.log: a "vram:" line every 10 seconds and the
