@@ -1144,11 +1144,14 @@ static RUN_OUTPUT: Mutex<(u32, u32)> = Mutex::new((0, 0));
 /// `uiResolution` +0x63C, +0x640). With it on, the title makes a second set
 /// of back buffers at that size, draws its interface into it and hands both
 /// planes over (`larp_gpu` planes / `hdr` composites each over the window).
-/// With an output below 4K it is on at an aspect-matched 2160p-proportional
-/// size (`ui_overlay_size`) so the UI stays crisp and unstretched across
-/// 16:9 and ultrawide outputs; at 4K it is off (a flag the title saved from
-/// a run at another size would otherwise stay on). The size is the run's,
-/// from its first apply: the title makes its back buffers once.
+/// It is on at an aspect-matched 2160p-proportional size (`ui_overlay_size`)
+/// so the UI stays crisp and unstretched across 16:9 and ultrawide outputs,
+/// and at 4K too (3840x2160, the output's own size): with the HUD in a plane
+/// of its own, frame generation (FSR, DLSS-G, whichever F10 turns on during
+/// the run) leaves it out of what it interpolates. It is on whether or not
+/// frame generation is, because the title makes its back buffers once, at
+/// the run's size, from its first apply, while frame generation can be
+/// turned on later.
 ///
 /// # Safety
 /// `block` must be the title's settings block, writable.
