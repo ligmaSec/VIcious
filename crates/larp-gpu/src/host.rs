@@ -780,6 +780,63 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
+/// Releases finished allocator leases and held shadows from [`SMALL_LISTS`] and
+/// [`COPY_LISTS`], and drops excess idle command lists beyond a steady-state cap.
+fn sweep_lists() {
+    const KEEP_SMALL: usize = 16;
+    const KEEP_COPY: usize = 8;
+    let finished = FINISHED.load(Ordering::Acquire);
+    // What is let go is dropped after the pool's lock (a lease's drop
+    // takes the allocators' lock).
+    let mut leases: Vec<crate::allocators::Lease> = Vec::new();
+    let mut held = Vec::new();
+    let dropped_small: Vec<SmallList> = {
+        let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept = 0usize;
+        let mut dropped = Vec::new();
+        let mut i = 0;
+        while i < pool.len() {
+            if pool[i].0 <= finished {
+                leases.extend(pool[i].1.take());
+                held.push(std::mem::take(&mut pool[i].3));
+                if kept < KEEP_SMALL {
+                    kept += 1;
+                    i += 1;
+                } else {
+                    dropped.push(pool.swap_remove(i));
+                }
+            } else {
+                i += 1;
+            }
+        }
+        dropped
+    };
+    drop(dropped_small);
+    let dropped_copy: Vec<CopyList> = {
+        let mut pool = COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept = 0usize;
+        let mut dropped = Vec::new();
+        let mut i = 0;
+        while i < pool.len() {
+            if pool[i].0 <= finished {
+                leases.extend(pool[i].1.take());
+                if kept < KEEP_COPY {
+                    kept += 1;
+                    i += 1;
+                } else {
+                    dropped.push(pool.swap_remove(i));
+                }
+            } else {
+                i += 1;
+            }
+        }
+        dropped
+    };
+    drop(dropped_copy);
+    drop(held);
+    drop(leases);
+}
+
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory).
 fn sweep() {
@@ -797,8 +854,13 @@ fn sweep() {
         return;
     }
     crate::pipeline::save_lists_soon();
+    sweep_lists();
+    crate::descriptor::sweep();
     crate::memory::sweep();
     crate::shadow::let_go_idle();
+    crate::shadow::trim_staging();
+    crate::heapfeed::trim_staging();
+    crate::dlssfg::reap();
     crate::rt::sweep();
     crate::resource::reclaim_placed();
 }
@@ -6762,7 +6824,7 @@ impl Host {
     /// queue goes behind them ([`Host::copies_behind_tiles`]).
     fn pieces_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("pieces_send");
-        let copies = crate::pieces::take();
+        let (copies, sparses) = crate::pieces::take();
         if copies.is_empty() {
             return;
         }
@@ -6771,12 +6833,16 @@ impl Host {
         self.copy_send(number, &copies);
         crate::pieces::sent(&copies);
         // Until this submission has finished (it is counted started), whose
-        // queue runs behind the copies: the upload memory, and the buffer
-        // written (a piece's own buffer is let go when its piece's release
-        // has settled, which can be before the copy has run).
+        // queue runs behind the copies: the upload memory, the buffer written
+        // (a piece's own buffer is let go when its piece's release has
+        // settled, which can be before the copy has run), and any reserved
+        // `Sparse` backing so its tiles cannot be unmapped before the copy.
         for c in copies {
             retire(c.from);
             retire(c.to);
+        }
+        for s in sparses {
+            retire(s);
         }
     }
 
@@ -7742,8 +7808,12 @@ impl Host {
         let Some(work) = work.as_mut() else {
             return;
         };
+        const KEEP_CARD_LISTS: usize = 16;
         for (check, list) in plan.lists {
-            if check { work.check.push(list) } else { work.sync.push(list) }
+            let pool = if check { &mut work.check } else { &mut work.sync };
+            if pool.len() < KEEP_CARD_LISTS {
+                pool.push(list);
+            }
         }
         work.out = work.out.saturating_sub(1);
         // With the relay other plans may be on the card, their results
@@ -10105,6 +10175,7 @@ impl HostList {
         self.pass_state.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.repeat.store(0, Ordering::Relaxed);

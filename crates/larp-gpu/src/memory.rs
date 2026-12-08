@@ -85,6 +85,9 @@ struct Memory {
     /// hand-out whose view each slot shows (0: the null view), and
     /// `handed` when the run was last brought up to date.
     heaps: HashMap<usize, HeapRun>,
+    /// Numbers given back or reclaimed whose slots heaps may still show the
+    /// old copy in: nulled at the next [`sweep`], with nothing in the air.
+    to_null: crate::host::FastSet<usize>,
     /// The frame the faults were last read in.
     frame: u64,
     /// The frame now, for `Numbered::used`.
@@ -127,7 +130,6 @@ struct PendingNumber {
 /// Frames the submit thread must begin before stamping a retiring memory
 /// number for GPU fence completion (matches `crate::slotfree::FRAMES`).
 const REUSE_FRAMES: u64 = 3;
-
 /// A numbered copy.
 struct Numbered {
     shadow: Arc<Shadow>,
@@ -257,6 +259,7 @@ impl Memory {
             by_shadow: HashMap::new(),
             free: Vec::new(),
             pending_free: VecDeque::new(),
+            to_null: Default::default(),
             handed: 0,
             heaps: HashMap::new(),
             frame: u64::MAX,
@@ -410,9 +413,37 @@ impl Memory {
         }
     }
 
+    /// Nulls dynamic slot `n` in every live `HostHeap` that shows a copy the
+    /// number does not have any more, so `HostHeap::kept` drops its COM
+    /// reference to the old buffer, also in heaps no list prepares again.
+    /// Only at [`sweep`], with nothing in the air: a flight may reach a slot
+    /// through an old directory entry. A heap a list prepared since the
+    /// number's new copy was handed shows that one and is left alone.
+    fn null_slot_in_heaps(&mut self, n: usize) {
+        let id = match self.copies.get(n) {
+            Some(Some(Slot::Live(c))) => c.id,
+            Some(Some(Slot::Retiring { id, .. })) => *id,
+            _ => 0,
+        };
+        for (&host_ptr, run) in &mut self.heaps {
+            if let Some(shown) = run.shown.get_mut(n)
+                && *shown != 0
+                && *shown != id
+            {
+                // SAFETY: `descriptor::Heap::drop` calls `forget_heap(host_ptr)`
+                // under `MEMORY` before `HostHeap` is dropped, so every key in
+                // `self.heaps` points to a live `HostHeap` while `MEMORY` is held.
+                let heap = unsafe { &*(host_ptr as *const HostHeap) };
+                heap.null_raw_uav_at(run.base + 1 + n as u32);
+                *shown = 0;
+            }
+        }
+    }
+
     /// Reclaims retiring numbers whose `REUSE_FRAMES` + GPU submission fence
-    /// wait has completed, freeing their indices and bumping `handed` so heaps
-    /// null their slots cleanly.
+    /// wait has completed, freeing their indices, bumping `handed`, and
+    /// leaving their `HostHeap` raw UAV slots to the next [`sweep`]
+    /// (`to_null`) so `HostHeap::kept` drops COM references there.
     fn reclaim_pending(&mut self) {
         if self.pending_free.is_empty() {
             return;
@@ -432,6 +463,7 @@ impl Memory {
             }
             let p = self.pending_free.pop_front().unwrap();
             if let Some(Slot::Retiring { shadow, .. }) = self.copies.get_mut(p.index).and_then(Option::take) {
+                self.to_null.insert(p.index);
                 crate::host::retire(shadow);
                 self.free.push(p.index as u32);
                 reclaimed = true;
@@ -506,7 +538,9 @@ impl Memory {
     /// Reclaims number `n` immediately once its copy has been idle and its
     /// last submission has finished on the GPU: clears its directory pages,
     /// frees `copies[n]`, and retires its backing `Shadow` behind any
-    /// currently running submission.
+    /// currently running submission. Its heap slots are left to [`ready`] and
+    /// the next [`sweep`] (`to_null`): work in the air may still reach the old
+    /// copy through the directory without a use the CPU saw.
     fn give_back_now(&mut self, n: usize) -> bool {
         let Some(slot) = self.copies.get_mut(n) else {
             return false;
@@ -523,6 +557,7 @@ impl Memory {
             }
         }
         self.by_shadow.remove(&c.key());
+        self.to_null.insert(n);
         crate::host::retire(c.shadow);
         self.handed += 1;
         GIVEN_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -615,6 +650,7 @@ pub(crate) fn forget_shadow(shadow: &Arc<Shadow>) {
     }
     let mut guard = memory();
     let Some(m) = guard.as_mut() else { return };
+    m.reclaim_pending();
     let indices: Vec<usize> = m
         .copies
         .iter()
@@ -674,6 +710,11 @@ pub(crate) fn sweep() {
         } else {
             m.give_back(n);
         }
+    }
+    // With nothing in the air (`crate::host::sweep`): the slots of numbers
+    // given back or reclaimed since the last sweep.
+    for n in std::mem::take(&mut m.to_null) {
+        m.null_slot_in_heaps(n);
     }
 }
 
@@ -827,8 +868,9 @@ pub(crate) fn ready(
     let (handed, copies) = (m.handed, &m.copies);
     let run = m.heaps.get_mut(&key)?;
     if run.handed != handed {
-        // Slots of numbers handed out (or given back) since: the copy that
-        // has the number now, or the null view.
+        // Slots of numbers handed out (or reclaimed) since: the copy that
+        // has the number now, or the null view (resting slots keep their old
+        // descriptor untouched until in-flight GPU work finishes).
         run.shown.resize(copies.len(), 0);
         for (n, c) in copies.iter().enumerate() {
             let id = match c {

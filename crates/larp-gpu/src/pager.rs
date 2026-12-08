@@ -711,6 +711,7 @@ impl State {
         crate::pieces::released(address, (n as usize) << 12);
         crate::rt::released(address, (n as usize) << 12);
         if s.used != 0 {
+            crate::texevents::unmapped(address, (n as usize) << 12);
             self.set_small(page, s);
             return;
         }

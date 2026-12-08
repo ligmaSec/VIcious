@@ -2295,6 +2295,22 @@ pub(crate) fn linger_over(handle: u64) -> bool {
     })
 }
 
+/// Whether `descriptor::sweep` must leave the slot at `handle` alone because
+/// `texevents` or `slotfree` actively owns it (a live registry slot, a
+/// lingering slot waiting for `LINGER_FRAMES` + GPU fence, an active upload
+/// hold in [`HELD`], or a freed-slot hold in [`FREED`] / `slotfree::WAITING`).
+/// Lock order matches [`linger_over`]: `REGISTRY`, then [`HELD`], then
+/// [`FREED`], then `slotfree::WAITING`.
+pub(crate) fn sweep_keeps(handle: u64) -> bool {
+    with_registry(|r| {
+        r.by_handle.contains_key(&handle)
+            || r.lingering.contains_key(&handle)
+            || (HOLDING.load(Relaxed) > 0 && held().contains_key(&handle))
+            || (FREED_COUNT.load(Relaxed) > 0 && freed().contains_key(&handle))
+            || crate::slotfree::waits(handle)
+    })
+}
+
 /// A making of the slot at `handle` off a bind found its record as the slot
 /// was made (`crate::descriptor::host` `HostHeap::mirror`): the title wrote
 /// back the view the slot shows, and a hold of the slot for another record

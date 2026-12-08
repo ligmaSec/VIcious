@@ -2224,9 +2224,32 @@ pub(crate) fn sweep() {
         retire_all(gone.into_iter().map(Ended::Kept));
         drop(unindexed);
     }
-    // Threads that make views of per-frame memory no more: their sets end.
-    let mines: Vec<Arc<Mutex<Mine>>> = MINES.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    for mine in mines {
+    // Reclaim cached slots and sets from exited threads (only `MINES` still
+    // holds their `Arc`), and end sets of live threads that have gone idle.
+    let (live_mines, dead_mines): (Vec<Arc<Mutex<Mine>>>, Vec<Arc<Mutex<Mine>>>) = {
+        let mut mines = MINES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut dead = Vec::new();
+        let mut i = 0;
+        while i < mines.len() {
+            if Arc::strong_count(&mines[i]) == 1 {
+                dead.push(mines.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        (mines.clone(), dead)
+    };
+    for mine in dead_mines {
+        let mut mine = mine.lock().unwrap_or_else(|e| e.into_inner());
+        mine.next_set(frame);
+        let slots = std::mem::take(&mut mine.slots);
+        if !slots.is_empty()
+            && let Some(heap) = REGION.get()
+        {
+            heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(slots);
+        }
+    }
+    for mine in live_mines {
         let Ok(mut mine) = mine.try_lock() else { continue };
         if frame >= mine.framed_in + 4 * SWEEP_FRAMES {
             mine.next_set(frame);

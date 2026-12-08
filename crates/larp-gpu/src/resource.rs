@@ -1348,9 +1348,23 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
 /// The title textures the host renders to or writes (targets, depth,
 /// unordered access), by the address of their memory: what a view the
 /// title places in that memory in another format shows ([`alias_of`]). A
-/// texture leaves the table before it is freed.
-static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
+/// texture leaves the table before it is freed. Stored as a list per address
+/// (like [`ADDRESSED`]) so aliased render targets sharing a base address do not
+/// overwrite each other and orphan placed textures. Only the one made last
+/// at an address answers ([`Targets::answers`]), and none once it is freed,
+/// as when one entry was kept: which of several the memory holds now is the
+/// title's aliasing barriers', not the creation order or a shape that fits.
+static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, Targets>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The title textures [`TARGETS_AT`] has at an address.
+#[derive(Default)]
+struct Targets {
+    /// All of them, oldest first.
+    all: Vec<usize>,
+    /// The one made last, while it lives.
+    answers: Option<usize>,
+}
 
 /// For `this`, a texture made for a view the title placed in memory
 /// ([`texture_at`]): the title texture the host writes that lies in the
@@ -1384,7 +1398,7 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
     }
     // Under the table's lock: a texture leaves it before it is freed.
     let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-    let other = *targets.get(&(r.data() as u64))? as This;
+    let other = targets.get(&(r.data() as u64))?.answers? as This;
     same_shape(&resource(other).desc, &r.desc).then_some(other)
 }
 
@@ -1442,7 +1456,7 @@ pub(crate) fn cast_at(
     let written = {
         // Under the table's lock: a texture leaves it before it is freed.
         let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-        let written = *targets.get(&address)? as This;
+        let written = targets.get(&address)?.answers? as This;
         let w = &resource(written).desc;
         if !crate::formatviews::pair(w.format, format) {
             return None;
@@ -2451,7 +2465,12 @@ fn hand_out_resource(
             TARGETS_AT
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(resource.data() as u64, at);
+                .entry(resource.data() as u64)
+                .and_modify(|t| {
+                    t.all.push(at);
+                    t.answers = Some(at);
+                })
+                .or_insert_with(|| Targets { all: vec![at], answers: Some(at) });
             object_changed(resource.data() as u64);
         }
     }
@@ -2563,10 +2582,24 @@ impl Drop for Resource {
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
-                if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
-                    targets.remove(&at);
-                    object_changed(at);
-                    removed_at = Some(at);
+                if let Some(t) = targets.get_mut(&at) {
+                    let this = std::ptr::from_ref::<Resource>(self) as usize;
+                    let before = t.all.len();
+                    t.all.retain(|&o| o != this);
+                    let removed = t.all.len() != before;
+                    if t.answers == Some(this) {
+                        t.answers = None;
+                    }
+                    if t.all.is_empty() {
+                        targets.remove(&at);
+                        removed_at = Some(at);
+                    }
+                    if removed {
+                        // Invalidate staged views at `at` even if another
+                        // aliased target remains there, since staged views may
+                        // have cached `this` as their alias/cast target.
+                        object_changed(at);
+                    }
                 }
             }
             // One the title created at an address ([`ADDRESSED`]; those
@@ -2610,9 +2643,12 @@ impl Drop for Resource {
                     }
                     r.host.host_written.store(false, std::sync::atomic::Ordering::Relaxed);
                     r.host.evented.store(false, std::sync::atomic::Ordering::Relaxed);
-                    crate::descriptor::forget(p);
+                    r.host.locked.store(false, std::sync::atomic::Ordering::Relaxed);
+                    r.host.refused.store(false, std::sync::atomic::Ordering::Relaxed);
                     crate::texevents::object_released(p as This);
                     crate::texture::forget(p);
+                    crate::descriptor::forget(p);
+                    crate::copyback::buffers::forget(p);
                 }
             }
         }
