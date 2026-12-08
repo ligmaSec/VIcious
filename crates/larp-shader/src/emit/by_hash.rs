@@ -454,9 +454,15 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let mut f = Feed(blake3::Hasher::new());
     let mut any = false;
     // [`CODE`], by the code of the program `translate` builds from
-    // (`NativeProgram::patched_code`), on this host
+    // (`NativeProgram::patched_code`), on this host: with the 32-lane hosts' rules too where
+    // `translate` may fall back to the forms for 32 lanes ([`super::wave32_fallback`])
     let program = super::translated_program(&c).ok();
-    for rule in program.iter().flat_map(|p| code_rules(&p.code)) {
+    let code: Vec<&Code> = match &program {
+        Some(p) if super::wave32_fallback(p) => super::with_forced_wave32(|| code_rules(&p.code).collect()),
+        Some(p) => code_rules(&p.code).collect(),
+        None => Vec::new(),
+    };
+    for rule in code {
         let Code { len, fnv, from, to, words, every_host } = rule;
         f.u64(1);
         f.usize(*len);

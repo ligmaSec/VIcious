@@ -374,6 +374,23 @@ fn translate_programs(
         // (`structure::without_live_quads`).
         let mut first = Tally { list: t.list, ..Tally::default() };
         let emitted = translate_program(container, hash, &p, example, &mut first, checks);
+        // A console wave64 compute program refused on a 64-lane host: once more with the
+        // forms for 32 lanes, as `emit::translate` does (`emit::wave32_fallback`).
+        if !emitted && emit::wave32_fallback(&p) {
+            let mut again = Tally { list: t.list, ..Tally::default() };
+            if emit::with_forced_wave32(|| translate_program(container, hash, &p, example, &mut again, checks)) {
+                if again.list {
+                    let why = first.failed.keys().next().cloned().unwrap_or_default();
+                    again.lines.push(format!(
+                        "{} {:?}  translated with the forms for 32 lanes (for 64: {why})",
+                        example(),
+                        p.stage
+                    ));
+                }
+                t.merge(again);
+                continue;
+            }
+        }
         let quads = || {
             larp_shader::spill::build(&p).is_ok_and(|q| !structure::live_quad_sources(&q).is_empty())
         };

@@ -2405,7 +2405,40 @@ pub fn host_uses_wave32() -> bool {
     if LANE_PAIRS.get() {
         return false;
     }
-    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
+    FORCED_WAVE32.get() || HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
+}
+
+thread_local! {
+    /// See [`with_forced_wave32`].
+    static FORCED_WAVE32: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether `native` may also be translated with the forms for 32-lane waves
+/// ([`with_forced_wave32`]) when it does not translate as it is: a console wave64 compute
+/// program on a host whose widest waves are 64 lanes, and so (AMD RDNA) runs waves of 32
+/// too. Those forms declare the program's wave size (`WaveSize(32)`, or 64 where it still
+/// needs them), which only a compute program can; a pixel, vertex or mesh program runs at
+/// whatever size the host picks.
+pub fn wave32_fallback(native: &NativeProgram) -> bool {
+    native.stage == HwStage::Cs
+        && native.wave64
+        && !host_uses_wave32()
+        && HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 64
+}
+
+/// Runs `f` (one program's translation) with the forms for a host of 32-lane waves, on a
+/// host whose widest waves are 64 lanes: for a program [`wave32_fallback`] allows that does
+/// not translate for 64 lanes. The flag is put back on unwind too, for the pipeline
+/// workers catch a translation's panic and go on to the next program.
+pub fn with_forced_wave32<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FORCED_WAVE32.set(self.0);
+        }
+    }
+    let _restore = Restore(FORCED_WAVE32.replace(true));
+    f()
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
