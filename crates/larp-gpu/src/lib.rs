@@ -51,6 +51,8 @@ pub mod tableslots;
 pub mod bvh;
 /// Apex Neural Rendering's frame generation, through its own D3D12 provider.
 mod anrfg;
+/// Intel XeSS frame generation, through its SDK's own swap chain.
+mod xefg;
 pub mod dlss;
 pub mod dlssfg;
 pub mod ffx;
