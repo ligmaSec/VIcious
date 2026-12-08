@@ -51,6 +51,13 @@ pub(crate) const FG_DLL: &str = "libxess_fg.dll";
 pub(crate) const XELL_DLL: &str = "libxell.dll";
 const SUCCESS: i32 = 0;
 
+/// The SDK's result codes: below [`SUCCESS`] an error; above it a warning
+/// (`XEFG_SWAPCHAIN_RESULT_WARNING_*`, e.g. 2: an old driver), with the call
+/// done.
+fn succeeded(code: i32) -> bool {
+    code >= SUCCESS
+}
+
 // xefg_swapchain.h / xefg_swapchain_d3d12.h, xell.h (XeSS SDK 3.0.2).
 /// One generated frame to each of the title's (2x).
 pub(crate) const INTERPOLATED_FRAMES: u32 = 1;
@@ -511,6 +518,8 @@ pub(crate) struct Presentation {
     logged_presents: bool,
     logged_inputs: bool,
     last_diagnostic: Option<(&'static str, i32)>,
+    /// The warning codes said.
+    warned: Vec<i32>,
 }
 
 // SAFETY: the host presenter's mutex owns and serializes the SDK handles.
@@ -599,6 +608,7 @@ impl Presentation {
             logged_presents: false,
             logged_inputs: false,
             last_diagnostic: None,
+            warned: Vec::new(),
         };
         let params = InitParams {
             application_swap_chain: null_mut(),
@@ -656,16 +666,15 @@ impl Presentation {
         }
         // SAFETY: an initialized context, under the presenter's lock.
         let code = unsafe { (self.api.set_enabled)(self.fg, u32::from(on)) };
-        if code == SUCCESS {
+        let done = self.result(if on { "enable" } else { "disable" }, code);
+        if done {
             self.enabled = on;
-        } else {
-            self.diagnostic(if on { "enable" } else { "disable" }, code);
         }
         if !on {
             self.last_frame = None;
             GENERATED.store(0, Ordering::Relaxed);
         }
-        code == SUCCESS
+        done
     }
 
     fn after_queue_completion<T>(&mut self, action: impl FnOnce() -> T) -> Option<T> {
@@ -707,7 +716,7 @@ impl Presentation {
         // SAFETY: the queue wait is complete, the proxy released, and XeLL
         // stays alive through XeSS-FG's destruction.
         let code = unsafe { (self.api.destroy)(self.fg) };
-        if code != SUCCESS {
+        if !succeeded(code) {
             tracing::debug!(code, "XeSS frame generation: the SDK did not destroy the context");
             return None;
         }
@@ -748,15 +757,12 @@ impl Presentation {
                 let code = unsafe {
                     (self.api.tag_resource)(self.fg, list.as_raw(), self.id, &tag(RES_HUDLESS_COLOR, resource, size))
                 };
-                if code != SUCCESS {
-                    self.diagnostic("HUD-less input", code);
-                }
-                code == SUCCESS
+                self.result("HUD-less input", code)
             });
             let (api, fg) = (self.api, self.fg);
             let ui_changed = update_ui_composition(&mut self.ui_composition, has_hudless, |on| {
                 // SAFETY: the initialized context, owned here.
-                api.set_ui_composition.is_some_and(|set| unsafe { set(fg, u32::from(on)) == SUCCESS })
+                api.set_ui_composition.is_some_and(|set| succeeded(unsafe { set(fg, u32::from(on)) }))
             });
             let constants = FrameConstants {
                 view: input.view,
@@ -787,7 +793,8 @@ impl Presentation {
                 }
                 code
             };
-            if code == SUCCESS && ui_changed.is_some() && self.enable(true) {
+            let accepted = self.result("frame inputs", code);
+            if accepted && ui_changed.is_some() && self.enable(true) {
                 if ui_changed == Some(true) {
                     let source = input.hudless.filter(|_| has_hudless).map(|(_, _, source)| source);
                     tracing::info!(
@@ -801,9 +808,6 @@ impl Presentation {
                 }
                 self.last_frame = Some(frame);
             } else {
-                if code != SUCCESS {
-                    self.diagnostic("frame inputs", code);
-                }
                 if ui_changed.is_none() {
                     tracing::debug!("XeSS frame generation: UI composition toggle refused; nothing generated to this frame");
                 }
@@ -817,10 +821,22 @@ impl Presentation {
             (self.api.xell_marker)(self.xell, self.id, XELL_RENDERSUBMIT_END);
             (self.api.set_present_id)(self.fg, self.id)
         };
-        if code != SUCCESS {
-            self.diagnostic("present ID", code);
+        if !self.result("present ID", code) {
             self.enable(false);
         }
+    }
+
+    /// Whether the SDK did `operation` (`code` not below [`SUCCESS`]); a
+    /// failure is said once, and a warning once for each code.
+    fn result(&mut self, operation: &'static str, code: i32) -> bool {
+        if code > SUCCESS && !self.warned.contains(&code) {
+            self.warned.push(code);
+            tracing::warn!(operation, code, "XeSS frame generation: the SDK warns (XEFG_SWAPCHAIN_RESULT_WARNING_*; said once)");
+        }
+        if !succeeded(code) {
+            self.diagnostic(operation, code);
+        }
+        succeeded(code)
     }
 
     fn diagnostic(&mut self, operation: &'static str, code: i32) {
@@ -846,17 +862,15 @@ impl Presentation {
             (self.api.last_status)(self.fg, &mut status)
         };
         self.id = self.id.wrapping_add(1).max(1);
-        let generated = if success && code == SUCCESS && status.frame_gen_result == SUCCESS && status.is_frame_gen_enabled != 0 {
+        let status_read = self.result("present status", code);
+        let generated = if success && status_read && succeeded(status.frame_gen_result) && status.is_frame_gen_enabled != 0 {
             status.frames_presented.saturating_sub(1).min(INTERPOLATED_FRAMES)
         } else {
             0
         };
         GENERATED.store(generated, Ordering::Relaxed);
-        if self.enabled && code == SUCCESS && status.frame_gen_result < SUCCESS {
-            self.diagnostic("interpolation", status.frame_gen_result);
+        if self.enabled && status_read && !self.result("interpolation", status.frame_gen_result) {
             self.enable(false);
-        } else if self.enabled && code != SUCCESS {
-            self.diagnostic("present status", code);
         }
         if generated > 0 && !self.logged_presents {
             tracing::info!(
@@ -951,6 +965,14 @@ mod tests {
             }
             assert!(code >= SUCCESS, "XeSS-FG refused the adapter: {code}");
         }
+    }
+
+    #[test]
+    fn warnings_are_successes_and_errors_are_not() {
+        assert!(succeeded(SUCCESS));
+        assert!(succeeded(2), "XEFG_SWAPCHAIN_RESULT_WARNING_OLD_DRIVER");
+        assert!(succeeded(6), "XEFG_SWAPCHAIN_RESULT_WARNING_RESOURCE_SIZES_MISMATCH");
+        assert!(!succeeded(-1));
     }
 
     #[test]
