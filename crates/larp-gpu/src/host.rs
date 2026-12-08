@@ -128,7 +128,67 @@ unsafe impl Sync for Host {}
 /// releases reach the host at once, from its own threads, while the host
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
-static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
+struct RetiredQueue {
+    /// True while `Host::submit` is between acquiring `self.submitted` and
+    /// publishing `STARTED.fetch_add(1)`. Serialized with [`retire`] under
+    /// [`RETIRED`]'s lock so an external thread cannot drop an object while a
+    /// submission is starting.
+    preparing: bool,
+    items: Vec<(u64, Retired)>,
+}
+
+static RETIRED: Mutex<RetiredQueue> = Mutex::new(RetiredQueue {
+    preparing: false,
+    items: Vec::new(),
+});
+
+thread_local! {
+    /// True on the submitting thread while [`sweep`] runs with no submissions
+    /// in flight, allowing its own [`retire`] calls to drop immediately.
+    static IN_SWEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct SweepGuard;
+
+impl SweepGuard {
+    fn enter() -> Self {
+        IN_SWEEP.with(|s| s.set(true));
+        Self
+    }
+}
+
+impl Drop for SweepGuard {
+    fn drop(&mut self) {
+        IN_SWEEP.with(|s| s.set(false));
+    }
+}
+
+struct PrepareGuard {
+    active: bool,
+}
+
+impl PrepareGuard {
+    fn enter() -> Self {
+        RETIRED.lock().unwrap_or_else(|e| e.into_inner()).preparing = true;
+        Self { active: true }
+    }
+
+    fn publish(mut self) -> u64 {
+        let mut q = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        let n = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        q.preparing = false;
+        self.active = false;
+        n
+    }
+}
+
+impl Drop for PrepareGuard {
+    fn drop(&mut self) {
+        if self.active {
+            RETIRED.lock().unwrap_or_else(|e| e.into_inner()).preparing = false;
+        }
+    }
+}
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -740,6 +800,7 @@ fn sweep() {
     crate::memory::sweep();
     crate::shadow::let_go_idle();
     crate::rt::sweep();
+    crate::resource::reclaim_placed();
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -1017,33 +1078,41 @@ pub(crate) fn shown_after_let_go(texture: &ID3D12Resource, slot: u32, by: &str) 
     }
 }
 
-/// Drops `object` once every submission running now has finished: at once
-/// if none is.
+/// Drops `object` once every submission running now (or currently being
+/// prepared on another thread) has finished: at once if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
+    let mut q = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
     let started = STARTED.load(Ordering::Acquire);
-    if started <= FINISHED.load(Ordering::Acquire) {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
+    let finished = FINISHED.load(Ordering::Acquire);
+    // Check `preparing` before `started > finished`: in `late` mode submission
+    // N can still be in flight while submission N+1 is preparing, so an
+    // external retirement must wait for N+1 rather than N.
+    if q.preparing && !IN_SWEEP.with(|s| s.get()) {
+        RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+        q.items.push((started + 1, Retired(Box::new(object))));
         return;
     }
-    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((started, Retired(Box::new(object))));
+    if started > finished {
+        RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+        q.items.push((started, Retired(Box::new(object))));
+        return;
+    }
+    drop(q);
+    RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+    drop(object);
 }
 
 /// Drops what waited for submissions up to `finished`.
 fn bury(finished: u64) {
     let done: Vec<(u64, Retired)> = {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        if retired.is_empty() {
+        let mut q = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        if q.items.is_empty() {
             return;
         }
-        let (done, keep) = std::mem::take(&mut *retired)
+        let (done, keep) = std::mem::take(&mut q.items)
             .into_iter()
             .partition(|(at, _)| *at <= finished);
-        *retired = keep;
+        q.items = keep;
         done
     };
     drop(done);
@@ -1095,7 +1164,7 @@ static SUBMITTING: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomi
 fn submitting(phase: u64, lists: usize) {
     SUBMITTING[1].store(lists as u64, Ordering::Relaxed);
     SUBMITTING[2].store(now_us(), Ordering::Relaxed);
-    SUBMITTING[0].store(phase, Ordering::Relaxed);
+    SUBMITTING[0].store(phase, Ordering::Release);
 }
 
 /// What the submitting thread is doing now and for how long (the stall
@@ -6487,19 +6556,44 @@ impl Host {
             fail(format_args!("no host list to send readback objects' bytes up"));
         };
         crate::cardzones::layer(&list, true, "layer: readback objects' bytes up");
+        // Drop any earlier upload completely overwritten by a later upload to
+        // the exact same destination buffer in this batch (O(N) backward scan).
+        let mut max_later: std::collections::HashMap<usize, u64> = std::collections::HashMap::new();
+        let mut keep = vec![true; owned.len()];
+        for (i, send) in owned.iter().enumerate().rev() {
+            let ptr = std::sync::Arc::as_ptr(&send.copy) as usize;
+            let entry = max_later.entry(ptr).or_insert(0);
+            if *entry >= send.len {
+                keep[i] = false;
+            } else {
+                *entry = send.len;
+            }
+        }
         // SAFETY: the list's last submission finished; live buffers (held
         // with the list until this one has).
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                // What shaders of submissions before wrote, first.
-                crate::barriers::resource_barrier(
-                    &list,
-                    &[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }],
-                );
+                // Flush earlier shader/copy reads and writes on the graphics
+                // queue before overwriting destination buffers.
+                crate::barriers::copy_before_on(&list);
+                let mut touched: std::collections::HashSet<usize> = std::collections::HashSet::new();
                 // In the order they were made: a later one holds later bytes.
-                for send in &owned {
+                for (send, &emit) in owned.iter().zip(&keep) {
+                    if !emit {
+                        continue;
+                    }
+                    let ptr = std::sync::Arc::as_ptr(&send.copy) as usize;
+                    if !touched.insert(ptr) {
+                        crate::barriers::copy_waw_on(&list);
+                        touched.clear();
+                        touched.insert(ptr);
+                    }
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
                 }
+                // Make copy writes visible to subsequent graphics/copy work
+                // submitted on the same queue (including `card_before` and
+                // this submission's draws/dispatches).
+                crate::barriers::copy_after_on(&list);
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
@@ -8914,6 +9008,7 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::Plan);
         let was_working = working(true);
         submitting(1, runs.len());
+        let prepare = PrepareGuard::enter();
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
@@ -8947,7 +9042,10 @@ impl Host {
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if !behind {
-            sweep();
+            {
+                let _sweep = SweepGuard::enter();
+                sweep();
+            }
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if now_ms() > SWEPT.load(Ordering::Relaxed) + SWEEP_SETTLE_MS {
             // With the present sent ahead nothing else brings a moment
@@ -8960,7 +9058,10 @@ impl Host {
                 READ_SETTLES[6].fetch_add(1, Ordering::Relaxed);
                 READ_SETTLES[7].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
-            sweep();
+            {
+                let _sweep = SweepGuard::enter();
+                sweep();
+            }
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
         crate::submitzones::to(crate::submitzones::Place::Begin);
@@ -8970,7 +9071,12 @@ impl Host {
         crate::descriptor::make_waiting();
         // The title's freed view slots whose lists have finished go back to its pool.
         crate::slotfree::send();
-        let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        // Reclaim ended RTAS heap slots only at a GPU-idle submit point so no
+        // active flight can concurrently fetch a slot being rewritten.
+        if !behind {
+            crate::rt::reclaim_ended();
+        }
+        let this_submission = prepare.publish();
         // The graphics queue's work of this submission (its sends, and its
         // lists if they run there) goes behind a compute flight the title's
         // value waits before it wait for. Otherwise it waits for compute

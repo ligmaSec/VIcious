@@ -414,9 +414,9 @@ pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The twin's texture, for the unordered access views of `this`.
-pub(crate) fn twin_resource<'a>(
+pub(crate) fn twin_resource(
     this: This,
-) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     if this.is_null() {
         return None;
     }
@@ -425,16 +425,14 @@ pub(crate) fn twin_resource<'a>(
     if let Some(t) = &twin {
         t.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    // SAFETY: as in `host_resource`: the twin lives as long as the host
-    // copy, which a depth texture keeps until the title releases it.
-    twin.map(|t| unsafe { &*std::ptr::from_ref(&t.colour.texture) })
+    twin.map(|t| t.colour.texture.clone())
 }
 
 /// The texture of the twin of the depth plane of `this`, a depth texture
 /// with a stencil plane, for the unordered access views of that plane.
-pub(crate) fn twin_plane_resource<'a>(
+pub(crate) fn twin_plane_resource(
     this: This,
-) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     if this.is_null() {
         return None;
     }
@@ -444,10 +442,7 @@ pub(crate) fn twin_plane_resource<'a>(
     if twin.plane.is_some() {
         twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    // SAFETY: as in `twin_resource`.
-    twin.plane
-        .as_ref()
-        .map(|p| unsafe { &*std::ptr::from_ref(&p.texture) })
+    twin.plane.as_ref().map(|p| p.texture.clone())
 }
 
 /// The colour twin for a texture described by `desc` whose host copy is
@@ -934,6 +929,11 @@ pub(crate) struct Memory {
     /// allocation attributes (it goes back there).
     attributes: Option<u64>,
 }
+
+// SAFETY: `Memory` owns an allocation from the global or title allocator whose
+// contents are accessed by raw title addresses across threads and freed on drop.
+unsafe impl Send for Memory {}
+unsafe impl Sync for Memory {}
 
 pub type AllocRoutine = extern "system" fn(usize, u64) -> *mut c_void;
 pub type FreeRoutine = extern "system" fn(*mut c_void, u64);
@@ -1635,15 +1635,14 @@ pub(crate) fn host_copy_stated(resource: This) -> bool {
 /// The host copy of title texture `this` if it is made, without making it
 /// (for diagnostics, which must not count as a use).
 #[cfg(feature = "diagnostics")]
-pub(crate) fn host_made<'a>(
+pub(crate) fn host_made(
     this: This,
-) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     if this.is_null() {
         return None;
     }
     let (host, _) = hosted(this, false)?;
-    // SAFETY: as in `host_resource`.
-    Some(unsafe { &*std::ptr::from_ref(&host.texture) })
+    Some(host.texture.clone())
 }
 
 /// For the memory line ([`Census::by`]): the kinds of title textures by
@@ -2081,16 +2080,14 @@ pub(crate) fn placed_textures() -> u64 {
 /// The host GPU's copy of a title resource, if it has one: made now if
 /// this is the texture's first use ([`Hosted`]). Asking is a use; what must
 /// not count as one asks `host_made`.
-pub(crate) fn host_resource<'a>(
+pub(crate) fn host_resource(
     this: This,
-) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     if this.is_null() {
         return None;
     }
     let (host, _) = hosted(this, true)?;
-    // SAFETY: the resource holds the host copy until the title releases it
-    // (lists and slots that name the texture hold it past that).
-    Some(unsafe { &*std::ptr::from_ref(&host.texture) })
+    Some(host.texture.clone())
 }
 
 /// A title texture's host copy, shared, for a list to hold.
@@ -2499,6 +2496,62 @@ fn new_resource(
     })
 }
 
+/// Evicted `PLACED_TEXTURES` host copies waiting for `REUSE_FRAMES` frames +
+/// GPU submissions before drop (protects concurrent `host_resource` borrows
+/// and pre-recorded command lists).
+const PLACED_RETIRE_FRAMES: u64 = 3;
+
+struct PendingPlaced {
+    ready_frame: u64,
+    stamp: u64,
+    #[allow(dead_code)]
+    host: std::sync::Arc<HostTexture>,
+    #[allow(dead_code)]
+    twin: Option<std::sync::Arc<Twin>>,
+}
+
+static PLACED_RETIRED: std::sync::Mutex<std::collections::VecDeque<PendingPlaced>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+fn defer_placed(host: std::sync::Arc<HostTexture>, twin: Option<std::sync::Arc<Twin>>) {
+    let ready_frame = crate::frame::current().saturating_add(PLACED_RETIRE_FRAMES);
+    {
+        let mut q = PLACED_RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        q.push_back(PendingPlaced { ready_frame, stamp: 0, host, twin });
+    }
+    reclaim_placed();
+}
+
+/// Drops evicted `PLACED_TEXTURES` host copies whose frame and GPU submission
+/// waits have finished (called from `crate::host::sweep` and [`defer_placed`]).
+pub(crate) fn reclaim_placed() {
+    let done: Vec<PendingPlaced> = {
+        let mut q = PLACED_RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        if q.is_empty() {
+            return;
+        }
+        let frame = crate::frame::current();
+        let (started, finished) = (crate::host::started(), crate::host::finished());
+        for p in q.iter_mut() {
+            if p.stamp != 0 {
+                continue;
+            }
+            if frame < p.ready_frame {
+                break;
+            }
+            p.stamp = started.max(1);
+        }
+        let mut ready = Vec::new();
+        while q.front().is_some_and(|p| p.stamp != 0 && finished >= p.stamp) {
+            if let Some(p) = q.pop_front() {
+                ready.push(p);
+            }
+        }
+        ready
+    };
+    drop(done);
+}
+
 impl Drop for Resource {
     fn drop(&mut self) {
         // Out of the table of textures first: whoever looks at the ones in
@@ -2549,13 +2602,15 @@ impl Drop for Resource {
                 for p in placed {
                     let r = resource(p as This);
                     if let Some((host, twin)) = r.host.made.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                        crate::host::retire(host);
-                        if let Some(twin) = twin {
-                            crate::host::retire(twin);
-                        }
+                        // Defer dropping evicted placed-texture copies across
+                        // frames + GPU fence so concurrent short-lived borrows
+                        // (`host_resource`/`twin_resource`) and pre-recorded
+                        // command lists finish safely.
+                        defer_placed(host, twin);
                     }
                     r.host.host_written.store(false, std::sync::atomic::Ordering::Relaxed);
                     r.host.evented.store(false, std::sync::atomic::Ordering::Relaxed);
+                    crate::descriptor::forget(p);
                     crate::texevents::object_released(p as This);
                     crate::texture::forget(p);
                 }

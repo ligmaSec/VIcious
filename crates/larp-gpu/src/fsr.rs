@@ -376,7 +376,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             d.command_list = list.list.as_raw();
             for (i, resource) in d.resources.iter_mut().enumerate() {
                 let stated = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
-                *resource = match host[i] {
+                *resource = match &host[i] {
                     Some(h) => ffx::resource(h, stated),
                     None => ffx::Resource::NONE,
                 };

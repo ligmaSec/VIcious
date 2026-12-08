@@ -2189,13 +2189,16 @@ pub(crate) fn due() -> Vec<u64> {
 
 /// Slots that show a texture whose memory the title released: the
 /// submission whose lists were the last sent when the drain heard of it,
-/// the frame then, the slot and the texture.
-static LINGER: Mutex<Vec<(u64, u64, u64, Arc<Hosted>)>> = Mutex::new(Vec::new());
+/// the frame then, the two-stage fence stamp taken once [`LINGER_FRAMES`]
+/// frames have passed (0 until then), the slot and the texture.
+static LINGER: Mutex<Vec<(u64, u64, u64, u64, Arc<Hosted>)>> = Mutex::new(Vec::new());
 static LINGERING: AtomicU64 = AtomicU64::new(0);
 
-/// Frames a slot keeps a released texture: the title's own wait between a
-/// range's last view and its free (`g_frame_render_counter + 2`).
-const LINGER_FRAMES: u64 = 2;
+/// Frames the submit thread must begin after a texture's release before
+/// stamping its linger for GPU fence completion (matches `crate::slotfree::FRAMES`,
+/// covering frames still being recorded on the render/update threads when the
+/// release arrives).
+const LINGER_FRAMES: u64 = 3;
 
 /// The slot at `handle` shows `hosted`, whose memory the title released
 /// (the drain ahead of submission `number`, `Host::texture_drain`). The
@@ -2205,11 +2208,14 @@ const LINGER_FRAMES: u64 = 2;
 /// copy): until it is made from a record ([`hold`] takes the released
 /// texture for what the slot shows, and a record of the same texture is
 /// held on it until its copy runs before every reader), or else until
-/// submission `number` and every one before it have finished and
-/// [`LINGER_FRAMES`] frames have gone by ([`lingered`]).
+/// [`LINGER_FRAMES`] frames have gone by and every submission started by
+/// then (including `number`) has finished ([`lingered`]).
 pub(crate) fn linger(handle: u64, hosted: Arc<Hosted>, number: u64) {
     add(LINGER_BEGUN, 1);
-    LINGER.lock().unwrap_or_else(|e| e.into_inner()).push((number, crate::frame::current(), handle, hosted));
+    LINGER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((number, crate::frame::current(), 0, handle, hosted));
     LINGERING.fetch_add(1, Relaxed);
 }
 
@@ -2225,6 +2231,7 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
         return Vec::new();
     }
     let frame = crate::frame::current();
+    let started = crate::host::started();
     let holding = (HOLDING.load(Relaxed) > 0).then(held);
     let mut over = Vec::new();
     {
@@ -2234,13 +2241,17 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
         let freed_held = |handle: &u64| freed_holding.as_ref().is_some_and(|f| f.contains_key(handle));
         let mut i = 0;
         while i < all.len() {
-            let (number, since, handle, _) = &all[i];
-            if *number <= finished
-                && since + LINGER_FRAMES <= frame
+            let (number, since, stamp, handle, _) = &mut all[i];
+            if *stamp == 0 && frame >= *since + LINGER_FRAMES {
+                *stamp = started.max(*number).max(1);
+            }
+            if *stamp != 0
+                && *stamp <= finished
                 && !holding.as_ref().is_some_and(|h| h.contains_key(handle))
                 && !freed_held(handle)
+                && !crate::slotfree::waits(*handle)
             {
-                let (_, _, handle, hosted) = all.swap_remove(i);
+                let (_, _, _, handle, hosted) = all.swap_remove(i);
                 over.push((handle, hosted));
             } else {
                 i += 1;
@@ -2268,17 +2279,19 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
 
 /// Whether the linger of the slot at `handle`, over by [`lingered`], is
 /// still over: the slot is not held ([`hold`]), not held as freed
-/// ([`freed_held`]), and shows no texture of the registry. [`lingered`]
-/// decides with no making kept out, and the drain makes the slot null
-/// later; asked again by that null under the lock every making holds over
-/// its judgement (`crate::descriptor::host` `HostHeap::unmake_shown`), so a
-/// hold begun or a making of a registry texture between the two keeps the
-/// slot. Lock order: the registry's, then [`HELD`]'s, then [`FREED`]'s.
+/// ([`freed_held`] / `crate::slotfree::waits`), and shows no texture of the
+/// registry. [`lingered`] decides with no making kept out, and the drain makes
+/// the slot null later; asked again by that null under the lock every making
+/// holds over its judgement (`crate::descriptor::host`
+/// `HostHeap::unmake_shown`), so a hold begun or a making of a registry
+/// texture between the two keeps the slot. Lock order: the registry's, then
+/// [`HELD`]'s, then [`FREED`]'s, then `slotfree::WAITING`.
 pub(crate) fn linger_over(handle: u64) -> bool {
     with_registry(|r| {
         !r.by_handle.contains_key(&handle)
             && !(HOLDING.load(Relaxed) > 0 && held().contains_key(&handle))
             && !(FREED_COUNT.load(Relaxed) > 0 && freed().contains_key(&handle))
+            && !crate::slotfree::waits(handle)
     })
 }
 

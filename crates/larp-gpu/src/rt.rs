@@ -44,8 +44,8 @@
 //! **Prebuilt structures** (a rehydrate's: the console builder's output inside a drawable's
 //! streamed resource) are the one kind named by a title address, an address of streamed
 //! memory. Each lies in a range on 256 bytes of a buffer of the layer's that several share
-//! ([`Slab`], [`Lease`]); a rehydrate at a mapped address builds into the same range when it
-//! is large enough, else into a new one. One ends when the streamed memory its address lies
+//! ([`Slab`], [`Lease`]); each rehydrate takes a fresh range so an active top level or in-flight
+//! trace list never sees a bottom level overwritten in place. One ends when the streamed memory its address lies
 //! in is taken back ([`released`]), as on the console, where it is bytes of that memory; its
 //! range is free again once no top level built while it was alive can name it ([`Lease`]).
 //! No buffer of the layer's that holds structures has a card range that meets streamed
@@ -95,7 +95,7 @@
 //! reads them (a build, a structure copy, the passes that write a copy of positions or an
 //! instance array).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -350,6 +350,12 @@ const COUNTS_DWORDS: u32 = POSITION_COUNTS_AT + POSITION_COUNTS;
 /// the order of its indices, after the geometry's Transform3x4 (the bottom level's space). An
 /// array: one dword an instance, in the top level's instance order: the pool offset of the
 /// copy of the bottom level the instance names, or [`NONE`].
+/// Frames a freed positions-pool [`Range`] or prebuilt-BLAS [`Lease`] waits
+/// before its byte range can be handed out again, matching `crate::slotfree`:
+/// covers ray-tracing command lists recorded before the frame's in-place TLAS
+/// build (module comment) as well as lists still in flight on the GPU.
+const REUSE_FRAMES: u64 = 3;
+
 pub(crate) struct Range {
     at: u64,
     len: u64,
@@ -358,14 +364,34 @@ pub(crate) struct Range {
     array: bool,
     /// Its bytes' memory in a reserved pool ([`allocate`]); `None` in a whole one.
     span: Option<Span>,
+    /// Set once handed out by [`allocate`]; a failed allocation before `Arc::new`
+    /// returns its bytes immediately without waiting.
+    live: bool,
 }
 
 impl Drop for Range {
     fn drop(&mut self) {
+        let span = self.span.take();
         if let Some(p) = ranges().as_mut() {
-            p.give(self);
+            if self.live {
+                p.defer(self, span);
+            } else {
+                p.give_raw(self.at, self.len, self.triangles, self.array);
+            }
         }
     }
+}
+
+/// A dropped [`Range`] waiting for pre-recorded lists and GPU submissions to
+/// finish before its bytes return to [`Pool::free`] and its sparse span drops.
+struct PendingRange {
+    ready_frame: u64,
+    stamp: u64,
+    at: u64,
+    len: u64,
+    triangles: u64,
+    array: bool,
+    span: Option<Span>,
 }
 
 /// Free runs of a range of bytes, taken first fit: offset to length, none touching another. The
@@ -412,6 +438,7 @@ struct Pool {
     /// The pool's buffer where it is reserved.
     sparse: Option<Arc<Sparse>>,
     free: Runs,
+    pending: VecDeque<PendingRange>,
     used: u64,
     most: u64,
     copies: u64,
@@ -427,6 +454,7 @@ impl Pool {
             size,
             sparse,
             free: Runs::new(size),
+            pending: VecDeque::new(),
             used: 0,
             most: 0,
             copies: 0,
@@ -450,21 +478,67 @@ impl Pool {
             self.copy_bytes += len;
             self.triangles += triangles;
         }
-        Some(Range { at, len, triangles, array, span: None })
+        Some(Range { at, len, triangles, array, span: None, live: false })
     }
 
-    /// `r`'s bytes free again, joined with the free ranges beside them.
-    fn give(&mut self, r: &Range) {
-        self.free.give(r.at, r.len);
-        self.used -= r.len;
-        if r.array {
+    /// Returns a range's bytes to [`Self::free`] and updates accounting.
+    fn give_raw(&mut self, at: u64, len: u64, triangles: u64, array: bool) {
+        self.free.give(at, len);
+        self.used -= len;
+        if array {
             self.arrays -= 1;
-            self.array_bytes -= r.len;
+            self.array_bytes -= len;
         } else {
             self.copies -= 1;
-            self.copy_bytes -= r.len;
-            self.triangles -= r.triangles;
+            self.copy_bytes -= len;
+            self.triangles -= triangles;
         }
+    }
+
+    /// Holds a dropped live range until [`REUSE_FRAMES`] frames have begun and
+    /// every submission started by then has finished.
+    fn defer(&mut self, r: &Range, span: Option<Span>) {
+        let ready_frame = crate::frame::current().saturating_add(REUSE_FRAMES);
+        self.pending.push_back(PendingRange {
+            ready_frame,
+            stamp: 0,
+            at: r.at,
+            len: r.len,
+            triangles: r.triangles,
+            array: r.array,
+            span,
+        });
+    }
+
+    /// Reclaims deferred ranges whose frame and GPU submission waits are over;
+    /// returns their sparse spans to be dropped outside [`POOL`]'s lock.
+    fn reclaim(&mut self) -> Vec<Option<Span>> {
+        if self.pending.is_empty() {
+            return Vec::new();
+        }
+        let frame = crate::frame::current();
+        let (started, finished) = (crate::host::started(), crate::host::finished());
+        for p in &mut self.pending {
+            if p.stamp != 0 {
+                continue;
+            }
+            if frame < p.ready_frame {
+                break;
+            }
+            p.stamp = started.max(1);
+        }
+        let mut spans = Vec::new();
+        while let Some(front) = self.pending.front() {
+            if front.stamp == 0 || finished < front.stamp {
+                break;
+            }
+            let p = self.pending.pop_front().unwrap();
+            self.give_raw(p.at, p.len, p.triangles, p.array);
+            if p.span.is_some() {
+                spans.push(p.span);
+            }
+        }
+        spans
     }
 }
 
@@ -481,16 +555,19 @@ fn ranges() -> std::sync::MutexGuard<'static, Option<Pool>> {
 /// memory can be had it is refused as with no room.
 fn allocate(len: u64, triangles: u64, array: bool) -> Option<Arc<Range>> {
     let len = len.max(16).next_multiple_of(16);
-    let (taken, sparse) = {
+    let (taken, sparse, spans) = {
         let mut p = ranges();
         let p = p.as_mut()?;
-        (p.take(len, triangles, array), p.sparse.clone())
+        let spans = p.reclaim();
+        (p.take(len, triangles, array), p.sparse.clone(), spans)
     };
-    // (a range refused here drops, outside the pool's lock, and gives its bytes back)
+    drop(spans);
+    // (a range refused here drops with `live: false`, outside the pool's lock, and gives its bytes back)
     let r = taken.and_then(|mut r| {
         if let Some(s) = &sparse {
             r.span = Some(s.span(r.at, r.len)?);
         }
+        r.live = true;
         Some(Arc::new(r))
     });
     if r.is_none() {
@@ -654,6 +731,7 @@ const C_FREED_OTHER: usize = 7;
 const C_COPY_WITHOUT: usize = 8;
 const C_NO_MEMORY: usize = 9;
 const C_NO_LIST: usize = 10;
+#[allow(dead_code)]
 const C_IN_PLACE: usize = 11;
 const C_DECODED: usize = 12;
 /// Geometries of vertex format 16 decoded, and their vertices.
@@ -1117,25 +1195,33 @@ fn end_at(at: u64) {
     ended(at, gone);
 }
 
-/// The structure at `at`, taken out of the map, ends: the heap slots that show it stop, and the
-/// diagnostics' records of it. Dropped here, with no lock of this module held: its buffer, and
-/// its range of a [`Slab`], live on while a top level or a list holds them.
+/// The structure at `at`, taken out of the map, ends: `s.built` drops it so
+/// no new view binds it, and any live heap slots still showing it are queued
+/// in `pending_ended` so their shader-visible descriptors and `Shown` backings
+/// stay coupled until `REUSE_FRAMES` + GPU fence pass ([`reclaim_ended`]).
+/// Dropped here, with no lock of this module held: its buffer, and its range
+/// of a [`Slab`], live on while a top level or a list holds them.
 fn ended(at: u64, gone: Option<Structure>) {
-    if let Some(s) = heap_slots().as_mut() {
-        if let Some(old) = s.built.remove(&at) {
-            crate::host::retire(old);
+    let old_built = if let Some(s) = heap_slots().as_mut() {
+        let old = s.built.remove(&at);
+        let ready_frame = crate::frame::current().saturating_add(REUSE_FRAMES);
+        let ended_slots: Vec<(u64, u64)> = s
+            .by_handle
+            .iter()
+            .filter_map(|(&h, (title, now))| {
+                (*title == at).then(|| now.as_ref().map(|n| (h, n.gpu))).flatten()
+            })
+            .collect();
+        for (handle, gpu) in ended_slots {
+            s.pending_ended.push_back(PendingEnded { handle, title: at, gpu, ready_frame, stamp: 0 });
         }
-        // Drop each heap slot's strong reference to the ended top level's
-        // `Shown` (and its `Arc<Holds>` of BLAS slabs/spans) once in-flight
-        // GPU work finishes; leave `(title, None)` only if the slot still
-        // points to `at` so a future rebuild at `at` can remake it.
-        for (title, now) in s.by_handle.values_mut() {
-            if *title == at
-                && let Some(old) = now.take()
-            {
-                crate::host::retire(old);
-            }
-        }
+        PENDING_ENDED_COUNT.store(s.pending_ended.len(), Ordering::Release);
+        old
+    } else {
+        None
+    };
+    if let Some(old) = old_built {
+        crate::host::retire(old);
     }
     #[cfg(feature = "diagnostics")]
     {
@@ -1259,10 +1345,23 @@ struct Slab {
     used: u64,
 }
 
+/// A dropped [`Lease`] waiting for pre-recorded lists and GPU submissions to
+/// finish before its byte range returns to [`Slab::free`].
+struct PendingLease {
+    ready_frame: u64,
+    stamp: u64,
+    slab: u64,
+    at: u64,
+    len: u64,
+    #[allow(dead_code)]
+    resource: ID3D12Resource,
+}
+
 /// The slabs by the order they were made in, which is the order a range is looked for in: the
 /// oldest fill first, and the newest are the first to empty and go.
 struct Slabs {
     by_id: BTreeMap<u64, Slab>,
+    pending: VecDeque<PendingLease>,
     next: u64,
     /// Leases alive and their bytes, for the report.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -1274,13 +1373,55 @@ struct Slabs {
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Slabs {}
 
-static SLABS: Mutex<Slabs> = Mutex::new(Slabs { by_id: BTreeMap::new(), next: 0, leases: 0, leased: 0 });
+static SLABS: Mutex<Slabs> =
+    Mutex::new(Slabs { by_id: BTreeMap::new(), pending: VecDeque::new(), next: 0, leases: 0, leased: 0 });
 
 fn slabs() -> std::sync::MutexGuard<'static, Slabs> {
     SLABS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A structure's range of a [`Slab`]: its bytes are free again when its last holder drops it.
+impl Slabs {
+    /// Reclaims deferred leases whose frame and GPU submission waits are over;
+    /// returns buffers of emptied slabs to retire outside [`SLABS`]'s lock.
+    fn reclaim(&mut self) -> Vec<ID3D12Resource> {
+        if self.pending.is_empty() {
+            return Vec::new();
+        }
+        let frame = crate::frame::current();
+        let (started, finished) = (crate::host::started(), crate::host::finished());
+        for p in &mut self.pending {
+            if p.stamp != 0 {
+                continue;
+            }
+            if frame < p.ready_frame {
+                break;
+            }
+            p.stamp = started.max(1);
+        }
+        let mut emptied = Vec::new();
+        while let Some(front) = self.pending.front() {
+            if front.stamp == 0 || finished < front.stamp {
+                break;
+            }
+            let p = self.pending.pop_front().unwrap();
+            self.leases -= 1;
+            self.leased -= p.len;
+            if let Some(b) = self.by_id.get_mut(&p.slab) {
+                b.free.give(p.at, p.len);
+                b.used -= p.len;
+                if b.used == 0
+                    && let Some(removed) = self.by_id.remove(&p.slab)
+                {
+                    emptied.push(removed.resource);
+                }
+            }
+        }
+        emptied
+    }
+}
+
+/// A structure's range of a [`Slab`]: its bytes are free again when its last holder drops it
+/// and [`REUSE_FRAMES`] frames plus in-flight GPU submissions have finished.
 /// The holders are the structure and every top level built while the structure was alive
 /// ([`Holds`]), with the lists that built or bound such a top level until their reset. So a
 /// range is another structure's only once no top level that could name the first stands or is
@@ -1307,57 +1448,61 @@ impl Lease {
     /// over [`SLAB_OWN`] bytes, a slab of its own. `None` when no buffer could be made (counted).
     fn take(size: u64) -> Option<Lease> {
         let len = size.max(1).next_multiple_of(256);
-        let mut s = slabs();
-        let found = if len > SLAB_OWN {
-            None
-        } else {
-            s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
+        let (lease, emptied) = {
+            let mut s = slabs();
+            let emptied = s.reclaim();
+            let found = if len > SLAB_OWN {
+                None
+            } else {
+                s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
+            };
+            let lease = (|| {
+                let (id, at) = match found {
+                    Some(f) => f,
+                    None => {
+                        let whole = if len > SLAB_OWN { len } else { SLAB };
+                        let (resource, _) = structure_buffer(whole, "ray tracing prebuilt structures", false)?;
+                        crate::host::name(&resource, || "host ray tracing: prebuilt structures".into());
+                        // SAFETY: a live buffer.
+                        let gpu = unsafe { resource.GetGPUVirtualAddress() };
+                        let mut free = Runs::new(whole);
+                        let at = free.take(len)?;
+                        let id = s.next;
+                        s.next += 1;
+                        s.by_id.insert(id, Slab { resource, gpu, len: whole, free, used: 0 });
+                        C[C_SLABS_MADE].fetch_add(1, Ordering::Relaxed);
+                        (id, at)
+                    }
+                };
+                let b = s.by_id.get_mut(&id)?;
+                b.used += len;
+                let (resource, gpu) = (b.resource.clone(), b.gpu + at);
+                s.leases += 1;
+                s.leased += len;
+                Some(Lease { slab: id, at, len, resource, gpu })
+            })();
+            (lease, emptied)
         };
-        let (id, at) = match found {
-            Some(f) => f,
-            None => {
-                let whole = if len > SLAB_OWN { len } else { SLAB };
-                let (resource, _) = structure_buffer(whole, "ray tracing prebuilt structures", false)?;
-                crate::host::name(&resource, || "host ray tracing: prebuilt structures".into());
-                // SAFETY: a live buffer.
-                let gpu = unsafe { resource.GetGPUVirtualAddress() };
-                let mut free = Runs::new(whole);
-                let at = free.take(len)?;
-                let id = s.next;
-                s.next += 1;
-                s.by_id.insert(id, Slab { resource, gpu, len: whole, free, used: 0 });
-                C[C_SLABS_MADE].fetch_add(1, Ordering::Relaxed);
-                (id, at)
-            }
-        };
-        let b = s.by_id.get_mut(&id)?;
-        b.used += len;
-        let (resource, gpu) = (b.resource.clone(), b.gpu + at);
-        s.leases += 1;
-        s.leased += len;
-        Some(Lease { slab: id, at, len, resource, gpu })
+        for resource in emptied {
+            C[C_SLABS_RELEASED].fetch_add(1, Ordering::Relaxed);
+            crate::host::retire(resource);
+        }
+        lease
     }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        let emptied = {
-            let mut s = slabs();
-            s.leases -= 1;
-            s.leased -= self.len;
-            match s.by_id.get_mut(&self.slab) {
-                Some(b) => {
-                    b.free.give(self.at, self.len);
-                    b.used -= self.len;
-                    if b.used == 0 { s.by_id.remove(&self.slab) } else { None }
-                }
-                None => None,
-            }
-        };
-        if let Some(b) = emptied {
-            C[C_SLABS_RELEASED].fetch_add(1, Ordering::Relaxed);
-            crate::host::retire(b.resource);
-        }
+        let ready_frame = crate::frame::current().saturating_add(REUSE_FRAMES);
+        let mut s = slabs();
+        s.pending.push_back(PendingLease {
+            ready_frame,
+            stamp: 0,
+            slab: self.slab,
+            at: self.at,
+            len: self.len,
+            resource: self.resource.clone(),
+        });
     }
 }
 
@@ -1681,6 +1826,18 @@ struct Shown {
     holds: Option<Arc<Holds>>,
 }
 
+/// A heap slot whose top-level structure ended (`ended`): its live GPU
+/// descriptor and `Shown` backing stay coupled in `Slots::by_handle` until
+/// `ready_frame` + GPU submission fence pass so neither in-flight nor
+/// pre-recorded dispatches read a torn or freed TLAS descriptor.
+struct PendingEnded {
+    handle: u64,
+    title: u64,
+    gpu: u64,
+    ready_frame: u64,
+    stamp: u64,
+}
+
 /// The slots, by the title slot's handle: the title address of the top level its view names,
 /// and what it shows (`None`: a null view, made before [`Ready`]).
 #[derive(Default)]
@@ -1688,12 +1845,18 @@ struct Slots {
     by_handle: HashMap<u64, (u64, Option<Shown>)>,
     /// By title address, the newest top level whose build has finished: what a slot shows.
     built: HashMap<u64, Shown>,
+    /// Slots whose top level ended and are waiting for `REUSE_FRAMES` + GPU
+    /// fence before their host descriptor is remade to `empty` (or nulled)
+    /// and their `Shown` retired.
+    pending_ended: VecDeque<PendingEnded>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Slots {}
 
 static HEAP_SLOTS: Mutex<Option<Slots>> = Mutex::new(None);
+/// Current number of entries in `Slots::pending_ended` (O(1) fast-path check).
+static PENDING_ENDED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn heap_slots() -> std::sync::MutexGuard<'static, Option<Slots>> {
     HEAP_SLOTS.lock().unwrap_or_else(|e| e.into_inner())
@@ -1730,8 +1893,63 @@ pub(crate) fn unshow(handle: u64) {
     }
 }
 
+/// Drains `Slots::pending_ended` entries whose `REUSE_FRAMES` + GPU fence
+/// wait has completed, revalidating each slot before remaking its host
+/// descriptor (to `ready.empty` or a newer view) and retiring its old `Shown`.
+/// Only rewrites descriptors at a GPU-idle point (`started == finished`) so no
+/// in-flight dispatch can concurrently fetch a slot being updated.
+pub(crate) fn reclaim_ended() {
+    if PENDING_ENDED_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let frame = crate::frame::current();
+    let (started, finished) = crate::host::submissions();
+    let to_remake: Vec<u64> = {
+        let mut s = heap_slots();
+        let Some(s) = s.as_mut() else {
+            PENDING_ENDED_COUNT.store(0, Ordering::Release);
+            return;
+        };
+        for p in s.pending_ended.iter_mut() {
+            if p.stamp == 0 && frame >= p.ready_frame {
+                p.stamp = started.max(1);
+            }
+        }
+        if started != finished {
+            return;
+        }
+        let mut ready = Vec::new();
+        while let Some(front) = s.pending_ended.front() {
+            if front.stamp == 0 || finished < front.stamp {
+                break;
+            }
+            let p = s.pending_ended.pop_front().unwrap();
+            let still_ended = s
+                .by_handle
+                .get(&p.handle)
+                .is_some_and(|(t, now)| *t == p.title && now.as_ref().is_some_and(|n| n.gpu == p.gpu))
+                && s.built.get(&p.title).is_none_or(|b| b.gpu != p.gpu);
+            if still_ended {
+                ready.push(p.handle);
+            }
+        }
+        PENDING_ENDED_COUNT.store(s.pending_ended.len(), Ordering::Release);
+        ready
+    };
+    for handle in to_remake {
+        // Keep descriptor and `Shown` together while `slotfree` holds the slot.
+        if crate::slotfree::waits(handle) {
+            continue;
+        }
+        if !crate::descriptor::remake(handle, crate::descriptor::host::By::Write) {
+            unshow(handle);
+        }
+    }
+}
+
 /// Periodic cleanup (called once a second from `crate::host::sweep`):
 /// - drops a stale cached [`LIVE`] table whose bottom levels have changed;
+/// - drains ended RTAS heap slots whose frame+fence wait has elapsed;
 /// - sweeps stale `HEAP_SLOTS.by_handle` entries even when no shader uses
 ///   `heap_structures`;
 /// - prunes old post-build staging entries in [`SLOTS`].
@@ -1742,6 +1960,7 @@ pub(crate) fn sweep() {
             *kept = None;
         }
     }
+    reclaim_ended();
     if HEAP_SLOTS_COUNT.load(Ordering::Relaxed) != 0 {
         let entries: Vec<(u64, u64)> = heap_slots()
             .as_ref()
@@ -1749,20 +1968,25 @@ pub(crate) fn sweep() {
             .unwrap_or_default();
         let stale: Vec<u64> = entries
             .into_iter()
-            .filter(|&(h, t)| crate::descriptor::structure_view_at(h) != Some(t))
+            .filter(|&(h, t)| !crate::slotfree::waits(h) && crate::descriptor::structure_view_at(h) != Some(t))
             .map(|(h, _)| h)
             .collect();
-        if !stale.is_empty() {
-            let mut s = heap_slots();
-            if let Some(s) = s.as_mut() {
-                for h in stale {
-                    if let Some((_, Some(old))) = s.by_handle.remove(&h) {
-                        crate::host::retire(old);
-                    }
-                }
-                HEAP_SLOTS_COUNT.store(s.by_handle.len(), Ordering::Relaxed);
+        for h in stale {
+            // Rewrite/null the host descriptor slot before retiring its `Shown`
+            // (`make_from` calls `rt::unshow(h)` once the slot no longer holds
+            // a structure view of `t`). If the descriptor heap itself is gone,
+            // retire and remove `Shown` directly.
+            if !crate::descriptor::remake(h, crate::descriptor::host::By::Write) {
+                unshow(h);
             }
         }
+    }
+    let spans = ranges().as_mut().map(Pool::reclaim).unwrap_or_default();
+    drop(spans);
+    let emptied = slabs().reclaim();
+    for resource in emptied {
+        C[C_SLABS_RELEASED].fetch_add(1, Ordering::Relaxed);
+        crate::host::retire(resource);
     }
     let now = crate::frame::current();
     SLOTS.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, (_, _, frame)| now.saturating_sub(*frame) < 600);
@@ -1885,19 +2109,22 @@ impl Drop for Remake {
                 .map(|(&h, _)| h)
                 .collect()
         };
-        // Only a slot that still holds a view of this top level: one the title wrote with
-        // another view since leaves the registry.
-        let (now, stale): (Vec<u64>, Vec<u64>) =
-            handles.into_iter().partition(|&h| crate::descriptor::structure_view_at(h) == Some(self.dest));
-        if !stale.is_empty() {
-            let mut s = heap_slots();
-            if let Some(s) = s.as_mut() {
-                for h in &stale {
-                    if let Some((_, Some(old))) = s.by_handle.remove(h) {
-                        crate::host::retire(old);
-                    }
-                }
-                HEAP_SLOTS_COUNT.store(s.by_handle.len(), Ordering::Relaxed);
+        // Only a slot that still holds a view of this top level is remade to
+        // it; a slot held back by `slotfree` keeps its descriptor and `Shown`
+        // intact until `slotfree::send()` releases it; any other stale slot is
+        // remade/nulled before its `Shown` is retired.
+        let mut now = Vec::new();
+        let mut stale = Vec::new();
+        for h in handles {
+            if crate::descriptor::structure_view_at(h) == Some(self.dest) {
+                now.push(h);
+            } else if !crate::slotfree::waits(h) {
+                stale.push(h);
+            }
+        }
+        for handle in stale {
+            if !crate::descriptor::remake(handle, crate::descriptor::host::By::Write) {
+                unshow(handle);
             }
         }
         for handle in now {
@@ -1917,25 +2144,26 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         return false;
     }
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
-    // A slot the title wrote with another view since is let go of here.
+    // A slot the title wrote with another view since is remade/nulled here,
+    // except slots held back by `slotfree` (whose descriptor and `Shown` stay
+    // coupled until `slotfree::send()` releases them).
     let entries: Vec<(u64, u64)> = heap_slots()
         .as_ref()
         .map(|s| s.by_handle.iter().map(|(&h, &(t, _))| (h, t)).collect())
         .unwrap_or_default();
     let stale: Vec<u64> = entries
         .iter()
-        .filter(|&&(h, t)| crate::descriptor::structure_view_at(h) != Some(t))
+        .filter(|&&(h, t)| !crate::slotfree::waits(h) && crate::descriptor::structure_view_at(h) != Some(t))
         .map(|&(h, _)| h)
         .collect();
+    for handle in stale {
+        if !crate::descriptor::remake(handle, crate::descriptor::host::By::Write) {
+            unshow(handle);
+        }
+    }
     let unmade: Vec<u64> = {
         let mut s = heap_slots();
         let s = s.get_or_insert_with(Slots::default);
-        for h in &stale {
-            if let Some((_, Some(old))) = s.by_handle.remove(h) {
-                crate::host::retire(old);
-            }
-        }
-        HEAP_SLOTS_COUNT.store(s.by_handle.len(), Ordering::Relaxed);
         s.by_handle.iter().filter(|(_, (_, now))| now.is_none()).map(|(&h, _)| h).collect()
     };
     for handle in unmade {
@@ -2078,8 +2306,8 @@ struct Job {
     count: u32,
     /// Bottom level: the geometry descriptions (host addresses).
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
-    /// Bottom level: packed index buffers to decode (geometry, source, triangles, corner swap).
-    decodes: Vec<(usize, (u64, u64), u32, bool)>,
+    /// Bottom level: packed index buffers to decode (geometry, source, triangles, corner swap, source bytes).
+    decodes: Vec<(usize, (u64, u64), u32, bool, u32)>,
     /// Bottom level: quantised positions (vertex format 16) to decode (geometry, source of the
     /// header and vertices, vertices, stride).
     positions: Vec<(usize, (u64, u64), u32, u32)>,
@@ -2322,8 +2550,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         return;
     };
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
-        let mut m = map();
-        let m = m.get_or_insert_with(BTreeMap::new);
+        let mut guard = map();
+        let m = guard.get_or_insert_with(BTreeMap::new);
         let Some(from) = m.get(&source) else {
             C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
             gone(m, dest);
@@ -2343,7 +2571,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             C[C_COMPACTED_FROM].fetch_add(from.size, Ordering::Relaxed);
             C[C_COMPACTED_TO].fetch_add(n, Ordering::Relaxed);
         }
-        let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
+        let (from_resource, from_span, from_lease) = (from.resource.clone(), from.span.clone(), from.lease.clone());
         let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
         let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
             gone(m, dest);
@@ -2400,6 +2628,13 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         l.keep(&resource);
         keep_span(l, &from_span);
         keep_span(l, &span);
+        if let Some(lease) = from_lease {
+            l.hold(Box::new(lease));
+        }
+        if let Some(h) = &holds {
+            keep_holds(l, h);
+        }
+        let copied_top = top.then(|| (resource.clone(), gpu, span.clone(), holds.clone()));
         put(
             m,
             dest,
@@ -2419,6 +2654,10 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 updated,
             },
         );
+        drop(guard);
+        if let Some((res, top_gpu, top_span, top_holds)) = copied_top {
+            shown_built(l, dest, &res, top_gpu, &top_span, &top_holds);
+        }
         C[C_COPIES].fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         if top {
@@ -2505,8 +2744,8 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
         match geometry(at + i * 56, &mut copies) {
             Ok((g, decode, positions, transform, seen)) => {
-                if let Some((source, triangles, swap)) = decode {
-                    job.decodes.push((job.geometries.len(), source, triangles, swap));
+                if let Some((source, triangles, swap, bytes)) = decode {
+                    job.decodes.push((job.geometries.len(), source, triangles, swap, bytes));
                 }
                 if let Some((source, stride)) = positions {
                     // SAFETY: triangle descriptions (`geometry` makes only those).
@@ -2792,7 +3031,7 @@ fn geometry(
 ) -> Result<
     (
         D3D12_RAYTRACING_GEOMETRY_DESC,
-        Option<((u64, u64), u32, bool)>,
+        Option<((u64, u64), u32, bool, u32)>,
         Option<((u64, u64), u32)>,
         Option<(u64, [u32; 12])>,
         Seen,
@@ -2870,8 +3109,9 @@ fn geometry(
             if gpu % 4 != 0 {
                 return Err(Refusal::Alignment);
             }
-            // (the decoded buffer's address is set when it is made)
-            (0, Some(((gpu & !15, gpu & 15), indices / 3, swap)))
+            // (the decoded buffer's address is set when it is made; cap `bytes`
+            // below `u32::MAX` headroom so `DECODE` offset arithmetic cannot wrap)
+            (0, Some(((gpu & !15, gpu & 15), indices / 3, swap, len.min(u64::from(u32::MAX - 512_000)) as u32)))
         }
     };
     // SAFETY: triangle descriptions (`describe` makes only those).
@@ -3026,14 +3266,17 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // SAFETY: a live buffer.
         let base = unsafe { out.GetGPUVirtualAddress() };
         let mut at = 0u64;
+        // SAFETY: an open list; ensure any prior UAV writes to vertex/index
+        // inputs are visible before DECODE / POSITIONS compute dispatches.
+        unsafe { crate::barriers::resource_barrier_host(l, &[uav_barrier()]) };
         if jobs.iter().any(|j| !j.decodes.is_empty()) {
             ready.decode.bind(l);
         }
         for job in &mut jobs {
-            for &(g, (source, bias), triangles, swap) in &job.decodes {
+            for &(g, (source, bias), triangles, swap, bytes) in &job.decodes {
                 // SAFETY: an open list, live buffers (the copy is held by the list).
                 unsafe {
-                    let constants = [triangles, u32::from(swap), bias as u32, 0];
+                    let constants = [triangles, u32::from(swap), bias as u32, bytes];
                     l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                     l.list.SetComputeRootShaderResourceView(1, source);
                     l.list.SetComputeRootUnorderedAccessView(2, base + at);
@@ -3198,19 +3441,17 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // (buffer, address, the structure's range of a slab) it is built into. One the
             // title allocated: at its destination, in its block ([`placed`]), the console's
             // structure the same bytes; an update is in place there. A rehydrate's (a prebuilt
-            // structure, [`Lease`]): into the mapped one's range where that is one and large
-            // enough (the console's rehydrate is in place too, at the same address), else into
-            // a new range, and the mapped one's goes back when the new one replaces it.
+            // structure, [`Lease`]): always takes a fresh slab range so any active top level or
+            // in-flight trace list never sees a live bottom level overwritten in place, and the
+            // old lease goes back safely via `Lease::drop` once replaced in `MAP`.
             let placed = match &job.block {
                 Some(block) => Some((block.clone(), job.dest, None)),
-                None => match mapped.filter(|s| s.0 == job.top && s.2 >= info.ResultDataMaxSizeInBytes && s.5.is_some()) {
-                    Some(s) => {
-                        C[C_IN_PLACE].fetch_add(1, Ordering::Relaxed);
-                        Some((s.3, s.4, s.5))
-                    }
-                    None => Lease::take(info.ResultDataMaxSizeInBytes)
-                        .map(|l| (l.resource.clone(), l.gpu, Some(Arc::new(l)))),
-                },
+                // Always allocate a fresh slab lease for rehydrates: an existing
+                // lease at `job.dest` may still be referenced by an active TLAS
+                // or in-flight trace list; replacing it in `MAP` defers reuse of
+                // the old lease safely via `Lease::drop`.
+                None => Lease::take(info.ResultDataMaxSizeInBytes)
+                    .map(|l| (l.resource.clone(), l.gpu, Some(Arc::new(l)))),
             };
             let mut m = map();
             let m = m.get_or_insert_with(BTreeMap::new);
@@ -3827,19 +4068,25 @@ fn decoded_indices(triangles: u32) -> u64 {
 /// past the triangle dwords is 0 0 0. `swap`: corners 0 and 2 change places (the geometry's
 /// stride bit 15).
 const DECODE: &str = r"
-cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint unused; };
+cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint bytes; };
 ByteAddressBuffer ib : register(t0);
 RWByteAddressBuffer outb : register(u0);
 uint u16at(uint o) {
+    uint aligned_o = o & ~3u;
+    if (aligned_o >= bytes || bytes - aligned_o < 4u) return 0u;
     uint a = bias + o;
-    uint w = ib.Load(a & ~3u);
+    uint w = ib.Load(bias + aligned_o);
     return (w >> ((a & 2u) * 8u)) & 0xFFFFu;
 }
-uint3 corners(uint t, uint first, uint words) {
+uint3 corners(uint t, uint blocks, uint first, uint words) {
     if (t >= triangles || t >= words) return uint3(0u, 0u, 0u);
+    if (first > bytes || t >= (bytes - first) / 4u) return uint3(0u, 0u, 0u);
     uint tri = ib.Load(bias + first + 4u * t);
-    uint2 rec = ib.Load2(bias + 12u + 16u * (tri >> 21));
+    uint blk = tri >> 21;
+    if (blk >= blocks) return uint3(0u, 0u, 0u);
+    uint2 rec = ib.Load2(bias + 12u + 16u * blk);
     uint base = (((rec.x >> 14) & 1u) << 16) | (rec.y & 0xFFFFu);
+    if (words > (bytes - first) / 4u) return uint3(0u, 0u, 0u);
     uint at = first + 4u * words;
     uint c0 = tri & 0x7Fu;
     uint c1 = (tri >> 7) & 0x7Fu;
@@ -3851,11 +4098,19 @@ uint3 corners(uint t, uint first, uint words) {
 void main(uint3 id : SV_DispatchThreadID) {
     uint p = id.x;
     if (2u * p >= triangles) return;
+    if (bytes < 12u) {
+        outb.Store3(12u * p, uint3(0u, 0u, 0u));
+        return;
+    }
     uint blocks = ib.Load(bias) & 0x1FFFFu;
     uint words = ib.Load(bias + 4u);
     uint first = 12u + 16u * blocks;
-    uint3 a = corners(2u * p, first, words);
-    uint3 b = corners(2u * p + 1u, first, words);
+    if (first > bytes) {
+        outb.Store3(12u * p, uint3(0u, 0u, 0u));
+        return;
+    }
+    uint3 a = corners(2u * p, blocks, first, words);
+    uint3 b = corners(2u * p + 1u, blocks, first, words);
     outb.Store3(12u * p, uint3(a.x | (a.y << 16), a.z | (b.x << 16), b.y | (b.z << 16)));
 }
 ";
@@ -4580,10 +4835,15 @@ fn packed(s: &Source, p: u32) -> Result<[u32; 3], String> {
             "primitive {p} is past the packed buffer's {words} triangle dwords (decoded as 0 0 0, an inactive triangle)"
         ));
     }
-    let first = ib + 12 + 16 * u64::from(head & 0x1_FFFF);
+    let blocks = head & 0x1_FFFF;
+    let first = ib + 12 + 16 * u64::from(blocks);
     let tri_at = first + 4 * u64::from(p);
     let tri = peek::<u32>(tri_at).ok_or_else(|| unreadable(tri_at))?;
-    let record_at = ib + 12 + 16 * u64::from(tri >> 21);
+    let blk = tri >> 21;
+    if blk >= blocks {
+        return Err(format!("primitive {p}: block {blk} is past the packed buffer's {blocks} block records"));
+    }
+    let record_at = ib + 12 + 16 * u64::from(blk);
     let record = peek::<[u32; 2]>(record_at).ok_or_else(|| unreadable(record_at))?;
     let base = u64::from((((record[0] >> 14) & 1) << 16) | (record[1] & 0xFFFF));
     let at = first + 4 * u64::from(words);

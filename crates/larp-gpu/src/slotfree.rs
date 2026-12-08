@@ -56,7 +56,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
 /// Frames the submit thread must have begun since a free before its stamp
 /// is taken (module comment).
@@ -155,15 +155,21 @@ const COUNTS: usize = 6;
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static MOST: AtomicU64 = AtomicU64::new(0);
 static EARLY_SAID: AtomicU64 = AtomicU64::new(0);
-/// Diagnostics: the slots in [`QUEUE`], by their record's address, for
-/// [`nulled`].
-#[cfg(feature = "diagnostics")]
+/// The slots currently waiting in [`QUEUE`], by their record's address, so
+/// [`crate::descriptor::host`] does not overwrite live GPU descriptor slots
+/// (buffer views, non-registry textures, RTAS views) with null while earlier
+/// GPU flights can still index them.
 static WAITING: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+/// Number of slots currently in [`WAITING`]: fast-path zero check without locking.
+static WAITING_COUNT: AtomicU64 = AtomicU64::new(0);
 
-/// Diagnostics: whether the slot at `slot` (its record's address) waits
-/// here for its push.
-#[cfg(feature = "diagnostics")]
+/// Whether the slot at `slot` (its record's address) is held back here
+/// waiting for in-flight GPU submissions to finish before returning to the
+/// title's pool.
 pub(crate) fn waits(slot: u64) -> bool {
+    if WAITING_COUNT.load(Acquire) == 0 {
+        return false;
+    }
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(&slot))
 }
 
@@ -177,6 +183,17 @@ pub fn placed(push: usize) {
 /// slot goes back to the title's pool when no list in flight can name it
 /// (module comment). The slots that can go back now do.
 pub fn defer(slot: u64) {
+    // Mark waiting before clearing the record's tag so a concurrent making on
+    // another thread sees the hold instead of nulling the live GPU descriptor
+    // slot while in-flight submissions can still read it. Hold the `WAITING`
+    // lock across the count update so `WAITING_COUNT` can never read 0 while
+    // `WAITING` is non-empty.
+    {
+        let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        if waiting.get_or_insert_with(Default::default).insert(slot) {
+            WAITING_COUNT.fetch_add(1, Release);
+        }
+    }
     // A write of the record, counted as the layer's writes are
     // (`crate::descriptor::writing`).
     {
@@ -187,8 +204,6 @@ pub fn defer(slot: u64) {
         unsafe { (slot as *mut u32).write_unaligned(0) };
     }
     FRAME[DEFERRED].fetch_add(1, Relaxed);
-    #[cfg(feature = "diagnostics")]
-    WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
     let push = PUSH.load(Relaxed);
     let (ready, early, waited_frames) = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -259,9 +274,10 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
     // pool's list, on any thread.
     let push: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(push) };
     for slot in ready {
-        #[cfg(feature = "diagnostics")]
-        if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            w.remove(&slot);
+        if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+            && w.remove(&slot)
+        {
+            WAITING_COUNT.fetch_sub(1, Release);
         }
         // Before the push: once the pool has the slot, a view written there
         // on another thread is made at once and must find no hold.

@@ -533,10 +533,22 @@ pub(crate) struct State {
 type InputKey = ((u64, u64), u64, u64, u32);
 
 /// The host resource of a view made at a single slot of a list's own
-/// ([`State::held`]).
-struct HeldResource(#[allow(dead_code)] ID3D12Resource);
+/// ([`State::held`]), with its heap and dynamic slot so the slot is nulled
+/// before being given back and dropping the resource.
+struct HeldResource {
+    heap: usize,
+    slot: u32,
+    #[allow(dead_code)]
+    resource: ID3D12Resource,
+}
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for HeldResource {}
+
+fn null_held(held: &[HeldResource]) {
+    for h in held {
+        crate::descriptor::null_dynamic(h.heap, h.slot);
+    }
+}
 
 /// The repeat check found a skipped push of `what` (at `at`, under the
 /// note `note`) missing: counted, the first 16 said.
@@ -835,6 +847,7 @@ static UPLOAD_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 impl Drop for State {
     fn drop(&mut self) {
+        null_held(&self.held);
         for &(heap, first, n) in &self.dynamic {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -861,6 +874,7 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("descriptor tables: a list ran again after they were given back"));
         }
+        null_held(&self.held);
         for (heap, first, n) in self.dynamic.drain(..) {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -1949,6 +1963,19 @@ fn root_srv_at(sent: &mut Sent, list: &HostList, gpu: Option<u64>, param: u32, c
     true
 }
 
+/// Binds host address `gpu` as the root CBV at `param`, or with none the
+/// 64 KiB-aligned buffer of zeros (`crate::shadow::zeros`): prevents leaving
+/// an uninitialized or stale freed GPU VA in the root descriptor slot.
+fn root_cbv_at(sent: &mut Sent, list: &HostList, gpu: Option<u64>, param: u32, compute: bool) -> bool {
+    let Some(gpu) = gpu.or_else(crate::shadow::zeros) else {
+        return false;
+    };
+    // SAFETY: an open list; the address is 256-byte aligned and in a live
+    // buffer the list holds or in the buffer of zeros.
+    unsafe { sent.set(list, compute, param, Arg::Cbv, gpu) };
+    true
+}
+
 /// A kind of root argument a bind sends a host list ([`Sent`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -2159,6 +2186,7 @@ impl State {
             input_index,
             input_copies,
         } = self;
+        null_held(held);
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -2546,17 +2574,17 @@ impl State {
             list.render_target_written(record.resource);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), record.desc().as_ref()));
+            rtvs.push(host.rtv(rtvs.len() as u32, Some(&texture), record.desc().as_ref()));
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
         let dsv = self.depth_view.and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
-            self.depth_state = depth_state(texture, record.depth_desc().as_ref());
+            self.depth_state = depth_state(&texture, record.depth_desc().as_ref());
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            Some(host.dsv(texture, record.depth_desc().as_ref()))
+            Some(host.dsv(&texture, record.depth_desc().as_ref()))
         });
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         // SAFETY: an open list; the views were just made.
@@ -3249,7 +3277,12 @@ impl State {
                     else {
                         once!(slot, "root view: a shader reads one the title did not set");
                         // A root view left unset is undefined: zeros.
-                        if srv && !root_srv_at(&mut self.sent, list, None, param, compute) {
+                        let ok = if srv {
+                            root_srv_at(&mut self.sent, list, None, param, compute)
+                        } else {
+                            root_cbv_at(&mut self.sent, list, None, param, compute)
+                        };
+                        if !ok {
                             return false;
                         }
                         continue;
@@ -3272,11 +3305,10 @@ impl State {
                         .upload_view(list, address)
                         .map(|(_, _, gpu, _)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
-                    let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
-                        continue;
-                    };
-                    // SAFETY: an open list; the address is in live memory.
-                    unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
+                    let gpu = block.or_else(|| root_view(list, &mut self.memo, address, size));
+                    if !root_cbv_at(&mut self.sent, list, gpu, param, compute) {
+                        return false;
+                    }
                 }
             }
             for &(slot, param) in &stage.root_uavs {
@@ -4079,7 +4111,7 @@ impl State {
         let before = if on == std::ptr::from_ref(list) as usize && of == target {
             slot
         } else {
-            crate::capture::probe_cells(&list.list, texture)?
+            crate::capture::probe_cells(&list.list, &texture)?
         };
         Some((crate::capture::last_op(), target, before))
     }
@@ -4091,7 +4123,7 @@ impl State {
         CELLS_READ.with(|c| c.set((0, 0, 0)));
         let Some((op, target, before)) = before else { return };
         let Some(texture) = crate::resource::host_made(target as This) else { return };
-        let Some(after) = crate::capture::probe_cells(&list.list, texture) else { return };
+        let Some(after) = crate::capture::probe_cells(&list.list, &texture) else { return };
         crate::capture::cells_of_draw(op, target, before, after);
         CELLS_READ.with(|c| c.set((std::ptr::from_ref(list) as usize, target, after)));
     }
@@ -4625,7 +4657,7 @@ impl State {
                     d.DepthOrArraySize,
                     d.MipLevels,
                     d.Format.0,
-                    crate::host::heap_kind(t)
+                    crate::host::heap_kind(&t)
                 )
             })
         };
@@ -5221,6 +5253,14 @@ impl State {
                 }
                 at += p.len;
             }
+            let padded = (away as u64 * 4).max(1).next_multiple_of(256) as usize / 4;
+            let null = host.title_null();
+            // SAFETY: `place` allocates at least `padded * 4` bytes at `to`.
+            unsafe {
+                for i in at..padded {
+                    to.add(i).write(null);
+                }
+            }
             target = chunk;
         }
         // Diagnostics: the lists' slots that show a destroyed object
@@ -5702,9 +5742,17 @@ impl State {
         words: &[u32],
     ) -> Option<(usize, u64)> {
         let (chunk, offset, to) = self.place(list, heap_key, host, words.len())?;
-        // SAFETY: room for these words of the list's scratch memory, which
-        // nothing else writes.
-        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len()) };
+        let padded = (words.len() as u64 * 4).max(1).next_multiple_of(256) as usize / 4;
+        let null = host.title_null();
+        // SAFETY: `place` allocates at least `padded * 4` bytes of the list's
+        // scratch memory, which nothing else writes. Filling the alignment tail
+        // with `title_null` keeps short OOB table loads off stale/zero slots.
+        unsafe {
+            std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len());
+            for i in words.len()..padded {
+                to.add(i).write(null);
+            }
+        }
         Some((chunk, offset))
     }
 
@@ -5941,7 +5989,7 @@ impl State {
                     None => {
                         let index = self.single(heap_key, host)?;
                         if let Some(resource) = host.make_held(index, &view) {
-                            self.held.push(HeldResource(resource));
+                            self.held.push(HeldResource { heap: heap_key, slot: index, resource });
                         }
                         index
                     }
@@ -5980,7 +6028,7 @@ impl State {
         };
         let index = self.single(heap_key, host)?;
         if let Some(resource) = host.make_held(index, &view) {
-            self.held.push(HeldResource(resource));
+            self.held.push(HeldResource { heap: heap_key, slot: index, resource });
         }
         readable(list, kind, &view, None);
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
@@ -6003,7 +6051,7 @@ impl State {
     ) -> Option<u32> {
         let index = self.single(heap_key, host)?;
         if let Some(resource) = host.make_held(index, twin) {
-            self.held.push(HeldResource(resource));
+            self.held.push(HeldResource { heap: heap_key, slot: index, resource });
         }
         readable(list, kind, view, None);
         crate::halves::add(crate::halves::N::Twins, 1);

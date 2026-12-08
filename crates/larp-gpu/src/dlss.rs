@@ -1153,11 +1153,11 @@ fn make_feature(
 /// (`draw.rs` `readable`): the title hands its upscaler inputs in a layout
 /// shaders read them in.
 fn input(list: &crate::host::HostList, resource: This) -> Option<*mut c_void> {
-    input_resource(list, resource).map(ID3D12Resource::as_raw)
+    input_resource(list, resource).map(|r| r.as_raw())
 }
 
 /// As [`input`], the host copy itself (for [`crate::fsr`]).
-pub(crate) fn input_resource<'a>(list: &crate::host::HostList, resource: This) -> Option<&'a ID3D12Resource> {
+pub(crate) fn input_resource(list: &crate::host::HostList, resource: This) -> Option<ID3D12Resource> {
     const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
     if resource.is_null() {
         return None;
@@ -1166,7 +1166,7 @@ pub(crate) fn input_resource<'a>(list: &crate::host::HostList, resource: This) -
     #[cfg(feature = "diagnostics")]
     if !aliased
         && let Some(t) = crate::resource::host_resource(resource)
-        && crate::texture::title_written(t)
+        && crate::texture::title_written(&t)
     {
         crate::texture::used(resource);
     }
@@ -1179,11 +1179,11 @@ pub(crate) fn input_resource<'a>(list: &crate::host::HostList, resource: This) -
 /// The output's host copy: the title hands its upscaler an output in the
 /// unordered access layout.
 fn output(list: &crate::host::HostList, resource: This) -> Option<*mut c_void> {
-    output_resource(list, resource).map(ID3D12Resource::as_raw)
+    output_resource(list, resource).map(|r| r.as_raw())
 }
 
 /// As [`output`], the host copy itself (for [`crate::fsr`]).
-pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) -> Option<&'a ID3D12Resource> {
+pub(crate) fn output_resource(list: &crate::host::HostList, resource: This) -> Option<ID3D12Resource> {
     const UNORDERED_ACCESS: u32 = 0x8;
     if resource.is_null() {
         return None;

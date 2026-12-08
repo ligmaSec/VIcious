@@ -255,7 +255,11 @@ struct Buffer {
     sparse: Option<Arc<crate::sparse::Sparse>>,
 }
 
-/// What waits for the submissions started at a release to finish.
+/// Frames a released piece's buffer units and sparse span wait before reuse,
+/// covering pending `CopyUp`s and pre-recorded lists not yet submitted.
+const REUSE_FRAMES: u64 = 3;
+
+/// What waits for the frames and submissions at a release to finish.
 enum Rest {
     /// Units of a large buffer, with the chunks the piece held: a list
     /// started before the release may still read them.
@@ -283,7 +287,7 @@ struct State {
     by_system: crate::host::FastMap<usize, Vec<u64>>,
     /// A buffer object's piece.
     by_object: crate::host::FastMap<usize, u64>,
-    resting: VecDeque<(u64, Rest)>,
+    resting: VecDeque<(u64, u64, Rest)>,
     /// Copies waiting for the next submission, and their bytes.
     copies: Vec<crate::host::CopyUp>,
     bytes: u64,
@@ -334,11 +338,24 @@ impl State {
         found
     }
 
-    /// What waited for submissions that have now finished is free again.
+    /// What waited for frames and submissions that have now finished is free again.
     fn settle(&mut self) {
-        let finished = crate::host::submissions().1;
-        while self.resting.front().is_some_and(|r| r.0 <= finished) {
-            let Some((_, rest)) = self.resting.pop_front() else { break };
+        if self.resting.is_empty() {
+            return;
+        }
+        let frame = crate::frame::current();
+        let (started, finished) = crate::host::submissions();
+        for r in &mut self.resting {
+            if r.1 != 0 {
+                continue;
+            }
+            if frame < r.0 {
+                break;
+            }
+            r.1 = started.max(1);
+        }
+        while self.resting.front().is_some_and(|r| r.1 != 0 && r.1 <= finished) {
+            let Some((_, _, rest)) = self.resting.pop_front() else { break };
             add(SETTLED, 1);
             match rest {
                 Rest::Units(slot, first, n, span) => {
@@ -509,10 +526,10 @@ impl State {
         if self.by_object.get(&p.object) == Some(&address) {
             self.by_object.remove(&p.object);
         }
-        let started = crate::host::submissions().0;
+        let ready_frame = crate::frame::current().saturating_add(REUSE_FRAMES);
         let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
-        self.resting.push_back((started, rest));
+        self.resting.push_back((ready_frame, 0, rest));
     }
 
     /// `len` bytes of upload memory, cut from the current upload buffer, or

@@ -37,7 +37,7 @@
 //! bytes are compared on the CPU afterwards, as for any unordered access
 //! view): a dirty-page mask written by the shader would bound both.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use larp_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES};
@@ -68,14 +68,17 @@ struct Memory {
     /// directory in the card's memory is slow to read from the CPU).
     entries: Vec<u32>,
     faults: (ID3D12Resource, *mut u32, u64),
-    /// Copy `n` is `copies[n - 1]`; None: a number given back
-    /// ([`Memory::give_back`]), free for the next copy.
-    copies: Vec<Option<Numbered>>,
+    /// Copy `n` is `copies[n - 1]`; None: a number given back and reclaimed
+    /// ([`Memory::reclaim_pending`]), free for the next copy.
+    copies: Vec<Option<Slot>>,
     /// Numbered copies by their `Arc` (its address while numbered) and
     /// section ([`Numbered::section`]; `u64::MAX` for a whole copy).
     by_shadow: HashMap<(usize, u64), u32>,
-    /// Numbers given back, free.
+    /// Numbers given back and reclaimed after in-flight GPU work finished, free.
     free: Vec<u32>,
+    /// Numbers given back whose descriptor slots and backing copies are kept
+    /// intact until `REUSE_FRAMES` frames + GPU submission fence pass.
+    pending_free: VecDeque<PendingNumber>,
     /// Numbers handed out so far: each hand-out's id (`Numbered::id`).
     handed: u64,
     /// Per host view heap (by address): the first slot of its run, the
@@ -90,6 +93,41 @@ struct Memory {
     refused: std::collections::HashSet<u64>,
 }
 
+/// A slot in [`Memory::copies`].
+enum Slot {
+    Live(Numbered),
+    /// Directory pages cleared; descriptor slot and backing `Shadow` kept
+    /// intact until in-flight GPU submissions that already read this index
+    /// have completed.
+    Retiring { id: u64, shadow: Arc<Shadow> },
+}
+
+impl Slot {
+    fn as_live(&self) -> Option<&Numbered> {
+        match self {
+            Slot::Live(c) => Some(c),
+            Slot::Retiring { .. } => None,
+        }
+    }
+
+    fn as_live_mut(&mut self) -> Option<&mut Numbered> {
+        match self {
+            Slot::Live(c) => Some(c),
+            Slot::Retiring { .. } => None,
+        }
+    }
+}
+
+struct PendingNumber {
+    index: usize,
+    frame: u64,
+    stamp: u64,
+}
+
+/// Frames the submit thread must begin before stamping a retiring memory
+/// number for GPU fence completion (matches `crate::slotfree::FRAMES`).
+const REUSE_FRAMES: u64 = 3;
+
 /// A numbered copy.
 struct Numbered {
     shadow: Arc<Shadow>,
@@ -98,6 +136,10 @@ struct Numbered {
     /// The last frame something named one of its pages (a root view, a
     /// constant, a fault).
     used: std::cell::Cell<u64>,
+    /// Submission stamp taken once `REUSE_FRAMES` frames have elapsed since
+    /// `used` (0 until then, matching `slotfree::FRAMES` so every list
+    /// recorded in frame `used` has been submitted before the stamp is taken).
+    idle_stamp: std::cell::Cell<u64>,
     /// The directory pages that show it.
     pages: Vec<u32>,
     /// Of a buffer of pieces: the section numbered, as its offset in the
@@ -214,6 +256,7 @@ impl Memory {
             copies: Vec::new(),
             by_shadow: HashMap::new(),
             free: Vec::new(),
+            pending_free: VecDeque::new(),
             handed: 0,
             heaps: HashMap::new(),
             frame: u64::MAX,
@@ -233,7 +276,7 @@ impl Memory {
         }
         let n = self.entry(page).0;
         if n != 0 {
-            if let Some(Some(c)) = self.copies.get(n as usize - 1) {
+            if let Some(c) = self.copies.get(n as usize - 1).and_then(Option::as_ref).and_then(Slot::as_live) {
                 c_used(c, self.now);
             }
             return Ok(());
@@ -304,24 +347,25 @@ impl Memory {
                     }
                     at += PAGE;
                 }
-                self.copies[n] = Some(Numbered {
+                self.copies[n] = Some(Slot::Live(Numbered {
                     shadow: shadow.clone(),
                     id: self.handed,
                     used: std::cell::Cell::new(self.now),
+                    idle_stamp: std::cell::Cell::new(0),
                     pages,
                     section,
-                });
+                }));
                 n
             }
         };
         let offset = shadow.offset_in(start).unwrap_or(0) - section.map_or(0, |s| s.0);
         if self.entry(page).0 == 0 {
             self.fill(page, n as u32 + 1, offset as u32);
-            if let Some(Some(c)) = self.copies.get_mut(n) {
+            if let Some(c) = self.copies.get_mut(n).and_then(Option::as_mut).and_then(Slot::as_live_mut) {
                 c.pages.push(page as u32);
             }
         }
-        if let Some(Some(c)) = self.copies.get(n) {
+        if let Some(c) = self.copies.get(n).and_then(Option::as_ref).and_then(Slot::as_live) {
             c_used(c, self.now);
         }
         Ok(())
@@ -366,10 +410,61 @@ impl Memory {
         }
     }
 
+    /// Reclaims retiring numbers whose `REUSE_FRAMES` + GPU submission fence
+    /// wait has completed, freeing their indices and bumping `handed` so heaps
+    /// null their slots cleanly.
+    fn reclaim_pending(&mut self) {
+        if self.pending_free.is_empty() {
+            return;
+        }
+        let frame = crate::frame::current();
+        let started = crate::host::started();
+        let finished = crate::host::finished();
+        for p in self.pending_free.iter_mut() {
+            if p.stamp == 0 && frame >= p.frame + REUSE_FRAMES {
+                p.stamp = started.max(1);
+            }
+        }
+        let mut reclaimed = false;
+        while let Some(front) = self.pending_free.front() {
+            if front.stamp == 0 || finished < front.stamp {
+                break;
+            }
+            let p = self.pending_free.pop_front().unwrap();
+            if let Some(Slot::Retiring { shadow, .. }) = self.copies.get_mut(p.index).and_then(Option::take) {
+                crate::host::retire(shadow);
+                self.free.push(p.index as u32);
+                reclaimed = true;
+            }
+        }
+        if reclaimed {
+            self.handed += 1;
+        }
+    }
+
+    /// Stamps live copies that have been unused for `REUSE_FRAMES` frames so
+    /// their `idle_stamp` reflects a submission taken after all lists recorded
+    /// in frame `used` have been submitted.
+    fn stamp_idle(&self) {
+        let started = crate::host::started().max(1);
+        for c in self.copies.iter().flatten().filter_map(Slot::as_live) {
+            if c.idle_stamp.get() == 0 && self.now >= c.used.get().saturating_add(REUSE_FRAMES) {
+                c.idle_stamp.set(started);
+            }
+        }
+    }
+
     /// A free number (index into `copies`, whose entry is then None): a
-    /// new one while there are, else one given back, else the one whose
-    /// copy was named longest ago, if that was [`IDLE_FRAMES`] or more ago.
+    /// new one while there are, else one given back and reclaimed, else
+    /// reuses at once the oldest copy idle for [`IDLE_FRAMES`] whose
+    /// post-`REUSE_FRAMES` submission stamp has finished on the GPU, else
+    /// starts retiring the oldest idle copy (bounded so repeated unmapped
+    /// lookups in the same frame do not cascade-evict all idle slots while
+    /// waiting for `REUSE_FRAMES` + GPU fence completion).
     fn number(&mut self) -> Option<usize> {
+        const RETIRE_CAP: usize = 16;
+        self.reclaim_pending();
+        self.stamp_idle();
         if let Some(n) = self.free.pop() {
             return Some(n as usize);
         }
@@ -377,26 +472,50 @@ impl Memory {
             self.copies.push(None);
             return Some(self.copies.len() - 1);
         }
-        let n = self
+        let finished = crate::host::finished();
+        if let Some(n) = self
             .copies
             .iter()
             .enumerate()
-            .filter_map(|(n, c)| c.as_ref().map(|c| (n, c)))
-            .filter(|(_, c)| c.used.get() + IDLE_FRAMES <= self.now)
+            .filter_map(|(n, c)| c.as_ref().and_then(Slot::as_live).map(|c| (n, c)))
+            .filter(|(_, c)| {
+                let stamp = c.idle_stamp.get();
+                c.used.get() + IDLE_FRAMES <= self.now && stamp != 0 && stamp <= finished
+            })
             .min_by_key(|(_, c)| c.used.get())
-            .map(|(n, _)| n)?;
-        self.give_back(n);
-        self.free.pop().map(|n| n as usize)
+            .map(|(n, _)| n)
+            && self.give_back_now(n)
+        {
+            return Some(n);
+        }
+        if self.pending_free.len() < RETIRE_CAP
+            && let Some(n) = self
+                .copies
+                .iter()
+                .enumerate()
+                .filter_map(|(n, c)| c.as_ref().and_then(Slot::as_live).map(|c| (n, c)))
+                .filter(|(_, c)| c.used.get() + IDLE_FRAMES <= self.now)
+                .min_by_key(|(_, c)| c.used.get())
+                .map(|(n, _)| n)
+        {
+            self.give_back(n);
+        }
+        None
     }
 
-    /// Takes number `n` (an index) from its copy: the directory pages that
-    /// show it are emptied (a shader that reaches one notes a fault), the
-    /// view heaps' slots show the next copy given the number when they are
-    /// next brought up to date, and the copy is let go by its other holders
-    /// in their time.
-    fn give_back(&mut self, n: usize) {
-        let Some(c) = self.copies.get_mut(n).and_then(Option::take) else {
-            return;
+    /// Reclaims number `n` immediately once its copy has been idle and its
+    /// last submission has finished on the GPU: clears its directory pages,
+    /// frees `copies[n]`, and retires its backing `Shadow` behind any
+    /// currently running submission.
+    fn give_back_now(&mut self, n: usize) -> bool {
+        let Some(slot) = self.copies.get_mut(n) else {
+            return false;
+        };
+        if !matches!(slot, Some(Slot::Live(_))) {
+            return false;
+        }
+        let Some(Slot::Live(c)) = slot.take() else {
+            unreachable!();
         };
         for &page in &c.pages {
             if self.entry(u64::from(page)).0 == n as u32 + 1 {
@@ -404,11 +523,34 @@ impl Memory {
             }
         }
         self.by_shadow.remove(&c.key());
-        self.free.push(n as u32);
-        // Bump `handed` so `HeapRun` slots for number `n` are nulled on the
-        // next `ready()` even before `n` is handed out to a new copy.
-        self.handed += 1;
         crate::host::retire(c.shadow);
+        self.handed += 1;
+        GIVEN_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
+    /// Takes number `n` (an index) from its copy: the directory pages that
+    /// show it are emptied (a shader that reaches one notes a fault), while
+    /// its descriptor slot and backing copy stay intact until in-flight GPU
+    /// submissions complete ([`Memory::reclaim_pending`]).
+    fn give_back(&mut self, n: usize) {
+        let Some(slot) = self.copies.get_mut(n) else {
+            return;
+        };
+        if !matches!(slot, Some(Slot::Live(_))) {
+            return;
+        }
+        let Some(Slot::Live(c)) = slot.take() else {
+            unreachable!();
+        };
+        for &page in &c.pages {
+            if self.entry(u64::from(page)).0 == n as u32 + 1 {
+                self.empty(u64::from(page));
+            }
+        }
+        self.by_shadow.remove(&c.key());
+        self.copies[n] = Some(Slot::Retiring { id: c.id, shadow: c.shadow });
+        self.pending_free.push_back(PendingNumber { index: n, frame: crate::frame::current(), stamp: 0 });
         GIVEN_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -455,6 +597,7 @@ impl Memory {
 /// Notes copy `c` named in frame `now`.
 fn c_used(c: &Numbered, now: u64) {
     c.used.set(c.used.get().max(now));
+    c.idle_stamp.set(0);
 }
 
 fn memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
@@ -476,7 +619,12 @@ pub(crate) fn forget_shadow(shadow: &Arc<Shadow>) {
         .copies
         .iter()
         .enumerate()
-        .filter_map(|(n, c)| c.as_ref().is_some_and(|c| Arc::ptr_eq(&c.shadow, shadow)).then_some(n))
+        .filter_map(|(n, c)| {
+            c.as_ref()
+                .and_then(Slot::as_live)
+                .is_some_and(|c| Arc::ptr_eq(&c.shadow, shadow))
+                .then_some(n)
+        })
         .collect();
     for n in indices {
         m.give_back(n);
@@ -505,17 +653,27 @@ pub(crate) fn sweep() {
     let now = crate::frame::current();
     let mut guard = memory();
     let Some(m) = guard.as_mut() else { return };
-    let idle: Vec<usize> = m
+    m.now = now;
+    m.reclaim_pending();
+    m.stamp_idle();
+    let finished = crate::host::finished();
+    let idle: Vec<(usize, bool)> = m
         .copies
         .iter()
         .enumerate()
         .filter_map(|(n, c)| {
-            let c = c.as_ref()?;
-            (now.saturating_sub(c.used.get()) >= SWEEP_IDLE_FRAMES).then_some(n)
+            let c = c.as_ref()?.as_live()?;
+            let stamp = c.idle_stamp.get();
+            (now.saturating_sub(c.used.get()) >= SWEEP_IDLE_FRAMES)
+                .then_some((n, stamp != 0 && stamp <= finished))
         })
         .collect();
-    for n in idle {
-        m.give_back(n);
+    for (n, immediate) in idle {
+        if immediate && m.give_back_now(n) {
+            m.free.push(n as u32);
+        } else {
+            m.give_back(n);
+        }
     }
 }
 
@@ -546,7 +704,7 @@ pub(crate) fn where_text() -> String {
         return "directory not made yet".into();
     };
     let mut by: Vec<(&'static str, u64, u64, u64, u64)> = Vec::new();
-    for c in m.copies.iter().flatten() {
+    for c in m.copies.iter().flatten().filter_map(Slot::as_live) {
         let (_, len) = c.span();
         let now = c.used.get() == m.now;
         let place = c.shadow.placement();
@@ -582,7 +740,7 @@ pub(crate) fn numbered() -> (usize, usize, u32, u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     let (now, recent) = memory().as_ref().map_or((0, 0), |m| {
         let now = crate::frame::current();
-        let live = m.copies.iter().flatten();
+        let live = m.copies.iter().flatten().filter_map(Slot::as_live);
         (live.clone().count(), live.filter(|c| c.used.get() + IDLE_FRAMES > now).count())
     });
     (now, recent, COPIES, GIVEN_BACK.swap(0, Relaxed), NO_NUMBER.swap(0, Relaxed))
@@ -635,9 +793,11 @@ pub(crate) fn ready(
     let m = guard.as_mut()?;
     let frame = crate::frame::current();
     m.now = frame;
+    m.reclaim_pending();
     if m.frame != frame {
         m.frame = frame;
         m.refused.clear();
+        m.stamp_idle();
         m.take_faults();
     }
     for &address in addresses {
@@ -671,19 +831,34 @@ pub(crate) fn ready(
         // has the number now, or the null view.
         run.shown.resize(copies.len(), 0);
         for (n, c) in copies.iter().enumerate() {
-            let id = c.as_ref().map_or(0, |c| c.id);
+            let id = match c {
+                Some(Slot::Live(c)) => c.id,
+                Some(Slot::Retiring { id, .. }) => *id,
+                None => 0,
+            };
             if run.shown[n] == id {
                 continue;
             }
             match c {
-                Some(c) => {
+                Some(Slot::Live(c)) => {
                     let (_, len) = c.span();
                     let at = c.section.map_or(0, |s| s.0);
                     heap.raw_uav_at(run.base + 1 + n as u32, &c.shadow.buffer, at, len);
+                    run.shown[n] = id;
                 }
-                None => heap.null_raw_uav_at(run.base + 1 + n as u32),
+                Some(Slot::Retiring { .. }) => {
+                    // Existing heaps already show `id` (skipped above); a
+                    // brand-new heap never showed it (run.shown[n] == 0).
+                    if run.shown[n] != 0 {
+                        heap.null_raw_uav_at(run.base + 1 + n as u32);
+                        run.shown[n] = 0;
+                    }
+                }
+                None => {
+                    heap.null_raw_uav_at(run.base + 1 + n as u32);
+                    run.shown[n] = 0;
+                }
             }
-            run.shown[n] = id;
         }
         run.handed = handed;
     }
@@ -724,7 +899,7 @@ pub(crate) fn ready(
         if each == 2 {
             WHOLE[W_LISTS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        for c in m.copies.iter().flatten() {
+        for c in m.copies.iter().flatten().filter_map(Slot::as_live) {
             if !list.first_use(key(each, c.id)) {
                 continue;
             }

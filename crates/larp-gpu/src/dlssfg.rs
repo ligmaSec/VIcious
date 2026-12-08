@@ -563,7 +563,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
         return;
     };
-    let Some(copies) = input_copies(depth, vectors) else { return };
+    let Some(copies) = input_copies(&depth, &vectors) else { return };
     const COPY_SOURCE: u32 = 0x800;
     crate::list::uses(list, d.depth, COPY_SOURCE);
     crate::list::uses(list, d.vectors, COPY_SOURCE);
@@ -579,8 +579,8 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
                 transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
             ],
         );
-        list.list.CopyResource(&copies.depth, depth);
-        list.list.CopyResource(&copies.vectors, vectors);
+        list.list.CopyResource(&copies.depth, &depth);
+        list.list.CopyResource(&copies.vectors, &vectors);
         crate::barriers::resource_barrier_host(
             list,
             &[

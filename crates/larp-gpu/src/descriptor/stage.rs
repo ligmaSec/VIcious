@@ -186,6 +186,10 @@ struct Heap {
     /// carries the slot is found by while its owner is the record's set.
     /// Null once the slot went back.
     framed: Box<[AtomicPtr<Framed>]>,
+    /// Descriptor sub-heap class (`super::host::KIND_*`) currently written to
+    /// each staging slot, shared across `Staged` and `FrameSet` reuses so
+    /// switching a slot's class clears the prior sub-buffer first.
+    slot_kind: Box<[std::sync::atomic::AtomicU8]>,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Heap {}
@@ -220,6 +224,7 @@ pub(crate) fn use_region(
         slots,
         owner: (0..slots).map(|_| AtomicU64::new(0)).collect(),
         framed: (0..slots).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(),
+        slot_kind: (0..slots).map(|_| std::sync::atomic::AtomicU8::new(super::host::KIND_NONE)).collect(),
     });
     if made.is_err() {
         tracing::warn!("staged views: a second shader-visible view heap, the lists of its tables name single slots, not staged views");
@@ -247,6 +252,24 @@ fn cpu(heap: &Heap, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
     D3D12_CPU_DESCRIPTOR_HANDLE { ptr: heap.cpu + slot as usize * heap.step }
 }
 
+/// Clears any prior descriptor sub-heap at staging `slot` when switching to a
+/// different descriptor class `next_kind`, without storing `next_kind` yet.
+fn prepare_slot(heap: &Heap, slot: u32, next_kind: u8) {
+    if let Some(kind_slot) = heap.slot_kind.get(slot as usize) {
+        let prev = kind_slot.load(Acquire);
+        if prev != super::host::KIND_NONE && prev != next_kind {
+            kind_slot.store(super::host::KIND_NONE, Release);
+            super::host::null_kind(prev, cpu(heap, slot));
+        }
+    }
+}
+
+fn set_slot_kind(heap: &Heap, slot: u32, kind: u8) {
+    if let Some(kind_slot) = heap.slot_kind.get(slot as usize) {
+        kind_slot.store(kind, Release);
+    }
+}
+
 /// A host view in a staging slot, with the host resource it shows. Its
 /// slot is given back and its resource let go when its kept view is
 /// dropped, which only the order of lists does ([`retire`]).
@@ -267,7 +290,16 @@ unsafe impl Sync for Staged {}
 
 impl Drop for Staged {
     fn drop(&mut self) {
+        // Null the staging descriptor before returning the slot to the free
+        // stack and retiring its host resource, so freed staging slots never
+        // retain stale GPU VAs from destroyed resources/heaps.
         if let Some(heap) = heap() {
+            if let Some(kind_slot) = heap.slot_kind.get(self.slot as usize) {
+                let prev = kind_slot.swap(super::host::KIND_NONE, AcqRel);
+                if prev != super::host::KIND_NONE {
+                    super::host::null_kind(prev, cpu(heap, self.slot));
+                }
+            }
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).push(self.slot);
         }
         // A running submission may still read it.
@@ -454,6 +486,14 @@ impl Drop for Ended {
         {
             for &slot in &slots {
                 heap.framed[slot as usize].store(std::ptr::null_mut(), Relaxed);
+                // Null the freed per-frame staging descriptor before returning
+                // the slot to `heap.free` and retiring its host resource.
+                if let Some(kind_slot) = heap.slot_kind.get(slot as usize) {
+                    let prev = kind_slot.swap(super::host::KIND_NONE, AcqRel);
+                    if prev != super::host::KIND_NONE {
+                        super::host::null_kind(prev, cpu(heap, slot));
+                    }
+                }
             }
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(slots);
         }
@@ -1729,8 +1769,11 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     }
     // With the bytes its raw view begins early by, for the slot's entry in
     // the heap's table of shifts.
+    let next_kind = super::host::slot_kind_of(&view);
+    prepare_slot(heap, slot, next_kind);
     let resource = match super::host::make(&view, at) {
         Some((resource, shift)) => {
+            set_slot_kind(heap, slot, next_kind);
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
             #[cfg(feature = "diagnostics")]
             if let Some(resource) = &resource {
@@ -1741,7 +1784,9 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         // The title's own null view: the host's null view of its kind,
         // staged like any other.
         None if null => {
+            prepare_slot(heap, slot, super::host::null_kind_of(&view));
             super::host::null_for(&view, at);
+            set_slot_kind(heap, slot, super::host::KIND_NONE);
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, 0);
             None
         }
@@ -1974,11 +2019,14 @@ impl Mine {
             crate::nullviews::clear();
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
+        let next_kind = super::host::slot_kind_of(&view);
+        prepare_slot(heap, slot, next_kind);
         let Some((resource, shift)) = super::host::make(&view, cpu(heap, slot)) else {
             self.slots.push(slot);
             count(N::Refused + refused_kind(&view));
             return Err(Got::Refused(view));
         };
+        set_slot_kind(heap, slot, next_kind);
         super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
         #[cfg(feature = "diagnostics")]
         if let Some(resource) = &resource {
