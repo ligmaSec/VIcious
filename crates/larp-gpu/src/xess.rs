@@ -1154,6 +1154,14 @@ mod tests {
         let code = unsafe { (api.optimal_input)(handle, &out, quality, &mut optimal, &mut least, &mut most) };
         eprintln!("xessGetOptimalInputResolution({}): {code}, optimal {optimal:?}, least {least:?}, most {most:?}", preset_name(quality));
         assert!(succeeded(code));
+        // Ultra performance's range takes the size XeSS's path asks for a
+        // third of 2560x1440 (`crate::dlss::render_size`), not 848x480.
+        let (mut optimal, mut least, mut most) = (Size::default(), Size::default(), Size::default());
+        // SAFETY: a live context and writable sizes.
+        let code = unsafe { (api.optimal_input)(handle, &out, QUALITY_ULTRA_PERFORMANCE, &mut optimal, &mut least, &mut most) };
+        eprintln!("xessGetOptimalInputResolution(ultra performance): {code}, optimal {optimal:?}, least {least:?}, most {most:?}");
+        let ultra = Made { output, flags: 0, quality: QUALITY_ULTRA_PERFORMANCE, least: [least.x, least.y], most: [most.x, most.y] };
+        assert!(ultra.takes([864, 480]) && !ultra.takes([848, 480]));
         let flags = init_flags(crate::dlss::FFX_HDR | crate::dlss::FFX_DEPTH_INVERTED, true, false);
         let params = InitParams {
             output: out,
