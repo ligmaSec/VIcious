@@ -365,7 +365,19 @@ struct Voice {
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
+    /// A frame that ran past the end of an input buffer, to be read on into
+    /// the other one ([`decode_across`]).
+    head: Option<FrameHead>,
     trace: Trace,
+}
+
+/// The start of a frame that ran past the end of input buffer `input`:
+/// that buffer's packets from the frame's own on, and the frame's first bit
+/// in them.
+struct FrameHead {
+    packets: Vec<u8>,
+    start: usize,
+    input: u32,
 }
 
 /// What a voice did, for the debug log when it is disabled.
@@ -524,6 +536,7 @@ impl Xma {
             pcm: VecDeque::new(),
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
+            head: None,
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -756,6 +769,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
                 voice.pcm.extend(tail);
             }
             voice.ended = true;
+            voice.head = None;
             voice.trace.ended_ms = Some(voice.trace.since.elapsed().as_millis());
             context.set_field(2, 26, 5, INPUT_INVALID);
             context.set_field(2, 31, 1, 1);
@@ -769,23 +783,38 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         0 => (context.get(5), context.field(0, 0, 12)),
         _ => (context.get(6), context.field(1, 0, 12)),
     };
+    let head = voice.head.take();
     let Some(data) = heap_bytes(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
     let mut at = context.field(2, 0, 26) as usize;
+    // The other input's last frame, when it runs on at the start of this one.
+    if let Some(head) = head
+        && head.input != current
+        && at < 32
+        && decode_across(context, voice, current, data, head)
+    {
+        return true;
+    }
     if at < 32 {
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
     }
     let Some(frame) = xma::read_frame(data, at) else {
-        // This input is used up.
+        // This input is used up. A frame that runs past its end is kept for
+        // the other input, unless the stream loops back from here.
+        if context.field(0, 12, 8) == 0 && xma::crosses_end(data, at) {
+            let packet = at / (xma::PACKET_BYTES * 8);
+            voice.head = Some(FrameHead {
+                packets: data[packet * xma::PACKET_BYTES..].to_vec(),
+                start: at % (xma::PACKET_BYTES * 8),
+                input: current,
+            });
+        }
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
-    let decoder = voice.decoder.get_or_insert_with(|| {
-        const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
-        xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize])
-    });
+    let decoder = voice.decoder.get_or_insert_with(|| new_decoder(context));
     let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
     voice.trace.frames += 1;
     if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
@@ -823,6 +852,48 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     if let Some(skip) = next_skip {
         voice.skip = skip;
     }
+    if next == 0 {
+        context.set_field(0, 20 + current, 1, 0);
+    }
+    context.set_field(2, 0, 26, next as u32);
+    true
+}
+
+/// The context's decoder, from a cold state.
+fn new_decoder(context: Context) -> xma::Decoder {
+    const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
+    xma::Decoder::new(context.channels(), RATES[context.field(1, 27, 2) as usize])
+}
+
+/// Decodes the frame `head` that began in the other input buffer and runs
+/// on into this one (`data`, input `current`), read across the two
+/// (`xma::read_frame_across`), and goes on in this one after it; false,
+/// with nothing done, when this buffer does not go on with that frame.
+fn decode_across(context: Context, voice: &mut Voice, current: u32, data: &[u8], head: FrameHead) -> bool {
+    let seam = head.packets.len() / xma::PACKET_BYTES;
+    let mut joined = head.packets;
+    joined.extend_from_slice(data);
+    let Ok(frame) = xma::read_frame_across(&joined, head.start, seam) else {
+        return false;
+    };
+    let channels = context.channels();
+    let decoder = voice.decoder.get_or_insert_with(|| new_decoder(context));
+    let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
+    voice.trace.frames += 1;
+    if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
+        voice.trace.bad_frames += 1;
+        if voice.trace.bad_frames <= 2 {
+            tracing::debug!(bits = frame.bits, %e, "XMA frame across two inputs: did not decode");
+        }
+    }
+    let skip = (voice.skip * channels).min(pcm.len());
+    voice.skip -= skip / channels;
+    voice.pcm.extend(&pcm[skip..]);
+    // Where the next frame begins, in this buffer.
+    let next = frame
+        .next
+        .and_then(|at| at.checked_sub(seam * xma::PACKET_BYTES * 8))
+        .unwrap_or(0);
     if next == 0 {
         context.set_field(0, 20 + current, 1, 0);
     }
@@ -1143,6 +1214,102 @@ mod tests {
             }
         }
         data
+    }
+
+    /// Two packets of silent mono frames of 3000 bits each: six begin in
+    /// the first packet, the last of them running on into the second, where
+    /// four more begin after its tail (bit 1648 of the payload), then
+    /// padding.
+    fn split_frame_stream() -> Vec<u8> {
+        const FRAME: usize = 3000;
+        const TAIL: usize = 5 * FRAME + FRAME - (xma::PACKET_BYTES * 8 - 32);
+        let mut data = vec![0xffu8; 2 * xma::PACKET_BYTES];
+        let mut put = |at: usize, value: u32, width: usize| {
+            for i in 0..width {
+                let (p, bit) = (at + i, (value >> (width - 1 - i)) & 1);
+                data[p / 8] = (data[p / 8] & !(0x80 >> (p % 8))) | ((bit as u8) << (7 - p % 8));
+            }
+        };
+        put(0, 6 << 26, 32);
+        put(xma::PACKET_BYTES * 8, 4 << 26 | (TAIL as u32) << 11, 32);
+        // The stream's bits, packet headers left out.
+        let payload = xma::PACKET_BYTES * 8 - 32;
+        let at = |bit: usize| (bit / payload) * xma::PACKET_BYTES * 8 + 32 + bit % payload;
+        for frame in 0..10 {
+            let start = frame * FRAME;
+            for i in 0..FRAME {
+                // Length, a fixed layout of one subframe, then zeros (gain,
+                // no trim, an empty subframe, and the rest unread).
+                let bit = match i {
+                    0..15 => (FRAME >> (14 - i)) & 1,
+                    15 => 1,
+                    _ => 0,
+                };
+                put(at(start + i), bit as u32, 1);
+            }
+        }
+        data
+    }
+
+    /// The frames decoded from `inputs` (one or two input buffers of the
+    /// context, in turn) until they run out, the bad ones, and the samples.
+    fn decode_inputs(inputs: &[&[u8]]) -> (u32, u32, usize) {
+        let mut buffers = Vec::new();
+        let mut words = [0u32; 16];
+        let context = Context(words.as_mut_ptr());
+        // 48 kHz mono: the tail is flushed at the end.
+        context.set(0, 4 << 22);
+        context.set(1, 1 << 31 | 3 << 27);
+        for (i, input) in inputs.iter().enumerate() {
+            let (mut buffer, mut apu) = (std::ptr::null_mut(), 0);
+            assert_eq!(ApuAlloc(&mut buffer, &mut apu, 0x1000, 0x800, 1), S_OK);
+            // SAFETY: the allocation holds two packets.
+            unsafe { std::ptr::copy_nonoverlapping(input.as_ptr(), buffer.cast(), input.len()) };
+            let packets = (input.len() / xma::PACKET_BYTES) as u32;
+            context.set_field(i, 0, 12, packets);
+            context.set_field(0, 20 + i as u32, 1, 1);
+            context.set(5 + i, apu);
+            buffers.push(buffer);
+        }
+        let mut voice = Voice {
+            decoder: None,
+            pcm: VecDeque::new(),
+            skip: 0,
+            ended: false,
+            head: None,
+            trace: Trace {
+                since: Instant::now(),
+                produced: 0,
+                frames: 0,
+                bad_frames: 0,
+                peak: 0,
+                ended_ms: None,
+                stall_said: false,
+            },
+        };
+        for _ in 0..64 {
+            if !decode(context, &mut voice) || voice.ended {
+                break;
+            }
+        }
+        assert!(voice.ended);
+        for buffer in buffers {
+            ApuFree(buffer);
+        }
+        (voice.trace.frames, voice.trace.bad_frames, voice.pcm.len())
+    }
+
+    /// A frame that begins in one input buffer and ends in the other is
+    /// read on across them and decoded, as in one buffer; it used to be
+    /// dropped, and the second buffer decoded from its first frame.
+    #[test]
+    fn a_frame_split_across_the_two_inputs_is_decoded() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let stream = split_frame_stream();
+        let whole = decode_inputs(&[&stream]);
+        assert_eq!(whole, (10, 0, 10 * xma::FRAME_SAMPLES + xma::FRAME_SAMPLES / 2));
+        let (first, second) = stream.split_at(xma::PACKET_BYTES);
+        assert_eq!(decode_inputs(&[first, second]), whole);
     }
 
     /// A context's field under its ring's lock, as the decoder writes them.
