@@ -477,6 +477,9 @@ struct Lower<'a> {
     packed: HashMap<u8, usize>,
     /// Why [`Lower::packed`] could not be made: the program is refused.
     packed_refused: Option<Why>,
+    /// Pixel programs: the output element each hardware color export slot
+    /// (`mrt<n>`) writes ([`color_outputs`]).
+    color_outputs: [Option<usize>; 8],
     /// How lane masks become data.
     mask_data: MaskData,
     /// The instruction being lowered may read lane masks as data.
@@ -3409,6 +3412,50 @@ fn unsupported(offset: usize, what: Why) -> Stop {
     Stop::Fail(ShaderError::Unsupported { offset, what })
 }
 
+/// The DXIL signature element each hardware color export slot writes. The
+/// console numbers a pixel program's color exports densely across the logical
+/// targets `CB_SHADER_MASK` enables (a nonzero nibble per target): with targets
+/// 0, 2 and 4 enabled, `mrt0`, `mrt1` and `mrt2` write `SV_Target0`, `2` and
+/// `4`. Decided for the whole program, since a compact slot can itself be a
+/// valid row.
+///
+/// The compact mapping is taken only when the exports cover exactly
+/// `mrt0..mrtN-1` for the N enabled rows. A program that exports a strict
+/// subset of its enabled rows (e.g. the mask enables rows 0 and 2 but only
+/// `mrt0` is written) keeps the direct mapping: such slots fit either
+/// numbering, and the direct one is what every program used before, so an
+/// ambiguous program translates as it always did. Where the enabled rows
+/// are `0..N-1` both mappings are the same.
+fn color_outputs(stage: &StageIo, outputs: &[SigElement], exports: &[Export]) -> [Option<usize>; 8] {
+    let mut direct = [None; 8];
+    let StageIo::Ps { cb_shader_mask, .. } = stage else {
+        return direct;
+    };
+    for (id, output) in outputs.iter().enumerate() {
+        if output.kind == 16
+            && let Some(row @ 0..=7) = output.row
+        {
+            direct[row as usize].get_or_insert(id);
+        }
+    }
+    let mut compact = [None; 8];
+    let mut count = 0;
+    for (row, id) in direct.iter().enumerate() {
+        if (cb_shader_mask >> (4 * row)) & 0xf != 0 {
+            let Some(id) = *id else { return direct };
+            compact[count] = Some(id);
+            count += 1;
+        }
+    }
+    let mut slots = 0u16;
+    for export in exports {
+        if let Target::Color(n @ 0..=7) = export.target {
+            slots |= 1 << n;
+        }
+    }
+    if slots == (1 << count) - 1 { compact } else { direct }
+}
+
 /// Whether the console runs a pixel program's depth and stencil tests
 /// before the program (`DB_SHADER_CONTROL` bit 12, DEPTH_BEFORE_SHADER:
 /// what HLSL's `[earlydepthstencil]` sets), and the host can be told the
@@ -3963,6 +4010,7 @@ impl<'a> Lower<'a> {
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             packed,
             packed_refused,
+            color_outputs: color_outputs(&x.native.io, &x.outputs, &x.io.exports),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
                 HwStage::Ps | HwStage::Vs => MaskData::Host,
@@ -15640,9 +15688,11 @@ impl<'a> Lower<'a> {
                 break;
             }
             let found = match e.target {
-                Target::Color(n) => outputs
-                    .iter()
-                    .position(|o| o.kind == 16 && o.row == Some(u32::from(n)))
+                Target::Color(n) => self
+                    .color_outputs
+                    .get(usize::from(n))
+                    .copied()
+                    .flatten()
                     .map(|id| (id, ch)),
                 Target::Position(0) => by_kind(3).map(|id| (id, ch)),
                 Target::Depth => match ch {
@@ -16963,6 +17013,95 @@ mod scalar_scc_tests {
 /// reach the translation ([`Lower::finish_f16`]). Before, all three were
 /// dropped and the low half was written whatever the instruction said.
 #[cfg(test)]
+mod color_output_tests {
+    use super::*;
+
+    fn routes(rows: &[u32], cb_shader_mask: u32, slots: &[u8]) -> [Option<usize>; 8] {
+        let stage = StageIo::Ps {
+            inputs: vec![],
+            input_addr: 0,
+            db_shader_control: 0,
+            cb_shader_mask,
+            patches: vec![],
+        };
+        // A non-color element first, so that an element id cannot be taken for a row.
+        let output = |kind, row: Option<u32>| SigElement {
+            name: String::new(),
+            index: row.unwrap_or(0),
+            kind,
+            comp: 9,
+            interp: 0,
+            row,
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        };
+        let outputs: Vec<_> = std::iter::once(output(17, None))
+            .chain(rows.iter().map(|&row| output(16, Some(row))))
+            .collect();
+        let exports: Vec<_> = slots
+            .iter()
+            .copied()
+            .map(Target::Color)
+            .chain([Target::Depth, Target::Null])
+            .map(|target| Export {
+                site: (0, 0),
+                target,
+                values: [None; 4],
+                compressed: false,
+                done: false,
+            })
+            .collect();
+        color_outputs(&stage, &outputs, &exports)
+    }
+
+    #[test]
+    fn compact_and_direct_exports_for_every_target_mask() {
+        for mask in 0u16..256 {
+            // The signature and the exports in reverse order: only the hardware slot
+            // and the logical target's row decide the routing.
+            let rows: Vec<u32> = (0..8).rev().filter(|r| mask & (1 << r) != 0).collect();
+            let channels = rows.iter().fold(0, |m, r| m | (0x5 << (4 * r)));
+            let count = rows.len();
+            let dense: Vec<_> = (0..count as u8).rev().collect();
+            let direct: Vec<_> = rows.iter().map(|&row| row as u8).collect();
+            let compact_routes = routes(&rows, channels, &dense);
+            let direct_routes = routes(&rows, channels, &direct);
+            for (n, &row) in rows.iter().rev().enumerate() {
+                assert_eq!(compact_routes[n], Some(count - n), "compact {mask:#x}");
+                assert_eq!(direct_routes[row as usize], Some(count - n), "direct {mask:#x}");
+            }
+        }
+    }
+
+    /// The decoration bake's shape (`280967ad158cee0b`): targets 0, 2 and 4 enabled,
+    /// exported as `mrt0`, `mrt1` and `mrt2`.
+    #[test]
+    fn sparse_targets_take_the_compact_slots() {
+        let map = routes(&[0, 2, 4], 0xf0f0f, &[0, 1, 2]);
+        assert_eq!(map, [Some(1), Some(2), Some(3), None, None, None, None, None]);
+    }
+
+    #[test]
+    fn ambiguous_exports_keep_direct_rows() {
+        let rows = [0, 2, 4];
+        for (mask, slots) in [(0xf0f0f, &[0, 2][..]), (0xf000f0f, &[0, 1, 2])] {
+            let map = routes(&rows, mask, slots);
+            assert_eq!(map, [Some(1), None, Some(2), None, Some(3), None, None, None]);
+        }
+        // A dual-source program: two output semantics for one blended attachment.
+        assert_eq!(&routes(&[0, 1], 0xf, &[0, 1])[..2], &[Some(1), Some(2)]);
+    }
+
+    #[test]
+    fn repeated_exports_and_declared_but_disabled_rows() {
+        let map = routes(&[0, 1, 2, 3, 4], 0xf0f0f, &[2, 0, 1, 2]);
+        assert_eq!(&map[..3], &[Some(1), Some(3), Some(5)]);
+    }
+}
+
+#[cfg(test)]
 mod f16_interp_tests {
     use super::dxil_names;
     use crate::native::{HwStage, NativeProgram, PsInput, StageIo, Usage};
@@ -17019,6 +17158,7 @@ mod f16_interp_tests {
                 // PERSP_CENTER_ENA: i and j in v0 and v1.
                 input_addr: 1 << 1,
                 db_shader_control: 0,
+                cb_shader_mask: 0xf,
                 patches: Vec::new(),
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -17932,6 +18072,7 @@ mod float_fold_tests {
             layout: Vec::new(),
             used: Vec::new(),
             io: StageIo::Ps {
+                cb_shader_mask: 0xf,
                 inputs: Vec::new(),
                 input_addr: 1 << 1, // PERSP_CENTER_ENA: v0, v1
                 db_shader_control: 0x10,
