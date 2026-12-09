@@ -139,15 +139,52 @@ const RESERVE_MOST: u64 = 1 << 30;
 const HELD: Duration = Duration::from_millis(50);
 
 /// The last look at the system: the frame and the time of it, what it
-/// gave, and the bytes of the streamed textures' heaps then.
+/// gave, and the bytes of the streamed textures' heaps then; and where the
+/// stretch [`settled`] judges began: its time, frame, draws and streamed
+/// textures' bytes.
 struct Look {
     frame: u64,
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
+    stretch: Option<(Instant, u64, u64, u64)>,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, stretch: None });
+
+/// The world has run settled ([`settled`]): from then on for the run.
+static SETTLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The bytes of the streamed textures' heaps at the last look, and the
+/// most they have been. The heaps, not the textures in them: the use
+/// counts the heaps whole, and the free space kept in them for the next
+/// textures (`crate::mips` `Store::trim`) is no room for a copy.
+static STREAMED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// How long a stretch [`settled`] judges lasts, the frames and the draws a
+/// frame it takes for the world (as `crate::capture` takes 500 draws for
+/// its first frame), the share of the budget the streamed textures must
+/// hold at its end, and the share they may grow by in it.
+const STRETCH: Duration = Duration::from_secs(10);
+const WORLD_FRAMES: u64 = 100;
+const WORLD_DRAWS: u64 = 500;
+const WORLD_STREAMED: u64 = 16;
+const SETTLED_GROWTH: u64 = 64;
+
+/// Whether a stretch of frames from `(frame0, drawn0, taken0)` to `(frame,
+/// drawn, taken)` (`taken`: the streamed textures' bytes) was the world
+/// running settled: [`WORLD_FRAMES`] frames or more (not one heavy frame
+/// and a long wait), [`WORLD_DRAWS`] draws a frame or more, the streamed
+/// textures at a [`WORLD_STREAMED`]th of `budget` or more (a 3D menu or
+/// an intro streams little), and grown by a [`SETTLED_GROWTH`]th of it at
+/// most (a world still loading grows them by gigabytes).
+fn settled(budget: u64, [frame0, drawn0, taken0]: [u64; 3], [frame, drawn, taken]: [u64; 3]) -> bool {
+    let frames = frame.saturating_sub(frame0);
+    frames >= WORLD_FRAMES
+        && drawn.saturating_sub(drawn0) / frames >= WORLD_DRAWS
+        && taken >= budget / WORLD_STREAMED
+        && taken.saturating_sub(taken0) <= budget / SETTLED_GROWTH
+}
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
@@ -158,7 +195,7 @@ fn look() -> (Option<Figures>, u64) {
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
         return (l.figures, l.heaps);
     }
-    let heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    let [heaps, taken] = crate::texheap::bytes().unwrap_or_default();
     let own_card = crate::hostmem::card_total(heaps);
     let asked = ASKED.load(Relaxed);
     l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
@@ -168,7 +205,33 @@ fn look() -> (Option<Figures>, u64) {
     });
     l.heaps = heaps;
     PLACED_SINCE.store(0, Relaxed);
-    (l.frame, l.at) = (frame, Some(Instant::now()));
+    let now = Instant::now();
+    (l.frame, l.at) = (frame, Some(now));
+    STREAMED[0].store(heaps, Relaxed);
+    STREAMED[1].fetch_max(heaps, Relaxed);
+    let drawn = crate::draw::drawn();
+    match l.stretch {
+        Some((since, frame0, drawn0, taken0)) if now.duration_since(since) >= STRETCH => {
+            if let Some(f) = l.figures
+                && !SETTLED.load(Relaxed)
+                && settled(f.budget, [frame0, drawn0, taken0], [frame, drawn, taken])
+            {
+                SETTLED.store(true, Relaxed);
+                tracing::info!(
+                    frame,
+                    used_mb = f.used >> 20,
+                    target_mb = f.target() >> 20,
+                    budget_mb = f.budget >> 20,
+                    streamed_mb = taken >> 20,
+                    "card memory: the world runs settled; copies of title memory go to the card's memory up to the \
+                     target from now on, less the room the streamed textures had at their most"
+                );
+            }
+            l.stretch = Some((now, frame, drawn, taken));
+        }
+        Some(_) => {}
+        None => l.stretch = Some((now, frame, drawn, taken)),
+    }
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
@@ -237,16 +300,15 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): with it the use stays
-/// under four fifths of the budget. Copies are made as the world loads,
-/// before its textures and targets are on the card: the fifth is theirs.
-/// With no figures, it may. What was allowed since the frame's look is
-/// counted with the use: a load makes many copies between two looks.
+/// under [`place_limit`]. With no figures, it may. What was allowed since
+/// the frame's look is counted with the use: a load makes many copies
+/// between two looks.
 ///
 /// `what` names the copy for the line that says a refusal ([`refused`]).
 pub(crate) fn may_place(bytes: u64, what: &'static str) -> bool {
     let Some(f) = figures() else { return true };
     let placed = PLACED_SINCE.load(Relaxed);
-    let limit = f.budget / 10 * 8;
+    let limit = place_limit(&f, SETTLED.load(Relaxed), [0, 1].map(|i| STREAMED[i].load(Relaxed)));
     let may = f.used + placed + bytes <= limit;
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
@@ -254,6 +316,30 @@ pub(crate) fn may_place(bytes: u64, what: &'static str) -> bool {
         refused(what, bytes, &f, placed, limit);
     }
     may
+}
+
+/// The use a copy of title memory may bring the card's to ([`may_place`]).
+///
+/// Until the world has run settled (`settled`, [`settled`]): four fifths
+/// of the budget. The first copies are made as the world loads, before its
+/// textures and targets are on the card, and the use then does not count
+/// them: the fifth is theirs.
+///
+/// Once it has, the textures and targets are on the card and in the use,
+/// and four fifths left every copy asked later in the PC's memory, where
+/// it stays for the run (a card at 88% of its budget after the title's
+/// frame reset, its new windows in the PC's memory: from 30 frames a
+/// second to 9 to 13). The limit is then the target, less what the
+/// streamed textures' heaps (`[now, most]`, [`STREAMED`]) are short of
+/// the most they held: a load later in the run (a fast travel) gives
+/// their heaps back and streams them again, and that room stays theirs.
+/// Never under four fifths.
+fn place_limit(f: &Figures, settled: bool, [streamed, most]: [u64; 2]) -> u64 {
+    let load = f.budget / 10 * 8;
+    if !settled {
+        return load;
+    }
+    load.max(f.target().saturating_sub(most.saturating_sub(streamed)))
 }
 
 /// Copies [`may_place`] left in the PC's memory for room, since the start.
@@ -276,6 +362,7 @@ fn refused(what: &'static str, bytes: u64, f: &Figures, placed: u64, limit: u64)
             target_mb = mb(f.target()),
             budget_mb = mb(f.budget),
             frame = crate::frame::current(),
+            settled = SETTLED.load(Relaxed),
             nth,
             "card memory: a copy of title memory is left in the PC's memory for room (the first {REFUSED_SAID} said, \
              then each that doubles the count)"
@@ -389,4 +476,49 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Figures, place_limit, settled};
+
+    const GB: u64 = 1 << 30;
+    const MB: u64 = 1 << 20;
+
+    #[test]
+    fn copies_go_up_to_the_target_once_the_world_runs_settled() {
+        // The run that dropped to 9-13 fps: 11.8 GB used of a 13.4 GB
+        // budget at the title's frame reset (88%).
+        let f = Figures { budget: 13_400 * MB, system: 13_400 * MB, used: 11_800 * MB };
+        let load = f.budget / 10 * 8;
+        // Loading the world: four fifths, whatever the textures.
+        assert_eq!(place_limit(&f, false, [0, 0]), load);
+        assert_eq!(place_limit(&f, false, [3 * GB, 3 * GB]), load);
+        assert!(f.used + 4 * MB > load, "a window was refused there");
+        // Settled, the streamed textures' heaps at their most (the free
+        // space kept in them does not count): the target.
+        assert_eq!(place_limit(&f, true, [3 * GB, 3 * GB]), f.target());
+        assert!(f.used + 4 * MB <= f.target(), "the window goes on the card");
+        // Settled, heaps given back by a later load: their room is kept.
+        assert_eq!(place_limit(&f, true, [3 * GB - 500 * MB, 3 * GB]), f.target() - 500 * MB);
+        // Never under four fifths.
+        assert_eq!(place_limit(&f, true, [0, 6 * GB]), load);
+    }
+
+    #[test]
+    fn the_world_runs_settled_with_its_draws_and_little_texture_growth() {
+        let budget = 13_400 * MB;
+        // Ten seconds at 30 fps, 3,000 draws a frame, textures steady.
+        assert!(settled(budget, [1000, 0, 3 * GB], [1300, 900_000, 3 * GB + 100 * MB]));
+        // A 3D menu or an intro: draws, but little streamed.
+        assert!(!settled(budget, [1000, 0, 200 * MB], [1300, 900_000, 200 * MB]));
+        // One heavy frame, then a long wait (a compile).
+        assert!(!settled(budget, [1000, 0, 3 * GB], [1001, 5_000, 3 * GB]));
+        // Still streaming the world in.
+        assert!(!settled(budget, [1000, 0, GB], [1300, 900_000, 3 * GB]));
+        // A loading screen or a menu: few draws.
+        assert!(!settled(budget, [1000, 0, GB], [1300, 30_000, GB]));
+        // No frame in the stretch.
+        assert!(!settled(budget, [1000, 0, GB], [1000, 0, GB]));
+    }
 }
