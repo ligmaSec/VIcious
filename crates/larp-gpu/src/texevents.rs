@@ -417,7 +417,7 @@ const MIP_HANDLE: usize = 3;
 /// A host texture of the registry.
 ///
 /// The event that makes it only describes it. The texture itself is made
-/// by the first that needs it ([`Hosted::texture`]): the texture thread,
+/// by the first that needs it ([`Hosted::texture`]): a texture thread,
 /// handed the event's upload at once, before it reads the bytes; or, if
 /// they come first, the drain that sends the upload or a bind or copy that
 /// makes a slot showing it. Nothing of the title's call needs it: the call
@@ -494,9 +494,9 @@ static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
 /// Who needed a registry texture first and so made it.
 #[derive(Clone, Copy)]
 pub(crate) enum Maker {
-    /// The texture thread, before it reads the levels' bytes.
+    /// A texture thread, before it reads the levels' bytes.
     Thread = 0,
-    /// A drain: its upload, or the read the texture thread had not
+    /// A drain: its upload, or the read the texture threads had not
     /// reached.
     Drain = 1,
     /// A bind or a copy that makes a slot showing it.
@@ -804,7 +804,7 @@ struct Pending {
 /// A queued upload's bytes. The title leaves the memory a view names as it
 /// is from the view's write to the memory's release (on the console the GPU
 /// reads it there at every draw), so the bytes need not be read inside the
-/// title's call: the texture thread reads and detiles them ([`read_late`]),
+/// title's call: a texture thread reads and detiles them ([`read_late`]),
 /// or the drain that reaches the upload first. A release of the memory
 /// marks the upload ([`release`], before the memory goes): a read that ends
 /// after the mark is thrown away, and none starts.
@@ -814,7 +814,7 @@ struct Late {
     address: u64,
     state: Mutex<Bytes>,
     /// Told when a read ends or the upload is dropped (a drain waits for a
-    /// read the texture thread is in).
+    /// read a texture thread is in).
     settled: std::sync::Condvar,
 }
 // SAFETY: D3D12 resources are free-threaded.
@@ -880,7 +880,7 @@ fn settle_reading(
 
 /// Reads and detiles `late`'s bytes unless that is done, being done by the
 /// other reader (a drain then waits for it) or of no use any more.
-/// `by_drain`: a drain reads what the texture thread has not reached; the
+/// `by_drain`: a drain reads what the texture threads have not reached; a
 /// texture thread leaves an upload over the upload bound to the drain.
 fn read_late(late: &Late, by_drain: bool) {
     {
@@ -987,28 +987,74 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
+/// How many texture threads read and detile the uploads ([`send_late`]):
+/// one per 8 of the host's logical processors and one more, up to 4 (one
+/// below 8, three on 16).
+const fn texture_threads(logical: usize) -> usize {
+    let scaled = logical / 8 + 1;
+    if scaled > 4 { 4 } else { scaled }
+}
+
+/// Hands `late` to the texture threads ([`texture_threads`]), started at
+/// the first one; each takes the oldest upload no other has taken. Without
+/// them the drain reads it. With one thread a streaming burst queued faster
+/// than it detiled, and the drain read the rest on the submitting thread
+/// (the frame lines' "by a drain").
 fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let work = move || {
-            crate::host::frame_thread();
-            for late in receive {
-                read_late(&late, false);
-            }
-        };
-        match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
-                None
+    type Shared = (Mutex<std::collections::VecDeque<Arc<Late>>>, std::sync::Condvar);
+    static THREADS: OnceLock<Option<Arc<Shared>>> = OnceLock::new();
+    let threads = THREADS.get_or_init(|| {
+        let count = std::thread::available_parallelism().map_or(2, |n| texture_threads(n.get()));
+        let shared: Arc<Shared> = Arc::default();
+        let mut spawned = 0;
+        for i in 0..count {
+            let shared = shared.clone();
+            let work = move || {
+                // The first is the frame thread the one texture thread was
+                // (bound beside the title's threads, `crate::host::frame_thread`);
+                // the others, like the layer's other threads, run on all of the
+                // process's processors, so that a burst does not take the
+                // title's cores.
+                if i == 0 {
+                    crate::host::frame_thread();
+                }
+                let (lock, ready) = &*shared;
+                loop {
+                    let late = {
+                        let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if queue.is_empty() {
+                            drop(queue);
+                            shrink_read_scratch();
+                            queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        }
+                        loop {
+                            match queue.pop_front() {
+                                Some(late) => break late,
+                                None => queue = ready.wait(queue).unwrap_or_else(|e| e.into_inner()),
+                            }
+                        }
+                    };
+                    read_late(&late, false);
+                }
+            };
+            match std::thread::Builder::new().name(format!("larp-textures-{i}")).spawn(work) {
+                Ok(_) => spawned += 1,
+                Err(e) => {
+                    tracing::warn!(thread = i, "texture events: a texture thread not started: {e}");
+                    break;
+                }
             }
         }
+        if spawned == 0 {
+            tracing::warn!("texture events: no texture thread, the drains read the textures' bytes");
+            return None;
+        }
+        Some(shared)
     });
-    if let Some(send) = thread {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
+    if let Some(shared) = threads {
+        let (lock, ready) = &**shared;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).push_back(late.clone());
+        ready.notify_one();
     }
 }
 
@@ -1154,8 +1200,25 @@ thread_local! {
     static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// What a thread's [`READ`] buffer keeps once its burst is over: kept
+/// whole through a burst, not given back at every read, and not held at
+/// the size of the largest texture by each texture thread for the run.
+const MAX_RETAINED_READ: usize = 4 << 20;
+
+/// This thread's [`READ`] buffer back to [`MAX_RETAINED_READ`], when its
+/// texture thread has nothing queued or its drain is done.
+fn shrink_read_scratch() {
+    READ.with(|read| {
+        let mut read = read.borrow_mut();
+        if read.capacity() > MAX_RETAINED_READ {
+            read.clear();
+            read.shrink_to(MAX_RETAINED_READ);
+        }
+    });
+}
+
 /// Who reads title memory through [`with_runs`] (counted apart where pages
-/// are not there): an entry's read by the texture thread, by a drain (one
+/// are not there): an entry's read by a texture thread, by a drain (one
 /// it reached first, over the upload bound, or again after a write of
 /// ours), a texture object's host copy at its event or making, the check's
 /// hash.
@@ -3703,6 +3766,27 @@ pub(crate) struct Drained {
     pub(crate) mirrors: Vec<u64>,
 }
 
+/// The drain's reads of the uploads not read yet ([`take`]): `visit` (which
+/// reads one, or waits for a texture thread reading it) first for those
+/// still waiting, from the newest back, while the texture threads take the
+/// oldest; then for the rest in order, which waits for those being read.
+/// Those visited from the newest back with none skipped are not visited
+/// again. Only the reads' order changes: the copies stay in event order.
+fn drain_unread_with<T>(unread: &[T], mut is_waiting: impl FnMut(&T) -> bool, mut visit: impl FnMut(&T)) {
+    let mut handled_from_tail = unread.len();
+    for (idx, item) in unread.iter().enumerate().rev() {
+        if is_waiting(item) {
+            visit(item);
+            if idx + 1 == handled_from_tail {
+                handled_from_tail = idx;
+            }
+        }
+    }
+    for item in &unread[..handled_from_tail] {
+        visit(item);
+    }
+}
+
 /// What waits for the submission about to start (`Host::texture_send`):
 /// the uploads in event order, those that waited without bytes read and
 /// detiled now. None if nothing waits.
@@ -3722,14 +3806,20 @@ pub(crate) fn take() -> Option<Drained> {
     let began = std::time::Instant::now();
     // Every upload that waits has its bytes before it leaves the queue,
     // where a release of its memory still finds it: the drain reads those
-    // the texture thread has not reached, and waits for the one it is in.
+    // the texture threads have not reached, and waits for those they are in
+    // ([`drain_unread_with`]).
     let (pending, mirrors, unbind) = loop {
         let unread: Vec<Arc<Late>> = with_queue(|q| {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
             q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
         });
-        for late in &unread {
-            read_late(late, true);
+        drain_unread_with(
+            &unread,
+            |late| matches!(*late.state(), Bytes::Waiting),
+            |late| read_late(late, true),
+        );
+        if !unread.is_empty() {
+            shrink_read_scratch();
         }
         let taken = with_queue(|q| {
             if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
@@ -4168,7 +4258,8 @@ mod at {
     /// Reads of an upload's bytes thrown away: their memory was released
     /// while they were read.
     pub(super) const READ_RELEASED: usize = 152;
-    /// Microseconds the texture thread, and the drains, read and detiled.
+    /// Microseconds the texture threads (all together), and the drains, read
+    /// and detiled.
     pub(super) const LATE_US: usize = 153;
     pub(super) const DRAIN_READ_US: usize = 154;
     /// Slots the title freed (`super::slot_freed`) while they showed a
@@ -4243,11 +4334,11 @@ pub(crate) fn report(frames: f64) {
     tracing::debug!(
         "  texture events per frame, placed views: new address {:.1}, same address other \
          levels {:.1}, same address another texture {:.1}, same texture again {:.1}; read and detiled {:.2} MB by the \
-         texture thread in {:.2} ms, {:.2} MB by a drain in {:.2} ms ({:.1} uploads a drain reached first or over \
+         texture threads in {:.2} ms, {:.2} MB by a drain in {:.2} ms ({:.1} uploads a drain reached first or over \
          the upload bound), {:.2} reads thrown away (their memory released meanwhile); {:.2} ms in events; left to \
          the texture object at their address: {:.1} of a texture the host writes, {:.1} of a resource object's memory; no \
          console layout {:.2}, host texture refused {:.2}, not detiled {:.2}; reads of pieces not all there: an entry's \
-         by the texture thread {:.2}, by a drain {:.2}, a texture object's host copy's {:.2}, the check's {:.2}; entries read \
+         by a texture thread {:.2}, by a drain {:.2}, a texture object's host copy's {:.2}, the check's {:.2}; entries read \
          with bytes of their shown levels not there {:.2}, {:.3} MB of them (zeros shown until a later event: \
          followed, the line \"texture events followed\"); views of no \
          memory (address 0: a mip slot's texture before its first levels), no entry, their slots null {:.2}",
@@ -4394,7 +4485,7 @@ pub(crate) fn report(frames: f64) {
          KiB/1/4 MiB/more: {by_size}), {waiting} uploads waiting ({mb_waiting:.1} MB); since \
          the start host textures made by new address/other levels/another texture/a mip handle {}, retired {}; made \
          by who needed them \
-         first, the texture thread/a drain/a bind or copy making a slot {}, the host had no memory for {}, made with \
+         first, a texture thread/a drain/a bind or copy making a slot {}, the host had no memory for {}, made with \
          another description than their footprints' {} (expected 0)",
         per(RELEASES),
         per(UNMAPS),
@@ -5003,7 +5094,66 @@ pub mod mips {
 mod tests {
     use std::sync::{Condvar, Mutex};
 
-    use super::{Bytes, drop_for_release, settle_reading};
+    use super::{
+        Bytes, MAX_RETAINED_READ, READ, Reader, drain_unread_with, drop_for_release, settle_reading, shrink_read_scratch,
+        texture_threads, with_runs,
+    };
+
+    #[test]
+    fn texture_threads_scale_with_the_processors_from_one_to_four() {
+        for (logical, threads) in [(1, 1), (4, 1), (7, 1), (8, 2), (12, 2), (15, 2), (16, 3), (23, 3), (24, 4), (32, 4), (64, 4)] {
+            assert_eq!(texture_threads(logical), threads, "{logical} logical processors");
+        }
+    }
+
+    #[test]
+    fn a_drain_reads_the_newest_waiting_first_and_visits_each_once_where_it_can() {
+        // Upload 0 is being read by a texture thread (1); 1, 2 and 3 wait (0).
+        let states = [1u8, 0, 0, 0].map(std::cell::Cell::new);
+        let mut order = Vec::new();
+        drain_unread_with(
+            &[0usize, 1, 2, 3],
+            |&i| states[i].get() == 0,
+            |&i| {
+                order.push(i);
+                states[i].set(2);
+            },
+        );
+        // 3, 2, 1 read from the newest back, not behind 0; then only 0, waited for.
+        assert_eq!(order, [3, 2, 1, 0]);
+        assert!(states.iter().all(|s| s.get() == 2));
+        // One being read among the waiting: those after it are not visited
+        // again, those before it are (and found read).
+        let states = [0u8, 0, 1, 0].map(std::cell::Cell::new);
+        let mut order = Vec::new();
+        drain_unread_with(
+            &[0usize, 1, 2, 3],
+            |&i| states[i].get() == 0,
+            |&i| {
+                order.push(i);
+                states[i].set(2);
+            },
+        );
+        assert_eq!(order, [3, 1, 0, 0, 1, 2]);
+        assert!(states.iter().all(|s| s.get() == 2));
+    }
+
+    #[test]
+    fn the_read_buffer_is_kept_through_a_burst_and_shrinks_after_it() {
+        let big = MAX_RETAINED_READ + (1 << 20);
+        let (len, _) = with_runs(0, big, &[], Reader::Thread, |buf| buf.len());
+        assert_eq!(len, big);
+        READ.with(|read| assert!(read.borrow().capacity() >= big));
+        shrink_read_scratch();
+        READ.with(|read| assert!(read.borrow().capacity() <= MAX_RETAINED_READ));
+        let (small, _) = with_runs(0, 1024, &[], Reader::Thread, |buf| buf.len());
+        assert_eq!(small, 1024);
+        shrink_read_scratch();
+        READ.with(|read| {
+            let capacity = read.borrow().capacity();
+            assert!((1024..=MAX_RETAINED_READ).contains(&capacity), "capacity {capacity}");
+        });
+    }
 
     #[test]
     fn read_late_release_during_read_restores_queue_bytes_without_affecting_unrelated_uploads() {
