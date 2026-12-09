@@ -2215,4 +2215,12 @@ mod tests {
         reset_scale();
         assert_eq!(scale_percent(), 100);
     }
+
+    #[test]
+    fn second_accepts_nan_gpu_busy_when_card_clock_gated() {
+        second(f64::NAN, None, 60.0, 0.0, 0.0, 0.0, 0.0, 120.0);
+        assert!(f32::from_bits(GPU_BUSY.load(Ordering::Relaxed)).is_nan());
+        second(87.5, None, 60.0, 0.0, 0.0, 0.0, 0.0, 120.0);
+        assert_eq!(f32::from_bits(GPU_BUSY.load(Ordering::Relaxed)), 87.5);
+    }
 }

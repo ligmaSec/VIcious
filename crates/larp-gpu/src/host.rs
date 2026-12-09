@@ -1352,6 +1352,23 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
 /// ends that queue's idle stretch.
 static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
+/// Submissions recorded by [`Host::card_sent`] since the last [`card_clock_line`]
+/// and whether the clock was active at the previous send (so re-enabling the F9
+/// overlay after an inactive gap discards stale `state.none` idle stretches).
+static CARD_CLOCK_SAMPLES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CARD_CLOCK_WAS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the card's clock has any consumer (the F9 overlay or `debug` logging).
+fn card_clock_active() -> bool {
+    crate::overlay::perf::is_shown() || tracing::enabled!(tracing::Level::DEBUG)
+}
+
+/// Whether cross-queue wait timing (`CARD_CLOCK_US[3..6]`) has a consumer:
+/// shown only in `tracing::debug!`, never in the F9 overlay.
+fn card_clock_held_active() -> bool {
+    tracing::enabled!(tracing::Level::DEBUG)
+}
+
 /// Of the thread that holds the submission lock: the microseconds it has
 /// worked so far (preparing, copying back; not its waits for the card), and
 /// since when it works now ([`now_us`] plus one; 0: it does not).
@@ -1596,10 +1613,23 @@ fn presents_ahead_line() {
 }
 
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
-/// frame's time. Returns the card's busy share by this count, in percent.
+/// frame's time. Returns the card's busy share by this count, in percent, or
+/// `NaN` when the clock is gated off or has not yet sampled a submission.
 fn card_clock_line(frames: f64, ms: f64) -> f64 {
+    if !card_clock_active() {
+        CARD_CLOCK_WAS_ON.store(false, Ordering::Relaxed);
+        CARD_CLOCK_SAMPLES.store(0, Ordering::Relaxed);
+        for c in &CARD_CLOCK_US {
+            c.store(0, Ordering::Relaxed);
+        }
+        return f64::NAN;
+    }
+    let samples = CARD_CLOCK_SAMPLES.swap(0, Ordering::Relaxed);
     let [idle, behind, stood, both, graphics, compute] =
         CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+    if samples == 0 {
+        return f64::NAN;
+    }
     let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
     tracing::debug!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
@@ -6851,10 +6881,12 @@ impl Host {
         }
     }
 
-    /// The card's clock ([`CARD_CLOCK_US`]), made at the first send.
+    /// The card's clock ([`CARD_CLOCK_US`]), made lazily when the F9 overlay
+    /// or `debug` logging first needs it.
     fn card_clock(&self) -> Option<&'static CardClock> {
         static CLOCK: OnceLock<Option<CardClock>> = OnceLock::new();
         static WATCH: std::sync::Once = std::sync::Once::new();
+        static WATCH_HELD: std::sync::Once = std::sync::Once::new();
         let clock = CLOCK
             .get_or_init(|| {
                 // SAFETY: plain fences on our device.
@@ -6882,12 +6914,18 @@ impl Host {
                 if let Err(e) = std::thread::Builder::new().name(name).spawn(move || card_clock_watch(clock, queue)) {
                     tracing::warn!(error = %e, "card's clock: no thread; its idle times stay 0");
                 }
-                let name = format!("larp-card-clock-{}-held", crate::queues::name(queue));
-                if let Err(e) = std::thread::Builder::new().name(name).spawn(move || card_clock_held(clock, queue)) {
-                    tracing::warn!(error = %e, "card's clock: no thread; its held times stay 0");
-                }
             }
         });
+        if card_clock_held_active() {
+            WATCH_HELD.call_once(|| {
+                for queue in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
+                    let name = format!("larp-card-clock-{}-held", crate::queues::name(queue));
+                    if let Err(e) = std::thread::Builder::new().name(name).spawn(move || card_clock_held(clock, queue)) {
+                        tracing::warn!(error = %e, "card's clock: no thread; its held times stay 0");
+                    }
+                }
+            });
+        }
         Some(clock)
     }
 
@@ -7596,11 +7634,20 @@ impl Host {
     /// way, ends here, with the card's if the other queue was idle too
     /// ([`CARD_CLOCK_US`]).
     fn card_sent(&self, queue: usize) {
+        if !card_clock_active() {
+            CARD_CLOCK_WAS_ON.store(false, Ordering::Relaxed);
+            return;
+        }
         let Some(clock) = self.card_clock() else {
             return;
         };
+        let resumed = !CARD_CLOCK_WAS_ON.swap(true, Ordering::Relaxed);
+        CARD_CLOCK_SAMPLES.fetch_add(1, Ordering::Relaxed);
         let _host = crate::submitzones::within(crate::submitzones::Kind::Host);
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
+        if resumed {
+            state.none = None;
+        }
         state.sent[queue] += 1;
         // SAFETY: our queue and the clock's fence.
         let _ = unsafe { self.queues[queue].Signal(&clock.fences[queue], state.sent[queue]) };
@@ -8934,7 +8981,9 @@ impl Host {
         crate::cardzones::behind(queue, crate::cardzones::WAIT_OTHER);
         // For the card's clock: the queue stands at this wait once what
         // was sent to it so far has run, until the other reaches `value`.
-        if let Some(clock) = self.card_clock() {
+        if card_clock_held_active()
+            && let Some(clock) = self.card_clock()
+        {
             let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
             let before = state.sent[queue];
             state.waits[queue].push_back((before, value));
