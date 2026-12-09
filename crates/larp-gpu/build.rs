@@ -1,5 +1,5 @@
 //! Compiles D3D12 Memory Allocator and the layer's two C functions over it (`d3d12ma/`), for
-//! `src/texheap.rs`. Only a Windows target has D3D12.
+//! `src/texheap.rs` (and its tests' helpers, `d3d12ma/test_shim.cpp`). Only a Windows target has D3D12.
 //!
 //! Also compiles the HDR present pass (`src/hdr/composite.hlsl`, for `src/hdr.rs`) with dxc into
 //! `OUT_DIR`: the one `DXC` names, else the first that can compile it of the newest of the Windows
@@ -36,6 +36,8 @@ fn main() {
         .include("d3d12ma")
         .file("d3d12ma/D3D12MemAlloc.cpp")
         .file("d3d12ma/shim.cpp")
+        // The tests' helpers: an object of the library nothing else calls, so not linked elsewhere.
+        .file("d3d12ma/test_shim.cpp")
         .warnings(false)
         .compile("larp_d3d12ma");
 }
