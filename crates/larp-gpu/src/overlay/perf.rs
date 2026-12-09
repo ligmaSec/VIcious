@@ -257,6 +257,7 @@ pub(crate) fn presented_more(n: u64) {
 }
 
 /// Live 1-second metrics stored as `f32::to_bits` (`u32::MAX` = NaN = unset).
+static DRAW_CALLS: AtomicU32 = AtomicU32::new(u32::MAX);
 static GPU_BUSY: AtomicU32 = AtomicU32::new(u32::MAX);
 static CPU_BUSY: AtomicU32 = AtomicU32::new(u32::MAX);
 static COPY_MB: AtomicU32 = AtomicU32::new(u32::MAX);
@@ -273,7 +274,9 @@ pub(crate) fn second(
     copy_ms: f64,
     back_mb: f64,
     _back_ms: f64,
+    draws_per_frame: f64,
 ) {
+    DRAW_CALLS.store((draws_per_frame as f32).to_bits(), Ordering::Relaxed);
     GPU_BUSY.store((gpu_busy_percent as f32).to_bits(), Ordering::Relaxed);
     if let Some(cpu) = cpu_busy_percent {
         CPU_BUSY.store(cpu.to_bits(), Ordering::Relaxed);
@@ -902,7 +905,7 @@ mod sampler {
     use super::super::{Band, HudGroup, HudToken, Panel, Row, Span, Tone};
     use super::specs::{self, RebarState};
     use super::{
-        BACK_MB, BURST_GB_S, BUS_GB_S, COPY_MB, CPU_BUSY, GENERATION, GPU_BUSY, Mode, Ordering, PRESENTS, mode,
+        DRAW_CALLS, BACK_MB, BURST_GB_S, BUS_GB_S, COPY_MB, CPU_BUSY, GENERATION, GPU_BUSY, Mode, Ordering, PRESENTS, mode,
         output_size, session_elapsed_secs,
     };
     use crate::dlss::UpscalerKind;
@@ -1751,23 +1754,28 @@ mod sampler {
             });
 
             // 3. 1-minute lows (always full 3 rows in both Standard and Full!).
-            let mut slowest: Vec<f32> = self.minute.iter().copied().collect();
-            slowest.sort_by(|a, b| b.total_cmp(a));
-            let low = |share: f32| {
-                let k = ((slowest.len() as f32 * share).ceil() as usize).max(1);
-                slowest[..k].iter().sum::<f32>() / k as f32
-            };
-            if slowest.len() >= LOWS_LEAST {
-                rows.push(line(cols, "1% low", rate_and_time(low(0.01)), Tone::Heading));
-                rows.push(line(cols, "0.1% low", rate_and_time(low(0.001)), Tone::Text));
-                rows.push(line(cols, "longest", rate_and_time(slowest[0]), Tone::Value));
-            } else {
-                for label in ["1% low", "0.1% low", "longest"] {
-                    rows.push(line(cols, label, "-", Tone::Dim));
+            if !std::env::var("LARP_PERF_LOWS").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")) {
+                let mut slowest: Vec<f32> = self.minute.iter().copied().collect();
+                slowest.sort_by(|a, b| b.total_cmp(a));
+                let low = |share: f32| {
+                    let k = ((slowest.len() as f32 * share).ceil() as usize).max(1);
+                    slowest[..k].iter().sum::<f32>() / k as f32
+                };
+                if slowest.len() >= LOWS_LEAST {
+                    rows.push(line(cols, "1% low", rate_and_time(low(0.01)), Tone::Heading));
+                    rows.push(line(cols, "0.1% low", rate_and_time(low(0.001)), Tone::Text));
+                    rows.push(line(cols, "longest", rate_and_time(slowest[0]), Tone::Value));
+                } else {
+                    for label in ["1% low", "0.1% low", "longest"] {
+                        rows.push(line(cols, label, "-", Tone::Dim));
+                    }
                 }
-            }
 
+            }
             rows.push(rule());
+
+            let draws = f32::from_bits(DRAW_CALLS.load(Ordering::Relaxed));
+            if !draws.is_nan() { rows.push(line(cols, "Draw calls", format!("{draws:.0} / frame"), Tone::Value)); }
 
             // 4. Hardware utilization paired with concise component names.
             let cpu_busy = f32::from_bits(CPU_BUSY.load(Ordering::Relaxed));

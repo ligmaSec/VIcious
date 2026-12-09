@@ -13226,6 +13226,7 @@ impl Meter {
             copy_ms,
             back_mb,
             back_ms,
+            draws,
         );
         crate::hostmem::second();
         crate::heapfeed::line(frames);
