@@ -13328,8 +13328,18 @@ impl Meter {
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
-                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
+                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions; copies of \
+                 title memory alive: windows outside buffers {card_windows} on the card {card_windows_mb} MB, \
+                 {pc_windows} in the PC's memory {pc_windows_mb} MB; big title buffers' {card_buffers} on the card \
+                 {card_buffers_mb} MB; left in the PC's memory for room since the start {refused}",
                 making = crate::pipeline::making(),
+                card_windows = crate::shadow::MAPPED_ALIVE.load(Ordering::Relaxed),
+                card_windows_mb = crate::shadow::MAPPED[0].load(Ordering::Relaxed) >> 20,
+                pc_windows = crate::shadow::WINDOWS_IN_PC[0].load(Ordering::Relaxed),
+                pc_windows_mb = crate::shadow::WINDOWS_IN_PC[1].load(Ordering::Relaxed) >> 20,
+                card_buffers = card[7],
+                card_buffers_mb = card[8] >> 20,
+                refused = crate::cardmem::REFUSED.load(Ordering::Relaxed),
             );
             crate::cardzones::report();
             if let Some(report) = ON_EVERY_REPORT.get() {

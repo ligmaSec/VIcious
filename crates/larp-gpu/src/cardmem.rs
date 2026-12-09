@@ -241,14 +241,50 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// before its textures and targets are on the card: the fifth is theirs.
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
-pub(crate) fn may_place(bytes: u64) -> bool {
+///
+/// `what` names the copy for the line that says a refusal ([`refused`]).
+pub(crate) fn may_place(bytes: u64, what: &'static str) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
+    let placed = PLACED_SINCE.load(Relaxed);
+    let limit = f.budget / 10 * 8;
+    let may = f.used + placed + bytes <= limit;
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
+    } else {
+        refused(what, bytes, &f, placed, limit);
     }
     may
 }
+
+/// Copies [`may_place`] left in the PC's memory for room, since the start.
+pub(crate) static REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// Says a copy [`may_place`] left in the PC's memory for room: the first
+/// [`REFUSED_SAID`] one by one, then each that doubles the count. A copy
+/// there stays there for the run, and the card reads it over the bus.
+#[cold]
+fn refused(what: &'static str, bytes: u64, f: &Figures, placed: u64, limit: u64) {
+    let nth = REFUSED.fetch_add(1, Relaxed) + 1;
+    if nth <= REFUSED_SAID || nth.is_power_of_two() {
+        let mb = |b: u64| b >> 20;
+        tracing::info!(
+            what,
+            kb = bytes >> 10,
+            used_mb = mb(f.used),
+            placed_since_look_mb = mb(placed),
+            limit_mb = mb(limit),
+            target_mb = mb(f.target()),
+            budget_mb = mb(f.budget),
+            frame = crate::frame::current(),
+            nth,
+            "card memory: a copy of title memory is left in the PC's memory for room (the first {REFUSED_SAID} said, \
+             then each that doubles the count)"
+        );
+    }
+}
+
+/// How many of [`refused`]'s lines are said one by one.
+const REFUSED_SAID: u64 = 16;
 
 /// Whether the host copies of the title's alias pool share memory as the
 /// title's resources share pages (`crate::poolheap`): on a card whose
