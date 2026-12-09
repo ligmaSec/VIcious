@@ -648,6 +648,14 @@ static SAMPLER_LISTS: std::sync::LazyLock<Mutex<SamplerLists>> = std::sync::Lazy
 /// it there, [`HostHeap::sampler_list_gpu`]); `None` when the lists' slots
 /// are full (the root signature then keeps them as static samplers).
 pub(crate) fn sampler_list(samplers: &[D3D12_STATIC_SAMPLER_DESC]) -> Option<u32> {
+    // Only one of the three float border colours has a D3D12_SAMPLER_DESC
+    // equal: any other stays a static sampler.
+    if samplers.iter().any(|s| {
+        ![D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK, D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK, D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE]
+            .contains(&s.BorderColor)
+    }) {
+        return None;
+    }
     let key: Vec<u32> = samplers
         .iter()
         .flat_map(|s| {
@@ -671,7 +679,10 @@ pub(crate) fn sampler_list(samplers: &[D3D12_STATIC_SAMPLER_DESC]) -> Option<u32
         return Some(at);
     }
     let at = SAMPLER_LISTS_BASE + slots.len() as u32;
-    if at + samplers.len() as u32 > SAMPLERS {
+    // The last slot keeps its plain sampler: shaders that pick a sampler by
+    // an index they compute clamp it there (`larp_shader::emit`), so a wild
+    // index reads a plain sampler rather than a list's.
+    if at + samplers.len() as u32 > SAMPLERS - 1 {
         static FULL: std::sync::Once = std::sync::Once::new();
         FULL.call_once(|| {
             tracing::warn!(lists = starts.len(), "static sampler lists: no slots left, further ones stay static samplers")
@@ -696,6 +707,22 @@ pub(crate) fn sampler_list(samplers: &[D3D12_STATIC_SAMPLER_DESC]) -> Option<u32
     }));
     starts.insert(key, at);
     Some(at)
+}
+
+/// Whether static samplers are read through the lists: only under
+/// vkd3d-proton's descriptor heap, where they would be embedded samplers that
+/// the NVIDIA driver's cache never serves across runs. With
+/// `no_descriptor_heap` (the launcher's default on AMD and other cards) they
+/// are immutable samplers, which cache fine and are cheaper to read, so they
+/// stay static samplers there.
+pub(crate) fn sampler_lists_wanted() -> bool {
+    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WANTED.get_or_init(|| {
+        let config = std::env::var("VKD3D_CONFIG").unwrap_or_default();
+        let wanted = !config.split([',', ';', ' ']).any(|o| o.trim() == "no_descriptor_heap");
+        tracing::info!(wanted, "static samplers: read through sampler lists in the heap (vkd3d-proton's descriptor heap)");
+        wanted
+    })
 }
 
 /// A sampler heap of ours with nothing but the plain sampler and the static

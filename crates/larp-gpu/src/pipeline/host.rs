@@ -778,7 +778,9 @@ impl HostPipeline {
                 _ => 2,
             })
             .sum();
-        let tables = cost + stage_samplers.len() as u32 <= 64;
+        let tables = !stage_samplers.is_empty()
+            && crate::descriptor::host::sampler_lists_wanted()
+            && cost + stage_samplers.len() as u32 <= 64;
         for (at_stage, visibility, these) in stage_samplers {
             let Some(at) = tables.then(|| crate::descriptor::host::sampler_list(&these)).flatten() else {
                 samplers.extend(these);
