@@ -465,13 +465,6 @@ pub fn live_dualsense() -> Option<HidPadState> {
     read_state()
 }
 
-/// The PS5's pad-shake byte for the title's raw motor request: both motors get
-/// the same `254 * x + 1` for strength `x` in (0, 1], and 0 for no shake.
-pub fn shake_level(low: u16, high: u16) -> u8 {
-    let x = f32::from(low.max(high)) / 65535.0;
-    if x <= 0.0 { 0 } else { (x.min(1.0) * 254.0 + 1.0) as u8 }
-}
-
 pub fn set_rumble(low: u8, high: u8) {
     if !enabled() {
         return;
@@ -1478,16 +1471,6 @@ mod tests {
         apply_power(&mut c, Some(3));
         assert_eq!(c[1] & 0x40, 0x40);
         assert_eq!(c[36], 0x30);
-    }
-
-    #[test]
-    fn shake_level_matches_the_ps5_pad_shake() {
-        assert_eq!(shake_level(0, 0), 0);
-        assert_eq!(shake_level(1, 0), 1);
-        assert_eq!(shake_level(0, 6400), 25);
-        assert_eq!(shake_level(65535, 0), 255);
-        assert_eq!(shake_level(0, 65535), 255);
-        assert_eq!(shake_level(20000, 3000), shake_level(20000, 0));
     }
 
     #[test]
