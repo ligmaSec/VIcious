@@ -1253,6 +1253,14 @@ export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-32G}"
 export __GL_SHADER_DISK_CACHE="${__GL_SHADER_DISK_CACHE:-1}"
 export __GL_SHADER_DISK_CACHE_PATH="${__GL_SHADER_DISK_CACHE_PATH:-$HERE/cache/nvidia}"
 export __GL_SHADER_DISK_CACHE_SIZE="${__GL_SHADER_DISK_CACHE_SIZE:-34359738368}"
+# A set cache path makes the driver write the older v3 file format, whose
+# index holds 32-bit offsets: once a cache file passes 4 GiB, new pipelines
+# are still appended to it but never indexed, so they are compiled again at
+# every launch and the file keeps growing. 0 keeps the current v4 format
+# (64-bit offsets), as for the driver's default path. Seen in the 620.85.02
+# driver code; a cache already written in the older format is emptied once,
+# so on such a cache the first start after this change compiles anew.
+export __GL_SHADER_DISK_CACHE_FORMAT_COMPATIBILITY="${__GL_SHADER_DISK_CACHE_FORMAT_COMPATIBILITY:-0}"
 export VKD3D_DEBUG="${VKD3D_DEBUG:-err}"
 # no_descriptor_heap avoids a black screen in-world on vkd3d-proton 3.2 + RADV by using
 # VK_EXT_descriptor_buffer instead of VK_EXT_descriptor_heap. On NVIDIA, the legacy

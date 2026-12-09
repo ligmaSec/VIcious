@@ -133,7 +133,7 @@ When NVIDIA's Linux kernel driver is loaded (`/proc/driver/nvidia/version`), `la
 2. Syncs Proton's `dxvk-nvapi` (`nvapi64.dll`, `nvofapi64.dll`) and sets `DXVK_ENABLE_NVAPI=1` (unless already set).
 
 - A bare `./build.sh` can fetch the DLSS model (`bin/dlss/nvngx_dlss.dll`) and NVIDIA Streamline (`bin/streamline/` — required for DLSS Frame Generation).
-- The driver's shader cache is kept in `cache/nvidia` (up to 32 GiB) instead of its default ~1 GB one, which cannot hold larp's ~100,000 pipelines: after a vkd3d-proton or larp update the pipelines whose code did not change come from it instead of a full recompile. Set `__GL_SHADER_DISK_CACHE_PATH` / `__GL_SHADER_DISK_CACHE_SIZE` to override.
+- The driver's shader cache is kept in `cache/nvidia` (up to 32 GiB) instead of its default ~1 GB one, which cannot hold larp's ~100,000 pipelines: after a vkd3d-proton or larp update the pipelines whose code did not change come from it instead of a full recompile. `__GL_SHADER_DISK_CACHE_FORMAT_COMPATIBILITY=0` keeps the driver's current cache format, which a set cache path would otherwise swap for an older one that stops indexing past 4 GiB. A `cache/nvidia` written by an earlier launcher is in the older format, so the first start after updating rebuilds it once. Set `__GL_SHADER_DISK_CACHE_PATH` / `__GL_SHADER_DISK_CACHE_SIZE` / `__GL_SHADER_DISK_CACHE_FORMAT_COMPATIBILITY` to override.
 - Set `NVIDIA=0` if playing on a non-NVIDIA GPU on a dual-GPU machine (`MESA_VK_DEVICE_SELECT` targeting another vendor also disables it); `NVIDIA=1` forces it on. Check `[launcher] nvidia=` in `logs/play.log`.
 
 ---
