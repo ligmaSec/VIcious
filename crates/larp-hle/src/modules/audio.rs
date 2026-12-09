@@ -368,6 +368,9 @@ struct Voice {
     /// A frame that ran past the end of an input buffer, to be read on into
     /// the other one ([`decode_across`]).
     head: Option<FrameHead>,
+    /// Where the current input's next frame is among its packet's
+    /// ([`xma::read_frame_with_cursor`]); reset where the reading jumps.
+    cursor: xma::PacketCursor,
     trace: Trace,
 }
 
@@ -537,6 +540,7 @@ impl Xma {
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             head: None,
+            cursor: xma::PacketCursor::default(),
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -770,12 +774,14 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
             }
             voice.ended = true;
             voice.head = None;
+            voice.cursor = xma::PacketCursor::default();
             voice.trace.ended_ms = Some(voice.trace.since.elapsed().as_millis());
             context.set_field(2, 26, 5, INPUT_INVALID);
             context.set_field(2, 31, 1, 1);
             return !voice.pcm.is_empty();
         }
         current = 1 - current;
+        voice.cursor = xma::PacketCursor::default();
         context.set_field(4, 31, 1, current);
         context.set_field(2, 0, 26, 0);
     }
@@ -799,8 +805,9 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     }
     if at < 32 {
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
+        voice.cursor = xma::PacketCursor::default();
     }
-    let Some(frame) = xma::read_frame(data, at) else {
+    let Some(frame) = xma::read_frame_with_cursor(data, at, &mut voice.cursor) else {
         // This input is used up. A frame that runs past its end is kept for
         // the other input, unless the stream loops back from here.
         if context.field(0, 12, 8) == 0 && xma::crosses_end(data, at) {
@@ -842,6 +849,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         pcm.truncate(keep);
         next = context.field(3, 0, 26) as usize;
         next_skip = Some(context.field(1, 17, 3) as usize * xma::SUBFRAME_SAMPLES);
+        voice.cursor = xma::PacketCursor::default();
         if loops != 255 {
             context.set_field(0, 12, 8, loops - 1);
         }
@@ -1277,6 +1285,7 @@ mod tests {
             skip: 0,
             ended: false,
             head: None,
+            cursor: xma::PacketCursor::default(),
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,

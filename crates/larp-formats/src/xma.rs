@@ -53,14 +53,34 @@ pub struct Packet {
 }
 
 pub fn packet(data: &[u8], index: usize) -> Option<Packet> {
-    let start = index.checked_mul(PACKET_BYTES)?;
-    let b = data.get(start..)?.get(..4)?;
-    let h = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+    let h = header_word(data, index)?;
     Some(Packet {
         frames: h >> 26,
         first_frame_bit: (h >> 11) & 0x7fff,
         skip: h & 0xff,
     })
+}
+
+/// A packet's header as it is stored.
+fn header_word(data: &[u8], index: usize) -> Option<u32> {
+    let start = index.checked_mul(PACKET_BYTES)?;
+    let b = data.get(start..)?.get(..4)?;
+    Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// What [`read_frame_with_cursor`] keeps between the frames it reads in
+/// turn: where the next frame begins and its number among the frames that
+/// begin in its packet, so that finding the frame after it does not count a
+/// packet's frames again from its first one for every frame. It holds only
+/// while the buffer (its address, length and that packet's header) is the
+/// same; otherwise, or at any other bit, the frames are counted.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PacketCursor {
+    data: usize,
+    len: usize,
+    header: u32,
+    /// The next frame's bit and number.
+    next: Option<(usize, u32)>,
 }
 
 /// One frame's bits gathered out of its packets.
@@ -146,12 +166,44 @@ impl Cursor<'_> {
 /// Reads the frame starting at bit `start` (a frame start inside a packet's
 /// payload) of `data`, a buffer of whole packets of one stream.
 pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
-    read_frame_in(data, start, NO_SEAM).map(|(frame, _)| frame)
+    read_frame_in(data, start, NO_SEAM, None).map(|(frame, ..)| frame)
 }
 
-/// [`read_frame`] in `data` with a second buffer from packet `seam` on;
-/// also the bit after the frame's last.
-fn read_frame_in(data: &[u8], start: usize, seam: usize) -> Option<(Frame, usize)> {
+/// [`read_frame`] for a decoder that reads a buffer's frames in turn:
+/// the same frame, found without counting the frames before it in its packet
+/// when `cursor` says which one it is ([`PacketCursor`]).
+pub fn read_frame_with_cursor(data: &[u8], start: usize, cursor: &mut PacketCursor) -> Option<Frame> {
+    let header = header_word(data, start / PACKET_BITS);
+    let number = match cursor.next {
+        Some((bit, number))
+            if bit == start
+                && cursor.data == data.as_ptr() as usize
+                && cursor.len == data.len()
+                && Some(cursor.header) == header =>
+        {
+            Some(number)
+        }
+        _ => None,
+    };
+    *cursor = PacketCursor::default();
+    let (frame, _, next_number) = read_frame_in(data, start, NO_SEAM, number)?;
+    // The next frame begins in this frame's packet (`next_number` says so).
+    if let (Some(next), Some(number), Some(header)) = (frame.next, next_number, header) {
+        *cursor = PacketCursor {
+            data: data.as_ptr() as usize,
+            len: data.len(),
+            header,
+            next: Some((next, number)),
+        };
+    }
+    Some(frame)
+}
+
+/// [`read_frame`] in `data` with a second buffer from packet `seam` on, the
+/// frame at `start` being frame `number` of those that begin in its packet
+/// when that is known; also the bit after the frame's last, and the next
+/// frame's number when it begins in the same packet.
+fn read_frame_in(data: &[u8], start: usize, seam: usize, number: Option<u32>) -> Option<(Frame, usize, Option<u32>)> {
     let mut cursor = Cursor { data, pos: start, seam };
     let bits = cursor.bits(LENGTH_BITS)? as usize;
     if bits <= LENGTH_BITS as usize || bits == 0x7fff {
@@ -195,15 +247,16 @@ fn read_frame_in(data: &[u8], start: usize, seam: usize) -> Option<(Frame, usize
         out.push((cursor.bits(tail)? << (8 - tail)) as u8);
     }
     let end = cursor.pos;
-    let next = next_frame(data, start, end, seam);
+    let next = next_frame(data, start, end, seam, number);
     Some((
         Frame {
             data: out,
             bits,
             start,
-            next,
+            next: next.map(|(bit, _)| bit),
         },
         end,
+        next.and_then(|(_, number)| number),
     ))
 }
 
@@ -229,7 +282,7 @@ fn crosses_end_in(data: &[u8], start: usize, seam: usize) -> bool {
             None => return length != (1 << i) - 1,
         }
     }
-    length as usize > LENGTH_BITS as usize && length != 0x7fff && read_frame_in(data, start, seam).is_none()
+    length as usize > LENGTH_BITS as usize && length != 0x7fff && read_frame_in(data, start, seam, None).is_none()
 }
 
 /// Why [`read_frame_across`] did not read a frame across two buffers.
@@ -271,7 +324,7 @@ pub fn read_frame_across(joined: &[u8], start: usize, seam: usize) -> Result<Fra
         let skip = packet(joined, p).ok_or(Across::Other)?.skip as usize;
         p = next_packet(p + 1, skip, seam).ok_or(Across::Skip)?;
     }
-    let Some((frame, end)) = read_frame_in(joined, start, seam) else {
+    let Some((frame, end, _)) = read_frame_in(joined, start, seam, None) else {
         return Err(if crosses_end_in(joined, start, seam) {
             Across::Short
         } else {
@@ -307,24 +360,32 @@ fn ones(data: &[u8], from: usize, to: usize) -> bool {
 
 /// Where the frame after the one at `start`..`end` begins: right after it,
 /// unless it was the last frame to begin in its packet and the rest of that
-/// packet is padding.
-fn next_frame(data: &[u8], start: usize, end: usize, seam: usize) -> Option<usize> {
+/// packet is padding. The frame at `start` is frame `number` of its packet
+/// when that is known, and is counted otherwise. Also the next frame's
+/// number when it begins in the same packet.
+fn next_frame(data: &[u8], start: usize, end: usize, seam: usize, number: Option<u32>) -> Option<(usize, Option<u32>)> {
     let index = start / PACKET_BITS;
     let header = packet(data, index)?;
-    let mut at = index * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
-    let mut number = 0;
-    while at < start {
-        let mut cursor = Cursor { data, pos: at, seam };
-        let bits = cursor.bits(LENGTH_BITS)? as usize;
-        // The same rule as `read_frame`: a length that does not cover its own
-        // field is not a frame. A zero length would never move `at`, so a
-        // damaged packet would loop here for good.
-        if bits <= LENGTH_BITS as usize || bits == 0x7fff {
-            return None;
+    let first = index * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
+    let number = match number {
+        Some(number) => number,
+        None => {
+            let (mut at, mut number) = (first, 0);
+            while at < start {
+                let mut cursor = Cursor { data, pos: at, seam };
+                let bits = cursor.bits(LENGTH_BITS)? as usize;
+                // The same rule as `read_frame`: a length that does not cover its own
+                // field is not a frame. A zero length would never move `at`, so a
+                // damaged packet would loop here for good.
+                if bits <= LENGTH_BITS as usize || bits == 0x7fff {
+                    return None;
+                }
+                at += bits;
+                number += 1;
+            }
+            number
         }
-        at += bits;
-        number += 1;
-    }
+    };
     let last = number + 1 >= header.frames;
     let mut end = end;
     // A frame that ends in a packet where no frame begins (the tail of a frame
@@ -332,7 +393,9 @@ fn next_frame(data: &[u8], start: usize, end: usize, seam: usize) -> Option<usiz
     // packet that has frames.
     let ends_in_packet_without_frames =
         end / PACKET_BITS != index && !end.is_multiple_of(PACKET_BITS) && packet(data, end / PACKET_BITS)?.frames == 0;
-    if end.is_multiple_of(PACKET_BITS) || (last && end / PACKET_BITS == index) || ends_in_packet_without_frames {
+    let jumped =
+        end.is_multiple_of(PACKET_BITS) || (last && end / PACKET_BITS == index) || ends_in_packet_without_frames;
+    if jumped {
         // The next frame begins in the next packet of this stream that has one;
         // a packet with none (a frame spans all of it) holds no start.
         let last_packet = (end - 1) / PACKET_BITS;
@@ -344,7 +407,8 @@ fn next_frame(data: &[u8], start: usize, end: usize, seam: usize) -> Option<usiz
         }
         end = next * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
     }
-    (end / 8 < data.len()).then_some(end)
+    let next_number = (!jumped && end / PACKET_BITS == index && start >= first).then_some(number + 1);
+    (end / 8 < data.len()).then_some((end, next_number))
 }
 
 // Bitstream reading inside a frame.
@@ -2526,5 +2590,158 @@ mod tests {
         }
         assert!(!crosses_end(&data, data.len() * 8));
         assert!(!crosses_end(&data, data.len() * 8 + 100));
+    }
+
+    /// `packets` packets of `frames_per_packet` frames of `frame_bits` each,
+    /// every fifth packet from the second saying one packet of another stream
+    /// follows it, and that one empty.
+    fn build_synthetic_xma_stream(packets: usize, frames_per_packet: u32, frame_bits: usize) -> Vec<u8> {
+        let mut data = vec![0u8; packets * PACKET_BYTES];
+        for p in 0..packets {
+            let hdr_off = p * PACKET_BYTES;
+            // Alternate dense multi-frame packets with skip=1 interleaved packet + empty tail packet.
+            if p % 5 == 1 {
+                data[hdr_off..hdr_off + 4].copy_from_slice(&(frames_per_packet << 26 | 1).to_be_bytes());
+            } else if p % 5 == 2 {
+                data[hdr_off..hdr_off + 4].copy_from_slice(&0u32.to_be_bytes());
+                continue;
+            } else {
+                data[hdr_off..hdr_off + 4].copy_from_slice(&(frames_per_packet << 26).to_be_bytes());
+            }
+            let mut pos = p * PACKET_BITS + HEADER_BITS;
+            for f in 0..frames_per_packet {
+                set_bits(&mut data, pos, LENGTH_BITS, frame_bits as u32);
+                set_bits(&mut data, pos + LENGTH_BITS as usize, 8, ((p + f as usize) & 0xff) as u32);
+                pos += frame_bits;
+            }
+        }
+        data
+    }
+
+    /// Reading a stream's frames in turn with a cursor gives what reading
+    /// each alone gives, through dense packets, skipped and empty packets, a
+    /// frame across packets and an end sentinel.
+    #[test]
+    fn cursor_matches_stateless_read_frame_across_dense_and_skipped_packets() {
+        let mut data = build_synthetic_xma_stream(6, 55, 256);
+        // Make packet 0 end with a cross-packet frame into packet 3 (skip=1 -> empty packet 2).
+        // Put 2 frames in packet 3 where the first finishes a cross-packet tail at bit 64.
+        let pkt3_off = 3 * PACKET_BYTES;
+        data[pkt3_off..pkt3_off + 4].copy_from_slice(&((10u32 << 26) | (64u32 << 11)).to_be_bytes());
+        let mut pos = 3 * PACKET_BITS + HEADER_BITS + 64;
+        for _ in 0..10 {
+            set_bits(&mut data, pos, LENGTH_BITS, 128);
+            pos += 128;
+        }
+        // Packet 5 gets an early 0x7fff sentinel after frame 1 so malformed/truncated stops match.
+        let pkt5_hdr = 5 * PACKET_BYTES;
+        data[pkt5_hdr..pkt5_hdr + 4].copy_from_slice(&(4u32 << 26).to_be_bytes());
+        set_bits(&mut data, 5 * PACKET_BITS + HEADER_BITS + 256, LENGTH_BITS, 0x7fff);
+
+        let mut cursor = PacketCursor::default();
+        let mut at = Some(HEADER_BITS);
+        let mut visited = 0usize;
+        while let Some(bit) = at {
+            let with_cursor = read_frame_with_cursor(&data, bit, &mut cursor);
+            let stateless = read_frame(&data, bit);
+            assert_eq!(
+                with_cursor.as_ref().map(|f| (&f.data, f.bits, f.start, f.next)),
+                stateless.as_ref().map(|f| (&f.data, f.bits, f.start, f.next)),
+                "mismatch at bit {bit}"
+            );
+            at = stateless.and_then(|f| f.next);
+            visited += 1;
+            assert!(visited < 1000, "unexpected infinite loop");
+        }
+        assert!(visited > 150);
+        assert_eq!(cursor, PacketCursor::default());
+    }
+
+    /// A cursor is not taken for another buffer at the same bit, nor for the
+    /// same buffer with another packet header, nor after a seek or a frame
+    /// that is not there.
+    #[test]
+    fn cursor_handles_seeks_loops_buffer_swaps_and_invalid_frames() {
+        let data_a = build_synthetic_xma_stream(2, 40, 200);
+        let mut data_b = build_synthetic_xma_stream(2, 40, 200);
+        data_b[0..4].copy_from_slice(&(2u32 << 26).to_be_bytes());
+
+        let mut cursor = PacketCursor::default();
+        let pick = |f: Option<Frame>| f.map(|f| (f.bits, f.next));
+
+        // Advance sequentially a few frames, then seek back (loop), then swap buffer.
+        let m0 = read_frame_with_cursor(&data_a, HEADER_BITS, &mut cursor).unwrap();
+        let m1 = read_frame_with_cursor(&data_a, m0.next.unwrap(), &mut cursor).unwrap();
+        let expected_m1 = read_frame(&data_a, m0.next.unwrap()).unwrap();
+        assert_eq!((m1.bits, m1.next), (expected_m1.bits, expected_m1.next));
+
+        // Same bit offset in a different buffer (frames=2 vs frames=40) must NOT reuse cursor state!
+        let at = m1.next.unwrap();
+        assert_eq!(pick(read_frame_with_cursor(&data_b, at, &mut cursor)), pick(read_frame(&data_b, at)));
+
+        // The same buffer refilled in place with a stream whose first packet
+        // begins its two frames a frame later: the frame at the cursor's bit is
+        // that packet's first, not its second (the last, which would send the
+        // next frame to the next packet). Its header no longer matches the
+        // cursor's.
+        let mut data_c = data_a.clone();
+        let m0 = read_frame_with_cursor(&data_c, HEADER_BITS, &mut cursor).unwrap();
+        data_c[0..4].copy_from_slice(&(2u32 << 26 | 200 << 11).to_be_bytes());
+        let at = m0.next.unwrap();
+        let refilled = read_frame_with_cursor(&data_c, at, &mut cursor);
+        assert_eq!(pick(refilled), Some((200, Some(at + 200))));
+        assert_eq!(pick(read_frame(&data_c, at)), Some((200, Some(at + 200))));
+
+        // Seek backwards to frame 0 in data_a.
+        let m0_again = read_frame_with_cursor(&data_a, HEADER_BITS, &mut cursor).unwrap();
+        assert_eq!(m0_again.next, read_frame(&data_a, HEADER_BITS).unwrap().next);
+
+        // Out-of-bounds offset resets cursor cleanly.
+        assert!(read_frame_with_cursor(&data_a, data_a.len() * 8 + 32, &mut cursor).is_none());
+        assert_eq!(cursor, PacketCursor::default());
+    }
+
+    #[test]
+    #[ignore = "microbenchmark for XMA frame header rescanning vs PacketCursor"]
+    fn bench_read_frame_cursor() {
+        let mut data = vec![0u8; 2_000 * PACKET_BYTES];
+        for p in 0..2_000 {
+            let hdr_off = p * PACKET_BYTES;
+            data[hdr_off..hdr_off + 4].copy_from_slice(&(60u32 << 26).to_be_bytes());
+            let mut pos = p * PACKET_BITS + HEADER_BITS;
+            for _ in 0..60 {
+                set_bits(&mut data, pos, LENGTH_BITS, 270);
+                pos += 270;
+            }
+        }
+
+        let t0 = std::time::Instant::now();
+        let mut count_stateless = 0u64;
+        let mut at = Some(HEADER_BITS);
+        while let Some(bit) = at {
+            let frame = read_frame(&data, bit).unwrap();
+            count_stateless += frame.bits as u64;
+            at = frame.next;
+        }
+        let elapsed_stateless = t0.elapsed();
+
+        let mut cursor = PacketCursor::default();
+        let t1 = std::time::Instant::now();
+        let mut count_cursor = 0u64;
+        let mut at = Some(HEADER_BITS);
+        while let Some(bit) = at {
+            let frame = read_frame_with_cursor(&data, bit, &mut cursor).unwrap();
+            count_cursor += frame.bits as u64;
+            at = frame.next;
+        }
+        let elapsed_cursor = t1.elapsed();
+
+        assert_eq!(count_stateless, count_cursor);
+        let ratio = elapsed_stateless.as_secs_f64() / elapsed_cursor.as_secs_f64().max(1e-9);
+        println!(
+            "frames=120000 stateless_ms={:.3} cursor_ms={:.3} speedup={ratio:.2}x",
+            elapsed_stateless.as_secs_f64() * 1000.0,
+            elapsed_cursor.as_secs_f64() * 1000.0,
+        );
     }
 }
