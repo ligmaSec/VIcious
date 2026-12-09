@@ -2793,13 +2793,13 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     let sized = map().as_ref().and_then(|m| m.get(&source)).map(|from| {
         let compact = (mode == COMPACT)
             .then(|| {
+                if !from.compactable {
+                    C[C_COMPACT_UNFLAGGED].fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
                 // (its compacted size was answered as its full size)
                 if keeps_whole(from.updatable) {
                     C[C_COMPACT_WHOLE].fetch_add(1, Ordering::Relaxed);
-                    return None;
-                }
-                if !from.compactable {
-                    C[C_COMPACT_UNFLAGGED].fetch_add(1, Ordering::Relaxed);
                     return None;
                 }
                 let n = from.compacted_size();
@@ -2831,6 +2831,13 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         // (rebuilt to take updates since its size was read: not compacted, and too small a
         // range for a clone)
         if compact.is_some() && keeps_whole(from.updatable) {
+            gone(m, dest);
+            return;
+        }
+        // (rebuilt larger since its size was read: the destination was placed for the size
+        // before, which a clone of it would overrun)
+        if compact.is_none() && from.size > size {
+            C[C_LARGER].fetch_add(1, Ordering::Relaxed);
             gone(m, dest);
             return;
         }
@@ -3841,15 +3848,17 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             });
             let at = slot.as_ref().map(|s| s.1);
             // One kept whole ([`kept_whole`]), built in full or updated: its compacted size is
-            // its full size (the prebuild's), written here and not asked of the card, so the
-            // title sizes its compaction copy's destination to that and the copy is a clone.
+            // its full size (the structure's own: a slab range's rounded length, or for an
+            // update the size it keeps), written here and not asked of the card, so the title
+            // sizes its compaction copy's destination to that and the copy, a clone of that
+            // size, fits it ([`placed`]).
             let whole = slot.is_some() && keeps_whole(flags & ALLOW_UPDATE != 0);
             if let (true, Some((p, s))) = (whole, &slot) {
                 // SAFETY: the mapping of the call's post-build buffer, a qword a compactable
                 // build; no query writes this one, and the structure is not in the map (where
                 // a compaction copy reads it) before `put` below.
                 unsafe {
-                    std::ptr::write_volatile(p.data.cast::<u64>().add(*s as usize), info.ResultDataMaxSizeInBytes)
+                    std::ptr::write_volatile(p.data.cast::<u64>().add(*s as usize), size)
                 };
             }
             sized_here.push(whole);
@@ -3861,8 +3870,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             if updating && m.get(&job.dest).is_some_and(Structure::resized) {
                 C[C_UPDATE_RESIZED].fetch_add(1, Ordering::Relaxed);
             }
-            let (compacted, updated) =
-                if updating { (m.get(&job.dest).and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
+            // (one kept whole holds none: no compaction copy reads its size, and the call's
+            // buffer is not held past the call by a structure that lives on)
+            let (compacted, updated) = if whole {
+                (None, None)
+            } else if updating {
+                (m.get(&job.dest).and_then(|s| s.compacted.clone()), slot)
+            } else {
+                (slot, None)
+            };
             put(
                 m,
                 job.dest,
@@ -4052,8 +4068,17 @@ fn keeps_whole(updatable: bool) -> bool {
 fn wine_nvidia() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        crate::host::on_wine()
-            && host().and_then(|h| h.adapter_info()).is_some_and(|a| a.vendor_id == NVIDIA_VENDOR)
+        if !crate::host::on_wine() {
+            return false;
+        }
+        let Some(adapter) = host().and_then(|h| h.adapter_info()) else {
+            tracing::warn!(
+                "host ray tracing: the host adapter is not known; the NVIDIA-under-Wine workarounds \
+                 (LARP_RT_KEEP_WHOLE, LARP_RT_COPY_BARRIER) are off"
+            );
+            return false;
+        };
+        adapter.vendor_id == NVIDIA_VENDOR
     })
 }
 
@@ -4073,7 +4098,20 @@ fn switched_off(name: &str) -> bool {
 /// (Xid 109 CTX SWITCH TIMEOUT) and one barrier between them stopped it.
 fn barrier_after_copies(copied: bool) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    copied && *ON.get_or_init(|| wine_nvidia() && !switched_off("LARP_RT_COPY_BARRIER"))
+    let on = *ON.get_or_init(|| {
+        let on = copy_barrier(wine_nvidia(), || switched_off("LARP_RT_COPY_BARRIER"));
+        if on {
+            tracing::info!("host ray tracing: NVIDIA under Wine, a barrier between the positions copies and the builds");
+        }
+        on
+    });
+    copied && on
+}
+
+/// [`barrier_after_copies`]'s switch: on an NVIDIA adapter under Wine, unless switched off
+/// (`off` is asked only there).
+fn copy_barrier(wine_nvidia: bool, off: impl FnOnce() -> bool) -> bool {
+    wine_nvidia && !off()
 }
 
 /// A [`PostBuild`] of `qwords` qwords, zeroed; `None` (counted: no buffer) when it cannot be
@@ -6016,6 +6054,16 @@ mod kept_whole_tests {
     #[test]
     fn on_nvidia_under_wine_a_structure_that_takes_updates_is_kept_whole() {
         assert!(kept_whole(true, true, true));
+    }
+
+    #[test]
+    fn the_copy_barrier_is_on_only_for_nvidia_under_wine_unless_switched_off() {
+        use super::copy_barrier;
+        assert!(copy_barrier(true, || false));
+        assert!(!copy_barrier(true, || true));
+        assert!(!copy_barrier(false, || false));
+        // (the switch is not read off NVIDIA under Wine)
+        assert!(!copy_barrier(false, || panic!("asked")));
     }
 
     #[test]
