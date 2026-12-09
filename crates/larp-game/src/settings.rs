@@ -416,7 +416,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "What upscales the picture: NVIDIA DLSS, or AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1), in place of the title's own, which renders at two thirds of the output size (off).",
+        about: "What upscales the picture: NVIDIA DLSS or AMD FSR (FSR 4 where the card has it, else 3.1); by default DLSS on NVIDIA, else FSR. Off: the title's own, at two thirds of the output size, which needs TAA on.",
         target: Target::Upscaler,
         choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0)],
         when: When::Reset,
@@ -573,11 +573,14 @@ pub const SETTINGS: &[Setting] = &[
         key: "taa",
         page: Page::Picture,
         label: "Temporal anti-aliasing",
-        about: "The title's temporal anti-aliasing: 0 turns it off, above 0 on (1 is the title's default).",
+        about: "The title's temporal anti-aliasing: 0 off, 1 or 2 on. Default: 0 while DLSS or FSR upscales (they smooth edges themselves), else the title's. Upscaler off needs it on.",
         // graphics.taa: frame_settings_apply_sharpen_taa_fsr (> 0, == 1).
         target: field(0x4CC, Kind::I32),
         choices: &[c("0", 0.0), c("1", 1.0), c("2", 2.0)],
-        when: When::Reset,
+        // Turned off by the title's frame reset while the world runs, the
+        // GPU took 95 to 150 ms a frame (8 fps, RX 9070 XT, FSR) until it
+        // was turned on again; at the start it is not slower than on.
+        when: When::Start("turned off while the game runs, it drops to about 8 fps"),
         env: None,
     },
     Setting {

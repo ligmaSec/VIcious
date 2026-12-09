@@ -711,6 +711,11 @@ fn change(s: &mut State, o: usize, to: Pick) {
         was,
         opt.text(to)
     );
+    // The title's own upscaler needs its TAA: one the run turned off by
+    // default for DLSS or FSR comes back on at once.
+    if def.target == Target::Upscaler && s.live && super::taa_back_on(&mut s.opts) {
+        println!("settings       menu: taa back to the title's, at once: the title's own upscaler needs it");
+    }
     s.menu.note =
         start_only.then(|| "Saved for next start; restart before loading a save with DLCs enabled.".to_owned());
 }
@@ -1176,7 +1181,7 @@ fn show(s: &State) {
             (Some((text, _)), Some(var)) => (
                 format!("Fixed by {var}={text} in the environment; the file's value is not used."),
                 Tone::Fixed,
-                super::ours_status(o.def.target),
+                super::opt_status(&s.opts, o),
             ),
             _ => {
                 let when = o.when(s.live);
@@ -1189,7 +1194,7 @@ fn show(s: &State) {
                 let running = if o.differs_from_running() && held {
                     format!("This run: {}.", o.running_text())
                 } else {
-                    super::ours_status(o.def.target)
+                    super::opt_status(&s.opts, o)
                 };
                 (file::when(when), tone, running)
             }
