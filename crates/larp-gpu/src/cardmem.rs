@@ -145,18 +145,14 @@ struct Look {
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
+    epoch: u64,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, epoch: 0 });
 
-/// The figures of this frame and the streamed textures' heaps' bytes at the
-/// look that gave them; the system is asked at the first call of a frame
-/// (and after [`HELD`] where none begins). `None`: the system reports none.
-fn look() -> (Option<Figures>, u64) {
-    let frame = crate::frame::current();
-    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+fn refresh_look(l: &mut Look, frame: u64) {
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return (l.figures, l.heaps);
+        return;
     }
     let heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     let own_card = crate::hostmem::card_total(heaps);
@@ -167,12 +163,22 @@ fn look() -> (Option<Figures>, u64) {
         used: used.max(own_card),
     });
     l.heaps = heaps;
+    l.epoch = l.epoch.wrapping_add(1);
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
+}
+
+/// The figures of this frame and the streamed textures' heaps' bytes at the
+/// look that gave them; the system is asked at the first call of a frame
+/// (and after [`HELD`] where none begins). `None`: the system reports none.
+fn look() -> (Option<Figures>, u64) {
+    let frame = crate::frame::current();
+    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    refresh_look(&mut l, frame);
     (l.figures, l.heaps)
 }
 
@@ -235,6 +241,49 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
     f.used + grown + bytes <= f.target()
 }
 
+/// A tentative reservation of card-memory placement budget from [`try_place`].
+/// Call [`Placement::commit`] once the allocation is confirmed to have landed on
+/// the card; dropping an uncommitted `Placement` refunds the reserved bytes if
+/// the same look window is still active.
+pub(crate) struct Placement {
+    bytes: u64,
+    epoch: u64,
+}
+
+impl Placement {
+    /// Confirms that the reserved allocation landed on the card, keeping the
+    /// budget debited.
+    pub(crate) fn commit(mut self) {
+        self.bytes = 0;
+    }
+}
+
+impl Drop for Placement {
+    fn drop(&mut self) {
+        if self.bytes == 0 {
+            return;
+        }
+        let l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if l.epoch == self.epoch {
+            release_placement(&PLACED_SINCE, self.bytes);
+        }
+    }
+}
+
+/// Reserves `bytes` of card-memory placement budget and returns a [`Placement`]
+/// guard that refunds the reservation on drop unless [`Placement::commit`] is
+/// called after the allocation is confirmed to land on the card.
+pub(crate) fn try_place(bytes: u64) -> Option<Placement> {
+    let frame = crate::frame::current();
+    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    refresh_look(&mut l, frame);
+    let Some(f) = l.figures else {
+        return Some(Placement { bytes: 0, epoch: l.epoch });
+    };
+    reserve_placement(&PLACED_SINCE, f.used, f.budget / 10 * 8, bytes)
+        .then_some(Placement { bytes, epoch: l.epoch })
+}
+
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): with it the use stays
 /// under four fifths of the budget. Copies are made as the world loads,
@@ -242,8 +291,9 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
-    let Some(f) = figures() else { return true };
-    reserve_placement(&PLACED_SINCE, f.used, f.budget / 10 * 8, bytes)
+    let Some(reservation) = try_place(bytes) else { return false };
+    reservation.commit();
+    true
 }
 
 fn reserve_placement(placed: &AtomicU64, used: u64, limit: u64, bytes: u64) -> bool {
@@ -251,6 +301,10 @@ fn reserve_placement(placed: &AtomicU64, used: u64, limit: u64, bytes: u64) -> b
         let next = current.checked_add(bytes)?;
         (next <= limit.checked_sub(used)?).then_some(next)
     }).is_ok()
+}
+
+fn release_placement(placed: &AtomicU64, bytes: u64) {
+    let _ = placed.fetch_update(Relaxed, Relaxed, |current| Some(current.saturating_sub(bytes)));
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -378,5 +432,17 @@ mod placement_budget_tests {
         assert!(!reserve_placement(&placed, 25, 24, 0));
         assert!(!reserve_placement(&placed, 0, u64::MAX, u64::MAX));
         assert_eq!(placed.load(Relaxed), 8);
+    }
+
+    #[test]
+    fn release_placement_refunds_uncommitted_bytes_and_saturates_at_zero() {
+        let placed = AtomicU64::new(0);
+        assert!(reserve_placement(&placed, 16, 24, 8));
+        assert!(!reserve_placement(&placed, 16, 24, 1));
+        release_placement(&placed, 8);
+        assert_eq!(placed.load(Relaxed), 0);
+        assert!(reserve_placement(&placed, 16, 24, 8));
+        release_placement(&placed, 100);
+        assert_eq!(placed.load(Relaxed), 0);
     }
 }

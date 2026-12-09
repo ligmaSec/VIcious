@@ -879,6 +879,7 @@ fn sweep() {
     crate::resource::reclaim_placed();
     if crate::cardmem::figures().is_some_and(|f| f.used > f.target()) {
         crate::heaps::trim_empty_card();
+        trim_spare_scratch();
     }
 }
 
@@ -3195,10 +3196,16 @@ const SPARE_MOST: u64 = 128 << 20;
 pub(crate) static SCRATCH_ON_CARD: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// A buffer of `size` bytes for scratch memory: in the card's memory
-/// ([`SCRATCH_ON_CARD`]) if the host can, else upload memory.
+/// ([`SCRATCH_ON_CARD`]) if the host supports GPU upload heaps and the card's
+/// budget allows (`cardmem::try_place`), else upload memory. The placement
+/// budget is only committed once the card-mapped allocation succeeds.
 #[track_caller]
 fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-    if let Some(made) = host.card_mapped_buffer(Pool::Bind, size) {
+    if host.card_mapped_supported()
+        && let Some(reservation) = crate::cardmem::try_place(size)
+        && let Some(made) = host.card_mapped_buffer(Pool::Bind, size)
+    {
+        reservation.commit();
         crate::made::at("card-mapped buffer", size);
         SCRATCH_ON_CARD[0].fetch_add(1, Ordering::Relaxed);
         SCRATCH_ON_CARD[1].fetch_add(size, Ordering::Relaxed);
@@ -3235,6 +3242,23 @@ impl<T> Spare<T> {
         self.bytes += size;
         self.kept.push((thing, size));
         None
+    }
+
+    /// Removes every kept entry matching `pred`, updating `bytes` and
+    /// returning the removed entries to be dropped outside the lock.
+    fn drain_where(&mut self, mut pred: impl FnMut(&T) -> bool) -> Vec<(T, u64)> {
+        let mut removed = Vec::new();
+        let mut i = 0;
+        while i < self.kept.len() {
+            if pred(&self.kept[i].0) {
+                let (thing, size) = self.kept.swap_remove(i);
+                self.bytes -= size;
+                removed.push((thing, size));
+            } else {
+                i += 1;
+            }
+        }
+        removed
     }
 }
 
@@ -3293,6 +3317,25 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
             }
         }
     }
+    // Freed outside the lock.
+    drop(freed);
+}
+
+/// Drops idle card-mapped scratch chunks from [`SPARE`] outside the lock when
+/// VRAM usage is over target so low-VRAM / ReBAR cards do not keep up to
+/// [`SPARE_MOST`] of idle `GPU_UPLOAD` scratch pinned in VRAM.
+fn trim_spare_scratch() {
+    let freed = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let removed = spare.drain_where(|c| c.card);
+        for &(_, size) in &removed {
+            ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+            ALIVE[4].fetch_sub(size, Ordering::Relaxed);
+            ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+            ALIVE[2].fetch_sub(size, Ordering::Relaxed);
+        }
+        removed
+    };
     // Freed outside the lock.
     drop(freed);
 }
@@ -14288,6 +14331,24 @@ impl Host {
         }
     }
 
+    /// Whether the host supports CPU-mapped buffers in the card's memory
+    /// (`GPUUploadHeapSupported`; a large BAR).
+    pub(crate) fn card_mapped_supported(&self) -> bool {
+        static SUPPORTED: OnceLock<bool> = OnceLock::new();
+        *SUPPORTED.get_or_init(|| {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+            // SAFETY: a plain query into a struct of its size.
+            let asked = unsafe {
+                self.device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS16,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
+            };
+            asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
+        })
+    }
+
     /// A buffer in the card's memory that the CPU maps (write-combined, over
     /// the bus: the CPU should write it and not read it) and shaders read,
     /// if the host has such heaps (`GPUUploadHeapSupported`; a large BAR).
@@ -14304,20 +14365,7 @@ impl Host {
         size: u64,
         uav: bool,
     ) -> Option<(ID3D12Resource, *mut u8)> {
-        static SUPPORTED: OnceLock<bool> = OnceLock::new();
-        let supported = *SUPPORTED.get_or_init(|| {
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
-            // SAFETY: a plain query into a struct of its size.
-            let asked = unsafe {
-                self.device.CheckFeatureSupport(
-                    D3D12_FEATURE_D3D12_OPTIONS16,
-                    (&raw mut options).cast(),
-                    size_of_val(&options) as u32,
-                )
-            };
-            asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
-        });
-        if !supported {
+        if !self.card_mapped_supported() {
             return None;
         }
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
@@ -14898,6 +14946,27 @@ mod rdna2_id_tests {
         for id in [0x73f0, 0x744c, 0x747e, 0x7550, 0x15bf, 0x150e, 0x0000] {
             assert!(!is_rdna2_device_id(id), "{id:#06x} must not match RDNA 2");
         }
+    }
+}
+
+#[cfg(test)]
+mod spare_tests {
+    use super::Spare;
+
+    #[test]
+    fn drain_where_removes_only_matching_entries_and_updates_bytes() {
+        let mut spare = Spare::new();
+        assert!(spare.give((1u32, true), 4 << 20, 32 << 20).is_none());
+        assert!(spare.give((2u32, false), 256 << 10, 32 << 20).is_none());
+        assert!(spare.give((3u32, true), 4 << 20, 32 << 20).is_none());
+        assert_eq!(spare.bytes, (8 << 20) + (256 << 10));
+
+        let removed = spare.drain_where(|&(_, card)| card);
+        assert_eq!(removed.len(), 2);
+        assert_eq!(spare.bytes, 256 << 10);
+        assert_eq!(spare.take(4 << 20), None);
+        assert_eq!(spare.take(256 << 10), Some((2, false)));
+        assert_eq!(spare.bytes, 0);
     }
 }
 
