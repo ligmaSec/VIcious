@@ -8204,17 +8204,28 @@ impl<'a> Lower<'a> {
                 };
                 let r = self.s.m.bin(c, Bin::Add, a, b);
                 let carry = if name == "s_add_u32" {
-                    Some(self.s.m.cmp(c, pred::IULT, r, a))
+                    self.s.m.cmp(c, pred::IULT, r, a)
                 } else {
-                    None
+                    // Signed overflow: both operands' signs differ from the result's.
+                    let x = self.s.m.bin(c, Bin::Xor, a, r);
+                    let y = self.s.m.bin(c, Bin::Xor, b, r);
+                    self.sign_set(c, x, y)
                 };
-                (r, carry)
+                (r, Some(carry))
             }
             "s_sub_u32" | "s_sub_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
                 let r = self.s.m.bin(c, Bin::Sub, a, b);
-                let carry = (name == "s_sub_u32").then(|| self.s.m.cmp(c, pred::IULT, a, b));
-                (r, carry)
+                let carry = if name == "s_sub_u32" {
+                    self.s.m.cmp(c, pred::IULT, a, b)
+                } else {
+                    // Signed overflow: the operands' signs differ and the
+                    // result's differs from the first's.
+                    let x = self.s.m.bin(c, Bin::Xor, a, b);
+                    let y = self.s.m.bin(c, Bin::Xor, a, r);
+                    self.sign_set(c, x, y)
+                };
+                (r, Some(carry))
             }
             "s_addc_u32" | "s_subb_u32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
@@ -8377,9 +8388,6 @@ impl<'a> Lower<'a> {
                 {
                     return Ok(());
                 }
-                None if name.starts_with("s_add") || name.starts_with("s_sub") => {
-                    Val::Missing("the carry of a scalar operation")
-                }
                 None => {
                     let z = self.s.m.i32(0);
                     Val::Bit(self.s.m.cmp(c, pred::NE, r, z))
@@ -8388,6 +8396,14 @@ impl<'a> Lower<'a> {
             self.vals.insert(scc, val);
         }
         Ok(())
+    }
+
+    /// Whether the sign bit of `x & y` is set: the signed overflow test of
+    /// `s_add_i32` and `s_sub_i32`, given the operand and result signs XORed.
+    fn sign_set(&mut self, c: usize, x: V, y: V) -> V {
+        let t = self.s.m.bin(c, Bin::And, x, y);
+        let z = self.s.m.i32(0);
+        self.s.m.cmp(c, pred::SLT, t, z)
     }
 
     /// `a + b (+ cin)` or `a - b (- cin)` with the carry (borrow) out, as the
@@ -15485,69 +15501,18 @@ fn dxil_records(dxil: &[u8], mut record: impl FnMut(Option<u64>, u64, &[u64])) {
     }
 }
 
+/// Synthetic console compute programs for the lowering's tests: root constants in s0-s3
+/// (moved to v1-v4), a UAV table at s4 and an SRV table at s6.
 #[cfg(test)]
-mod rcp_tests {
-    use super::{dxil_records, rcp_rounded_bits};
+mod test_cs {
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
     use crate::{io, ir, resource, structure};
 
-    /// The rounded reciprocal, through f64: rounding twice is exact here (53 bits are more
-    /// than twice 24 and two).
-    fn rounded(a: f32) -> u32 {
-        ((1.0 / f64::from(a)) as f32).to_bits()
-    }
-
-    #[test]
-    fn a_quotient_a_few_ulps_off_is_moved_to_the_rounded_reciprocal() {
-        // The widths that went wrong (984: a 1968 wide render) and their neighbours, powers
-        // of two and their neighbours (where the reciprocal's ULP changes), the ends of the
-        // range, and a spread of others.
-        let mut values = vec![984.0f32, 992.0, 1000.0, 1.0, 2.0, 0.5, 3.0, 0.1, -7.3];
-        values.extend([1.0f32.next_up(), 2.0f32.next_down(), 2.0f32.next_up()]);
-        values.extend([f32::MIN_POSITIVE, f32::MIN_POSITIVE * 1.5, 2.0f32.powi(124) * 1.7]);
-        let mut x = 0x1234_5678u32;
-        for _ in 0..20_000 {
-            x ^= x << 13;
-            x ^= x >> 17;
-            x ^= x << 5;
-            let e = 1 + x % 251;
-            values.push(f32::from_bits(x & 0x807F_FFFF | e << 23));
-        }
-        for a in values {
-            let want = rounded(a);
-            // Every normal quotient within 2.5 ULP of `1 / a`, the ULP taken at `1 / a`
-            // (below a power of two that is half the one above, so up to 5 bit steps).
-            let exact = 1.0 / f64::from(a);
-            let ulp = f64::from_bits(exact.abs().to_bits() >> 52 << 52) / f64::from(1 << 23);
-            for off in -6i32..=6 {
-                let r = want.wrapping_add_signed(off);
-                let err = (f64::from(f32::from_bits(r)) - exact).abs();
-                if r & 0x7F80_0000 != 0 && err <= 2.5 * ulp {
-                    assert_eq!(rcp_rounded_bits(a.to_bits(), r), want, "1/{a:e}, {off} off");
-                }
-            }
-        }
-        assert_eq!(rcp_rounded_bits(984.0f32.to_bits(), 0x3A85_3409), 0x3A85_3408);
-        assert_eq!(rcp_rounded_bits(2.0f32.to_bits(), 0x3EFF_FFFB), 0x3F00_0000);
-    }
-
-    #[test]
-    fn zero_denormals_infinities_and_nans_keep_the_quotient() {
-        for a in [0.0f32, -0.0, 1e-40, f32::INFINITY, f32::NAN, 2.0f32.powi(125), f32::MAX] {
-            let r = (1.0 / a).to_bits();
-            assert_eq!(rcp_rounded_bits(a.to_bits(), r), r, "1/{a:e}");
-        }
-        // Just past the gate a quotient a step off stays off (its reciprocal is inexact).
-        let a = 1.5 * 2.0f32.powi(125);
-        let r = rounded(a) + 1;
-        assert_eq!(rcp_rounded_bits(a.to_bits(), r), r, "1/{a:e}, one off");
-    }
-
     const S_ENDPGM: u32 = 0xBF81_0000;
 
-    const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
+    pub(super) const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
         0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
     }
 
@@ -15559,11 +15524,11 @@ mod rcp_tests {
         [0x3D << 26 | 0x03 << 18 | (dst as u32) << 6 | (base as u32 >> 1), 125 << 25]
     }
 
-    const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
+    pub(super) const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
         0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | (src0 as u32 & 0x1FF)
     }
 
-    const fn vop2(op: u8, vdst: u8, vsrc1: u8, src0: u16) -> u32 {
+    pub(super) const fn vop2(op: u8, vdst: u8, vsrc1: u8, src0: u16) -> u32 {
         (op as u32) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
     }
 
@@ -15583,7 +15548,12 @@ mod rcp_tests {
 
     /// A compute program running `body` on v1-v4 (root constants) and an image load into v5,
     /// then storing v0; its DXIL.
-    fn emit_cs(body: &[u32]) -> Vec<u8> {
+    pub(super) fn emit_cs(body: &[u32]) -> Vec<u8> {
+        lower_cs(body).expect("lower")
+    }
+
+    /// [`emit_cs`], or why the lowering refused the program.
+    pub(super) fn lower_cs(body: &[u32]) -> Result<Vec<u8>, crate::ShaderError> {
         // s0..s3: root constants -> v1..v4; s4: UAV table -> s[8:11]; s6: SRV table -> s[16:23]
         let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
         words.extend_from_slice(&s_load_dwordx4(8, 4));
@@ -15650,9 +15620,66 @@ mod rcp_tests {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh_stride: 0,
-        })
-        .expect("lower");
-        lowered.dxil
+        })?;
+        Ok(lowered.dxil)
+    }
+}
+
+#[cfg(test)]
+mod rcp_tests {
+    use super::test_cs::{emit_cs, vop1, vop2};
+    use super::{dxil_records, rcp_rounded_bits};
+
+    /// The rounded reciprocal, through f64: rounding twice is exact here (53 bits are more
+    /// than twice 24 and two).
+    fn rounded(a: f32) -> u32 {
+        ((1.0 / f64::from(a)) as f32).to_bits()
+    }
+
+    #[test]
+    fn a_quotient_a_few_ulps_off_is_moved_to_the_rounded_reciprocal() {
+        // The widths that went wrong (984: a 1968 wide render) and their neighbours, powers
+        // of two and their neighbours (where the reciprocal's ULP changes), the ends of the
+        // range, and a spread of others.
+        let mut values = vec![984.0f32, 992.0, 1000.0, 1.0, 2.0, 0.5, 3.0, 0.1, -7.3];
+        values.extend([1.0f32.next_up(), 2.0f32.next_down(), 2.0f32.next_up()]);
+        values.extend([f32::MIN_POSITIVE, f32::MIN_POSITIVE * 1.5, 2.0f32.powi(124) * 1.7]);
+        let mut x = 0x1234_5678u32;
+        for _ in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            let e = 1 + x % 251;
+            values.push(f32::from_bits(x & 0x807F_FFFF | e << 23));
+        }
+        for a in values {
+            let want = rounded(a);
+            // Every normal quotient within 2.5 ULP of `1 / a`, the ULP taken at `1 / a`
+            // (below a power of two that is half the one above, so up to 5 bit steps).
+            let exact = 1.0 / f64::from(a);
+            let ulp = f64::from_bits(exact.abs().to_bits() >> 52 << 52) / f64::from(1 << 23);
+            for off in -6i32..=6 {
+                let r = want.wrapping_add_signed(off);
+                let err = (f64::from(f32::from_bits(r)) - exact).abs();
+                if r & 0x7F80_0000 != 0 && err <= 2.5 * ulp {
+                    assert_eq!(rcp_rounded_bits(a.to_bits(), r), want, "1/{a:e}, {off} off");
+                }
+            }
+        }
+        assert_eq!(rcp_rounded_bits(984.0f32.to_bits(), 0x3A85_3409), 0x3A85_3408);
+        assert_eq!(rcp_rounded_bits(2.0f32.to_bits(), 0x3EFF_FFFB), 0x3F00_0000);
+    }
+
+    #[test]
+    fn zero_denormals_infinities_and_nans_keep_the_quotient() {
+        for a in [0.0f32, -0.0, 1e-40, f32::INFINITY, f32::NAN, 2.0f32.powi(125), f32::MAX] {
+            let r = (1.0 / a).to_bits();
+            assert_eq!(rcp_rounded_bits(a.to_bits(), r), r, "1/{a:e}");
+        }
+        // Just past the gate a quotient a step off stays off (its reciprocal is inexact).
+        let a = 1.5 * 2.0f32.powi(125);
+        let r = rounded(a) + 1;
+        assert_eq!(rcp_rounded_bits(a.to_bits(), r), r, "1/{a:e}, one off");
     }
 
     /// Binary operations in the emitted function (FUNCTION_BLOCK `INST_BINOP` records): the
@@ -15692,6 +15719,82 @@ mod rcp_tests {
         assert!(iflag <= plain + 2, "v_rcp_iflag_f32: {iflag} vs {plain}");
         let k = madak - madak_plain;
         assert_eq!(k, CORRECTION, "ceil(x * rcp(y) + k): {madak} vs {madak_plain}");
+    }
+}
+
+/// SCC of the signed scalar adds (`s_add_i32`, `s_sub_i32`, `s_addk_i32`): their signed
+/// overflow (GFX10 ISA), which a later instruction may read like any other SCC.
+#[cfg(test)]
+mod scalar_scc_tests {
+    use super::test_cs::{lower_cs, vop1};
+
+    const fn sop2(opcode: u32, dst: u32, src0: u32, src1: u32) -> u32 {
+        0x8000_0000 | opcode << 23 | dst << 16 | src1 << 8 | src0
+    }
+
+    const fn sopk(opcode: u32, dst: u32, imm: u16) -> u32 {
+        0xB000_0000 | opcode << 23 | dst << 16 | imm as u32
+    }
+
+    /// `make` sets SCC; `s_cselect_b32 s5, 1, 0` reads it and v0 = s5 is stored.
+    fn assert_translates(what: &str, make: &[u32]) {
+        const S_CSELECT_B32: u32 = 0x0a;
+        let mut body = make.to_vec();
+        // 129: the inline constant 1, 128: 0.
+        body.push(sop2(S_CSELECT_B32, 5, 129, 128));
+        body.push(vop1(0x01, 0, 5));
+        if let Err(e) = lower_cs(&body) {
+            panic!("{what} followed by a read of its SCC: {e}");
+        }
+    }
+
+    #[test]
+    fn signed_scalar_add_sets_scc() {
+        const S_ADD_I32: u32 = 0x02;
+        assert_translates("s_add_i32", &[sop2(S_ADD_I32, 4, 0, 1)]);
+    }
+
+    #[test]
+    fn signed_scalar_sub_sets_scc() {
+        const S_SUB_I32: u32 = 0x03;
+        assert_translates("s_sub_i32", &[sop2(S_SUB_I32, 4, 0, 1)]);
+    }
+
+    #[test]
+    fn signed_scalar_addk_sets_scc() {
+        const S_ADDK_I32: u32 = 0x0f;
+        // s_mov_b32 s4, s0; s_addk_i32 s4, 0x8000
+        assert_translates("s_addk_i32", &[0xBE80_0300 | 4 << 16, sopk(S_ADDK_I32, 4, 0x8000)]);
+    }
+
+    /// The emitted test, `((a ^ r) & (b ^ r)) < 0` for an add and `((a ^ b) & (a ^ r)) < 0`
+    /// for a subtraction (`r` the wrapped result), against Rust's own overflow on the values
+    /// around the edges.
+    #[test]
+    fn overflow_rule_matches_wrapping_arithmetic() {
+        let edges = [
+            0,
+            1,
+            2,
+            -1,
+            -2,
+            i32::MAX,
+            i32::MAX - 1,
+            i32::MIN,
+            i32::MIN + 1,
+            0x4000_0000,
+            -0x4000_0000,
+            -0x8000,
+            0x7FFF,
+        ];
+        for a in edges {
+            for b in edges {
+                let r = a.wrapping_add(b);
+                assert_eq!((a ^ r) & (b ^ r) < 0, a.checked_add(b).is_none(), "{a} + {b}");
+                let r = a.wrapping_sub(b);
+                assert_eq!((a ^ b) & (a ^ r) < 0, a.checked_sub(b).is_none(), "{a} - {b}");
+            }
+        }
     }
 }
 
