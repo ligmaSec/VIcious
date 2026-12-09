@@ -5,7 +5,7 @@
 use std::ffi::{c_char, c_void};
 
 use super::xgameruntime::{
-    Guid, HRESULT, Interface, Methods, NOT_SUPPORTED, Object, add_ref, missing, put, text,
+    Guid, HRESULT, Interface, Methods, NOT_SUPPORTED, Object, S_OK, add_ref, missing, put, text,
 };
 
 /// HDR mode; asked for with this interface id since 2020.
@@ -151,13 +151,72 @@ fn last_error() -> HRESULT {
     (0x8007_0000 | (code & 0xffff)) as i32
 }
 
-// shortcut: screenshots fail as if capture were unavailable. Taking one needs
-// a hook in the GPU side: the last presented frame read back as BGRA8 (size,
-// row pitch, bytes) on request, e.g. `larp_gpu::last_frame() ->
-// Option<Frame>`, copied from the back buffer after `PresentX`.
-extern "system" fn take_screenshot(_: This, _user: *const c_void, _result: *mut c_void) -> HRESULT {
-    tracing::debug!("screenshot: not taken");
-    NOT_SUPPORTED
+/// `XAppCaptureTakeScreenshotResult`: the shot's local id, then the
+/// formats it is kept in (`XAppCaptureScreenshotFormatFlag`). 252 bytes:
+/// the title's one caller (0x14223C9B0, a callback 0x14223C950 registers)
+/// has it at the top of its frame, 252 bytes below its saved registers.
+#[repr(C)]
+struct ScreenshotResult {
+    local_id: [u8; 250],
+    formats: u16,
+}
+const _: () = assert!(size_of::<ScreenshotResult>() == 252 && std::mem::offset_of!(ScreenshotResult, formats) == 250);
+
+/// `XAppCaptureScreenshotFormatFlag::SDR`.
+const SDR: u16 = 1;
+
+/// `XAppCaptureTakeScreenshot(user, result)`, which photo mode's shutter
+/// calls. The picture shown two presents from now is saved whole as
+/// `photo_<date>_<time>_<ms>.png` (`larp_gpu::capture::photo`) in
+/// [`photo_folder`]; the local id is the file's name and the format SDR,
+/// as the picture is saved (an HDR10 screen's rolled off to SDR). The
+/// title keeps only the result code: when this failed, it said it could
+/// not save the photo. One is taken at a time: while an earlier one is
+/// still to be saved this fails with [`PHOTO_BUSY`] and takes nothing.
+/// Not the console's capture gallery: the title's own photo gallery does
+/// not list these.
+extern "system" fn take_screenshot(_: This, _user: *const c_void, result: *mut ScreenshotResult) -> HRESULT {
+    if result.is_null() {
+        return super::xasync::E_INVALIDARG;
+    }
+    let name = format!("photo_{}.png", local_stamp());
+    let path = photo_folder().join(&name);
+    if !larp_gpu::capture::photo(path.clone()) {
+        tracing::warn!("screenshot: not taken, an earlier one is still being saved");
+        return PHOTO_BUSY;
+    }
+    tracing::info!(path = %path.display(), "screenshot: taken, the picture two presents from now");
+    let mut out = ScreenshotResult { local_id: [0; 250], formats: SDR };
+    let id = &name.as_bytes()[..name.len().min(out.local_id.len() - 1)];
+    out.local_id[..id.len()].copy_from_slice(id);
+    // SAFETY: checked non-null; the title passes room for the result.
+    unsafe { result.write_unaligned(out) };
+    S_OK
+}
+
+/// A screenshot asked for while an earlier one is still to be saved
+/// (`HRESULT_FROM_WIN32(ERROR_BUSY)`): the title says the photo was not
+/// saved, as it is not.
+const PHOTO_BUSY: HRESULT = 0x8007_00AA_u32 as i32;
+
+/// Where screenshots go: `LARP_PHOTO_DIR`, else `screenshots` beside the
+/// title's saves (`crate::runtime::Title::screenshots`).
+fn photo_folder() -> std::path::PathBuf {
+    match std::env::var_os("LARP_PHOTO_DIR").filter(|d| !d.is_empty()) {
+        Some(dir) => std::path::PathBuf::from(dir),
+        None => crate::runtime::title().screenshots(),
+    }
+}
+
+/// The local time as `<date>_<time>_<milliseconds>`.
+fn local_stamp() -> String {
+    let mut t = windows_sys::Win32::Foundation::SYSTEMTIME::default();
+    // SAFETY: a plain query into a structure of ours.
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
+    format!(
+        "{:04}{:02}{:02}_{:02}{:02}{:02}_{:03}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
+    )
 }
 
 static HDR_VTABLE: Methods<5> = Methods([

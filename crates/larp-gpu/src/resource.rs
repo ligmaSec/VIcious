@@ -1948,6 +1948,19 @@ impl HostTexture {
         }
     }
 
+    /// The layout of subresource `subresource` (by its index) after the
+    /// lists submitted so far; `None` past its last one.
+    pub(crate) fn layout_of(&self, subresource: u32) -> Option<u32> {
+        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        if layouts.each.is_empty() {
+            let [mips, slices, planes] = self.shape;
+            let count = mips.checked_mul(slices).and_then(|n| n.checked_mul(planes));
+            count.is_some_and(|n| subresource < n).then_some(layouts.all)
+        } else {
+            layouts.each.get(subresource as usize).copied()
+        }
+    }
+
     /// A barrier of the title's in a list now submitted leaves the
     /// subresources `sub` (a barrier's range) in host layout `layout`.
     pub(crate) fn stated(&self, sub: [u32; 6], layout: u32) {

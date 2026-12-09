@@ -111,6 +111,12 @@ impl Title {
         self.storage.with_file_name("saves")
     }
 
+    /// Where the title's screenshots go (`XAppCaptureTakeScreenshot`,
+    /// `crate::modules::display`): beside the saves.
+    pub fn screenshots(&self) -> PathBuf {
+        self.storage.with_file_name("screenshots")
+    }
+
     /// The layer's settings file for the title (`crate::settings`): beside
     /// the saves.
     pub fn settings_file(&self) -> PathBuf {
