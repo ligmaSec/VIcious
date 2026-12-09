@@ -229,31 +229,28 @@ pub(crate) fn run() {
 
         let mut actuator_frame = [0u8; BT_ACTUATORS];
         actuator.frame(&mixed, &mut actuator_frame);
-        // The same state the writer thread would send, so these reports cannot
-        // overwrite the title's trigger effects, motors or light bar.
-        let state = sony_pad::dualsense_state_block();
-
-        let written = match enc.encode(&frames, BT_OPUS_FRAMES, &mut opus) {
-            Ok(n) if n == SPEAKER_BYTES => {
-                let report = build_report(&mut counters, &opus[..n], &actuator_frame, &state);
-                sony_pad::write_all(handle, &report)
-            }
+        const SILENCE: &[u8] = &[0u8; SPEAKER_BYTES];
+        let speaker = match enc.encode(&frames, BT_OPUS_FRAMES, &mut opus) {
+            Ok(n) if n == SPEAKER_BYTES => &opus[..],
             Ok(n) => {
                 tracing::warn!(
                     bytes = n,
                     "bt-audio: the encoder did not fill the packet; the pad gets silence"
                 );
-                let report =
-                    build_report(&mut counters, &[0u8; SPEAKER_BYTES], &actuator_frame, &state);
-                sony_pad::write_all(handle, &report)
+                SILENCE
             }
             Err(e) => {
                 tracing::warn!(error = ?e, "bt-audio: Opus encode failed; the pad gets silence");
-                let report =
-                    build_report(&mut counters, &[0u8; SPEAKER_BYTES], &actuator_frame, &state);
-                sony_pad::write_all(handle, &report)
+                SILENCE
             }
         };
+        // The state the writer thread last sent, taken and written with the
+        // writer held off, so these reports cannot overwrite the title's
+        // trigger effects, motors or light bar, nor undo a newer report.
+        let written = sony_pad::with_dualsense_state_block(|state| {
+            let report = build_report(&mut counters, speaker, &actuator_frame, state);
+            sony_pad::write_all(handle, &report)
+        });
         if !written {
             failed = true;
             break;

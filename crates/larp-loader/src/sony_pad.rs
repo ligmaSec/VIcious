@@ -208,9 +208,12 @@ static STOPPING: AtomicBool = AtomicBool::new(false);
 static SHUTDOWN_RAN: AtomicBool = AtomicBool::new(false);
 static STARTED: Once = Once::new();
 static PAD_GEN: AtomicU64 = AtomicU64::new(0);
-/// What the writer thread last put in a report: the output after the feedback
-/// switch, and the motor levels after the hold.
-static SENT: Mutex<Option<(Output, u8, u8)>> = Mutex::new(None);
+/// What the writer thread last put in a report, for the pad generation it
+/// wrote to: the output after the feedback switch, and the motor levels after
+/// the hold. The writer holds this lock while it writes, and so does
+/// [`with_dualsense_state_block`], so the two writers' reports go out in the
+/// order their state was taken.
+static SENT: Mutex<Option<(u64, Output, u8, u8)>> = Mutex::new(None);
 
 fn running_under_wine() -> bool {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
@@ -728,29 +731,36 @@ fn build_dualsense_common(
 /// effect slots valid with nothing in them wipes an effect the title set a
 /// moment earlier and never re-sends it: the resistive triggers and the
 /// adaptive throttle die.
-pub(crate) fn dualsense_state_block() -> [u8; 47] {
+///
+/// `f` gets the block and runs with the writer thread held off, so a report it
+/// writes cannot land after a newer one from the writer.
+pub(crate) fn with_dualsense_state_block<R>(f: impl FnOnce(&[u8; 47]) -> R) -> R {
     let (wanted, stopping) = {
         let s = OUT.0.lock().unwrap_or_else(|e| e.into_inner());
         (s.wanted, s.stopping)
     };
-    let sent = *SENT.lock().unwrap_or_else(|e| e.into_inner());
-    let (out, low, high) = match sent {
-        // The writer has not sent yet: what it would send, without the hold.
-        None => {
+    let sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
+    let (out, low, high) = match *sent {
+        Some((generation, out, low, high)) if generation == PAD_GEN.load(Ordering::Relaxed) => {
+            (Output { light_bar: wanted.light_bar, ..out }, low, high)
+        }
+        // The writer has not sent to this pad yet: what it would send, without
+        // the hold.
+        _ => {
             let r = if feedback() { RUMBLE.load(Ordering::Relaxed) } else { 0 };
             (with_feedback(wanted, feedback()), ((r >> 8) & 0xFF) as u8, (r & 0xFF) as u8)
         }
-        Some((out, low, high)) => (Output { light_bar: wanted.light_bar, ..out }, low, high),
     };
     let (low, high) = if stopping { (0, 0) } else { (low, high) };
-    build_dualsense_common(
+    let block = build_dualsense_common(
         &out,
         low,
         high,
         true,
         HAPTICS_ACTIVE.load(Ordering::Relaxed),
         SPEAKER_ROUTING.load(Ordering::Relaxed),
-    )
+    );
+    f(&block)
 }
 
 pub fn build_ds4_usb_report(out: &Output, low: u8, high: u8, send_rumble: bool) -> Option<[u8; 32]> {
@@ -1292,6 +1302,7 @@ fn writer_thread() {
                     handle = Some(h);
                     last_low = 0;
                     last_high = 0;
+                    held = [(0, None); 2];
                     need_initial_stop = true;
                     announced_missing = false;
                     let (lock, _) = &*OUT;
@@ -1320,7 +1331,8 @@ fn writer_thread() {
             let now = Instant::now();
             let wanted = [((r >> 8) & 0xFF) as u8, (r & 0xFF) as u8];
             let hold = rumble_hold();
-            let (low, high) = if stopping {
+            // Stopping or feedback off: the motors stop now, not after the hold.
+            let (low, high) = if stopping || !feedback {
                 held = [(0, None); 2];
                 (0, 0)
             } else {
@@ -1336,6 +1348,7 @@ fn writer_thread() {
             let was_rumbling = last_low != 0 || last_high != 0;
             let rumble_changed = low != last_low || high != last_high || need_initial_stop;
             let force_stop = need_initial_stop || stopping || (was_rumbling && low == 0 && high == 0);
+            let mut sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
             if !write_hid_report(
                 h,
                 dev.kind,
@@ -1356,8 +1369,9 @@ fn writer_thread() {
                 last_low = low;
                 last_high = high;
                 need_initial_stop = false;
-                *SENT.lock().unwrap_or_else(|e| e.into_inner()) = Some((out, low, high));
+                *sent = Some((bound_gen, out, low, high));
             }
+            drop(sent);
         }
 
         if stopping {
