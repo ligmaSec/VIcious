@@ -1614,6 +1614,18 @@ mod tests {
         let _ = std::fs::remove_file(&s.path);
     }
 
+    /// Puts the layer's stand-ins (`TEST_XESS_RUN`, `TEST_MOST`) back to
+    /// none when dropped, so a test that sets them leaves nothing behind
+    /// for the next one on its thread, even when it fails.
+    struct StandIns;
+
+    impl Drop for StandIns {
+        fn drop(&mut self) {
+            super::super::TEST_XESS_RUN.set(None);
+            super::super::TEST_MOST.set(None);
+        }
+    }
+
     /// Option `key`'s choice `text` as the file's value and this run's.
     fn set(s: &mut State, key: &str, text: &str) -> usize {
         let o = option(s, key);
@@ -1630,6 +1642,7 @@ mod tests {
 
     #[test]
     fn a_generator_switch_to_or_from_xess_is_saved_for_the_next_start() {
+        let _stand_ins = StandIns;
         on_card(AMD, false);
         // A run that started with FSR: XeSS is saved, FSR goes on.
         super::super::TEST_XESS_RUN.set(Some(Some(false)));
@@ -1682,6 +1695,7 @@ mod tests {
 
     #[test]
     fn frame_generation_offers_no_more_than_the_running_generator_makes() {
+        let _stand_ins = StandIns;
         on_card(AMD, false);
         let mut s = fresh("most-generated");
         // Before the generator is known: every count.
