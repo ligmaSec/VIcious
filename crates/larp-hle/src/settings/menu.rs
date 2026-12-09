@@ -733,6 +733,13 @@ fn change(s: &mut State, o: usize, to: Pick) {
         start_only.then(|| "Saved for next start; restart before loading a save with DLCs enabled.".to_owned());
 }
 
+/// Where the editor of option `o` is at place `e`: `3/4`, of as many
+/// places as it cycles through ([`act_on`]: its picks, after its custom
+/// value where it has one).
+fn edit_step(o: &Opt, e: usize) -> String {
+    format!("{}/{}", e + 1, picks(o).len() + usize::from(o.custom_wanted.is_some()))
+}
+
 /// The value of option `o` on its row: the file's, and where it is for the
 /// next start only and this run keeps another (`super::restart_bound`),
 /// `next start` after it, the value clipped to leave it room up to the
@@ -1198,13 +1205,12 @@ fn show(s: &State) {
                     None => opt.wanted_text(),
                     Some(p) => opt.text(p),
                 };
-                let total_choices = opt.def.choices.len() + 1 + usize::from(opt.custom_wanted.is_some());
                 let val_clipped = clip(&edit_text, 18);
                 let val_len = val_clipped.chars().count() as u16;
                 spans.push(span(VALUE_AT, "<", Tone::Rgb([239, 68, 68])));
                 spans.push(span(VALUE_AT + 2, val_clipped, Tone::Heading));
                 spans.push(span(VALUE_AT + 3 + val_len, ">", Tone::Rgb([239, 68, 68])));
-                let step = format!(" {}/{}", e + 1, total_choices);
+                let step = format!(" {}", edit_step(opt, e));
                 let step_at = VALUE_AT + 4 + val_len;
                 if step_at + step.len() as u16 <= WHEN_AT + 2 {
                     spans.push(span(step_at, step, Tone::Dim));
@@ -1510,6 +1516,7 @@ mod tests {
         s.menu.cursor[page] = list.iter().position(|&i| i == o).unwrap();
         act_on(&mut s, CONFIRM);
         assert_eq!(s.menu.edit, Some(0));
+        assert_eq!(edit_step(&s.opts[o], 0), "1/4", "of the picks it cycles, not of every choice");
         let mut seen = Vec::new();
         for _ in 0..4 {
             seen.push(s.opts[o].text(pick_at(&s.opts[o], s.menu.edit.unwrap()).unwrap()));
@@ -1697,6 +1704,7 @@ mod tests {
         s.menu.cursor[page] = on_page(&s, page).iter().position(|&i| i == o).unwrap();
         act_on(&mut s, CONFIRM);
         assert_eq!(s.opts[o].text(pick_at(&s.opts[o], s.menu.edit.unwrap()).unwrap()), "2x");
+        assert_eq!(edit_step(&s.opts[o], s.menu.edit.unwrap()), "3/3");
         act_on(&mut s, RIGHT);
         assert_eq!(s.menu.edit, Some(0), "three picks, then round again");
         act_on(&mut s, BACK);
