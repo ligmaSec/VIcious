@@ -2296,7 +2296,7 @@ fn create() -> windows::core::Result<Host> {
                     .iter()
                     .map(|h| format!("{h:016x}"))
                     .collect::<Vec<_>>(),
-                "host device: AMD GPU detected (RDNA 2 workarounds: LARP_HEAP_FIRST_LANE, LARP_HEAP_NONUNIFORM)"
+                "host device: AMD GPU detected (AMD/RDNA 2 workarounds: LARP_HEAP_FIRST_LANE, LARP_HEAP_NONUNIFORM)"
             );
         }
         if crate::barriers::pfp_sync() {

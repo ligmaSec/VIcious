@@ -107,7 +107,7 @@ Optional environment variables:
   RDNA2_MESA_FIX=rollback|patch|ignore Non-interactive choice for RDNA2 on unpatched Mesa 26.3+:
                                        rollback (build per-game RADV 26.2.6), patch (build per-game
                                        patched RADV), or ignore (save SHA-256 and silence prompt)
-  HEAP_FIRST_LANE=1|0                  RDNA2 pixel-shader heap index WaveReadLaneFirst override
+  HEAP_FIRST_LANE=1|0                  AMD pixel-shader heap index WaveReadLaneFirst override
                                        (default: on on AMD RDNA2, off elsewhere)
   HEAP_NONUNIFORM=default|off|<hashes> Compute shaders whose heap indices are marked non-uniform
                                        (default: 3e28ebd6128bd351 on AMD RDNA2; e.g.

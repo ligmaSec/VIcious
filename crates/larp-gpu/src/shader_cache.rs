@@ -158,7 +158,7 @@ fn build() -> &'static [u8; 32] {
         hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
         hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
         // And whether the host runs waves of 32 (wave64 programs are made
-        // for them then), whether RDNA 2 pixel heap-index scalarization is
+        // for them then), whether AMD pixel heap-index scalarization is
         // active, whether rounded reciprocals are corrected (not on AMD) and
         // whether halves are rounded natively (`LARP_NATIVE_F16` on a host with them)
         // and whether packed halves travel packed (`LARP_PACKED_HALVES` on a host with

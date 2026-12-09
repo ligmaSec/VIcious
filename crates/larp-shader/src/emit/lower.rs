@@ -2652,25 +2652,34 @@ pub fn set_host_rdna2(on: bool) {
 
 /// Whether a pixel shader heap index that is not marked non-uniform is read as one value for the
 /// wave (`WaveReadLaneFirst`) before its handle is made ([`super::shader::Shader::heap_handle`]):
-/// on by default on [`set_host_rdna2`] AMD hosts, else off; `LARP_HEAP_FIRST_LANE=0|1` overrides.
+/// on by default on [`set_host_amd`] AMD hosts, else off; `LARP_HEAP_FIRST_LANE=0|1` overrides.
 ///
-/// Why: AMD's Windows driver for RDNA 2 (amdxc64, GFX10.3) makes a wrong address from
-/// `createHandleFromHeap` with an index loaded per lane inside a pixel program's divergent
-/// code (the quad's live lanes, `quad_live`): the card faults inside the view heap's range
-/// although the index is clamped, a page fault outside every resource ("device hung" seconds
-/// into the world). Read as one value it is a scalar there. Found and measured on an
-/// RX 6750 XT by a tester (the pixel programs drawn with the indirect mesh draws that fault).
-/// An index without the non-uniform mark is the same in every lane by D3D12's rules, so this
+/// Why:
+/// 1. In pixel shaders, [`Lower::helper_reads_own`] wraps non-waterfall `v_readfirstlane_b32`
+///    results in `select(isHelperLane(), own, first)`, making helper lanes diverge from live lanes
+///    in indices passed to `createHandleFromHeap(..., nonuniform=false)`. On AMD GPUs (RDNA 2/3/4,
+///    both RADV/ACO and amdxc64), lowering an unmarked dynamic heap index reads lane 0 of raw
+///    `EXEC` (which includes helper lanes in WQM), causing the entire wave to fetch helper lane
+///    0's descriptor slot (a buffer `V#` read as a `T#` or null slot 0 -> `TCP` page faults).
+///    `WaveReadLaneFirst` skips helper lanes and broadcasts the first live lane's uniform index.
+/// 2. AMD's Windows driver for RDNA 2 (amdxc64, GFX10.3) also makes a wrong address from
+///    `createHandleFromHeap` with an index loaded per lane inside a pixel program's divergent
+///    code (the quad's live lanes, `quad_live`).
+/// An index without the non-uniform mark is the same in every live lane by D3D12's rules, so this
 /// changes no result where the rules hold.
-pub fn heap_first_lane() -> bool {
-    match std::env::var("LARP_HEAP_FIRST_LANE").ok().as_deref().map(str::trim) {
+fn resolve_heap_first_lane(env: Option<&str>, is_amd: bool) -> bool {
+    match env.map(str::trim) {
         Some("1") => true,
         Some("0") => false,
-        _ => {
-            HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
-                && HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
-        }
+        _ => is_amd,
     }
+}
+
+pub fn heap_first_lane() -> bool {
+    resolve_heap_first_lane(
+        std::env::var("LARP_HEAP_FIRST_LANE").ok().as_deref(),
+        HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed),
+    )
 }
 
 /// Programs whose every non-constant heap index is marked non-uniform (`NonUniformResourceIndex`)
@@ -2740,8 +2749,22 @@ fn parse_heap_nonuniform(value: &str, host: Vec<u64>, forced: &[u64]) -> Vec<u64
 #[cfg(test)]
 mod heap_nonuniform_tests {
     use super::parse_heap_nonuniform as parse;
+    use super::resolve_heap_first_lane;
     const A: u64 = 0x3e28_ebd6_128b_d351;
     const B: u64 = 0x3e7c_51f5_a390_d0f0;
+
+    #[test]
+    fn heap_first_lane_defaults_to_all_amd_and_respects_override() {
+        assert!(resolve_heap_first_lane(None, true));
+        assert!(!resolve_heap_first_lane(None, false));
+        assert!(resolve_heap_first_lane(Some("1"), false));
+        assert!(!resolve_heap_first_lane(Some("0"), true));
+        assert!(resolve_heap_first_lane(Some(" 1 "), false));
+        assert!(!resolve_heap_first_lane(Some(" 0 "), true));
+        // Unrecognized value falls back to host default.
+        assert!(resolve_heap_first_lane(Some("auto"), true));
+        assert!(!resolve_heap_first_lane(Some("auto"), false));
+    }
 
     #[test]
     fn default_and_off() {

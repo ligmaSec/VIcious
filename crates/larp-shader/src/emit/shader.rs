@@ -724,11 +724,11 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
-        // On AMD RDNA 2 (`super::lower::heap_first_lane`): in a pixel program, an index
+        // On AMD (`super::lower::heap_first_lane`): in a pixel program, an index
         // without the non-uniform mark is read as one value for the wave first, ahead of
-        // the clamps below, so the driver makes the handle from a scalar (measured on an
-        // RX 6750 XT: the pixel programs drawn with the indirect mesh draws that faulted;
-        // nothing for a constant). Other programs are left as they are: there such an index
+        // the clamps below, so helper lanes (which `helper_reads_own` may have given a
+        // different value) are excluded and the driver makes the handle from a scalar
+        // (nothing for a constant). Other programs are left as they are: there such an index
         // is often a lane's own (a compute program's thread), and the first lane's value
         // gave the other lanes a wrong view (compute 3e28ebd6128bd351 faulted on an
         // RX 6650 XT); marking those non-uniform instead made AMD's shader compiler crash
