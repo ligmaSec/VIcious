@@ -2075,6 +2075,23 @@ pub fn set_host_amd(on: bool) {
     HOST_IS_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether a reciprocal a rounding reads soon after is corrected to the correctly rounded
+/// value ([`Lower::rcp_quantized`], [`Lower::rcp_rounded`]): by default on hosts that are not
+/// AMD, off on AMD; `LARP_RCP_ROUNDED=0|1` overrides.
+///
+/// Why: on an AMD host under RADV the DXIL divide `1.0 / a` (no fast-math flags, so exact in
+/// SPIR-V) is lowered by NIR to `1.0 * rcp(a)`, which ACO emits as the console's own `V_RCP_F32`
+/// times 1.0, an exact product: the plain translation already gives the console's result there,
+/// and a correction could only move it off by an ULP. Another vendor's divide is its own
+/// (NVIDIA's `1/984` is one ULP high), which is what the correction is for.
+pub fn rcp_rounded() -> bool {
+    match std::env::var("LARP_RCP_ROUNDED").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => !HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
 /// Tells the translator whether the host GPU is AMD RDNA 2 (GFX10.3): matched
 /// either by PCI device ID (RX 6000 / W6000 / RDNA 2 APUs, including Linux RADV
 /// where vkd3d-proton reports byte offset views) or by lacking byte offset views
@@ -5162,6 +5179,120 @@ impl<'a> Lower<'a> {
         )
     }
 
+    /// Whether a rounding to a whole number ([`RCP_QUANTIZERS`]) reads the reciprocal `inst`
+    /// writes after at most [`RCP_QUANT_DEPTH`] float multiplies or adds ([`RCP_CARRIERS`]);
+    /// moves, selects and phis count none. Only there is a quotient one ULP off a whole step
+    /// off (the title's `ceil(w * rcp(w / 2))`); elsewhere it stays one ULP, which is not worth
+    /// [`Self::rcp_rounded`]'s cost in every shader.
+    // shortcut: not followed, so left one ULP off where the host is: float compares
+    // (`x * rcp(y) >= k` steps as `ceil` does), two carriers or more before the rounding, a
+    // clamp (`v_med3_f32`) before it, the reciprocal as `v_mac`/`v_fmac`'s accumulator, and a
+    // select with a modifier on either input.
+    fn rcp_quantized(&self, inst: &Inst) -> bool {
+        let p = self.x.p;
+        let r = &self.readers;
+        let mut best: HashMap<Value, u32> = HashMap::new();
+        let mut work: Vec<(Value, u32)> =
+            inst.writes.iter().filter(|w| matches!(w.0, Reg::V(_))).map(|w| (w.1, 0)).collect();
+        while let Some((val, depth)) = work.pop() {
+            if best.get(&val).is_some_and(|&d| d <= depth) {
+                continue;
+            }
+            best.insert(val, depth);
+            for &phi in r.phis.get(&val).into_iter().flatten() {
+                work.push((phi, depth));
+            }
+            for &(b, i) in r.insts.get(&val).into_iter().flatten() {
+                let u = &p.blocks[b].insts[i];
+                let operands = crate::ir::operand_reads(p, u);
+                let regs: Vec<Reg> = u
+                    .reads
+                    .iter()
+                    .filter(|rd| rd.1 == val && operands.contains(&rd.0))
+                    .map(|rd| rd.0)
+                    .collect();
+                if regs.is_empty() {
+                    continue;
+                }
+                if RCP_QUANTIZERS.contains(&u.name()) {
+                    return true;
+                }
+                let next = if is_type_neutral_passthrough(u, &regs) {
+                    depth
+                } else if RCP_CARRIERS.contains(&u.name()) && depth < RCP_QUANT_DEPTH {
+                    depth + 1
+                } else {
+                    continue;
+                };
+                for &(wr, w) in &u.writes {
+                    if matches!(wr, Reg::V(_) | Reg::S(_)) {
+                        work.push((w, next));
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// `r`, the host's quotient `1 / a` (within a few ULP), moved to the reciprocal rounded
+    /// to nearest. With `a = ma * 2^i` and `r = mr * 2^j` (24-bit mantissas, the hidden bit
+    /// set), `ma * mr` is near 2^46 or 2^47, both multiples of 2^32, so its low 32 bits
+    /// taken as signed are `d`, the product's distance from that power of two, exactly. One
+    /// ULP of `r` moves `d` by `ma`, so `d / ma` (taken as `d` times `r` scaled to `1 / ma`,
+    /// powers of two only) estimates how many ULPs `r` is off; `r` steps back by that, rounded,
+    /// and one check then takes the last step: `r` is the rounded reciprocal where
+    /// `|2d| < ma` (never equal: `1 / a` is not a midpoint). The estimate is within a ULP even
+    /// when `r` sits across a power of two from the answer. `a` outside exponents 1..=251
+    /// (zero, denormals, infinities, NaN, and those whose reciprocal is near or below the
+    /// smallest normal, where the host may flush it) keeps the quotient as it is
+    /// ([`rcp_rounded_bits`] is the same on the CPU).
+    fn rcp_rounded(&mut self, a: V, r: V) -> V {
+        let c = self.cur;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let ab = self.as_int(a);
+        let r0 = self.as_int(r);
+        let (frac, hidden) = (k(self, 0x7F_FFFF), k(self, 0x80_0000));
+        let (zero, one, k23, k255) = (k(self, 0), k(self, 1), k(self, 23), k(self, 255));
+        let ma = self.s.m.bin(c, Bin::And, ab, frac);
+        let ma = self.s.m.bin(c, Bin::Or, ma, hidden);
+        let e = self.s.m.bin(c, Bin::LShr, ab, k23);
+        let e = self.s.m.bin(c, Bin::And, e, k255);
+        let e1 = self.s.m.bin(c, Bin::Sub, e, one);
+        let top = k(self, RCP_EXP_MAX - 1);
+        let normal = self.s.m.cmp(c, pred::IULE, e1, top);
+        let mr = self.s.m.bin(c, Bin::And, r0, frac);
+        let mr = self.s.m.bin(c, Bin::Or, mr, hidden);
+        let d = self.s.m.bin(c, Bin::Mul, ma, mr);
+        // `1 / ma` = |r| * 2^(e - 127) * 2^-23; `a`'s exponent bits as a float are 2^(e - 127)
+        let (abs, exp) = (k(self, 0x7FFF_FFFF), k(self, 0x7F80_0000));
+        let inv = self.s.m.bin(c, Bin::And, r0, abs);
+        let inv = self.as_float(inv);
+        let scale = self.s.m.bin(c, Bin::And, ab, exp);
+        let scale = self.as_float(scale);
+        let inv = self.s.m.bin(c, Bin::Mul, inv, scale);
+        let ulp = self.s.m.f32(0x3400_0000);
+        let inv = self.s.m.bin(c, Bin::Mul, inv, ulp);
+        let df = self.s.m.cast(c, Cast::SiToFp, d, self.s.t.f32);
+        let off = self.s.m.bin(c, Bin::Mul, df, inv);
+        let off = self.unary(26, off);
+        let off = self.s.m.cast(c, Cast::FpToSi, off, self.s.t.i32);
+        let rb = self.s.m.bin(c, Bin::Sub, r0, off);
+        let mr = self.s.m.bin(c, Bin::And, rb, frac);
+        let mr = self.s.m.bin(c, Bin::Or, mr, hidden);
+        let d = self.s.m.bin(c, Bin::Mul, ma, mr);
+        let d2 = self.s.m.bin(c, Bin::Shl, d, one);
+        let nma = self.s.m.bin(c, Bin::Sub, zero, ma);
+        let high = self.s.m.cmp(c, pred::SGT, d2, ma);
+        let down = self.s.m.select(c, high, one, zero);
+        let rb = self.s.m.bin(c, Bin::Sub, rb, down);
+        let low = self.s.m.cmp(c, pred::SLT, d2, nma);
+        let up = self.s.m.select(c, low, one, zero);
+        let rb = self.s.m.bin(c, Bin::Add, rb, up);
+        let rb = self.s.m.select(c, normal, rb, r0);
+        self.as_float(rb)
+    }
+
+
     /// `f` narrowed to an f16 in the low bits as the console's 16-bit float results are:
     /// rounded as MODE's field for them says at this point ([`round16`]), toward zero
     /// where the program set that (the title does around its 16-bit interpolation), else
@@ -8073,17 +8204,28 @@ impl<'a> Lower<'a> {
                 };
                 let r = self.s.m.bin(c, Bin::Add, a, b);
                 let carry = if name == "s_add_u32" {
-                    Some(self.s.m.cmp(c, pred::IULT, r, a))
+                    self.s.m.cmp(c, pred::IULT, r, a)
                 } else {
-                    None
+                    // Signed overflow: both operands' signs differ from the result's.
+                    let x = self.s.m.bin(c, Bin::Xor, a, r);
+                    let y = self.s.m.bin(c, Bin::Xor, b, r);
+                    self.sign_set(c, x, y)
                 };
-                (r, carry)
+                (r, Some(carry))
             }
             "s_sub_u32" | "s_sub_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
                 let r = self.s.m.bin(c, Bin::Sub, a, b);
-                let carry = (name == "s_sub_u32").then(|| self.s.m.cmp(c, pred::IULT, a, b));
-                (r, carry)
+                let carry = if name == "s_sub_u32" {
+                    self.s.m.cmp(c, pred::IULT, a, b)
+                } else {
+                    // Signed overflow: the operands' signs differ and the
+                    // result's differs from the first's.
+                    let x = self.s.m.bin(c, Bin::Xor, a, b);
+                    let y = self.s.m.bin(c, Bin::Xor, a, r);
+                    self.sign_set(c, x, y)
+                };
+                (r, Some(carry))
             }
             "s_addc_u32" | "s_subb_u32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
@@ -8246,9 +8388,6 @@ impl<'a> Lower<'a> {
                 {
                     return Ok(());
                 }
-                None if name.starts_with("s_add") || name.starts_with("s_sub") => {
-                    Val::Missing("the carry of a scalar operation")
-                }
                 None => {
                     let z = self.s.m.i32(0);
                     Val::Bit(self.s.m.cmp(c, pred::NE, r, z))
@@ -8257,6 +8396,14 @@ impl<'a> Lower<'a> {
             self.vals.insert(scc, val);
         }
         Ok(())
+    }
+
+    /// Whether the sign bit of `x & y` is set: the signed overflow test of
+    /// `s_add_i32` and `s_sub_i32`, given the operand and result signs XORed.
+    fn sign_set(&mut self, c: usize, x: V, y: V) -> V {
+        let t = self.s.m.bin(c, Bin::And, x, y);
+        let z = self.s.m.i32(0);
+        self.s.m.cmp(c, pred::SLT, t, z)
     }
 
     /// `a + b (+ cin)` or `a - b (- cin)` with the carry (borrow) out, as the
@@ -10701,10 +10848,23 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
-                // shortcut: the hardware reciprocal is approximate (1 ULP); this divides.
+                // The host's f32 divide is not exact (D3D allows 2.5 ULP; NVIDIA's `1/x` is
+                // off by one ULP for some x). Where a rounding to a whole number reads the
+                // reciprocal soon after ([`Self::rcp_quantized`]) that ULP can be a
+                // whole step: the title takes `ceil(w * rcp(w / 2))` for a scale of 2, which
+                // one ULP high makes 3 (1/984 at a 1968 wide render). There the quotient is
+                // corrected to the rounded reciprocal ([`Self::rcp_rounded`]); about 1 in 90
+                // of the title's reciprocals. `v_rcp_iflag_f32` is left as it is: its common use
+                // is the unsigned divide's estimate, which the divide corrects itself (its
+                // `rcp -> mul -> cvt_u32` would match the walk and pay for nothing).
                 let a = f(self, 0)?;
                 let one = self.s.m.f32(1.0f32.to_bits());
                 let r = self.s.m.bin(c, Bin::SDiv, one, a);
+                let r = if inst.name() == "v_rcp_f32" && rcp_rounded() && self.rcp_quantized(inst) {
+                    self.rcp_rounded(a, r)
+                } else {
+                    r
+                };
                 float(self, r)
             }
             "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"
@@ -11552,6 +11712,27 @@ impl<'a> Lower<'a> {
         Some(self.valu16_op(inst, name, guard, FLOAT1, FLOAT2, FLOAT3))
     }
 
+    /// A 16-bit float result `f` (computed in f32): the instruction's output
+    /// modifier (`omod`: x2, x4, /2) and `clamp` (to [0, 1]) applied, in that
+    /// order, before the one rounding to 16 bits; then written to the
+    /// destination half op_sel bit 3 (or SDWA) selects, the other half kept
+    /// ([`Self::write_half`]).
+    fn finish_f16(&mut self, inst: &Inst, mut f: V, guard: Option<V>) -> Result<(), Why> {
+        if let Fields::Valu(v) = &inst.fields {
+            if v.omod != 0 {
+                let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(v.omod)];
+                let factor = self.s.m.f32(factor.to_bits());
+                f = self.s.m.bin(self.cur, Bin::Mul, f, factor);
+            }
+            if v.clamp {
+                f = self.unary(7, f);
+            }
+        }
+        // Rounded as MODE says ([`Self::f16_narrow`]).
+        let h = self.f16_narrow(f);
+        self.write_half(inst, h, guard)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn valu16_op(
         &mut self,
@@ -11572,25 +11753,9 @@ impl<'a> Lower<'a> {
             let f = self.half_fsrc(inst, 0)?;
             return self.write_f(inst, f, guard);
         }
-        let float_result = |l: &mut Self, mut f: V| -> Result<(), Why> {
-            match v.omod {
-                0 => {}
-                k => {
-                    let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(k)];
-                    let k = l.s.m.f32(factor.to_bits());
-                    f = l.s.m.bin(l.cur, Bin::Mul, f, k);
-                }
-            }
-            if v.clamp {
-                f = l.unary(7, f);
-            }
-            // Rounded as MODE says ([`Self::f16_narrow`]).
-            let h = l.f16_narrow(f);
-            l.write_half(inst, h, guard)
-        };
         if name == "v_cvt_f16_f32" {
             let f = self.fsrc(inst, 0)?;
-            return float_result(self, f);
+            return self.finish_f16(inst, f, guard);
         }
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
@@ -11602,7 +11767,7 @@ impl<'a> Lower<'a> {
                 "v_max_f16" => self.max_min(true, a, b),
                 _ => self.max_min(false, a, b),
             };
-            return float_result(self, r);
+            return self.finish_f16(inst, r, guard);
         }
         if float3.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
@@ -11639,7 +11804,7 @@ impl<'a> Lower<'a> {
                 }
                 _ => self.med3(a, b, acc),
             };
-            return float_result(self, r);
+            return self.finish_f16(inst, r, guard);
         }
         if float1.contains(&name) {
             let r = match name {
@@ -11683,7 +11848,7 @@ impl<'a> Lower<'a> {
                     }
                 }
             };
-            return float_result(self, r);
+            return self.finish_f16(inst, r, guard);
         }
         if matches!(name, "v_cvt_u16_f16" | "v_cvt_i16_f16") {
             if v.clamp || v.omod != 0 {
@@ -12722,9 +12887,12 @@ impl<'a> Lower<'a> {
                     let f = half(self, h)?.ok_or("a packed input half no element holds")?;
                     self.as_int(f)
                 } else if f16 {
+                    // `v_interp_p2_f16` is a 16-bit VALU result like any other:
+                    // omod, clamp, and the half op_sel bit 3 names
+                    // ([`Self::finish_f16`]). A pixel interpolates in every
+                    // lane (no guard, as below).
                     let f = half(self, h)?.ok_or("a packed input half no element holds")?;
-                    let lo = to_f16(self, f);
-                    self.low_half(inst, reg, lo)
+                    return self.finish_f16(inst, f, None);
                 } else if matches!(eval, Eval::Mode(1)) {
                     // The whole dword of a flat input: both halves.
                     let h = 2 * attribute.channel;
@@ -13433,6 +13601,14 @@ impl<'a> Lower<'a> {
                     // length of 0 gives minus infinity, which the sampler
                     // clamps to level 0.
                     let lod = self.unary(23, texels);
+                    // SampleLevel takes no clamp, so the instruction's least
+                    // level (`_cl`), which the other samples hand to the
+                    // host's sampler, is applied to the level here.
+                    let lod = if has_cl {
+                        self.binary(35, lod, clamp) // maximum
+                    } else {
+                        lod
+                    };
                     args.extend(&os);
                     args.push(lod);
                     Some(("sampleLevel.f32", 62))
@@ -15100,4 +15276,793 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
         Barycentric::LinearSample => 7,
         Barycentric::PerspectivePullModel => return None,
     })
+}
+
+fn operand_has_reg(op: Operand, r: Reg) -> bool {
+    match (op, r) {
+        (Operand::Vector { reg, dwords }, Reg::V(v)) => {
+            v >= reg && v < reg.saturating_add(dwords)
+        }
+        (Operand::Scalar { code, dwords }, Reg::S(s)) => {
+            s >= code && s < code.saturating_add(dwords)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `u` copies, selects, or applies type-neutral bitwise/lane-shuffle
+/// ops to `regs` without implying either float or integer interpretation on its
+/// own.
+fn is_type_neutral_passthrough(u: &Inst, regs: &[Reg]) -> bool {
+    let name = u.name();
+    match &u.fields {
+        Fields::Valu(v) => {
+            if v.abs != 0 || v.neg != 0 || v.neg_hi != 0 || v.clamp || v.omod != 0 {
+                return false;
+            }
+            if matches!(
+                name,
+                "v_readlane_b32" | "v_permlane16_b32" | "v_permlanex16_b32"
+            ) {
+                return v.src.first().is_some_and(|&s0| {
+                    regs.iter().all(|&r| operand_has_reg(s0, r))
+                }) && !v.src.iter().skip(1).any(|&s| {
+                    regs.iter().any(|&r| operand_has_reg(s, r))
+                });
+            }
+            matches!(
+                name,
+                "v_mov_b32"
+                    | "v_cndmask_b32"
+                    | "v_readfirstlane_b32"
+                    | "v_and_b32"
+                    | "v_or_b32"
+                    | "v_xor_b32"
+                    | "v_not_b32"
+                    | "v_or3_b32"
+                    | "v_xor3_b32"
+                    | "v_and_or_b32"
+                    | "v_bfi_b32"
+            )
+        }
+        Fields::Sop { .. } => matches!(
+            name,
+            "s_mov_b32"
+                | "s_cmov_b32"
+                | "s_cselect_b32"
+                | "s_and_b32"
+                | "s_andn2_b32"
+                | "s_or_b32"
+                | "s_orn2_b32"
+                | "s_xor_b32"
+                | "s_xnor_b32"
+                | "s_nand_b32"
+                | "s_nor_b32"
+                | "s_not_b32"
+        ),
+        Fields::Ds { addr, data, .. } => {
+            matches!(name, "ds_swizzle_b32" | "ds_bpermute_b32")
+                && regs.iter().all(|&r| {
+                    data.iter().any(|&d| operand_has_reg(d, r))
+                        && !addr.is_some_and(|a| operand_has_reg(a, r))
+                })
+        }
+        _ => false,
+    }
+}
+
+/// The largest exponent field [`Lower::rcp_rounded`] corrects: above it the reciprocal is
+/// near or below the smallest normal, where a host that flushes denormals may return zero.
+const RCP_EXP_MAX: u32 = 251;
+
+/// Roundings to a whole number: a reciprocal they read soon after is corrected
+/// ([`Lower::rcp_quantized`]).
+const RCP_QUANTIZERS: &[&str] = &[
+    "v_ceil_f32",
+    "v_floor_f32",
+    "v_trunc_f32",
+    "v_rndne_f32",
+    "v_fract_f32",
+    "v_cvt_u32_f32",
+    "v_cvt_i32_f32",
+    "v_cvt_flr_i32_f32",
+    "v_cvt_rpi_i32_f32",
+];
+
+/// The most [`RCP_CARRIERS`] a reciprocal may pass through to a rounding and be corrected.
+const RCP_QUANT_DEPTH: u32 = 1;
+
+/// Float operations a reciprocal's error carries through on its way to a rounding.
+const RCP_CARRIERS: &[&str] = &[
+    "v_mul_f32",
+    "v_mul_legacy_f32",
+    "v_mac_f32",
+    "v_mac_legacy_f32",
+    "v_fmac_f32",
+    "v_fmac_legacy_f32",
+    "v_mad_f32",
+    "v_madak_f32",
+    "v_madmk_f32",
+    "v_mad_legacy_f32",
+    "v_fma_f32",
+    "v_fmaak_f32",
+    "v_fmamk_f32",
+    "v_fma_legacy_f32",
+    "v_add_f32",
+    "v_sub_f32",
+    "v_subrev_f32",
+    "v_min_f32",
+    "v_max_f32",
+];
+
+/// [`Lower::rcp_rounded`] on bits: `r` (near `1 / a`) moved to the rounded reciprocal.
+#[cfg(test)]
+fn rcp_rounded_bits(a: u32, r: u32) -> u32 {
+    let e = a >> 23 & 0xFF;
+    if !(1..=RCP_EXP_MAX).contains(&e) {
+        return r;
+    }
+    let ma = a & 0x7F_FFFF | 0x80_0000;
+    let d = ma.wrapping_mul(r & 0x7F_FFFF | 0x80_0000) as i32;
+    let inv = f32::from_bits(r & 0x7FFF_FFFF)
+        * f32::from_bits(a & 0x7F80_0000)
+        * f32::from_bits(0x3400_0000);
+    let off = (d as f32 * inv).round_ties_even() as i32;
+    let rb = r.wrapping_sub(off as u32);
+    let d2 = (ma.wrapping_mul(rb & 0x7F_FFFF | 0x80_0000) << 1) as i32;
+    let t = ma as i32;
+    rb.wrapping_sub(u32::from(d2 > t)).wrapping_add(u32::from(d2 < -t))
+}
+
+/// Symbol and named-struct strings of a DXIL bitcode stream ([`dxil_records`]).
+#[cfg(test)]
+fn dxil_names(dxil: &[u8]) -> Vec<String> {
+    let mut names = Vec::new();
+    dxil_records(dxil, |blk, code, ops| {
+        if blk == Some(14) && code == 1 && ops.len() > 1 {
+            // VALUE_SYMTAB_BLOCK: [val_id, chars...]
+            names.push(ops[1..].iter().map(|&c| c as u8 as char).collect());
+        } else if blk == Some(17) && code == 19 && !ops.is_empty() {
+            // TYPE_BLOCK STRUCT_NAME: [chars...]
+            names.push(ops.iter().map(|&c| c as u8 as char).collect());
+        }
+    });
+    names
+}
+
+#[cfg(test)]
+/// Calls `record` with the enclosing block's id, the code and the operands of
+/// every record of a DXIL bitcode stream produced by `emit::bitcode::Module`
+/// (unabbreviated LLVM 3.7 records).
+fn dxil_records(dxil: &[u8], mut record: impl FnMut(Option<u64>, u64, &[u64])) {
+    // Bitcode begins at the `BC\xc0\xde` magic inside the DXIL part.
+    let start = dxil
+        .windows(4)
+        .position(|w| w == b"BC\xc0\xde")
+        .expect("BC magic in DXIL");
+    let bc = &dxil[start + 4..];
+    struct Bits<'a> {
+        data: &'a [u8],
+        pos: usize,
+    }
+    impl Bits<'_> {
+        fn read(&mut self, n: usize) -> u64 {
+            let mut v = 0u64;
+            for i in 0..n {
+                let byte = self.data[self.pos / 8];
+                let bit = (byte >> (self.pos % 8)) & 1;
+                v |= u64::from(bit) << i;
+                self.pos += 1;
+            }
+            v
+        }
+        fn vbr(&mut self, width: usize) -> u64 {
+            let mask = (1u64 << (width - 1)) - 1;
+            let mut v = 0u64;
+            let mut shift = 0;
+            loop {
+                let chunk = self.read(width);
+                v |= (chunk & mask) << shift;
+                if chunk >> (width - 1) == 0 {
+                    return v;
+                }
+                shift += width - 1;
+            }
+        }
+        fn align32(&mut self) {
+            let rem = self.pos % 32;
+            if rem != 0 {
+                self.pos += 32 - rem;
+            }
+        }
+    }
+    let mut b = Bits { data: bc, pos: 0 };
+    let mut stack: Vec<(u64, usize)> = Vec::new();
+    while b.pos + 2 <= bc.len() * 8 {
+        let width = stack.last().map_or(2, |s| s.1);
+        let abbrev = b.read(width);
+        match abbrev {
+            0 => {
+                b.align32();
+                if stack.pop().is_none() {
+                    break;
+                }
+            }
+            1 => {
+                let id = b.vbr(8);
+                let new_width = b.vbr(4) as usize;
+                b.align32();
+                let _len_words = b.read(32);
+                stack.push((id, new_width));
+            }
+            3 => {
+                let code = b.vbr(6);
+                let n = b.vbr(6) as usize;
+                let mut ops = Vec::with_capacity(n);
+                for _ in 0..n {
+                    ops.push(b.vbr(6));
+                }
+                record(stack.last().map(|s| s.0), code, &ops);
+            }
+            _ => break,
+        }
+    }
+}
+
+/// Synthetic console compute programs for the lowering's tests: root constants in s0-s3
+/// (moved to v1-v4), a UAV table at s4 and an SRV table at s6.
+#[cfg(test)]
+mod test_cs {
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+    use crate::{io, ir, resource, structure};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    pub(super) const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
+        0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
+    }
+
+    const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
+        [0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1), 125 << 25]
+    }
+
+    const fn s_load_dwordx8(dst: u8, base: u8) -> [u32; 2] {
+        [0x3D << 26 | 0x03 << 18 | (dst as u32) << 6 | (base as u32 >> 1), 125 << 25]
+    }
+
+    pub(super) const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
+        0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    pub(super) const fn vop2(op: u8, vdst: u8, vsrc1: u8, src0: u16) -> u32 {
+        (op as u32) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    const fn image_load_2d(vdata: u8, vaddr: u8, srsrc: u8, dmask: u8) -> [u32; 2] {
+        [
+            0x3C << 26 | (dmask as u32 & 0xF) << 8 | 1 << 3,
+            ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
+        ]
+    }
+
+    const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
+        [
+            0x38 << 26 | 0x1C << 18 | (byte_off as u32 & 0xFFF),
+            0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
+        ]
+    }
+
+    /// A compute program running `body` on v1-v4 (root constants) and an image load into v5,
+    /// then storing v0; its DXIL.
+    pub(super) fn emit_cs(body: &[u32]) -> Vec<u8> {
+        lower_cs(body).expect("lower")
+    }
+
+    /// [`emit_cs`], or why the lowering refused the program.
+    pub(super) fn lower_cs(body: &[u32]) -> Result<Vec<u8>, crate::ShaderError> {
+        // s0..s3: root constants -> v1..v4; s4: UAV table -> s[8:11]; s6: SRV table -> s[16:23]
+        let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.extend_from_slice(&s_load_dwordx8(16, 6));
+        for i in 0..4u8 {
+            words.push(vop1(0x001, i + 1, u16::from(i)));
+        }
+        words.extend_from_slice(&image_load_2d(5, 1, 16, 1));
+        words.extend_from_slice(body);
+        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        words.push(S_ENDPGM);
+        let table = |user_data, slot| RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data,
+            slot,
+        };
+        let used = |kind, dwords, user_data, slot| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords,
+            user_data,
+            slot,
+        };
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                table(4, 1),
+                table(6, 2),
+            ],
+            used: vec![used(ResourceType::Uav, 4, 4, 1), used(ResourceType::Srv, 8, 6, 2)],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 7 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let lowered = super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })?;
+        Ok(lowered.dxil)
+    }
+}
+
+#[cfg(test)]
+mod rcp_tests {
+    use super::test_cs::{emit_cs, vop1, vop2};
+    use super::{dxil_records, rcp_rounded_bits};
+
+    /// The rounded reciprocal, through f64: rounding twice is exact here (53 bits are more
+    /// than twice 24 and two).
+    fn rounded(a: f32) -> u32 {
+        ((1.0 / f64::from(a)) as f32).to_bits()
+    }
+
+    #[test]
+    fn a_quotient_a_few_ulps_off_is_moved_to_the_rounded_reciprocal() {
+        // The widths that went wrong (984: a 1968 wide render) and their neighbours, powers
+        // of two and their neighbours (where the reciprocal's ULP changes), the ends of the
+        // range, and a spread of others.
+        let mut values = vec![984.0f32, 992.0, 1000.0, 1.0, 2.0, 0.5, 3.0, 0.1, -7.3];
+        values.extend([1.0f32.next_up(), 2.0f32.next_down(), 2.0f32.next_up()]);
+        values.extend([f32::MIN_POSITIVE, f32::MIN_POSITIVE * 1.5, 2.0f32.powi(124) * 1.7]);
+        let mut x = 0x1234_5678u32;
+        for _ in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            let e = 1 + x % 251;
+            values.push(f32::from_bits(x & 0x807F_FFFF | e << 23));
+        }
+        for a in values {
+            let want = rounded(a);
+            // Every normal quotient within 2.5 ULP of `1 / a`, the ULP taken at `1 / a`
+            // (below a power of two that is half the one above, so up to 5 bit steps).
+            let exact = 1.0 / f64::from(a);
+            let ulp = f64::from_bits(exact.abs().to_bits() >> 52 << 52) / f64::from(1 << 23);
+            for off in -6i32..=6 {
+                let r = want.wrapping_add_signed(off);
+                let err = (f64::from(f32::from_bits(r)) - exact).abs();
+                if r & 0x7F80_0000 != 0 && err <= 2.5 * ulp {
+                    assert_eq!(rcp_rounded_bits(a.to_bits(), r), want, "1/{a:e}, {off} off");
+                }
+            }
+        }
+        assert_eq!(rcp_rounded_bits(984.0f32.to_bits(), 0x3A85_3409), 0x3A85_3408);
+        assert_eq!(rcp_rounded_bits(2.0f32.to_bits(), 0x3EFF_FFFB), 0x3F00_0000);
+    }
+
+    #[test]
+    fn zero_denormals_infinities_and_nans_keep_the_quotient() {
+        for a in [0.0f32, -0.0, 1e-40, f32::INFINITY, f32::NAN, 2.0f32.powi(125), f32::MAX] {
+            let r = (1.0 / a).to_bits();
+            assert_eq!(rcp_rounded_bits(a.to_bits(), r), r, "1/{a:e}");
+        }
+        // Just past the gate a quotient a step off stays off (its reciprocal is inexact).
+        let a = 1.5 * 2.0f32.powi(125);
+        let r = rounded(a) + 1;
+        assert_eq!(rcp_rounded_bits(a.to_bits(), r), r, "1/{a:e}, one off");
+    }
+
+    /// Binary operations in the emitted function (FUNCTION_BLOCK `INST_BINOP` records): the
+    /// reciprocal correction ([`super::Lower::rcp_rounded`]) adds about twenty (its compares,
+    /// casts and selects are other records).
+    fn binops(dxil: &[u8]) -> usize {
+        let mut n = 0;
+        dxil_records(dxil, |blk, code, _| n += usize::from(blk == Some(12) && code == 2));
+        n
+    }
+
+    #[test]
+    fn a_reciprocal_is_corrected_only_where_a_rounding_reads_it_soon() {
+        const V: u16 = 256;
+        let rcp = |op| vop1(op, 6, V + 1); // v6 = rcp(v1)
+        let mul = vop2(0x08, 6, 2, V + 6); // v6 = v6 * v2
+        let ceil = vop1(0x22, 0, V + 6); // v0 = ceil(v6)
+        let mov = vop1(0x01, 0, V + 6); // v0 = v6
+        let ceiled = binops(&emit_cs(&[rcp(0x2A), mul, ceil]));
+        let plain = binops(&emit_cs(&[rcp(0x2A), mul, mov]));
+        let far = binops(&emit_cs(&[rcp(0x2A), mul, mul, ceil]));
+        let iflag = binops(&emit_cs(&[rcp(0x2B), mul, ceil]));
+        // v6 = v6 * v2 + 0.5 (the literal follows the instruction)
+        let mk = vop2(0x21, 6, 2, V + 6);
+        let madak = binops(&emit_cs(&[rcp(0x2A), mk, 0x3F00_0000, ceil]));
+        let madak_plain = binops(&emit_cs(&[rcp(0x2A), mk, 0x3F00_0000, mov]));
+        // vcc = v1 > v2; v6 = vcc ? v7 : v6 around the multiply: the shape at the bug site
+        let cmp = 0x7C00_0000 | 0x04 << 17 | 2 << 9 | u32::from(V + 1);
+        let sel = vop2(0x01, 6, 7, V + 6);
+        let selected = binops(&emit_cs(&[cmp, rcp(0x2A), sel, mul, sel, ceil]));
+        let sel_plain = binops(&emit_cs(&[cmp, rcp(0x2A), sel, mul, sel, mov]));
+        // The correction's own binary operations: the estimate and the check.
+        const CORRECTION: usize = 21;
+        assert_eq!(ceiled - plain, CORRECTION, "ceil(x * rcp(y)): {ceiled} vs {plain} binops");
+        assert_eq!(selected - sel_plain, CORRECTION, "rcp, select, mul, select, ceil");
+        assert!(far <= plain + 2, "two multiplies before the ceil: {far} vs {plain}");
+        assert!(iflag <= plain + 2, "v_rcp_iflag_f32: {iflag} vs {plain}");
+        let k = madak - madak_plain;
+        assert_eq!(k, CORRECTION, "ceil(x * rcp(y) + k): {madak} vs {madak_plain}");
+    }
+}
+
+/// SCC of the signed scalar adds (`s_add_i32`, `s_sub_i32`, `s_addk_i32`): their signed
+/// overflow (GFX10 ISA), which a later instruction may read like any other SCC.
+#[cfg(test)]
+mod scalar_scc_tests {
+    use super::test_cs::{lower_cs, vop1};
+
+    const fn sop2(opcode: u32, dst: u32, src0: u32, src1: u32) -> u32 {
+        0x8000_0000 | opcode << 23 | dst << 16 | src1 << 8 | src0
+    }
+
+    const fn sopk(opcode: u32, dst: u32, imm: u16) -> u32 {
+        0xB000_0000 | opcode << 23 | dst << 16 | imm as u32
+    }
+
+    /// `make` sets SCC; `s_cselect_b32 s5, 1, 0` reads it and v0 = s5 is stored.
+    fn assert_translates(what: &str, make: &[u32]) {
+        const S_CSELECT_B32: u32 = 0x0a;
+        let mut body = make.to_vec();
+        // 129: the inline constant 1, 128: 0.
+        body.push(sop2(S_CSELECT_B32, 5, 129, 128));
+        body.push(vop1(0x01, 0, 5));
+        if let Err(e) = lower_cs(&body) {
+            panic!("{what} followed by a read of its SCC: {e}");
+        }
+    }
+
+    #[test]
+    fn signed_scalar_add_sets_scc() {
+        const S_ADD_I32: u32 = 0x02;
+        assert_translates("s_add_i32", &[sop2(S_ADD_I32, 4, 0, 1)]);
+    }
+
+    #[test]
+    fn signed_scalar_sub_sets_scc() {
+        const S_SUB_I32: u32 = 0x03;
+        assert_translates("s_sub_i32", &[sop2(S_SUB_I32, 4, 0, 1)]);
+    }
+
+    #[test]
+    fn signed_scalar_addk_sets_scc() {
+        const S_ADDK_I32: u32 = 0x0f;
+        // s_mov_b32 s4, s0; s_addk_i32 s4, 0x8000
+        assert_translates("s_addk_i32", &[0xBE80_0300 | 4 << 16, sopk(S_ADDK_I32, 4, 0x8000)]);
+    }
+
+    /// The emitted test, `((a ^ r) & (b ^ r)) < 0` for an add and `((a ^ b) & (a ^ r)) < 0`
+    /// for a subtraction (`r` the wrapped result), against Rust's own overflow on the values
+    /// around the edges.
+    #[test]
+    fn overflow_rule_matches_wrapping_arithmetic() {
+        let edges = [
+            0,
+            1,
+            2,
+            -1,
+            -2,
+            i32::MAX,
+            i32::MAX - 1,
+            i32::MIN,
+            i32::MIN + 1,
+            0x4000_0000,
+            -0x4000_0000,
+            -0x8000,
+            0x7FFF,
+        ];
+        for a in edges {
+            for b in edges {
+                let r = a.wrapping_add(b);
+                assert_eq!((a ^ r) & (b ^ r) < 0, a.checked_add(b).is_none(), "{a} + {b}");
+                let r = a.wrapping_sub(b);
+                assert_eq!((a ^ b) & (a ^ r) < 0, a.checked_sub(b).is_none(), "{a} - {b}");
+            }
+        }
+    }
+}
+
+
+/// `v_interp_p2_f16` is a 16-bit VALU result like the others: its output
+/// modifier, its clamp and the destination half op_sel bit 3 selects all
+/// reach the translation ([`Lower::finish_f16`]). Before, all three were
+/// dropped and the low half was written whatever the instruction said.
+#[cfg(test)]
+mod f16_interp_tests {
+    use super::dxil_names;
+    use crate::native::{HwStage, NativeProgram, PsInput, StageIo, Usage};
+    use crate::{io, ir, resource, structure};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    /// VOP3 `op vdst, src0, src1, src2` with its clamp, op_sel and omod fields.
+    const fn vop3(op: u16, vdst: u8, src: [u16; 3], clamp: bool, opsel: u8, omod: u8) -> [u32; 2] {
+        [
+            0x35 << 26
+                | (op as u32 & 0x3FF) << 16
+                | (clamp as u32) << 15
+                | (opsel as u32 & 0xF) << 11
+                | vdst as u32,
+            (omod as u32 & 3) << 27
+                | (src[2] as u32 & 0x1FF) << 18
+                | (src[1] as u32 & 0x1FF) << 9
+                | (src[0] as u32 & 0x1FF),
+        ]
+    }
+
+    /// A pixel program interpolating the 16-bit attribute 0.x into v2 with the
+    /// loaded perspective-center i and j (v0, v1), then exporting v2:
+    ///
+    /// ```text
+    /// v_interp_p1ll_f16 v2, attr0.x, v0
+    /// v_interp_p2_f16   v2, attr0.x, v1, v2   ; clamp, op_sel, omod as given
+    /// exp mrt0 v2, v2, v2, v2 done vm
+    /// ```
+    fn emit_ps(clamp: bool, opsel: u8, omod: u8) -> Vec<u8> {
+        let mut words = Vec::new();
+        words.extend_from_slice(&vop3(0x342, 2, [0, 256, 0], false, 0, 0));
+        words.extend_from_slice(&vop3(0x35a, 2, [0, 256 + 1, 256 + 2], clamp, opsel, omod));
+        words.extend_from_slice(&[0x3E << 26 | 1 << 12 | 1 << 11 | 0xF, 0x0202_0202]);
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: vec![PsInput {
+                    usage: Usage::Generic,
+                    row: 0,
+                    mask: 0xF,
+                    attr: 0,
+                    flat: false,
+                    fp16: true,
+                    pack2: false,
+                    row2: 0,
+                }],
+                // PERSP_CENTER_ENA: i and j in v0 and v1.
+                input_addr: 1 << 1,
+                db_shader_control: 0,
+                patches: Vec::new(),
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let element = |name: &str, kind: u8, half: bool| super::SigElement {
+            name: name.into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half,
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res =
+            resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let lowered = super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: vec![element("TEXCOORD", 0, true)],
+            outputs: vec![element("SV_Target", 16, false)],
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        lowered.dxil
+    }
+
+    #[test]
+    fn interp_p2_f16_obeys_high_half_omod_and_clamp() {
+        let plain = emit_ps(false, 0, 0);
+        // op_sel[3]: the result goes to the destination's high half.
+        let high = emit_ps(false, 8, 0);
+        // omod 1 (x2), 2 (x4) and 3 (/2).
+        let scaled = [1, 2, 3].map(|omod| emit_ps(false, 0, omod));
+        let clamped = emit_ps(true, 0, 0);
+        let all = emit_ps(true, 8, 1);
+
+        let mut forms = vec![&plain, &high, &clamped, &all];
+        forms.extend(&scaled);
+        for (i, a) in forms.iter().enumerate() {
+            for b in &forms[i + 1..] {
+                assert!(a != b, "two forms of v_interp_p2_f16 translated alike");
+            }
+        }
+        // The clamp is the host's saturate, which nothing else here calls.
+        let saturates = |dxil: &[u8]| dxil_names(dxil).iter().any(|n| n == "dx.op.unary.f32");
+        assert!(!saturates(&plain));
+        assert!(!saturates(&high));
+        assert!(scaled.iter().all(|s| !saturates(s)));
+        assert!(saturates(&clamped));
+        assert!(saturates(&all));
+    }
+}
+
+#[cfg(test)]
+mod cube_least_level_tests {
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+    use crate::{io, ir, resource, structure};
+
+    /// The compute shader samples a cube with zero gradients in v5..v8, then stores
+    /// the sampled value. v9..v12 supply the coordinates and optional least level.
+    fn sample_dxil(sample: [u32; 2], level_source: u32, wave64: bool) -> Vec<u8> {
+        let root = |user_data, slot| RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data,
+            slot,
+        };
+        let range = |kind, table_offset_dwords, dwords, user_data, slot| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords,
+            lower_bound: 0,
+            stride: 0,
+            dwords,
+            user_data,
+            slot,
+        };
+        // Keep both least levels in both programs. Only the source of v12 changes.
+        let select_level = 0x7E18_0300 | level_source; // v_mov_b32 v12, v13/v14
+        let words = [
+            0xBE84_0300u32, // s_mov_b32 s4, s0
+            0xBE85_0380,    // s_mov_b32 s5, 0
+            0xBE86_0301,    // s_mov_b32 s6, s1
+            0xBE87_0380,    // s_mov_b32 s7, 0
+            0xF40C_0202,
+            0xFA00_0000, // s_load_dwordx8 s[8:15], s[4:5], 0
+            0xF408_0403,
+            0xFA00_0000, // s_load_dwordx4 s[16:19], s[6:7], 0
+            0xF408_0502,
+            0xFA00_0040, // s_load_dwordx4 s[20:23], s[4:5], 64
+            0x7E0A_0280, // v_mov_b32 v5, 0
+            0x7E0C_0280, // v_mov_b32 v6, 0
+            0x7E0E_0280, // v_mov_b32 v7, 0
+            0x7E10_0280, // v_mov_b32 v8, 0
+            0x7E12_02FF,
+            1.5f32.to_bits(), // v9: coordinates
+            0x7E14_02FF,
+            1.5f32.to_bits(), // v10: second coordinate
+            0x7E16_02FF,
+            2.0f32.to_bits(), // v11: face
+            0x7E1A_02FF,
+            1.0f32.to_bits(), // v13: low least level
+            0x7E1C_02FF,
+            4.0f32.to_bits(), // v14: high least level
+            select_level,
+            sample[0],
+            sample[1],
+            0xE070_0000,
+            0x8005_0400, // buffer_store_dword v4, off, s[20:23], 0
+            0xBF81_0000, // s_endpgm
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64,
+            vgprs: 16,
+            layout: vec![root(0, 0), root(1, 1)],
+            used: vec![
+                range(ResourceType::Srv, 0, 8, 0, 0),
+                range(ResourceType::Sampler, 0, 4, 1, 1),
+                range(ResourceType::Uav, 16, 4, 0, 0),
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 2 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res =
+            resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        #[allow(unused_mut)]
+        let mut l = super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        #[cfg(windows)]
+        if let Ok(mut v) = crate::emit::validator::Validator::load(
+            crate::emit::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut l.dxil).expect("DXIL validation failed");
+        }
+        l.dxil
+    }
+
+    const SAMPLE_D: u32 = 0xF088_0118;
+    const SAMPLE_D_CL: u32 = 0xF08C_0118;
+    const A32: u32 = 0x0082_0405;
+
+    /// Calls in the emitted function (FUNCTION_BLOCK `INST_CALL` records).
+    fn calls(dxil: &[u8]) -> usize {
+        let mut n = 0;
+        super::dxil_records(dxil, |blk, code, _| n += usize::from(blk == Some(12) && code == 34));
+        n
+    }
+
+    #[test]
+    fn a_cube_sample_with_gradients_applies_its_least_level() {
+        for wave64 in [false, true] {
+            let sample = |opcode, source| sample_dxil([opcode, A32], source, wave64);
+            assert!(
+                sample(SAMPLE_D, 13) == sample(SAMPLE_D, 14),
+                "plain sample, wave64={wave64}"
+            );
+            assert!(
+                sample(SAMPLE_D_CL, 13) != sample(SAMPLE_D_CL, 14),
+                "ignored clamp, wave64={wave64}"
+            );
+            // The least level is one more maximum (`dx.op.binary` 35) in front of the
+            // SampleLevel; every other call is the plain sample's.
+            let (plain, clamped) = (calls(&sample(SAMPLE_D, 13)), calls(&sample(SAMPLE_D_CL, 13)));
+            assert_eq!(clamped, plain + 1, "calls with and without _cl, wave64={wave64}");
+        }
+    }
 }

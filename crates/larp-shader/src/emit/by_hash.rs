@@ -614,6 +614,26 @@ mod tests {
             assert!(twice.is_empty(), "{name} names {twice:?} more than once");
         }
     }
+
+    /// The water culling, plane-shot, alpha resolve and RT classification programs read LDS
+    /// from lanes outside EXEC (an LDS fault in Aftermath captures): their idle lanes read
+    /// dword 0.
+    #[test]
+    fn faulting_lds_readers_have_idle_lds_reads() {
+        for h in [0xcbf9b65f2249ba96, 0xbad01f53f53248e5, 0x34992f2b65a789a5, 0x67353810417f6c19] {
+            assert!(idle_lds_reads_of(h), "{h:#018x}");
+        }
+    }
+
+    /// The screen-space reflections' ray pre-passes: their stripped forms leave 4x4 squares in
+    /// the reflections on car paint and glass on a host of 32-lane waves; wave-wide, every skip
+    /// kept, they do not.
+    #[test]
+    fn ssr_ray_pre_passes_run_wave_wide() {
+        for h in [0x7168dd781ca7efb9, 0xd2b169b82f67ec5b] {
+            assert_eq!(rule_of(h), Some(Rule::WaveWide), "{h:#018x}");
+        }
+    }
 }
 
 #[cfg(test)]
