@@ -370,10 +370,16 @@ impl Bools {
             return true;
         }
         // As a set: neither order nor repeats change the search.
+        // An immediate contradiction `(b, false)` beside `(b, true)` stops
+        // before splitting through any larger earlier condition.
         work[at..].sort_unstable();
         let mut end = at + 1;
         for i in at + 1..kept {
             if work[i] != work[end - 1] {
+                if work[i] ^ work[end - 1] == 1 {
+                    work.truncate(at);
+                    return false;
+                }
                 work[end] = work[i];
                 end += 1;
             }
@@ -1750,5 +1756,30 @@ fn check_reducible(p: &Program, order: &[usize], index: &[usize]) -> Result<(), 
             what: "irreducible control flow",
         }),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meet_rejects_immediate_contradiction_without_splitting_earlier_bdd() {
+        let mut b = Bools::new();
+        // Build a non-trivial earlier condition (`reach`) on lower-numbered variables.
+        let mut reach = Bool::TRUE;
+        for i in 0..24u32 {
+            let v = b.atom(Atom::Lane(Value(i)), i as usize);
+            reach = b.xor(reach, v);
+        }
+        let sel = b.atom(Atom::Lane(Value(100)), 100);
+        // With budget = 1, splitting through `reach` would exhaust the budget and
+        // return `true`; detecting `(sel, false)` beside `(sel, true)` returns `false`
+        // before any split.
+        assert!(!b.meet_within(
+            &[(reach, true), (sel, true), (sel, false)],
+            1,
+            &mut Meets::default(),
+        ));
     }
 }

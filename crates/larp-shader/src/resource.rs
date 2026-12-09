@@ -243,8 +243,10 @@ pub fn track(
                     first_lane.extend(t.first_lane_words(inst, op).unwrap_or_default());
                 }
                 if let Source::Loaded { load, .. } = source
+                    && load.0 == b
                     && out.scalar.iter().any(|s| s.0 == load)
                     && let Some(v) = t.first_lane_offset(load)
+                    && t.defs[v.0 as usize].is_some_and(|at| at.0 == b)
                 {
                     offset.push((v, load));
                 }
@@ -2006,8 +2008,114 @@ impl<'a> Tracer<'a> {
         }) {
             return Err(SELECT);
         }
+        // In a loop where EXEC and the saved remaining-lanes register receive
+        // the exact same raw full-wave mask on every incoming edge (`s_mov
+        // s_rem, exec` before the loop and `s_andn2_wrexec s_rem, s_rem` at the
+        // back edge), `structure` gives each phi its own `Atom::Phi`. Because
+        // every predecessor edge brings the same un-restricted mask into both,
+        // they agree in every lane on every iteration (`alias <=> remaining`).
+        // (Must compare raw `mask_bits`, not `phi_masks`, since `phi_masks`
+        // restricts each edge by `given(m, e)` and drops inactive-lane bits.)
+        let mut rem_aliases = Vec::new();
+        let rem_lo = self.inst(first).read(Reg::S(EXEC));
+        let rem_hi = if self.p.wave64 {
+            self.inst(first).read(Reg::S(EXEC + 1))
+        } else {
+            None
+        };
+        if let Some(rem_lo) = rem_lo
+            && let Some(rem_lo_phi) = block.phis.iter().find(|p| p.value == rem_lo)
+            && (!self.p.wave64 || rem_hi.is_some())
+        {
+            let rem_hi_phi = rem_hi.and_then(|hi| block.phis.iter().find(|p| p.value == hi));
+            let rem_incoming: Option<Vec<Bool>> = if !self.p.wave64 || rem_hi_phi.is_some() {
+                (0..block.preds.len())
+                    .map(|n| {
+                        let lo_arg = rem_lo_phi.args.get(n).copied()?;
+                        let hi_arg = match rem_hi_phi {
+                            Some(p) => Some(*p.args.get(n)?),
+                            None => None,
+                        };
+                        lanes.mask_bits(lo_arg, hi_arg)
+                    })
+                    .collect()
+            } else {
+                None
+            };
+            if let Some(rem_incoming) = rem_incoming {
+                for phi_lo in &block.phis {
+                    let Reg::S(code) = phi_lo.reg else {
+                        continue;
+                    };
+                    if phi_lo.value == rem_lo {
+                        continue;
+                    }
+                    let phi_hi = if self.p.wave64 {
+                        let Some(hi) = block.phis.iter().find(|p| p.reg == Reg::S(code + 1)) else {
+                            continue;
+                        };
+                        Some(hi)
+                    } else {
+                        None
+                    };
+                    let Some(alias) =
+                        lanes.mask_bits(phi_lo.value, phi_hi.map(|p| p.value))
+                    else {
+                        continue;
+                    };
+                    if alias == remaining || rem_aliases.contains(&alias) {
+                        continue;
+                    }
+                    let same_incoming = (0..block.preds.len()).all(|n| {
+                        let Some(&lo_arg) = phi_lo.args.get(n) else {
+                            return false;
+                        };
+                        let hi_arg = match phi_hi {
+                            Some(p) => match p.args.get(n) {
+                                Some(&v) => Some(v),
+                                None => return false,
+                            },
+                            None => None,
+                        };
+                        lanes.mask_bits(lo_arg, hi_arg) == Some(rem_incoming[n])
+                    });
+                    if same_incoming {
+                        rem_aliases.push(alias);
+                    }
+                }
+            }
+        }
         let reach = (lanes.reach[b], true);
-        let meet = |conditions: &[(Bool, bool)]| self.meet(lanes, conditions);
+        let meet_raw = |conditions: &[(Bool, bool)]| {
+            // Check without `reach` first: most waterfall checks are locally
+            // contradictory (`selected == matched`, `retry == remaining & !selected`)
+            // and prove without walking a large `reach` BDD or exhausting `self.meets`.
+            if !self.meet(lanes, conditions) {
+                return false;
+            }
+            let mut with_reach = Vec::with_capacity(conditions.len() + 1);
+            with_reach.push(reach);
+            with_reach.extend_from_slice(conditions);
+            self.meet(lanes, &with_reach)
+        };
+        let meet = |conditions: &[(Bool, bool)]| {
+            if rem_aliases.is_empty() {
+                return meet_raw(conditions);
+            }
+            let mut buf = Vec::with_capacity(conditions.len() + 1 + rem_aliases.len());
+            for holds in [true, false] {
+                buf.clear();
+                buf.extend_from_slice(conditions);
+                buf.push((remaining, holds));
+                for &alias in &rem_aliases {
+                    buf.push((alias, holds));
+                }
+                if meet_raw(&buf) {
+                    return true;
+                }
+            }
+            false
+        };
         let mut out = Waterfall::default();
         let mut required = vec![(remaining, true)];
         for (i, inst) in block.insts[..access].iter().enumerate() {
@@ -2065,7 +2173,7 @@ impl<'a> Tracer<'a> {
                 let Some(matched) = mask(inst.write(Reg::S(code)), inst.write(Reg::S(code + 1))) else {
                     continue;
                 };
-                if meet(&[reach, (selected, true), (matched, false)]) {
+                if meet(&[(selected, true), (matched, false)]) {
                     continue;
                 }
                 required.push((matched, true));
@@ -2078,20 +2186,20 @@ impl<'a> Tracer<'a> {
             }
         }
         if reads.iter().any(|v| !out.reads.contains(v))
-            || meet(&[reach, (selected, true), (remaining, false)])
+            || meet(&[(selected, true), (remaining, false)])
         {
             return Err(SELECT);
         }
         // The access must take every match.
-        required.extend([reach, (selected, false)]);
+        required.push((selected, false));
         if meet(&required) {
             return Err(SELECT);
         }
         // The retry must keep exactly the lanes that were eligible but did
         // not perform the access.
-        if meet(&[reach, (retry, true), (remaining, false)])
-            || meet(&[reach, (retry, true), (selected, true)])
-            || meet(&[reach, (remaining, true), (selected, false), (retry, false)])
+        if meet(&[(retry, true), (remaining, false)])
+            || meet(&[(retry, true), (selected, true)])
+            || meet(&[(remaining, true), (selected, false), (retry, false)])
         {
             return Err(RETRY);
         }
@@ -2404,5 +2512,135 @@ pub(crate) fn inline(code: u8) -> Option<u32> {
         247 => float(-4.0),
         248 => Some(0x3E22_F983),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod waterfall_tests {
+    use super::*;
+    use crate::native::HwStage;
+
+    fn root_param(slot: u8, root: RootType, user_data: u8) -> RootParam {
+        RootParam {
+            root,
+            table_offset_dwords: 0,
+            sgprs: 2,
+            base_register: 0,
+            user_data,
+            slot,
+        }
+    }
+
+    #[test]
+    fn inner_s_andn2_wrexec_waterfall_proves_with_aliased_exec_phi_and_outer_sampler_load() {
+        // Nested outer-sampler / inner-texture waterfall loop:
+        // - Outer loop narrows EXEC via `v_cmpx_eq_u32` (so inner `phi(EXEC)` and
+        //   `phi(s[70:71])` do not collapse to `Bool::TRUE` and become distinct
+        //   `Atom::Phi`s with identical incoming masks).
+        // - Inner loop holds both the outer sampler load (`s[2:3] + s20`, where `s20`
+        //   was defined in the outer loop) and the inner resource load (`s[4:5] + s24`).
+        // The inner resource load must be proven in `waterfall.loads`; the outer
+        // sampler load must stay uniform (not in `waterfall.loads`) and must not
+        // poison the inner proof.
+        // Pixel stage user SGPRs begin at s0 (`HwStage::Ps.user_sgpr(i) == i`), so
+        // `user_data = 2` maps to `s2` (with zero high half `s3`) and `user_data = 4`
+        // maps to `s4` (with zero high half `s5`).
+        let words: &[u32] = &[
+            0xBE83_0380, // 0:  s_mov_b32 s3, 0
+            0xBE85_0380, // 1:  s_mov_b32 s5, 0
+            0xBEC0_047E, // 2:  s_mov_b64 s[64:65], exec
+            0xBEC2_047E, // 3:  s_mov_b64 s[66:67], exec
+            // outer loop (word 4):
+            0x7E28_0509, // 4:  v_readfirstlane_b32 s20, v9
+            0x7DA4_1214, // 5:  v_cmpx_eq_u32 exec, s20, v9
+            0xBEC4_047E, // 6:  s_mov_b64 s[68:69], exec
+            0xBEC6_047E, // 7:  s_mov_b64 s[70:71], exec
+            // inner loop (word 8):
+            0x7E30_050E, // 8:  v_readfirstlane_b32 s24, v14
+            0x7DA4_1C18, // 9:  v_cmpx_eq_u32 exec, s24, v14
+            0xF408_0F01, // 10: s_load_dwordx4 s[60:63], s[2:3], s20  (outer SamplerHeap)
+            0x2800_0000, // 11:
+            0xF40C_0D02, // 12: s_load_dwordx8 s[52:59], s[4:5], s24  (inner ResourceHeap)
+            0x3000_0000, // 13:
+            0xF080_010A, // 14: image_sample v8, [v28,v29], s[52:59], s[60:63] dim:2D
+            0x01ED_081C, // 15:
+            0x0000_001D, // 16:
+            0xBEC6_3A46, // 17: s_andn2_wrexec_b64 s[70:71], s[70:71]
+            0xBF89_FFF5, // 18: s_cbranch_execnz -> word 8  (18 + 1 - 11 = 8)
+            0xBEFE_0444, // 19: s_mov_b64 exec, s[68:69]
+            0xBEC2_3A42, // 20: s_andn2_wrexec_b64 s[66:67], s[66:67]
+            0xBF89_FFEE, // 21: s_cbranch_execnz -> word 4  (21 + 1 - 18 = 4)
+            0xBEFE_0440, // 22: s_mov_b64 exec, s[64:65]
+            0xBF81_0000, // 23: s_endpgm
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let ir = crate::ir::build(&code, true, 16).expect("ir::build");
+        let st = crate::structure::structure(&ir).expect("structure");
+        let layout = [
+            root_param(0, RootType::SamplerHeap, 2),
+            root_param(1, RootType::ResourceHeap, 4),
+        ];
+        let res = track(&ir, &layout, HwStage::Ps, Some(&st)).expect("resource::track");
+        assert_eq!(res.waterfall.loads.len(), 1, "expected only the inner ResourceHeap load");
+        let inner_load = res.waterfall.loads[0];
+        let addr = res
+            .scalar
+            .iter()
+            .find(|(s, _)| *s == inner_load)
+            .expect("scalar address")
+            .1;
+        assert_eq!(layout[addr.param].root, RootType::ResourceHeap);
+        assert_eq!(res.waterfall.reads.len(), 1);
+    }
+
+    #[test]
+    fn inner_waterfall_rejects_s_rem_that_diverges_from_exec_on_inactive_lanes() {
+        // Negative counterpart to the test above: on the back edge `exec` becomes
+        // `s[70:71] & !selected`, while `s[70:71]` is updated to `!selected` (which
+        // sets bits for inactive/finished lanes and would revive them on a later
+        // iteration). Their `phi_masks` (restricted by `given(..., retry)`) would
+        // agree, so only raw full-wave incoming `mask_bits` catches the bug.
+        let words: &[u32] = &[
+            0xBE83_0380, // 0:  s_mov_b32 s3, 0
+            0xBE85_0380, // 1:  s_mov_b32 s5, 0
+            0xBEC0_047E, // 2:  s_mov_b64 s[64:65], exec
+            0xBEC2_047E, // 3:  s_mov_b64 s[66:67], exec
+            // outer loop (word 4):
+            0x7E28_0509, // 4:  v_readfirstlane_b32 s20, v9
+            0x7DA4_1214, // 5:  v_cmpx_eq_u32 exec, s20, v9
+            0xBEC4_047E, // 6:  s_mov_b64 s[68:69], exec
+            0xBEC6_047E, // 7:  s_mov_b64 s[70:71], exec
+            // inner loop (word 8):
+            0x7E30_050E, // 8:  v_readfirstlane_b32 s24, v14
+            0x7DA4_1C18, // 9:  v_cmpx_eq_u32 exec, s24, v14
+            0xF408_0F01, // 10: s_load_dwordx4 s[60:63], s[2:3], s20
+            0x2800_0000, // 11:
+            0xF40C_0D02, // 12: s_load_dwordx8 s[52:59], s[4:5], s24
+            0x3000_0000, // 13:
+            0xF080_010A, // 14: image_sample v8, [v28,v29], s[52:59], s[60:63] dim:2D
+            0x01ED_081C, // 15:
+            0x0000_001D, // 16:
+            0xBEC8_047E, // 17: s_mov_b64 s[72:73], exec
+            0x8AFE_4846, // 18: s_andn2_b64 exec, s[70:71], s[72:73]
+            0xBEC6_0848, // 19: s_not_b64 s[70:71], s[72:73]  (broken: revives dead lanes!)
+            0xBF89_FFF3, // 20: s_cbranch_execnz -> word 8  (20 + 1 - 13 = 8)
+            0xBEFE_0444, // 21: s_mov_b64 exec, s[68:69]
+            0xBEC2_3A42, // 22: s_andn2_wrexec_b64 s[66:67], s[66:67]
+            0xBF89_FFEC, // 23: s_cbranch_execnz -> word 4  (23 + 1 - 20 = 4)
+            0xBEFE_0440, // 24: s_mov_b64 exec, s[64:65]
+            0xBF81_0000, // 25: s_endpgm
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let ir = crate::ir::build(&code, true, 16).expect("ir::build");
+        let st = crate::structure::structure(&ir).expect("structure");
+        let layout = [
+            root_param(0, RootType::SamplerHeap, 2),
+            root_param(1, RootType::ResourceHeap, 4),
+        ];
+        let res = track(&ir, &layout, HwStage::Ps, Some(&st)).expect("resource::track");
+        assert!(
+            res.waterfall.loads.is_empty(),
+            "divergent s_rem back-edge must not be proven as a waterfall load"
+        );
     }
 }
