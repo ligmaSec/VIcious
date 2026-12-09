@@ -166,7 +166,10 @@ impl Pending {
         // and released again, 102,687 in 43 to 47 s of the menu's hold
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
-        let warming = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        // One a draw of an earlier run asked for is made and kept, as if
+        // asked for already ([`drawn_before`]).
+        let drawn = !self.computes() && drawn_before(&self.key);
+        let warming = !self.computes() && !drawn && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             let released = {
@@ -187,7 +190,10 @@ impl Pending {
             made = host();
         }
         let compute = made.is_some() && self.computes();
-        let keep = made.is_none() || compute || {
+        if drawn && made.is_some() {
+            KEPT_DRAWN.fetch_add(1, Ordering::Relaxed);
+        }
+        let keep = made.is_none() || compute || drawn || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
@@ -325,6 +331,44 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
 static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
+/// Of [`KEPT_FOR_DRAWS`]: kept from their making on because a draw of an
+/// earlier run asked for them ([`drawn_before`]).
+static KEPT_DRAWN: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_KEEP_DRAWN` (default on; `0` or `off` turns it off): the graphics
+/// pipelines draws ask for are listed on disk (`super::created::note_drawn`),
+/// and at the next start each listed one is made and kept instead of being
+/// passed over or released for its blob. Released, the first draw with it
+/// makes it again from the blob on the title's thread, 1.6 to 2 ms each,
+/// some 1,450 of them at a world's entry and at scene cuts: frames of 20 to
+/// 60 ms of preparing. Kept, each holds its driver code in memory for the
+/// run. Not part of the shader cache's key: the translation does not
+/// change. Ported from larp-amd (`LARP_KEEP_DRAWN`).
+fn keep_drawn() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_KEEP_DRAWN")
+            .map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        tracing::info!(on, "pipelines: the ones draws asked for in earlier runs are kept once made (LARP_KEEP_DRAWN)");
+        on
+    })
+}
+
+/// Whether a draw of an earlier run asked for the graphics pipeline with
+/// `key` (the list `super::created::drawn` reads once, at the first ask).
+fn drawn_before(key: &str) -> bool {
+    static DRAWN: OnceLock<HashSet<String>> = OnceLock::new();
+    DRAWN
+        .get_or_init(|| {
+            if !keep_drawn() {
+                return HashSet::new();
+            }
+            let (drawn, session) = super::created::drawn();
+            tracing::info!(count = drawn.len(), session, "pipelines: those draws of earlier runs asked for are kept once made");
+            drawn
+        })
+        .contains(key)
+}
 
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
@@ -346,10 +390,15 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-        && let Some(base) = &p.base
     {
-        // The next start makes the variant with its pipeline ([`listed`]).
-        super::created::note_quad(&base.key);
+        if let Some(base) = &p.base {
+            // The next start makes the variant with its pipeline ([`listed`]).
+            super::created::note_quad(&base.key);
+        }
+        // The next start keeps it once made ([`drawn_before`]).
+        if !p.computes() && keep_drawn() {
+            super::created::note_drawn(&p.key);
+        }
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
@@ -1052,7 +1101,11 @@ fn progress() {
                     crate::overlay::boot::mark_ready();
                     HOLD.store(false, Ordering::Release);
                     super::cache_gc::warmup_finished(LISTED_COMPLETE.load(Ordering::Acquire));
-                    tracing::info!(made, "pipelines: every queued one is made, the title gets its input");
+                    tracing::info!(
+                        made,
+                        kept_drawn_before = KEPT_DRAWN.load(Ordering::Relaxed),
+                        "pipelines: every queued one is made, the title gets its input"
+                    );
                 }
                 if !HOLD.load(Ordering::Relaxed) {
                     batch_from = FINISHED.load(Ordering::Relaxed);
@@ -1338,6 +1391,7 @@ fn say_drained() {
             kept_for_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
             kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
             released_unasked = RELEASED.load(Ordering::Relaxed),
+            kept_drawn_before = KEPT_DRAWN.load(Ordering::Relaxed),
             not_made_blob_on_disk = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
             lasting_waits_kept = KEPT[0].load(Ordering::Relaxed),
             lasting_waits_lost = KEPT[1].load(Ordering::Relaxed),
