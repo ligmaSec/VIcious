@@ -5205,6 +5205,18 @@ impl<'a> Lower<'a> {
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
+        // When either operand is a known non-zero, non-NaN f32 constant,
+        // `(bits(a) | bits(b)) & 0x7FFF_FFFF == 0` is impossible, so plain
+        // FMax/FMin is bit-exact.
+        let non_zero = |v: V| {
+            self.s.m.f32_bits(v).is_some_and(|bits| {
+                let x = f32::from_bits(bits);
+                !x.is_nan() && (bits & 0x7FFF_FFFF) != 0
+            })
+        };
+        if non_zero(a) || non_zero(b) {
+            return r;
+        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -5565,6 +5577,25 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
+        }
+        let ka = self.s.m.f32_bits(a);
+        let kb = self.s.m.f32_bits(b);
+        // `±0 * anything = +0` (even `Inf` or `NaN`).
+        if ka.is_some_and(|bits| bits & 0x7FFF_FFFF == 0)
+            || kb.is_some_and(|bits| bits & 0x7FFF_FFFF == 0)
+        {
+            return self.s.m.f32(0);
+        }
+        // When either operand is a normal finite non-zero constant, IEEE-754
+        // `fmul` has no `0 * Inf`/`0 * NaN` hazard (`K * Inf = ±Inf`,
+        // `K * NaN = NaN`), and adding `+0.0` canonicalizes `-0.0` back to
+        // `+0.0` in IEEE-754 RNE while leaving every non-zero, Inf, and NaN
+        // bit-identical (`opt.rs` does not fold float `x + 0.0`).
+        let is_normal = |bits: u32| f32::from_bits(bits).is_normal();
+        if ka.is_some_and(is_normal) || kb.is_some_and(is_normal) {
+            let m = self.s.m.bin(c, Bin::Mul, a, b);
+            let zero = self.s.m.f32(0);
+            return self.s.m.bin(c, Bin::Add, m, zero);
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
@@ -10863,6 +10894,11 @@ impl<'a> Lower<'a> {
                         self.as_float(x)
                     }
                 };
+                // `v_mac_f32` and `v_mad*_f32` MUST NOT be fused to `FMad`: on
+                // RDNA 2 they are double-rounded (bit-exact with `v_mul_f32` +
+                // `v_add_f32`), and fusing them breaks 1-ULP `SV_Position.z`
+                // invariance when Z-prepass uses `v_mad`/`v_mac` and G-buffer
+                // uses `v_mul` + `v_add`.
                 let r = match name {
                     "v_fmac_f32" => self.fmad(a, bb, acc),
                     "v_mac_f32" => {
@@ -16727,5 +16763,285 @@ mod sub_32_lds_wave_size_tests {
         // Multi-wave console Wave64 CS with wave == 64 (not lowered to 32) is unaffected.
         let w64_16 = with_host_min_wave(16, || lower_cs([128, 1, 1], true, true));
         assert_eq!(w64_16.wave_size, None);
+    }
+}
+
+#[cfg(test)]
+mod float_fold_tests {
+    use super::SigElement;
+    use crate::native::{HwStage, NativeProgram, StageIo};
+    use crate::{io, ir, resource, structure};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    /// Encodes a VOP2 instruction: `op(30:25) | vdst(24:17) | vsrc1(16:9) | src0(8:0)`.
+    fn vop2(op: u32, vdst: u32, vsrc1: u32, src0: u32) -> u32 {
+        (op << 25) | (vdst << 17) | (vsrc1 << 9) | src0
+    }
+
+    /// Encodes a VOP3 instruction with 3 sources.
+    fn vop3(op: u32, vdst: u32, src: [u32; 3]) -> [u32; 2] {
+        [
+            (0x35 << 26) | (op << 16) | vdst,
+            src[0] | (src[1] << 9) | (src[2] << 18),
+        ]
+    }
+
+    /// Lowers a minimal PS that receives dynamic floats in `v0` and `v1` and
+    /// exports `v2` to `SV_Target0`.
+    fn lower_float_ps(body: &[u32]) -> Vec<u8> {
+        let mut words = body.to_vec();
+        // exp mrt0 v2, v2, v2, v2 done vm
+        words.extend_from_slice(&[0x3E << 26 | 1 << 12 | 1 << 11 | 0xF, 0x0202_0202]);
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 1 << 1, // PERSP_CENTER_ENA: v0, v1
+                db_shader_control: 0x10,
+                patches: Vec::new(),
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let outputs = vec![SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        }];
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs,
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower")
+        .dxil
+    }
+
+    fn count_fn_records(dxil: &[u8], code: u64) -> usize {
+        let mut n = 0usize;
+        super::dxil_records(dxil, |blk, rc, _| {
+            if blk == Some(12) && rc == code {
+                n += 1;
+            }
+        });
+        n
+    }
+
+    fn call_opcodes(dxil: &[u8], target: &str) -> Vec<i64> {
+        let mut globals = 0u64;
+        let mut funcs = 0u64;
+        let mut types: Vec<(u64, Vec<u64>)> = Vec::new();
+        let mut void_ty = None;
+        let mut consts: Vec<Option<i64>> = Vec::new();
+        let mut target_fn = None;
+        let mut in_func = false;
+        let mut inst_id = 0u64;
+        let mut out = Vec::new();
+        super::dxil_records(dxil, |blk, rc, ops| match (blk, rc) {
+            (Some(8), 7) => globals += 1,
+            (Some(8), 8) => funcs += 1,
+            (Some(17), 1 | 19) => {}
+            (Some(17), c) => {
+                if c == 2 {
+                    void_ty = Some(types.len() as u64);
+                }
+                types.push((c, ops.to_vec()));
+            }
+            (Some(11), 1) => {}
+            (Some(11), 2 | 3 | 6 | 7) => consts.push(None),
+            (Some(11), 4) => {
+                let raw = ops[0];
+                let v = if raw & 1 != 0 {
+                    ((raw >> 1) as i64).wrapping_neg()
+                } else {
+                    (raw >> 1) as i64
+                };
+                consts.push(Some(v));
+            }
+            (Some(14), 1) => {
+                let name: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
+                if name == target {
+                    target_fn = Some(ops[0]);
+                }
+            }
+            (Some(12), 1) => {
+                in_func = true;
+                inst_id = globals + funcs + consts.len() as u64;
+            }
+            (Some(12), c) if in_func => {
+                let produces = match c {
+                    10 | 11 | 12 | 44 => false,
+                    34 => {
+                        if Some(inst_id - ops[3]) == target_fn {
+                            let op_val = inst_id - ops[4];
+                            let cbase = globals + funcs;
+                            if let Some(Some(op)) =
+                                op_val.checked_sub(cbase).and_then(|i| consts.get(i as usize))
+                            {
+                                out.push(*op);
+                            }
+                        }
+                        let fty = ops[2] as usize;
+                        types.get(fty).and_then(|(_, fops)| fops.get(1)).copied() != void_ty
+                    }
+                    2 | 3 | 16 | 20 | 26 | 28 | 29 | 38 | 43 | 46 => true,
+                    _ => false,
+                };
+                if produces {
+                    inst_id += 1;
+                }
+            }
+            _ => {}
+        });
+        out
+    }
+
+    #[test]
+    fn max_min_folds_nonzero_const_and_keeps_zero_or_nan() {
+        // v_max_f32 v2, 1.0 (inline const 242), v0 -> plain FMax, zero cmp/select!
+        let nz = lower_float_ps(&[vop2(0x10, 2, 0, 242)]);
+        assert_eq!(call_opcodes(&nz, "dx.op.binary.f32"), vec![35]);
+        assert_eq!(count_fn_records(&nz, 28), 0, "nonzero const max_min must emit no cmp");
+        assert_eq!(count_fn_records(&nz, 29), 0, "nonzero const max_min must emit no select");
+
+        // v_min_f32 v2, 0.0 (inline const 128), v0 -> must keep -0/+0 select!
+        let zero = lower_float_ps(&[vop2(0x0f, 2, 0, 128)]);
+        assert_eq!(call_opcodes(&zero, "dx.op.binary.f32"), vec![36]);
+        assert!(count_fn_records(&zero, 28) > 0 && count_fn_records(&zero, 29) > 0);
+
+        // v_min_f32 v2, NaN (literal 0x7FC0_0000), v0 -> must keep select!
+        let nan = lower_float_ps(&[vop2(0x0f, 2, 0, 255), 0x7FC0_0000]);
+        assert!(count_fn_records(&nan, 28) > 0 && count_fn_records(&nan, 29) > 0);
+
+        // v_max_f32 v2, v0, v1 (two dynamic operands) -> must keep select!
+        let dyn_op = lower_float_ps(&[vop2(0x10, 2, 1, 256)]);
+        assert!(count_fn_records(&dyn_op, 28) > 0 && count_fn_records(&dyn_op, 29) > 0);
+    }
+
+    fn fn_binops(dxil: &[u8]) -> Vec<u64> {
+        let mut out = Vec::new();
+        super::dxil_records(dxil, |blk, rc, ops| {
+            if blk == Some(12) && rc == 2 {
+                out.push(ops[2]);
+            }
+        });
+        out
+    }
+
+    #[test]
+    fn legacy_mul_folds_normal_finite_and_zero_constants() {
+        // v_mul_legacy_f32 v2, 2.0 (inline const 244), v0 -> fmul + fadd(+0.0),
+        // preserving +0.0 sign when v0 = -0.0, with zero cmp/select!
+        let pos = lower_float_ps(&[vop2(0x07, 2, 0, 244)]);
+        assert_eq!(fn_binops(&pos), vec![2, 0], "expected fmul then fadd(+0.0)");
+        assert_eq!(count_fn_records(&pos, 28), 0, "finite const legacy_mul must emit no cmp");
+        assert_eq!(count_fn_records(&pos, 29), 0, "finite const legacy_mul must emit no select");
+
+        // v_mul_legacy_f32 v2, -2.0 (inline const 245), v0 -> fmul + fadd(+0.0),
+        // canonicalizing (-2.0 * +0.0 = -0.0) + +0.0 -> +0.0!
+        let neg = lower_float_ps(&[vop2(0x07, 2, 0, 245)]);
+        assert_eq!(fn_binops(&neg), vec![2, 0], "negative finite const must also canonicalize -0.0 via fadd(+0.0)");
+        assert_eq!(count_fn_records(&neg, 28), 0);
+        assert_eq!(count_fn_records(&neg, 29), 0);
+
+        // v_mul_legacy_f32 v2, 0.0 (inline const 128), v0 -> +0.0 directly, no fmul/cmp/select!
+        let zero = lower_float_ps(&[vop2(0x07, 2, 0, 128)]);
+        assert_eq!(count_fn_records(&zero, 2), 0, "0 * x must fold to +0.0 without fmul");
+        assert_eq!(count_fn_records(&zero, 28), 0);
+        assert_eq!(count_fn_records(&zero, 29), 0);
+
+        // v_mul_legacy_f32 v2, +Inf (literal 0x7F80_0000), v0 -> must keep legacy zero guard!
+        let inf = lower_float_ps(&[vop2(0x07, 2, 0, 255), 0x7F80_0000]);
+        assert!(count_fn_records(&inf, 28) > 0 && count_fn_records(&inf, 29) > 0);
+
+        // v_mul_legacy_f32 v2, v0, v1 -> must keep legacy zero guard!
+        let dyn_op = lower_float_ps(&[vop2(0x07, 2, 1, 256)]);
+        assert!(count_fn_records(&dyn_op, 28) > 0 && count_fn_records(&dyn_op, 29) > 0);
+    }
+
+    #[test]
+    fn f32_bits_rejects_non_float_results() {
+        use super::super::bitcode::{Bin, Cast, Module};
+        let mut m = Module::default();
+        let b = m.new_block();
+        let f32_ty = m.float();
+        let i32_ty = m.int(32);
+        let f64_ty = m.double();
+        let one_bits = m.i32(1.0f32.to_bits());
+        let ok_cast = m.cast(b, Cast::Bitcast, one_bits, f32_ty);
+        assert_eq!(m.f32_bits(ok_cast), Some(1.0f32.to_bits()));
+        let one_f32 = m.f32(1.0f32.to_bits());
+        let bad_int_cast = m.cast(b, Cast::Bitcast, one_f32, i32_ty);
+        assert_eq!(m.f32_bits(bad_int_cast), None, "i32 bitcast result must not match f32_bits");
+        let i64_ty = m.int(64);
+        let wide = m.int_const(i64_ty, 1);
+        let bad_f64_cast = m.cast(b, Cast::Bitcast, wide, f64_ty);
+        assert_eq!(m.f32_bits(bad_f64_cast), None, "f64 bitcast result must not match f32_bits");
+        let sign_i32 = m.i32(0x8000_0000);
+        let one_i32 = m.i32(1);
+        let int_sub = m.bin(b, Bin::Sub, sign_i32, one_i32);
+        assert_eq!(m.f32_bits(int_sub), None, "i32 sub must not match f32_bits");
+    }
+
+    #[test]
+    fn v_mad_and_v_mac_f32_stay_unfused_while_v_fmac_emits_fmad() {
+        // v_mad_f32 v2, v0, v1, 1.0 (VOP3 op 0x141) -> unfused fmul + fadd
+        let mad = lower_float_ps(&vop3(0x141, 2, [256, 257, 242]));
+        assert_eq!(fn_binops(&mad), vec![2, 0], "v_mad_f32 must emit unfused fmul + fadd");
+        assert!(
+            call_opcodes(&mad, "dx.op.tertiary.f32").is_empty(),
+            "v_mad_f32 must not fuse to fmad"
+        );
+
+        // v_madak_f32 v2, v0, v1, 1.5 (VOP2 op 0x21 + literal K) -> unfused fmul + fadd
+        let madak = lower_float_ps(&[vop2(0x21, 2, 1, 256), 1.5f32.to_bits()]);
+        assert_eq!(fn_binops(&madak), vec![2, 0], "v_madak_f32 must emit unfused fmul + fadd");
+        assert!(
+            call_opcodes(&madak, "dx.op.tertiary.f32").is_empty(),
+            "v_madak_f32 must not fuse to fmad"
+        );
+
+        // v_madmk_f32 v2, v0, 1.5, v1 (VOP2 op 0x20 + literal K) -> unfused fmul + fadd
+        let madmk = lower_float_ps(&[vop2(0x20, 2, 1, 256), 1.5f32.to_bits()]);
+        assert_eq!(fn_binops(&madmk), vec![2, 0], "v_madmk_f32 must emit unfused fmul + fadd");
+        assert!(
+            call_opcodes(&madmk, "dx.op.tertiary.f32").is_empty(),
+            "v_madmk_f32 must not fuse to fmad"
+        );
+
+        // v_mov_b32 v2, v0; v_mac_f32 v2, v0, v1 (VOP2 op 0x1f) -> unfused fmul + fadd
+        let mac = lower_float_ps(&[0x7E04_0300, vop2(0x1f, 2, 1, 256)]);
+        assert_eq!(fn_binops(&mac), vec![2, 0], "v_mac_f32 must emit unfused fmul + fadd");
+        assert!(
+            call_opcodes(&mac, "dx.op.tertiary.f32").is_empty(),
+            "v_mac_f32 must not fuse to fmad"
+        );
+
+        // v_mov_b32 v2, v0; v_fmac_f32 v2, v0, v1 (VOP2 op 0x2b) -> fused fmad
+        let fmac = lower_float_ps(&[0x7E04_0300, vop2(0x2b, 2, 1, 256)]);
+        assert_eq!(call_opcodes(&fmac, "dx.op.tertiary.f32"), vec![46]);
+        assert_eq!(count_fn_records(&fmac, 2), 0, "v_fmac_f32 must emit fmad without binops");
     }
 }
