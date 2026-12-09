@@ -877,6 +877,9 @@ fn sweep() {
     crate::dlssfg::reap();
     crate::rt::sweep();
     crate::resource::reclaim_placed();
+    if crate::cardmem::figures().is_some_and(|f| f.used > f.target()) {
+        crate::heaps::trim_empty_card();
+    }
 }
 
 /// The number of the last submission finished (waited for, or landed).
