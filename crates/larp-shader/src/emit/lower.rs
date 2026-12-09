@@ -11552,6 +11552,27 @@ impl<'a> Lower<'a> {
         Some(self.valu16_op(inst, name, guard, FLOAT1, FLOAT2, FLOAT3))
     }
 
+    /// A 16-bit float result `f` (computed in f32): the instruction's output
+    /// modifier (`omod`: x2, x4, /2) and `clamp` (to [0, 1]) applied, in that
+    /// order, before the one rounding to 16 bits; then written to the
+    /// destination half op_sel bit 3 (or SDWA) selects, the other half kept
+    /// ([`Self::write_half`]).
+    fn finish_f16(&mut self, inst: &Inst, mut f: V, guard: Option<V>) -> Result<(), Why> {
+        if let Fields::Valu(v) = &inst.fields {
+            if v.omod != 0 {
+                let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(v.omod)];
+                let factor = self.s.m.f32(factor.to_bits());
+                f = self.s.m.bin(self.cur, Bin::Mul, f, factor);
+            }
+            if v.clamp {
+                f = self.unary(7, f);
+            }
+        }
+        // Rounded as MODE says ([`Self::f16_narrow`]).
+        let h = self.f16_narrow(f);
+        self.write_half(inst, h, guard)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn valu16_op(
         &mut self,
@@ -11572,25 +11593,9 @@ impl<'a> Lower<'a> {
             let f = self.half_fsrc(inst, 0)?;
             return self.write_f(inst, f, guard);
         }
-        let float_result = |l: &mut Self, mut f: V| -> Result<(), Why> {
-            match v.omod {
-                0 => {}
-                k => {
-                    let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(k)];
-                    let k = l.s.m.f32(factor.to_bits());
-                    f = l.s.m.bin(l.cur, Bin::Mul, f, k);
-                }
-            }
-            if v.clamp {
-                f = l.unary(7, f);
-            }
-            // Rounded as MODE says ([`Self::f16_narrow`]).
-            let h = l.f16_narrow(f);
-            l.write_half(inst, h, guard)
-        };
         if name == "v_cvt_f16_f32" {
             let f = self.fsrc(inst, 0)?;
-            return float_result(self, f);
+            return self.finish_f16(inst, f, guard);
         }
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
@@ -11602,7 +11607,7 @@ impl<'a> Lower<'a> {
                 "v_max_f16" => self.max_min(true, a, b),
                 _ => self.max_min(false, a, b),
             };
-            return float_result(self, r);
+            return self.finish_f16(inst, r, guard);
         }
         if float3.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
@@ -11639,7 +11644,7 @@ impl<'a> Lower<'a> {
                 }
                 _ => self.med3(a, b, acc),
             };
-            return float_result(self, r);
+            return self.finish_f16(inst, r, guard);
         }
         if float1.contains(&name) {
             let r = match name {
@@ -11683,7 +11688,7 @@ impl<'a> Lower<'a> {
                     }
                 }
             };
-            return float_result(self, r);
+            return self.finish_f16(inst, r, guard);
         }
         if matches!(name, "v_cvt_u16_f16" | "v_cvt_i16_f16") {
             if v.clamp || v.omod != 0 {
@@ -12722,9 +12727,12 @@ impl<'a> Lower<'a> {
                     let f = half(self, h)?.ok_or("a packed input half no element holds")?;
                     self.as_int(f)
                 } else if f16 {
+                    // `v_interp_p2_f16` is a 16-bit VALU result like any other:
+                    // omod, clamp, and the half op_sel bit 3 names
+                    // ([`Self::finish_f16`]). A pixel interpolates in every
+                    // lane (no guard, as below).
                     let f = half(self, h)?.ok_or("a packed input half no element holds")?;
-                    let lo = to_f16(self, f);
-                    self.low_half(inst, reg, lo)
+                    return self.finish_f16(inst, f, None);
                 } else if matches!(eval, Eval::Mode(1)) {
                     // The whole dword of a flat input: both halves.
                     let h = 2 * attribute.channel;
@@ -15100,4 +15108,216 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
         Barycentric::LinearSample => 7,
         Barycentric::PerspectivePullModel => return None,
     })
+}
+
+/// `v_interp_p2_f16` is a 16-bit VALU result like the others: its output
+/// modifier, its clamp and the destination half op_sel bit 3 selects all
+/// reach the translation ([`Lower::finish_f16`]). Before, all three were
+/// dropped and the low half was written whatever the instruction said.
+#[cfg(test)]
+mod f16_interp_tests {
+    use crate::native::{HwStage, NativeProgram, PsInput, StageIo, Usage};
+    use crate::{io, ir, resource, structure};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    /// Extract symbol and named-struct strings from a DXIL bitcode stream
+    /// produced by `emit::bitcode::Module` (unabbreviated LLVM 3.7 records).
+    fn dxil_names(dxil: &[u8]) -> Vec<String> {
+        // Bitcode begins at the `BC\xc0\xde` magic inside the DXIL part.
+        let start = dxil
+            .windows(4)
+            .position(|w| w == b"BC\xc0\xde")
+            .expect("BC magic in DXIL");
+        let bc = &dxil[start + 4..];
+        struct Bits<'a> {
+            data: &'a [u8],
+            pos: usize,
+        }
+        impl Bits<'_> {
+            fn read(&mut self, n: usize) -> u64 {
+                let mut v = 0u64;
+                for i in 0..n {
+                    let byte = self.data[self.pos / 8];
+                    let bit = (byte >> (self.pos % 8)) & 1;
+                    v |= u64::from(bit) << i;
+                    self.pos += 1;
+                }
+                v
+            }
+            fn vbr(&mut self, width: usize) -> u64 {
+                let mask = (1u64 << (width - 1)) - 1;
+                let mut v = 0u64;
+                let mut shift = 0;
+                loop {
+                    let chunk = self.read(width);
+                    v |= (chunk & mask) << shift;
+                    if chunk >> (width - 1) == 0 {
+                        return v;
+                    }
+                    shift += width - 1;
+                }
+            }
+            fn align32(&mut self) {
+                let rem = self.pos % 32;
+                if rem != 0 {
+                    self.pos += 32 - rem;
+                }
+            }
+        }
+        let mut b = Bits { data: bc, pos: 0 };
+        let mut stack: Vec<(u64, usize)> = Vec::new();
+        let mut names = Vec::new();
+        while b.pos + 2 <= bc.len() * 8 {
+            let width = stack.last().map_or(2, |s| s.1);
+            let abbrev = b.read(width);
+            match abbrev {
+                0 => {
+                    b.align32();
+                    if stack.pop().is_none() {
+                        break;
+                    }
+                }
+                1 => {
+                    let id = b.vbr(8);
+                    let new_width = b.vbr(4) as usize;
+                    b.align32();
+                    let _len_words = b.read(32);
+                    stack.push((id, new_width));
+                }
+                3 => {
+                    let code = b.vbr(6);
+                    let n = b.vbr(6) as usize;
+                    let mut ops = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        ops.push(b.vbr(6));
+                    }
+                    let blk = stack.last().map(|s| s.0);
+                    if blk == Some(14) && code == 1 && ops.len() > 1 {
+                        // VALUE_SYMTAB_BLOCK: [val_id, chars...]
+                        let s: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
+                        names.push(s);
+                    } else if blk == Some(17) && code == 19 && !ops.is_empty() {
+                        // TYPE_BLOCK STRUCT_NAME: [chars...]
+                        let s: String = ops.iter().map(|&c| c as u8 as char).collect();
+                        names.push(s);
+                    }
+                }
+                _ => break,
+            }
+        }
+        names
+    }
+
+
+    /// VOP3 `op vdst, src0, src1, src2` with its clamp, op_sel and omod fields.
+    const fn vop3(op: u16, vdst: u8, src: [u16; 3], clamp: bool, opsel: u8, omod: u8) -> [u32; 2] {
+        [
+            0x35 << 26
+                | (op as u32 & 0x3FF) << 16
+                | (clamp as u32) << 15
+                | (opsel as u32 & 0xF) << 11
+                | vdst as u32,
+            (omod as u32 & 3) << 27
+                | (src[2] as u32 & 0x1FF) << 18
+                | (src[1] as u32 & 0x1FF) << 9
+                | (src[0] as u32 & 0x1FF),
+        ]
+    }
+
+    /// A pixel program interpolating the 16-bit attribute 0.x into v2 with the
+    /// loaded perspective-center i and j (v0, v1), then exporting v2:
+    ///
+    /// ```text
+    /// v_interp_p1ll_f16 v2, attr0.x, v0
+    /// v_interp_p2_f16   v2, attr0.x, v1, v2   ; clamp, op_sel, omod as given
+    /// exp mrt0 v2, v2, v2, v2 done vm
+    /// ```
+    fn emit_ps(clamp: bool, opsel: u8, omod: u8) -> Vec<u8> {
+        let mut words = Vec::new();
+        words.extend_from_slice(&vop3(0x342, 2, [0, 256, 0], false, 0, 0));
+        words.extend_from_slice(&vop3(0x35a, 2, [0, 256 + 1, 256 + 2], clamp, opsel, omod));
+        words.extend_from_slice(&[0x3E << 26 | 1 << 12 | 1 << 11 | 0xF, 0x0202_0202]);
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: vec![PsInput {
+                    usage: Usage::Generic,
+                    row: 0,
+                    mask: 0xF,
+                    attr: 0,
+                    flat: false,
+                    fp16: true,
+                    pack2: false,
+                    row2: 0,
+                }],
+                // PERSP_CENTER_ENA: i and j in v0 and v1.
+                input_addr: 1 << 1,
+                db_shader_control: 0,
+                patches: Vec::new(),
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let element = |name: &str, kind: u8, half: bool| super::SigElement {
+            name: name.into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half,
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res =
+            resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let lowered = super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: vec![element("TEXCOORD", 0, true)],
+            outputs: vec![element("SV_Target", 16, false)],
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        lowered.dxil
+    }
+
+    #[test]
+    fn interp_p2_f16_obeys_high_half_omod_and_clamp() {
+        let plain = emit_ps(false, 0, 0);
+        // op_sel[3]: the result goes to the destination's high half.
+        let high = emit_ps(false, 8, 0);
+        // omod 1 (x2), 2 (x4) and 3 (/2).
+        let scaled = [1, 2, 3].map(|omod| emit_ps(false, 0, omod));
+        let clamped = emit_ps(true, 0, 0);
+        let all = emit_ps(true, 8, 1);
+
+        let mut forms = vec![&plain, &high, &clamped, &all];
+        forms.extend(&scaled);
+        for (i, a) in forms.iter().enumerate() {
+            for b in &forms[i + 1..] {
+                assert!(a != b, "two forms of v_interp_p2_f16 translated alike");
+            }
+        }
+        // The clamp is the host's saturate, which nothing else here calls.
+        let saturates = |dxil: &[u8]| dxil_names(dxil).iter().any(|n| n == "dx.op.unary.f32");
+        assert!(!saturates(&plain));
+        assert!(!saturates(&high));
+        assert!(scaled.iter().all(|s| !saturates(s)));
+        assert!(saturates(&clamped));
+        assert!(saturates(&all));
+    }
 }
