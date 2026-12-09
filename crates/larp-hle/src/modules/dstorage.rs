@@ -23,7 +23,7 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -1054,6 +1054,140 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
     hr
 }
 
+/// Largest thread-local read or intermediate scratch buffer retained between
+/// requests (16 MiB per slot), matching [`store`]'s cap pattern so low-RAM
+/// systems never hold huge idle scratch buffers across worker threads.
+const SCRATCH_RETAIN_CAP: usize = 16 << 20;
+
+#[derive(Clone, Copy)]
+enum ScratchKind {
+    Read,
+    Intermediate,
+}
+
+struct ScratchPool {
+    read: Vec<u8>,
+    intermediate: Vec<u8>,
+}
+
+impl ScratchPool {
+    const fn new() -> Self {
+        Self {
+            read: Vec::new(),
+            intermediate: Vec::new(),
+        }
+    }
+
+    fn slot_mut(&mut self, kind: ScratchKind) -> &mut Vec<u8> {
+        match kind {
+            ScratchKind::Read => &mut self.read,
+            ScratchKind::Intermediate => &mut self.intermediate,
+        }
+    }
+
+    fn take(&mut self, kind: ScratchKind, len: usize) -> Vec<u8> {
+        if len == 0 {
+            return Vec::new();
+        }
+        if len > SCRATCH_RETAIN_CAP {
+            // Oversized request: allocate a one-shot buffer without evicting
+            // any warm retained scratch buffer already in TLS.
+            return vec![0; len];
+        }
+        let mut buf = std::mem::take(self.slot_mut(kind));
+        if buf.len() < len {
+            if buf.capacity() < len {
+                // Drop stale bytes instead of copying them during realloc, and
+                // clamp amortized growth so `<= SCRATCH_RETAIN_CAP` requests
+                // stay retainable across calls.
+                let grow = buf.capacity().saturating_mul(2).max(len).min(SCRATCH_RETAIN_CAP);
+                buf = Vec::with_capacity(grow);
+            }
+            buf.resize(len, 0);
+        }
+        buf
+    }
+
+    fn put(&mut self, kind: ScratchKind, buf: Vec<u8>) {
+        if buf.capacity() == 0 || buf.capacity() > SCRATCH_RETAIN_CAP {
+            return;
+        }
+        let slot = self.slot_mut(kind);
+        if buf.capacity() > slot.capacity() {
+            *slot = buf;
+        }
+    }
+}
+
+thread_local! {
+    static SCRATCH: RefCell<ScratchPool> = const { RefCell::new(ScratchPool::new()) };
+}
+
+/// Thread-local scratch buffer borrowed for one request stage and returned on
+/// drop when its capacity is within [`SCRATCH_RETAIN_CAP`].
+struct Scratch {
+    kind: ScratchKind,
+    buf: Vec<u8>,
+    len: usize,
+}
+
+impl Scratch {
+    fn take(kind: ScratchKind, len: usize) -> Self {
+        let buf = SCRATCH
+            .try_with(|cell| {
+                cell.try_borrow_mut()
+                    .map(|mut pool| pool.take(kind, len))
+                    .unwrap_or_else(|_| vec![0; len])
+            })
+            .unwrap_or_else(|_| vec![0; len]);
+        Self { kind, buf, len }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.buf[..self.len]
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.len = self.len.min(len);
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.buf);
+        if buf.capacity() > 0 && buf.capacity() <= SCRATCH_RETAIN_CAP {
+            let kind = self.kind;
+            let _ = SCRATCH.try_with(|cell| {
+                if let Ok(mut pool) = cell.try_borrow_mut() {
+                    pool.put(kind, buf);
+                }
+            });
+        }
+    }
+}
+
+/// A compressed request's source: borrowed directly from title memory, or read
+/// into a reusable thread-local [`Scratch`] buffer.
+enum Source {
+    Borrowed(&'static [u8]),
+    Scratch(Scratch),
+}
+
+impl std::ops::Deref for Source {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Scratch(scratch) => scratch.as_slice(),
+        }
+    }
+}
+
 /// Reads, inflates and/or unpacks, and writes one request; how it was
 /// served.
 fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
@@ -1100,13 +1234,13 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
         let bytes = if options & MEMORY_SOURCE == 0 {
-            let mut data = vec![0; size];
-            read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
+            let mut data = Scratch::take(ScratchKind::Read, size);
+            read_into(request, data.as_mut_slice()).map_err(|hr| fail(hr, "reading the plain source"))?;
             Some(data)
         } else { None };
         return stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
-                if let Some(data) = &bytes { out.copy_from_slice(data); }
+                if let Some(data) = &bytes { out.copy_from_slice(data.as_slice()); }
                 else { read_into(request, out)?; }
                 Ok(size)
             })
@@ -1174,13 +1308,13 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn unpacked_source(request: &Request, bc: u8) -> Result<Source, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
+        let mut packed = Scratch::take(ScratchKind::Intermediate, request.intermediate_size as usize);
+        let n = inflate(&source, packed.as_mut_slice()).map_err(|hr| fail(request, hr, "zlib"))?;
         packed.truncate(n);
-        return Ok(Cow::Owned(packed));
+        return Ok(Source::Scratch(packed));
     }
     Ok(source)
 }
@@ -1275,17 +1409,17 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn read_source(request: &Request) -> Result<Source, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(Source::Borrowed(bytes));
     }
-    let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    let mut bytes = Scratch::take(ScratchKind::Read, size);
+    read_into(request, bytes.as_mut_slice())?;
+    Ok(Source::Scratch(bytes))
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
@@ -1684,5 +1818,82 @@ mod queue_tests {
         assert_eq!(release(file), 0);
         release(q);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn scratch_buffers_reuse_and_respect_retain_cap() {
+        // Run on a dedicated thread so TLS state starts clean.
+        std::thread::spawn(|| {
+            // 1. Oversized request on an empty TLS slot is never retained.
+            let oversized = SCRATCH_RETAIN_CAP + 4096;
+            {
+                let mut big = Scratch::take(ScratchKind::Read, oversized);
+                assert_eq!(big.as_slice().len(), oversized);
+                big.as_mut_slice()[0] = 0xAA;
+                big.as_mut_slice()[oversized - 1] = 0x55;
+            }
+            SCRATCH.with(|cell| {
+                let pool = cell.borrow();
+                assert_eq!(pool.read.capacity(), 0, "oversized read buffer must not be retained");
+                assert_eq!(pool.intermediate.capacity(), 0);
+            });
+
+            // 2. Normal-sized read & intermediate buffers are retained and reused
+            //    independently without reallocating.
+            let (read_ptr, inter_ptr) = {
+                let mut r = Scratch::take(ScratchKind::Read, 64 << 10);
+                let mut m = Scratch::take(ScratchKind::Intermediate, 128 << 10);
+                assert_ne!(r.as_slice().as_ptr(), m.as_slice().as_ptr());
+                r.as_mut_slice()[0] = 0x11;
+                m.as_mut_slice()[0] = 0x22;
+                m.truncate(32 << 10);
+                assert_eq!(m.as_slice().len(), 32 << 10);
+                (r.as_slice().as_ptr() as usize, m.as_slice().as_ptr() as usize)
+            };
+            {
+                let r = Scratch::take(ScratchKind::Read, 32 << 10);
+                let m = Scratch::take(ScratchKind::Intermediate, 96 << 10);
+                assert_eq!(r.as_slice().as_ptr() as usize, read_ptr, "read buffer should be reused");
+                assert_eq!(m.as_slice().as_ptr() as usize, inter_ptr, "intermediate buffer should be reused");
+                assert_eq!(r.as_slice().len(), 32 << 10);
+                assert_eq!(m.as_slice().len(), 96 << 10);
+            }
+
+            // 3. Oversized request does not evict a warm retained buffer, and
+            //    zero-length takes do not allocate or disturb TLS.
+            {
+                let zero = Scratch::take(ScratchKind::Read, 0);
+                assert!(zero.as_slice().is_empty());
+                let big = Scratch::take(ScratchKind::Read, oversized);
+                assert_eq!(big.as_slice().len(), oversized);
+                assert_ne!(big.as_slice().as_ptr() as usize, read_ptr);
+            }
+            {
+                let r = Scratch::take(ScratchKind::Read, 64 << 10);
+                assert_eq!(r.as_slice().as_ptr() as usize, read_ptr, "warm buffer should survive oversized request");
+            }
+
+            // 4. Growth near the cap clamps to `SCRATCH_RETAIN_CAP` so <= cap
+            //    buffers stay retainable instead of doubling past the cap.
+            {
+                let _ten = Scratch::take(ScratchKind::Intermediate, 10 << 20);
+            }
+            let twelve_ptr = {
+                let twelve = Scratch::take(ScratchKind::Intermediate, 12 << 20);
+                assert_eq!(twelve.as_slice().len(), 12 << 20);
+                assert!(twelve.buf.capacity() <= SCRATCH_RETAIN_CAP);
+                twelve.as_slice().as_ptr() as usize
+            };
+            SCRATCH.with(|cell| {
+                let cap = cell.borrow().intermediate.capacity();
+                assert!(cap >= (12 << 20) && cap <= SCRATCH_RETAIN_CAP);
+            });
+            {
+                let reused = Scratch::take(ScratchKind::Intermediate, 12 << 20);
+                assert_eq!(reused.as_slice().as_ptr() as usize, twelve_ptr);
+            }
+        })
+        .join()
+        .unwrap();
     }
 }
