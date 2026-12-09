@@ -209,6 +209,7 @@ mod tests {
             "input_method",
             "mouse_sensitivity",
             "mouse_invert_y",
+            "mouse_aim_assist",
             "wheel_sensitivity",
             "vehicle_auto_centre",
             "prompts",

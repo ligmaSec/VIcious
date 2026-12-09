@@ -398,7 +398,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "mouse and keyboard" | "keyboard and mouse" | "keyboard" | "kbm" | "mkb" => Some(2.0),
             _ => None,
         },
-        Target::MouseInvertY => match text.trim().to_ascii_lowercase().as_str() {
+        Target::MouseInvertY | Target::MouseAimAssist => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" => Some(0.0),
             "1" | "on" | "true" => Some(1.0),
             _ => None,
@@ -478,6 +478,9 @@ fn ours(target: Target, value: Option<f64>) {
         }
         Target::MouseInvertY => {
             crate::modules::gameinput::mouse::set_invert_y(value.unwrap_or(0.0) != 0.0);
+        }
+        Target::MouseAimAssist => {
+            crate::modules::gameinput::aim::set_mouse_assist(value.unwrap_or(0.0) != 0.0);
         }
         Target::WheelSensitivity => {
             crate::modules::gameinput::radial::set_sensitivity(value.unwrap_or(0.008) as f32);
@@ -591,6 +594,7 @@ fn ours_status(target: Target) -> String {
         Target::InputMethod
         | Target::MouseSensitivity
         | Target::MouseInvertY
+        | Target::MouseAimAssist
         | Target::WheelSensitivity
         | Target::VehicleAutoCentre
         | Target::FovScale
@@ -1003,6 +1007,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::InputMethod
             | Target::MouseSensitivity
             | Target::MouseInvertY
+            | Target::MouseAimAssist
             | Target::WheelSensitivity
             | Target::VehicleAutoCentre
             | Target::Prompts
@@ -1043,6 +1048,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::InputMethod
             | Target::MouseSensitivity
             | Target::MouseInvertY
+            | Target::MouseAimAssist
             | Target::WheelSensitivity
             | Target::VehicleAutoCentre
             | Target::Prompts

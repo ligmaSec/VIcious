@@ -160,6 +160,7 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 | **Controls** | `input_method` | `auto` (default), `controller` (keyboard and mouse ignored, cursor left free), `mouse and keyboard` (controllers ignored; no rumble, DualSense trigger effects or haptics); the F10 menu, F9 and Alt+Enter work with any | Live | `LARP_INPUT_METHOD` (env: `INPUT_METHOD`; `auto`, `controller`, `keyboard`) |
 | **Controls** | `mouse_sensitivity` | `0.0005`–`0.008` rad/count (default `0.0015`) | Live | `LARP_MOUSE_SENS` (env: `MOUSE_SENS`) |
 | **Controls** | `mouse_invert_y` | `off`, `on` | Live | `LARP_MOUSE_INVERT_Y` (env: `MOUSE_INVERT_Y`) |
+| **Controls** | `mouse_aim_assist` | `off` (default: while the mouse aims, the game targets as in Free Aim with no aim assist; your own targeting setting stays as it is and holds again when a controller aims), `on` (the controller aim assist for the mouse too) | Live | `LARP_MOUSE_AIM_ASSIST` |
 | **Controls** | `wheel_sensitivity` | `0.004`–`0.024` step/count (default `0.008`) | Live | `LARP_WHEEL_SENS` (env: `WHEEL_SENS`) |
 | **Controls** | `vehicle_auto_centre` | `auto` (default), `off`, `on` | Live | `LARP_VEHICLE_AUTO_CENTRE` (env: `VEHICLE_AUTO_CENTRE`) |
 | **Controls** | `prompts` | `auto` (live swap), `xbox`, `playstation`, `keys` | Live | `LARP_PROMPTS` (env: `PROMPTS`) |

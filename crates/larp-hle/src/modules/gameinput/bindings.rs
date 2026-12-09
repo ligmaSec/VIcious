@@ -731,6 +731,11 @@ pub(super) fn pad(keys: &[KeyState], base: impl FnOnce(&[u8]) -> PadState) -> Pa
                 .any(|&key| held(key, keys, wheel, ui_owns_mouse))
     };
     let lt = u8::from(axis(0)) as f32;
+    if lt > 0.0 {
+        // LT's own binding (Mouse2 by default), not the driver's brake nor
+        // a menu's LT: `aim` tells which.
+        super::aim::note_mouse_lt();
+    }
     let rt = u8::from(axis(1)) as f32;
     let move_left = u8::from(axis(2)) as f32;
     let move_right = u8::from(axis(3)) as f32;
