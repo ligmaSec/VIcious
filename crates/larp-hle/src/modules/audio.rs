@@ -748,7 +748,10 @@ fn step(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Taken>) ->
     let write = (write + 1) % size;
     let _ring = lock(ring);
     context.set_field(0, 27, 5, write);
-    if write == context.field(9, 0, 5) {
+    // The read block is the title's: taken modulo the ring like the write
+    // block. Compared as it is, one at or past the ring's end is never met,
+    // and a stream that loops keeps this voice (and its lock) filling for good.
+    if write == context.field(9, 0, 5) % size {
         // Full: nothing more until the title advances its read block.
         context.set_field(1, 31, 1, 0);
     }
@@ -1420,5 +1423,21 @@ mod tests {
         let block = |n: usize| &ring[n * 0x100..(n + 1) * 0x100];
         assert!([0, 2, 3].iter().all(|&n| block(n).iter().all(|&b| b == 0)));
         assert!(block(1).iter().all(|&b| b == 0x55));
+    }
+
+    /// A read block past the end of the ring (6 on a ring of four) is block
+    /// 2 of it: a stream that loops forever fills blocks 0 and 1 and the pass
+    /// ends. Compared as it was, no write block ever met it, and the pass kept
+    /// filling the ring for good, holding the voice.
+    #[test]
+    fn xma_read_blocks_past_the_ring_end_wrap() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (ended, write, writable, ring) = fill_ring(0, 6);
+        assert!(ended, "the XMA pass never ended");
+        assert_eq!((write, writable), (2, 0));
+        let block = |n: usize| &ring[n * 0x100..(n + 1) * 0x100];
+        assert!([0, 1].iter().all(|&n| block(n).iter().all(|&b| b == 0)));
+        assert!([2, 3].iter().all(|&n| block(n).iter().all(|&b| b == 0x55)));
+        assert!(ring[0x400..].iter().all(|&b| b == 0x55), "written past the ring");
     }
 }
