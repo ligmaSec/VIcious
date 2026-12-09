@@ -13564,8 +13564,14 @@ impl<'a> Lower<'a> {
                 // A vertex or mesh program has no derivatives.
                 // shortcut: such a sample reads level 0 (a bias: that level).
                 60 if !self.s.pixel => {
+                    let lod = self.s.m.f32(0);
+                    let lod = if has_cl {
+                        self.binary(35, lod, clamp) // maximum
+                    } else {
+                        lod
+                    };
                     args.extend(&os);
-                    args.push(self.s.m.f32(0));
+                    args.push(lod);
                     Some(("sampleLevel.f32", 62))
                 }
                 60 => {
@@ -13581,7 +13587,12 @@ impl<'a> Lower<'a> {
                         Some(("sampleBias.f32", 61))
                     } else {
                         // As above: the bias is the level.
-                        args.push(bias);
+                        let lod = if has_cl {
+                            self.binary(35, bias, clamp) // maximum
+                        } else {
+                            bias
+                        };
+                        args.push(lod);
                         Some(("sampleLevel.f32", 62))
                     }
                 }
@@ -13703,6 +13714,21 @@ impl<'a> Lower<'a> {
                         let lod = self.unary(26, lod); // round to nearest
                         let mip = self.s.m.cast(c, Cast::FpToUi, lod, i32t);
                         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+                        // Clamp `mip` to `MipLevels - 1`: unlike hardware `image_gather4_l`,
+                        // `getDimensions` and `textureLoad` return zero when `mip >= MipLevels`.
+                        let izero = self.s.m.i32(0);
+                        let ione = self.s.m.i32(1);
+                        let d0 = self
+                            .s
+                            .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, izero]);
+                        let levels = self.s.m.extract(c, d0, 3);
+                        let levels = self
+                            .s
+                            .op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[levels, ione]); // umax
+                        let max_mip = self.s.m.bin(c, Bin::Sub, levels, ione);
+                        let mip = self
+                            .s
+                            .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[mip, max_mip]); // umin
                         let d = self
                             .s
                             .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
@@ -16215,5 +16241,314 @@ mod gone_wave_size_tests {
         assert_eq!(w64.wave_size, Some(64));
         assert_eq!(loads(&w32.dxil), 3, "Wave32 gone_slot loads 96/32 = 3 dwords");
         assert_eq!(loads(&w64.dxil), 2, "Wave64 gone_slot loads ceil(96/64) = 2 dwords");
+    }
+}
+
+#[cfg(test)]
+mod image_lod_clamp_tests {
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, Usage,
+        UsedResource, VsOutput,
+    };
+    use crate::{io, ir, resource, structure};
+
+    fn root(user_data: u8, slot: u8) -> RootParam {
+        RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data,
+            slot,
+        }
+    }
+
+    fn range(
+        kind: ResourceType,
+        table_offset_dwords: u32,
+        dwords: u8,
+        user_data: u8,
+        slot: u8,
+    ) -> UsedResource {
+        UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords,
+            lower_bound: 0,
+            stride: 0,
+            dwords,
+            user_data,
+            slot,
+        }
+    }
+
+    /// MIMG 2D instruction: `dim=1` (2D), `dmask`, `op`, `vdata=v4`, `vaddr`, `srsrc=s[8:15]`,
+    /// `ssamp=s[16:19]`.
+    const fn mimg_2d(op: u32, dmask: u32, vaddr: u8) -> [u32; 2] {
+        [
+            0x3C << 26 | (op & 0xFF) << 18 | (dmask & 0xF) << 8 | 1 << 3,
+            (16 >> 2) << 21 | (8 >> 2) << 16 | 4 << 8 | vaddr as u32,
+        ]
+    }
+
+    /// Returns the `dx.op` opcode argument (first arg) for every call to `target` in `dxil`.
+    fn call_opcodes(dxil: &[u8], target: &str) -> Vec<i64> {
+        let mut types: Vec<(u64, Vec<u64>)> = Vec::new();
+        let mut globals = 0u64;
+        let mut func_tys: Vec<u64> = Vec::new();
+        let mut consts: Vec<Option<i64>> = Vec::new();
+        let mut target_fn: Option<u64> = None;
+        let mut inst_id = 0u64;
+        let mut in_func = false;
+        let mut void_ty: Option<u64> = None;
+        let mut opcodes = Vec::new();
+
+        super::dxil_records(dxil, |blk, code, ops| match (blk, code) {
+            (Some(17), c) if c != 1 && c != 19 => {
+                if c == 2 {
+                    void_ty = Some(types.len() as u64);
+                }
+                types.push((c, ops.to_vec()));
+            }
+            (Some(8), 7) => globals += 1,
+            (Some(8), 8) => func_tys.push(ops[0]),
+            (Some(11), 3 | 6 | 7) => consts.push(None),
+            (Some(11), 4) => {
+                let raw = ops[0];
+                let v = if raw & 1 == 0 {
+                    (raw >> 1) as i64
+                } else {
+                    -((raw >> 1) as i64)
+                };
+                consts.push(Some(v));
+            }
+            (Some(14), 1) => {
+                let name: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
+                if name == target {
+                    target_fn = Some(ops[0]);
+                }
+            }
+            (Some(12), 1) => {
+                in_func = true;
+                inst_id = globals + func_tys.len() as u64 + consts.len() as u64;
+            }
+            (Some(12), c) if in_func => {
+                let value_producing = match c {
+                    10 | 11 | 12 | 44 => false,
+                    34 => {
+                        if Some(inst_id - ops[3]) == target_fn {
+                            let op_val = inst_id - ops[4];
+                            let const_base = globals + func_tys.len() as u64;
+                            if let Some(Some(op)) =
+                                op_val.checked_sub(const_base).and_then(|i| consts.get(i as usize))
+                            {
+                                opcodes.push(*op);
+                            }
+                        }
+                        let fty = ops[2] as usize;
+                        types.get(fty).and_then(|(_, fops)| fops.get(1)).copied() != void_ty
+                    }
+                    2 | 3 | 16 | 20 | 26 | 28 | 29 | 38 | 43 | 46 => true,
+                    _ => false,
+                };
+                if value_producing {
+                    inst_id += 1;
+                }
+            }
+            _ => {}
+        });
+        opcodes
+    }
+
+    #[test]
+    fn gather4_l_and_l_o_clamp_mip_to_mip_levels() {
+        // 0x44 = image_gather4_l (vaddr: u=v5, v=v6, lod=v7)
+        // 0x54 = image_gather4_l_o (vaddr: off=v5, u=v6, v=v7, lod=v8)
+        for op in [0x44u32, 0x54] {
+            let gather = mimg_2d(op, 1, 5);
+            let words = [
+                0xBE84_0300u32, // s_mov_b32 s4, s0
+                0xBE85_0380,    // s_mov_b32 s5, 0
+                0xBE86_0301,    // s_mov_b32 s6, s1
+                0xBE87_0380,    // s_mov_b32 s7, 0
+                0xF40C_0202,
+                0xFA00_0000, // s_load_dwordx8 s[8:15], s[4:5], 0
+                0xF408_0403,
+                0xFA00_0000, // s_load_dwordx4 s[16:19], s[6:7], 0
+                0xF408_0502,
+                0xFA00_0040, // s_load_dwordx4 s[20:23], s[4:5], 64
+                0x7E0A_0280, // v_mov_b32 v5, 0
+                0x7E0C_02FF,
+                0.5f32.to_bits(), // v6 = 0.5
+                0x7E0E_02FF,
+                0.5f32.to_bits(), // v7 = 0.5
+                0x7E10_02FF,
+                16.0f32.to_bits(), // v8 = 16.0
+                gather[0],
+                gather[1],
+                0xE078_0000,
+                0x8005_0400, // buffer_store_dwordx4 v[4:7], off, s[20:23], 0
+                0xBF81_0000, // s_endpgm
+            ];
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 12,
+                layout: vec![root(0, 0), root(1, 1)],
+                used: vec![
+                    range(ResourceType::Srv, 0, 8, 0, 0),
+                    range(ResourceType::Sampler, 0, 4, 1, 1),
+                    range(ResourceType::Uav, 16, 4, 0, 0),
+                ],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 2 << 1,
+                    threads: [1, 1, 1],
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res =
+                resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+            let stage_io = io::raise(&p, &native).expect("io::raise");
+            let lowered = super::lower(&super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower");
+            // Two getDimensions calls: level 0 for MipLevels, then the clamped mip.
+            assert_eq!(
+                call_opcodes(&lowered.dxil, "dx.op.getDimensions"),
+                vec![72, 72],
+                "expected getDimensions(h, 0) + getDimensions(h, mip) for op=0x{op:x}"
+            );
+            // umax(levels, 1) (opcode 39) and umin(mip, max_mip) (opcode 40).
+            let bin_i32 = call_opcodes(&lowered.dxil, "dx.op.binary.i32");
+            assert_eq!(
+                bin_i32.iter().filter(|&&c| c == 39).count(),
+                1,
+                "expected umax(levels, 1) for op=0x{op:x}, got {bin_i32:?}"
+            );
+            assert!(
+                bin_i32.contains(&40),
+                "expected umin(mip, max_mip) for op=0x{op:x}, got {bin_i32:?}"
+            );
+            assert_eq!(call_opcodes(&lowered.dxil, "dx.op.textureLoad.f32").len(), 4);
+        }
+    }
+
+    fn emit_vs_sample(op: u32, clamp_src: u32) -> Vec<u8> {
+        let sample = mimg_2d(op, 1, 5);
+        // For image_sample[_cl]: v5=u, v6=v, v7=clamp
+        // For image_sample_b[_cl]: v5=bias, v6=u, v7=v, v8=clamp
+        let clamp_dst = if op == 0x25 || op == 0x26 { 8u32 } else { 7u32 };
+        let select_clamp = 0x7E00_0300 | (clamp_dst << 17) | clamp_src;
+        let words = [
+            0xBE84_0300u32, // s_mov_b32 s4, s0
+            0xBE85_0380,    // s_mov_b32 s5, 0
+            0xBE86_0301,    // s_mov_b32 s6, s1
+            0xBE87_0380,    // s_mov_b32 s7, 0
+            0xF40C_0202,
+            0xFA00_0000, // s_load_dwordx8 s[8:15], s[4:5], 0
+            0xF408_0403,
+            0xFA00_0000, // s_load_dwordx4 s[16:19], s[6:7], 0
+            0x7E0A_02FF,
+            0.25f32.to_bits(), // v5 = u or bias
+            0x7E0C_02FF,
+            0.5f32.to_bits(), // v6 = v or u
+            0x7E0E_02FF,
+            0.75f32.to_bits(), // v7 = v (for _b)
+            0x7E14_02FF,
+            1.0f32.to_bits(), // v10 = low clamp
+            0x7E16_02FF,
+            4.0f32.to_bits(), // v11 = high clamp
+            select_clamp,
+            sample[0],
+            sample[1],
+            // exp pos0 v4, v4, v4, v4 done (target=12, en=0xF, done=1)
+            0xF800_08CF,
+            0x0404_0404,
+            0xBF81_0000, // s_endpgm
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Vs,
+            wave64: false,
+            vgprs: 12,
+            layout: vec![root(0, 0), root(1, 1)],
+            used: vec![
+                range(ResourceType::Srv, 0, 8, 0, 0),
+                range(ResourceType::Sampler, 0, 4, 1, 1),
+            ],
+            io: StageIo::Vs {
+                inputs: Vec::new(),
+                outputs: vec![VsOutput {
+                    usage: Usage::Other(0),
+                    row: 0,
+                    param: 0,
+                    fp16: false,
+                    pack2: false,
+                }],
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let out_sig = super::SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        };
+        super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: vec![out_sig],
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower")
+        .dxil
+    }
+
+    #[test]
+    fn non_pixel_sample_cl_and_sample_b_cl_honor_min_lod_clamp() {
+        // 0x20 image_sample vs 0x21 image_sample_cl
+        // 0x25 image_sample_b vs 0x26 image_sample_b_cl
+        for (plain_op, cl_op) in [(0x20u32, 0x21u32), (0x25, 0x26)] {
+            let plain_lo = emit_vs_sample(plain_op, 10);
+            let plain_hi = emit_vs_sample(plain_op, 11);
+            assert_eq!(plain_lo, plain_hi, "plain op 0x{plain_op:x} ignores clamp vgpr");
+
+            let cl_lo = emit_vs_sample(cl_op, 10);
+            let cl_hi = emit_vs_sample(cl_op, 11);
+            assert_ne!(cl_lo, cl_hi, "_cl op 0x{cl_op:x} must observe clamp vgpr");
+
+            assert!(call_opcodes(&plain_lo, "dx.op.binary.f32").is_empty());
+            assert_eq!(
+                call_opcodes(&cl_lo, "dx.op.binary.f32"),
+                vec![35],
+                "expected fmax(lod, clamp) (opcode 35) for op=0x{cl_op:x}"
+            );
+            assert_eq!(call_opcodes(&cl_lo, "dx.op.sampleLevel.f32"), vec![62]);
+        }
     }
 }
