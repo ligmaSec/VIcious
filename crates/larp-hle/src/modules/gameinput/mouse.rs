@@ -107,6 +107,12 @@ pub(super) fn wheel_key() -> Option<u8> {
 static RAW_DX: AtomicI32 = AtomicI32::new(0);
 static RAW_DY: AtomicI32 = AtomicI32::new(0);
 static BUTTONS: AtomicU32 = AtomicU32::new(0);
+/// Buttons that went down since the last poll began: a click whose up
+/// message came before the poll (the window's messages handled in a burst
+/// after a stall) still shows down to it once ([`begin_poll`]).
+static PRESSED: AtomicU32 = AtomicU32::new(0);
+/// The buttons [`PRESSED`] held when this poll began.
+static POLLED: AtomicU32 = AtomicU32::new(0);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static RAW_WINDOW: AtomicUsize = AtomicUsize::new(0);
 static UI_WAS_ON: AtomicBool = AtomicBool::new(false);
@@ -339,8 +345,28 @@ pub(super) fn any_button_down() -> bool {
 /// Clears motion, buttons, and wheel queue (only on focus loss).
 pub fn clear_all() {
     clear_motion();
-    BUTTONS.store(0, Ordering::Relaxed);
+    clear_buttons();
     *wheel() = Wheel::default();
+}
+
+/// Lets go of every button, also of a press no poll has seen yet.
+fn clear_buttons() {
+    BUTTONS.store(0, Ordering::Relaxed);
+    PRESSED.store(0, Ordering::Relaxed);
+    POLLED.store(0, Ordering::Relaxed);
+}
+
+/// A mouse button went down (its window message).
+#[cfg(any(windows, test))]
+fn button_down(bit: u32) {
+    BUTTONS.fetch_or(bit, Ordering::Relaxed);
+    PRESSED.fetch_or(bit, Ordering::Relaxed);
+}
+
+/// Called once at the start of every input poll: the buttons pressed since
+/// the last one show down to this poll ([`button`]), released or not.
+pub(super) fn begin_poll() {
+    POLLED.store(PRESSED.swap(0, Ordering::Relaxed), Ordering::Relaxed);
 }
 
 /// Bitmask of physically held mouse buttons (`1 << vk` for VK 1, 2, 4, 5, 6).
@@ -370,11 +396,11 @@ pub(super) fn poll_ui() -> (super::menumouse::UiMode, super::PadState) {
     let physical = physical_buttons();
     let was_ui = UI_WAS_ON.swap(ui != UiMode::None, Ordering::Relaxed);
     if ui != UiMode::None && !was_ui {
-        BUTTONS.store(0, Ordering::Relaxed);
+        clear_buttons();
         *wheel() = Wheel::default();
     } else if ui == UiMode::None && was_ui {
         UI_SWALLOWED.store(physical, Ordering::Relaxed);
-        BUTTONS.store(0, Ordering::Relaxed);
+        clear_buttons();
     }
     UI_SWALLOWED.fetch_and(physical, Ordering::Relaxed);
     let pad = super::menumouse::pad(ui, physical);
@@ -397,7 +423,7 @@ pub(super) fn button(vk: u8) -> bool {
     if enabled() && !captured() && !super::radial::menu_or_paused() && !super::menuhook::map_active() {
         return false;
     }
-    if BUTTONS.load(Ordering::Relaxed) & bit != 0 {
+    if (BUTTONS.load(Ordering::Relaxed) | POLLED.load(Ordering::Relaxed)) & bit != 0 {
         return true;
     }
     #[cfg(windows)]
@@ -414,7 +440,7 @@ pub(super) fn button(vk: u8) -> bool {
 /// The mouse buttons and wheel pseudo-keys down now, queried ONLY while the F10
 /// menu is actively open (so gameplay polls never race with `wheel_key()`).
 pub(super) fn pressed_vks_for_menu() -> Vec<u8> {
-    let b = BUTTONS.load(Ordering::Relaxed);
+    let b = BUTTONS.load(Ordering::Relaxed) | POLLED.load(Ordering::Relaxed);
     let mut out = Vec::with_capacity(6);
     for (bit, vk) in [
         (MB_LEFT, 1),
@@ -756,7 +782,7 @@ pub fn handle_window_message(
         }
         wm::WM_LBUTTONDOWN | wm::WM_LBUTTONDBLCLK if take => {
             note_action();
-            BUTTONS.fetch_or(MB_LEFT, Ordering::Relaxed);
+            button_down(MB_LEFT);
             None
         }
         wm::WM_LBUTTONUP => {
@@ -765,7 +791,7 @@ pub fn handle_window_message(
         }
         wm::WM_RBUTTONDOWN | wm::WM_RBUTTONDBLCLK if take => {
             note_action();
-            BUTTONS.fetch_or(MB_RIGHT, Ordering::Relaxed);
+            button_down(MB_RIGHT);
             None
         }
         wm::WM_RBUTTONUP => {
@@ -774,7 +800,7 @@ pub fn handle_window_message(
         }
         wm::WM_MBUTTONDOWN | wm::WM_MBUTTONDBLCLK if take => {
             note_action();
-            BUTTONS.fetch_or(MB_MIDDLE, Ordering::Relaxed);
+            button_down(MB_MIDDLE);
             None
         }
         wm::WM_MBUTTONUP => {
@@ -792,7 +818,7 @@ pub fn handle_window_message(
                 BUTTONS.fetch_and(!button, Ordering::Relaxed);
             } else if take {
                 note_action();
-                BUTTONS.fetch_or(button, Ordering::Relaxed);
+                button_down(button);
             }
             None
         }
@@ -842,6 +868,28 @@ pub(super) mod tests {
         assert!(wheel_key().is_some());
         clear_all();
         assert_eq!(BUTTONS.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_click_down_and_up_before_a_poll_shows_down_to_it_once() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        clear_all();
+        CAPTURED.store(true, Ordering::Relaxed);
+        // Down and up both before a poll (a burst after a stall).
+        button_down(MB_LEFT);
+        BUTTONS.fetch_and(!MB_LEFT, Ordering::Relaxed);
+        begin_poll();
+        assert!(button(1));
+        assert!(button(1), "every binding of the poll sees it");
+        begin_poll();
+        assert!(!button(1));
+        // One the menu took away (focus loss) shows to no poll.
+        button_down(MB_RIGHT);
+        clear_all();
+        begin_poll();
+        assert!(!button(2));
+        CAPTURED.store(false, Ordering::Relaxed);
+        clear_all();
     }
 
     #[test]
