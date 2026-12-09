@@ -121,6 +121,7 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 | `LARP_EXE` (`ini: larp_exe`) | auto (`bin/`, `target/.../release/`) | Explicit `larp.exe` path (skips stale-build check). |
 | `LARP_SRC` *(env only)* | `.` or `./src` | Source checkout used for `--rebuild` and stale-build comparison. |
 | `LARP_NO_NETNS` (`ini: no_netns`, `LARP_NO_NETNS`) | `0` | `1` disables `unshare -rn` network namespace isolation (troubleshooting only). |
+| `__GL_SHADER_DISK_CACHE`, `__GL_SHADER_DISK_CACHE_PATH`, `__GL_SHADER_DISK_CACHE_SIZE` *(env only)* | `1`, `cache/nvidia`, `34359738368` (32 GiB) | The NVIDIA driver's shader cache, the counterpart of `cache/mesa`. When larp's own pipeline blobs are passed over but the shader code is unchanged (a new vkd3d-proton build), it spares an NVIDIA card a full recompile, which the driver's default ~1 GB cache cannot hold. Ignored by other drivers. |
 | `LARP_KEEP_STEAM_MESA_CACHE` *(env only)* | `0` | When launched from Steam, `1` preserves Steam's `MESA_SHADER_CACHE_DIR` / `MESA_SHADER_CACHE_MAX_SIZE` instead of `cache/mesa` (`32G`). |
 | `SDL_JOYSTICK_DISABLE_UDEV` (`ini: SDL_JOYSTICK_DISABLE_UDEV`) | `1` (in netns) | Watches `/dev/input` so hotplugged/woken pads work inside `unshare -rn`. |
 | `WINEFSYNC` (`ini: WINEFSYNC`) | `1` | Enable/disable Wine fsync. |

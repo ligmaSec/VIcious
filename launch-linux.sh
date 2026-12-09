@@ -627,7 +627,7 @@ if [ ! -x "$WINESERVER_BIN" ]; then
   exit 1
 fi
 
-mkdir -p "$HERE/cache/mesa" "$HERE/data" "$HERE/logs" "$HERE/prefix"
+mkdir -p "$HERE/cache/mesa" "$HERE/cache/nvidia" "$HERE/data" "$HERE/logs" "$HERE/prefix"
 
 # Run from a source checkout, keep what lands in it out of git without naming
 # any of it in the repository: each directory written here ignores itself (the
@@ -1249,6 +1249,19 @@ fi
 # Vulkan / Mesa / vkd3d-proton settings
 export MESA_SHADER_CACHE_DIR="${MESA_SHADER_CACHE_DIR:-$HERE/cache/mesa}"
 export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-32G}"
+# The NVIDIA driver's own shader cache, the counterpart of Mesa's above (other
+# drivers ignore these). Wine is run directly, not through Proton's script, so
+# without them the driver keeps its default cache: one folder for every
+# program, capped at about 1 GB, while larp makes some 100,000 pipelines. That
+# cache is what serves a pipeline again when larp's own blob of it is passed
+# over while its code stays the same (a new vkd3d-proton build, a change in
+# how larp names its blobs), so an NVIDIA card then compiled the whole set
+# anew, 30 minutes to 2 hours on 8 cores. A new driver or a changed
+# translation still compiles anew: neither cache has that code.
+# Taken from larp-xmem's linux/run.sh, with a cap where it sets no limit.
+export __GL_SHADER_DISK_CACHE="${__GL_SHADER_DISK_CACHE:-1}"
+export __GL_SHADER_DISK_CACHE_PATH="${__GL_SHADER_DISK_CACHE_PATH:-$HERE/cache/nvidia}"
+export __GL_SHADER_DISK_CACHE_SIZE="${__GL_SHADER_DISK_CACHE_SIZE:-34359738368}"
 export VKD3D_DEBUG="${VKD3D_DEBUG:-err}"
 # no_descriptor_heap avoids a black screen in-world on vkd3d-proton 3.2 + RADV by using
 # VK_EXT_descriptor_buffer instead of VK_EXT_descriptor_heap. On NVIDIA, the legacy
