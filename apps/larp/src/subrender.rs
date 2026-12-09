@@ -43,8 +43,8 @@
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
 
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 use larp_game::subrender::{Act, By, Fill, Subrender, Table};
 
@@ -103,28 +103,227 @@ impl Live {
     }
 }
 
+const FIB_HASH_MULT: u64 = 0x9E37_79B9_7F4A_7C15;
+
+trait MapKey: Copy + Eq + 'static {
+    type Slot: Default;
+    fn hash(self) -> u64;
+    fn store(slot: &Self::Slot, key: Self);
+    fn load(slot: &Self::Slot) -> Self;
+}
+
+impl MapKey for usize {
+    type Slot = AtomicUsize;
+
+    #[inline]
+    fn hash(self) -> u64 {
+        ((self as u64) >> 4).wrapping_mul(FIB_HASH_MULT)
+    }
+
+    #[inline]
+    fn store(slot: &Self::Slot, key: Self) {
+        slot.store(key, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn load(slot: &Self::Slot) -> Self {
+        slot.load(Ordering::Relaxed)
+    }
+}
+
+impl MapKey for (usize, usize, usize) {
+    type Slot = [AtomicUsize; 3];
+
+    #[inline]
+    fn hash(self) -> u64 {
+        let h = ((self.0 as u64) >> 4).wrapping_mul(FIB_HASH_MULT);
+        let h = (h ^ (self.1 as u64)).wrapping_mul(FIB_HASH_MULT);
+        (h ^ (self.2 as u64)).wrapping_mul(FIB_HASH_MULT)
+    }
+
+    #[inline]
+    fn store(slot: &Self::Slot, key: Self) {
+        slot[0].store(key.0, Ordering::Relaxed);
+        slot[1].store(key.1, Ordering::Relaxed);
+        slot[2].store(key.2, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn load(slot: &Self::Slot) -> Self {
+        (
+            slot[0].load(Ordering::Relaxed),
+            slot[1].load(Ordering::Relaxed),
+            slot[2].load(Ordering::Relaxed),
+        )
+    }
+}
+
+struct RcuSlot<K: MapKey, V> {
+    key: K::Slot,
+    /// Non-null once published with `Release`; never cleared or overwritten.
+    val: AtomicPtr<V>,
+}
+
+struct RcuTable<K: MapKey, V> {
+    slots: Box<[RcuSlot<K, V>]>,
+    mask: usize,
+    shift: u32,
+}
+
+impl<K: MapKey, V> RcuTable<K, V> {
+    fn new(cap: usize) -> Self {
+        let cap = cap.max(2).next_power_of_two();
+        let slots = (0..cap)
+            .map(|_| RcuSlot {
+                key: K::Slot::default(),
+                val: AtomicPtr::new(std::ptr::null_mut()),
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            slots,
+            mask: cap - 1,
+            shift: 64 - cap.trailing_zeros(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: K) -> Option<*mut V> {
+        let mut idx = ((key.hash() >> self.shift) as usize) & self.mask;
+        loop {
+            let slot = &self.slots[idx];
+            let val = slot.val.load(Ordering::Acquire);
+            if val.is_null() {
+                return None;
+            }
+            if K::load(&slot.key) == key {
+                return Some(val);
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+
+    /// Inserts a key not already present. Caller holds the write mutex and
+    /// guarantees free capacity in `self`.
+    fn insert_unique(&self, key: K, val: *mut V) {
+        let mut idx = ((key.hash() >> self.shift) as usize) & self.mask;
+        loop {
+            let slot = &self.slots[idx];
+            if slot.val.load(Ordering::Relaxed).is_null() {
+                K::store(&slot.key, key);
+                slot.val.store(val, Ordering::Release);
+                return;
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+}
+
+struct WriteState<K: MapKey, V: 'static> {
+    table: Option<&'static RcuTable<K, V>>,
+    len: usize,
+}
+
+/// Append-only RCU open-addressed map: reads take no locks and perform no
+/// atomic RMWs; cold inserts and grows serialize under `write` while keeping
+/// value pointers (`*mut V`) stable for the life of the process.
+///
+/// Superseded tables are intentionally leaked on resize so lock-free readers
+/// never require epoch reclamation; doubling capacity bounds total leaked
+/// table memory geometrically to less than the final table size.
+struct RcuMap<K: MapKey, V: 'static> {
+    current: AtomicPtr<RcuTable<K, V>>,
+    write: Mutex<WriteState<K, V>>,
+    initial_cap: usize,
+}
+
+impl<K: MapKey, V: 'static> RcuMap<K, V> {
+    const fn new(initial_cap: usize) -> Self {
+        Self {
+            current: AtomicPtr::new(std::ptr::null_mut()),
+            write: Mutex::new(WriteState { table: None, len: 0 }),
+            initial_cap,
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: K) -> Option<*mut V> {
+        let ptr = self.current.load(Ordering::Acquire);
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `ptr` is a leaked `RcuTable` published with `Release`.
+        unsafe { &*ptr }.get(key)
+    }
+
+    #[inline]
+    fn get_or_insert_with(&self, key: K, make: impl FnOnce() -> V) -> *mut V {
+        if let Some(val) = self.get(key) {
+            return val;
+        }
+        self.insert_slow(key, make)
+    }
+
+    #[cold]
+    fn insert_slow(&self, key: K, make: impl FnOnce() -> V) -> *mut V {
+        let mut state = self.write.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(table) = state.table {
+            if let Some(val) = table.get(key) {
+                return val;
+            }
+        }
+        let val = Box::into_raw(Box::new(make()));
+        let need_grow = match state.table {
+            None => true,
+            Some(table) => (state.len + 1) * 2 > table.slots.len(),
+        };
+        if need_grow {
+            let new_cap = match state.table {
+                None => self.initial_cap.max(2).next_power_of_two(),
+                Some(table) => table.slots.len().checked_mul(2).expect("RcuMap capacity overflow"),
+            };
+            let new_table: &'static RcuTable<K, V> = Box::leak(Box::new(RcuTable::new(new_cap)));
+            if let Some(old) = state.table {
+                for slot in old.slots.iter() {
+                    let old_val = slot.val.load(Ordering::Relaxed);
+                    if !old_val.is_null() {
+                        new_table.insert_unique(K::load(&slot.key), old_val);
+                    }
+                }
+            }
+            new_table.insert_unique(key, val);
+            state.table = Some(new_table);
+            state.len += 1;
+            self.current.store(std::ptr::from_ref(new_table).cast_mut(), Ordering::Release);
+        } else {
+            let table = state.table.unwrap();
+            table.insert_unique(key, val);
+            state.len += 1;
+        }
+        val
+    }
+}
+
 /// The pointers a texture's state record would hold for the queue slots
 /// behind the build's five (two for each: `first_use_rec`, `worker_xrec`),
 /// by the record's address. A record's cells are never taken away: the
 /// title clears a record it allocates, and so are they then.
-static TRACK: std::sync::RwLock<Option<std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>>> = std::sync::RwLock::new(None);
+static TRACK: RcuMap<usize, [AtomicU64; 6]> = RcuMap::new(1024);
 
 /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
 /// (5 to 7).
-extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::sync::atomic::AtomicU64 {
+extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const AtomicU64 {
     let at = ((slot - BUILT) * 2 + kind).min(5);
-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
-        return &cells[at];
-    }
-    let mut map = TRACK.write().unwrap_or_else(|e| e.into_inner());
-    let cells = *map.get_or_insert_with(Default::default).entry(entry).or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])));
-    &cells[at]
+    let cells = TRACK.get_or_insert_with(entry, || [const { AtomicU64::new(0) }; 6]);
+    // SAFETY: `cells` is a leaked `[AtomicU64; 6]` kept for the process's life.
+    unsafe { &(*cells)[at] }
 }
 
 /// After the title cleared a record it just allocated (`entry`).
 fn track_made(entry: usize, _: usize) {
-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
-        for cell in cells.iter() {
+    if let Some(cells) = TRACK.get(entry) {
+        // SAFETY: `cells` is a leaked `[AtomicU64; 6]` kept for the process's life.
+        for cell in unsafe { &*cells }.iter() {
             cell.store(0, Ordering::Relaxed);
         }
     }
@@ -137,7 +336,7 @@ struct View([u8; 32]);
 
 /// An added thread's views of the shadow maps' depth targets, by the row,
 /// the thread and the target.
-static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize, usize, usize), usize>>> = std::sync::RwLock::new(None);
+static SHADOW_VIEWS: RcuMap<(usize, usize, usize), View> = RcuMap::new(64);
 
 /// The view of target `index` of the row at `row` for the thread whose
 /// index byte is `scaled / 16`. The title's five views of a target differ
@@ -147,16 +346,12 @@ static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize, 
 /// again at every use so that it follows the title's making the views anew.
 extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
     let key = (row, scaled >> 4, index);
-    let known = SHADOW_VIEWS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
-    let view = known.unwrap_or_else(|| {
-        let mut map = SHADOW_VIEWS.write().unwrap_or_else(|e| e.into_inner());
-        *map.get_or_insert_with(Default::default).entry(key).or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
-    });
+    let view = SHADOW_VIEWS.get_or_insert_with(key, || View([0; 32]));
     unsafe {
         let first = *((*(row as *const usize) + index * 8) as *const usize);
-        std::ptr::copy_nonoverlapping(first as *const u8, view as *mut u8, 32);
+        std::ptr::copy_nonoverlapping(first as *const u8, view.cast::<u8>(), 32);
     }
-    view
+    view as usize
 }
 
 unsafe extern "C" {
@@ -794,4 +989,178 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn rcu_map_8_thread_stress_preserves_stable_pointers_across_grows() {
+        const THREADS: usize = 8;
+        const SHARED_KEYS: usize = 256;
+        const PRIVATE_KEYS: usize = 256;
+
+        // Start tiny (8 slots) so 256 + 8 * 256 = 2304 keys force 9 concurrent grows.
+        let map = Arc::new(RcuMap::<usize, [AtomicU64; 6]>::new(8));
+        let barrier = Arc::new(Barrier::new(THREADS));
+
+        let shared_keys: Vec<usize> = (0..SHARED_KEYS)
+            .map(|i| if i == 0 { 0 } else { 0x1000_0000 + i * 64 })
+            .collect();
+        let shared_keys = Arc::new(shared_keys);
+
+        let handles: Vec<_> = (0..THREADS)
+            .map(|tid| {
+                let map = Arc::clone(&map);
+                let barrier = Arc::clone(&barrier);
+                let shared_keys = Arc::clone(&shared_keys);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let mut first_shared_ptrs = Vec::with_capacity(SHARED_KEYS);
+                    let mut first_private_ptrs = Vec::with_capacity(PRIVATE_KEYS);
+
+                    for (i, &key) in shared_keys.iter().enumerate() {
+                        let ptr = map.get_or_insert_with(key, || [const { AtomicU64::new(0) }; 6]);
+                        first_shared_ptrs.push(ptr as usize);
+                        // SAFETY: `ptr` is leaked for the life of the process.
+                        unsafe { (*ptr)[i % 6].fetch_add(1, Ordering::Relaxed) };
+
+                        // Interleave private inserts to drive concurrent table resizes.
+                        let pkey = 0x2000_0000 + (tid * PRIVATE_KEYS + i) * 64;
+                        let pptr = map.get_or_insert_with(pkey, || [const { AtomicU64::new(0) }; 6]);
+                        first_private_ptrs.push((pkey, pptr as usize));
+                        unsafe { (*pptr)[tid % 6].store((tid as u64) << 32 | i as u64, Ordering::Relaxed) };
+                    }
+
+                    barrier.wait();
+
+                    // Re-verify every shared and private key after all grows completed.
+                    for (i, &key) in shared_keys.iter().enumerate() {
+                        let ptr = map.get(key).expect("shared key missing after grows");
+                        assert_eq!(ptr as usize, first_shared_ptrs[i], "pointer moved across grow");
+                        // SAFETY: `ptr` is leaked for the life of the process.
+                        assert_eq!(unsafe { (*ptr)[i % 6].load(Ordering::Relaxed) }, THREADS as u64);
+                    }
+                    for (i, &(pkey, expected_ptr)) in first_private_ptrs.iter().enumerate() {
+                        let ptr = map.get(pkey).expect("private key missing after grows");
+                        assert_eq!(ptr as usize, expected_ptr, "private pointer moved across grow");
+                        // SAFETY: `ptr` is leaked for the life of the process.
+                        assert_eq!(
+                            unsafe { (*ptr)[tid % 6].load(Ordering::Relaxed) },
+                            (tid as u64) << 32 | i as u64
+                        );
+                    }
+                    first_shared_ptrs
+                })
+            })
+            .collect();
+
+        let all_ptrs: Vec<Vec<usize>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for tid in 1..THREADS {
+            assert_eq!(all_ptrs[0], all_ptrs[tid], "threads observed distinct allocations for same key");
+        }
+    }
+
+    #[test]
+    fn track_cell_and_track_made_8_thread_concurrent() {
+        const THREADS: usize = 8;
+        const BASE_ENTRY: usize = 0x7000_0000;
+        const RECORDS_PER_THREAD: usize = 128;
+
+        // Unknown record must be a safe no-op.
+        track_made(0xDEAD_BEE0, 0);
+
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let handles: Vec<_> = (0..THREADS)
+            .map(|tid| {
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for i in 0..RECORDS_PER_THREAD {
+                        let entry = BASE_ENTRY + (tid * RECORDS_PER_THREAD + i) * 0x40;
+                        let mut ptrs = [0usize; 6];
+                        for slot in BUILT..(BUILT + 3) {
+                            for kind in 0..2 {
+                                let idx = (slot - BUILT) * 2 + kind;
+                                let cell = track_cell(entry, slot, kind);
+                                ptrs[idx] = cell as usize;
+                                // SAFETY: `track_cell` returns a valid `&'static AtomicU64`.
+                                unsafe { (*cell).store(0x100 + idx as u64, Ordering::Relaxed) };
+                            }
+                        }
+                        // All 6 cells are distinct contiguous elements of `[AtomicU64; 6]`.
+                        for idx in 1..6 {
+                            assert_eq!(ptrs[idx], ptrs[0] + idx * std::mem::size_of::<AtomicU64>());
+                        }
+                        // `track_made` zeroes all 6 cells while keeping pointers stable.
+                        track_made(entry, 0);
+                        for slot in BUILT..(BUILT + 3) {
+                            for kind in 0..2 {
+                                let idx = (slot - BUILT) * 2 + kind;
+                                let cell = track_cell(entry, slot, kind);
+                                assert_eq!(cell as usize, ptrs[idx]);
+                                assert_eq!(unsafe { (*cell).load(Ordering::Relaxed) }, 0);
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn shadow_view_rcu_table_and_copy_semantics() {
+        const THREADS: usize = 8;
+        let map = Arc::new(RcuMap::<(usize, usize, usize), View>::new(8));
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let handles: Vec<_> = (0..THREADS)
+            .map(|tid| {
+                let map = Arc::clone(&map);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let mut ptrs = Vec::new();
+                    for i in 0..64 {
+                        let key = (0x5000_0000 + (i / 4) * 64, 5 + (tid % 3), i % 4);
+                        let p = map.get_or_insert_with(key, || View([0; 32]));
+                        ptrs.push((key, p as usize));
+                    }
+                    barrier.wait();
+                    for (key, expected) in ptrs {
+                        assert_eq!(map.get(key).unwrap() as usize, expected);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        // Exercise `shadow_view` end-to-end with a mock row table.
+        let mut first_view = Box::new(View([0xA5; 32]));
+        let first_ptr = std::ptr::from_mut(first_view.as_mut());
+        let target_ptrs: [usize; 2] = [first_ptr as usize, 0];
+        let row_ptr: usize = target_ptrs.as_ptr() as usize;
+        let row_addr = &row_ptr as *const usize as usize;
+
+        let v1 = shadow_view(row_addr, 5 << 4, 0);
+        let v2 = shadow_view(row_addr, 6 << 4, 0);
+        assert_ne!(v1, v2);
+        assert_eq!(v1, shadow_view(row_addr, 5 << 4, 0));
+        // SAFETY: `shadow_view` returns a leaked `View`.
+        assert_eq!(unsafe { *(v1 as *const [u8; 32]) }, [0xA5; 32]);
+
+        // Subsequent calls refresh from the first thread's view.
+        // SAFETY: `first_ptr` stays valid until `first_view` is dropped below.
+        unsafe { (*first_ptr).0 = [0x5A; 32] };
+        assert_eq!(shadow_view(row_addr, 5 << 4, 0), v1);
+        assert_eq!(unsafe { *(v1 as *const [u8; 32]) }, [0x5A; 32]);
+        drop(first_view);
+    }
 }
