@@ -208,6 +208,9 @@ static STOPPING: AtomicBool = AtomicBool::new(false);
 static SHUTDOWN_RAN: AtomicBool = AtomicBool::new(false);
 static STARTED: Once = Once::new();
 static PAD_GEN: AtomicU64 = AtomicU64::new(0);
+/// What the writer thread last put in a report: the output after the feedback
+/// switch, and the motor levels after the hold.
+static SENT: Mutex<Option<(Output, u8, u8)>> = Mutex::new(None);
 
 fn running_under_wine() -> bool {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
@@ -346,6 +349,18 @@ pub fn set_feedback(on: bool) {
 
 pub fn feedback() -> bool {
     FEEDBACK.load(Ordering::Relaxed)
+}
+
+/// `out` as it reaches the pad: with feedback off both triggers are let go.
+fn with_feedback(out: Output, feedback: bool) -> Output {
+    if feedback {
+        out
+    } else {
+        Output {
+            triggers: [Some(Trigger::Off), Some(Trigger::Off)],
+            ..out
+        }
+    }
 }
 
 /// Whether any attached DualSense can be given the controller-speaker and
@@ -703,9 +718,9 @@ fn build_dualsense_common(
     c
 }
 
-/// The state block the writer thread would put in the DualSense report it sends
-/// next, from the same live state: the title's trigger effects, the light bar,
-/// the motor levels, the speaker routing.
+/// The state block of the DualSense report the writer thread sent last: the
+/// trigger effects and motor levels as it sent them (after the feedback switch
+/// and the rumble hold), and the live light bar and speaker routing.
 ///
 /// A second writer of pad reports - [`crate::bt_audio`]'s audio pump - has to
 /// carry this block rather than a fixed one. Its reports arrive ~94 times a
@@ -714,12 +729,22 @@ fn build_dualsense_common(
 /// moment earlier and never re-sends it: the resistive triggers and the
 /// adaptive throttle die.
 pub(crate) fn dualsense_state_block() -> [u8; 47] {
-    let s = OUT.0.lock().unwrap_or_else(|e| e.into_inner());
-    let r = RUMBLE.load(Ordering::Relaxed);
-    let low = if s.stopping { 0 } else { ((r >> 8) & 0xFF) as u8 };
-    let high = if s.stopping { 0 } else { (r & 0xFF) as u8 };
+    let (wanted, stopping) = {
+        let s = OUT.0.lock().unwrap_or_else(|e| e.into_inner());
+        (s.wanted, s.stopping)
+    };
+    let sent = *SENT.lock().unwrap_or_else(|e| e.into_inner());
+    let (out, low, high) = match sent {
+        // The writer has not sent yet: what it would send, without the hold.
+        None => {
+            let r = if feedback() { RUMBLE.load(Ordering::Relaxed) } else { 0 };
+            (with_feedback(wanted, feedback()), ((r >> 8) & 0xFF) as u8, (r & 0xFF) as u8)
+        }
+        Some((out, low, high)) => (Output { light_bar: wanted.light_bar, ..out }, low, high),
+    };
+    let (low, high) = if stopping { (0, 0) } else { (low, high) };
     build_dualsense_common(
-        &s.wanted,
+        &out,
         low,
         high,
         true,
@@ -1288,14 +1313,7 @@ fn writer_thread() {
         if let (Some(h), Some(dev)) = (handle, current.as_ref()) {
             let feedback = feedback();
             let r = if feedback { RUMBLE.load(Ordering::Relaxed) } else { 0 };
-            let out = if feedback {
-                out
-            } else {
-                Output {
-                    triggers: [Some(Trigger::Off), Some(Trigger::Off)],
-                    ..out
-                }
-            };
+            let out = with_feedback(out, feedback);
             let audio_haptics =
                 dev.kind == PadKind::DualSense && HAPTICS_ACTIVE.load(Ordering::Relaxed);
             let speaker = dev.kind == PadKind::DualSense && SPEAKER_ROUTING.load(Ordering::Relaxed);
@@ -1338,6 +1356,7 @@ fn writer_thread() {
                 last_low = low;
                 last_high = high;
                 need_initial_stop = false;
+                *SENT.lock().unwrap_or_else(|e| e.into_inner()) = Some((out, low, high));
             }
         }
 
@@ -1471,6 +1490,18 @@ mod tests {
         apply_power(&mut c, Some(3));
         assert_eq!(c[1] & 0x40, 0x40);
         assert_eq!(c[36], 0x30);
+    }
+
+    #[test]
+    fn feedback_off_lets_both_triggers_go() {
+        let out = Output {
+            triggers: [Some(Trigger::Feedback { position: 3, strength: 5 }), None],
+            light_bar: Some([1, 2, 3]),
+        };
+        assert_eq!(with_feedback(out, true), out);
+        let off = with_feedback(out, false);
+        assert_eq!(off.triggers, [Some(Trigger::Off), Some(Trigger::Off)]);
+        assert_eq!(off.light_bar, Some([1, 2, 3]));
     }
 
     #[test]
