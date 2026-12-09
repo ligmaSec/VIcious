@@ -2416,13 +2416,19 @@ pub(super) fn lane_reads(p: &Program, stage: HwStage, wave64: bool) -> [usize; 3
     n
 }
 
+/// Whether a reported maximum host wave width uses the 32-lane lowering forms
+/// (`0` means unknown/unset; `1..=32` covers 32-lane and sub-32-lane hosts).
+fn max_wave_is_32(lanes: u32) -> bool {
+    matches!(lanes, 1..=32)
+}
+
 /// Whether lowering uses the forms for an adapter limited to 32 lanes.
 pub fn host_uses_wave32() -> bool {
     // (lane pairs: lowered for waves of 64, which the pairing then makes of the host's)
     if LANE_PAIRS.get() {
         return false;
     }
-    FORCED_WAVE32.get() || HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
+    FORCED_WAVE32.get() || max_wave_is_32(HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 thread_local! {
@@ -2760,10 +2766,12 @@ impl<'a> Lower<'a> {
             }) || lane_constant_masks(x.st)
                 // (a branch the wave takes together asks the wave)
                 || !x.st.wide.is_empty();
+            let orig_lds = s.lds_dwords;
             let mut wave = if x.native.wave64 { 64 } else { 32 };
             let group = cs.threads.iter().product::<u32>();
             let one_wave = group <= wave;
-            // A host whose waves are at most 32 lanes (NVIDIA) refuses `WaveSize(64)`. A console
+            let needs_gone = group > 32 && crate::ir::gone_on() && !crate::ir::left(p).is_empty();
+            // A host whose waves are at most 32 lanes (NVIDIA, Intel Arc) refuses `WaveSize(64)`. A console
             // wave64 program whose cross-lane code stays inside 32-lane halves – DPP rows,
             // `ds_swizzle`, `v_permlane16` / `v_permlanex16`, which the ISA confines there – runs
             // exactly in waves of 32: the thread relabelling makes each host wave one half of a
@@ -2772,7 +2780,7 @@ impl<'a> Lower<'a> {
             // `v_readlane`, `v_writelane`, `ds_permute`, masks as numbers or lane-constant
             // masks), nor when LDS may be shared within the console wave without barriers (a
             // group over 32 threads with LDS): those still need 64-lane waves.
-            if wave == 64 && host_uses_wave32() && (console_lanes || one_wave && s.lds_dwords > 0) {
+            if wave == 64 && host_uses_wave32() && (console_lanes || one_wave && orig_lds > 0) {
                 let crosses = insts().any(|i| {
                     let n = i.name();
                     n.starts_with("v_mbcnt")
@@ -2891,6 +2899,11 @@ impl<'a> Lower<'a> {
                         }
                     }
                 }
+            } else if wave == 64 && host_uses_wave32() && needs_gone {
+                // `gone_slot` requires an explicit host wave size, and a 32-lane host
+                // rejects `WaveSize(64)`. Neither `console_lanes` nor single-wave LDS
+                // applies here, so 32-lane host waves are safe directly.
+                wave = 32;
             }
             if wave == 32 && x.native.wave64 {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
@@ -2899,11 +2912,11 @@ impl<'a> Lower<'a> {
             }
             // a stripped form: one dword per host wave of a group, for the waves to say
             // together whether a lane is left at a branch the form left out (`gone`)
-            if group > 32 && crate::ir::gone_on() && !crate::ir::left(p).is_empty() {
+            if needs_gone {
                 gone_slot = Some(s.lds_dwords);
-                s.lds_dwords += group.div_ceil(32);
+                s.lds_dwords += group.div_ceil(wave);
             }
-            if console_lanes || one_wave && s.lds_dwords > 0 {
+            if console_lanes || one_wave && orig_lds > 0 || gone_slot.is_some() {
                 s.wave_size = Some(wave);
             }
         }
@@ -5992,27 +6005,31 @@ impl<'a> Lower<'a> {
             && whole
             && !self.s.pixel
             && matches!(self.s.m.term(at), Some(Term::Br(_)));
+        let wave_bits = self.s.wave_size.unwrap_or(32);
+        let group = self.s.threads.map_or(0, |t| t.iter().product::<u32>());
+        // Each console wave answers for itself (its two host waves' dwords) where its
+        // going differs from the group's in nothing another wave meets: it ends there,
+        // or the region's meetings are on every way through it ([`Self::settle_left`]).
+        // Else every host wave of the group answers together.
+        // On a 64-lane host wave, `some` already covers the entire console wave, so no
+        // LDS round-trip is needed when `console` holds.
+        let console = group > 64 && group.is_multiple_of(64) && (ends || self.wavewise.contains(&site));
         if self.ask.contains(&site)
             && let Some(slot) = self.gone_slot
+            && !(wave_bits == 64 && console)
         {
             if !whole {
                 need(site);
                 return Err("a branch left out before a meeting where not every lane runs");
             }
-            let group = self.s.threads.map_or(0, |t| t.iter().product::<u32>());
-            // Each console wave answers for itself (its two host waves' dwords) where its
-            // going differs from the group's in nothing another wave meets: it ends there,
-            // or the region's meetings are on every way through it ([`Self::settle_left`]).
-            // Else every host wave of the group answers together.
-            let console = group > 64 && group.is_multiple_of(64) && (ends || self.wavewise.contains(&site));
             let own = match self.gone_own {
                 Some(v) => v,
                 None => {
-                    // (host waves of 32 hold threads 32k..32k+31 of the group, `wave_base`)
+                    // (host waves of `wave_bits` hold threads `wave_bits*k..` of the group)
                     let e = self.s.entry;
                     let thread = self.console_thread();
-                    let five = self.s.m.i32(5);
-                    let wave = self.s.m.bin(e, Bin::LShr, thread, five);
+                    let shift = self.s.m.i32(wave_bits.trailing_zeros());
+                    let wave = self.s.m.bin(e, Bin::LShr, thread, shift);
                     let base = self.s.m.i32(slot);
                     let v = self.s.m.bin(e, Bin::Add, base, wave);
                     self.gone_own = Some(v);
@@ -6039,7 +6056,7 @@ impl<'a> Lower<'a> {
                     all = self.s.m.bin(at, Bin::Or, all, x);
                 }
             } else {
-                for w in 0..group.div_ceil(32) {
+                for w in 0..group.div_ceil(wave_bits) {
                     let k = self.s.m.i32(slot + w);
                     let ptr = self.s.m.element(at, lds, k);
                     let x = self.s.m.load(at, ptr);
@@ -16064,5 +16081,139 @@ mod cube_least_level_tests {
             let (plain, clamped) = (calls(&sample(SAMPLE_D, 13)), calls(&sample(SAMPLE_D_CL, 13)));
             assert_eq!(clamped, plain + 1, "calls with and without _cl, wave64={wave64}");
         }
+    }
+}
+
+#[cfg(test)]
+mod gone_wave_size_tests {
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+    use crate::{io, ir, resource, structure};
+
+    /// Compute shader with a lane-divergent `s_cbranch_execz` early-out over a region
+    /// containing `s_barrier` and a final UAV store, zero program LDS, and no cross-lane ops.
+    /// Stripped via `ir::without_early_outs` so `!ir::left(&p).is_empty()` and `gone_slot` is used.
+    fn lower_stripped_cs(threads: [u32; 3], wave64: bool) -> super::Lowered {
+        let words = [
+            0xBE85_0380u32, // s_mov_b32 s5, 0
+            0xBE84_0300,    // s_mov_b32 s4, s0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+            // v_cmpx_lt_u32_e32 v0, 1 (VOPC op 0x59: src0=v0 (0x100), vsrc1=v0? Use lit: op=0x59, src0=0x81 (1), vsrc1=v0 -> 1 < v0)
+            0x7DB2_0081, // v_cmpx_lt_u32_e32 1, v0
+            0xBF88_0003, // s_cbranch_execz +3 (skips s_barrier + buffer_store_dword -> s_endpgm)
+            0xBF8A_0000, // s_barrier
+            0xE070_0000,
+            0x8002_0000, // buffer_store_dword v0, off, s[8:11], 0
+            0xBF81_0000, // s_endpgm
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64,
+            vgprs: 4,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo { rsrc2: 0, threads }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        ir::with_gone(true, || {
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let p = ir::without_early_outs(&p).expect("early-out stripped");
+            assert!(!ir::left(&p).is_empty(), "expected a left-out branch");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+                .expect("resource::track");
+            let stage_io = io::raise(&p, &native).expect("io::raise");
+            super::lower(&super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower")
+        })
+    }
+
+    #[test]
+    fn max_wave_is_32_covers_sub_32_hosts() {
+        assert!(!super::max_wave_is_32(0));
+        assert!(super::max_wave_is_32(8));
+        assert!(super::max_wave_is_32(16));
+        assert!(super::max_wave_is_32(32));
+        assert!(!super::max_wave_is_32(64));
+    }
+
+    #[test]
+    fn gone_slot_never_emits_wave64_on_32_lane_host() {
+        // Wave64 CS with group == 64 (one_wave), zero program LDS, !console_lanes,
+        // and gone_slot active: must lower to WaveSize(32), never WaveSize(64).
+        let lowered = super::with_forced_wave32(|| lower_stripped_cs([64, 1, 1], true));
+        assert_eq!(lowered.wave_size, Some(32));
+    }
+
+    #[test]
+    fn gone_slot_sets_explicit_wave_size_for_multi_wave_groups() {
+        // Multi-wave group (> 64 threads) with gone_slot must emit explicit WaveSize(32)
+        // on 32-lane / sub-32-lane hosts so drivers (e.g. SIMD8/16) cannot split 32-lane
+        // gone_slot entries and race on LDS.
+        for wave64 in [false, true] {
+            let lowered = super::with_forced_wave32(|| lower_stripped_cs([128, 1, 1], wave64));
+            assert_eq!(
+                lowered.wave_size,
+                Some(32),
+                "expected explicit WaveSize(32) for wave64={wave64}"
+            );
+        }
+
+        // On Wave64 hosts, Wave64 CS with gone_slot emits WaveSize(64) and handles
+        // non-even multiples of 64 (e.g. 192 threads = 3 waves of 64) cleanly.
+        for threads in [[64, 1, 1], [128, 1, 1], [192, 1, 1], [96, 1, 1], [8, 8, 1]] {
+            let lowered = lower_stripped_cs(threads, true);
+            assert_eq!(
+                lowered.wave_size,
+                Some(64),
+                "expected WaveSize(64) on Wave64 host for threads={threads:?}"
+            );
+        }
+
+        // For 96 threads (not a multiple of 64, so `gone()` sums every host wave's
+        // LDS dword), Wave64 allocates 2 dwords (`96.div_ceil(64)`) vs 3 on Wave32
+        // (`96.div_ceil(32)`), producing strictly fewer LDS load records.
+        let loads = |dxil: &[u8]| {
+            let mut n = 0usize;
+            super::dxil_records(dxil, |blk, code, _| {
+                // FUNCTION_BLOCK (12), FUNC_CODE_INST_LOAD (20)
+                n += usize::from(blk == Some(12) && code == 20);
+            });
+            n
+        };
+        let w32 = super::with_forced_wave32(|| lower_stripped_cs([96, 1, 1], true));
+        let w64 = lower_stripped_cs([96, 1, 1], true);
+        assert_eq!(w32.wave_size, Some(32));
+        assert_eq!(w64.wave_size, Some(64));
+        assert_eq!(loads(&w32.dxil), 3, "Wave32 gone_slot loads 96/32 = 3 dwords");
+        assert_eq!(loads(&w64.dxil), 2, "Wave64 gone_slot loads ceil(96/64) = 2 dwords");
     }
 }
