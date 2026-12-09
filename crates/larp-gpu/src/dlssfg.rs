@@ -97,10 +97,9 @@
 //! asked for, this module generates nothing; it only copies each frame's
 //! depth and motion vectors (into the ring, as for ANR) and hands them to
 //! the present ([`tag_xess`]). Choosing it, or another generator after it,
-//! takes effect at the next start ([`waits_for_restart`]); until then
-//! nothing generates: the generator that ran stops at once (XeSS's swap
-//! chain is told to generate nothing and is handed no inputs), and the
-//! F10 status line says the choice needs a restart.
+//! is for the next start only ([`next_start_only`]): the settings file
+//! takes the choice, and this run keeps the generator it started with, at
+//! the count asked for ([`ask_generator`] does not take it).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -199,13 +198,13 @@ pub(crate) fn xess_asked() -> bool {
     ASKED_GENERATOR.load(Relaxed) == XESS_ID
 }
 
-/// Whether the generator `value` ([`ask_generator`]'s: 0 the default) has
-/// to wait for a restart in a run whose swap chain was made with XeSS
-/// under it (`xess_run`: `Some(true)`), without it (`Some(false)`), or not
-/// yet (`None`: whatever is asked is taken when it is made). XeSS owns the
-/// swap chain it is made with: it cannot join a plain one, and no other
-/// generator presents through its.
-fn waits_for_restart(value: u32, xess_run: Option<bool>) -> bool {
+/// Whether the generator `value` ([`ask_generator`]'s: 0 the default) is
+/// of the other kind than the swap chain this run made: with XeSS under it
+/// (`xess_run`: `Some(true)`), every other generator; without it
+/// (`Some(false)`), XeSS; not made yet (`None`), none (whatever is asked is
+/// taken when it is made). XeSS owns the swap chain it is made with: it
+/// cannot join a plain one, and no other generator presents through its.
+fn other_swap_chain(value: u32, xess_run: Option<bool>) -> bool {
     match xess_run {
         Some(true) => value != XESS_ID,
         Some(false) => value == XESS_ID,
@@ -213,67 +212,59 @@ fn waits_for_restart(value: u32, xess_run: Option<bool>) -> bool {
     }
 }
 
-/// What generates in this run for generator `value` ([`ask_generator`]'s)
-/// while XeSS's swap chain presents (`xess_live`) or the host's does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Generates {
-    /// One of this module's generators ([`chosen`]).
-    Host,
-    /// XeSS's swap chain.
-    Xess,
-    /// Nothing: the one asked for waits for a restart ([`waits_for_restart`]).
-    Nothing,
+/// XeSS's swap chain generates in this run: XeSS was asked for at the
+/// start and its swap chain presents.
+fn xess_generates() -> bool {
+    xess_asked() && crate::xefg::live()
 }
 
-fn generates(value: u32, xess_live: bool) -> Generates {
-    match (value == XESS_ID, xess_live) {
-        (false, false) => Generates::Host,
-        (true, true) => Generates::Xess,
-        // XeSS in a run without its swap chain (or before it is made), or
-        // another generator in a run whose swap chain is XeSS's.
-        _ => Generates::Nothing,
-    }
-}
-
-/// [`generates`] for this run, now.
-fn generates_now() -> Generates {
-    generates(ASKED_GENERATOR.load(Relaxed), crate::xefg::live())
-}
-
-/// The F10 status line of generator `value` where it waits for a restart
-/// in a run made as `xess_run` says ([`waits_for_restart`]); `name` names it.
-fn restart_status(value: u32, xess_run: Option<bool>, name: impl FnOnce() -> &'static str) -> Option<String> {
-    waits_for_restart(value, xess_run).then(|| restart_line(name()))
-}
-
-/// The name of the generator `value` ([`ask_generator`]'s) stands for:
-/// the default's is the one it falls to in this run.
-fn value_name(value: u32) -> &'static str {
-    match (value, generator_of(value)) {
-        (XESS_ID, _) => "XeSS",
-        (_, Some(generator)) => generator.name(),
-        (_, None) => chosen().name(),
-    }
-}
-
-/// The F10 status line of generator `name` where it waits for a restart
-/// ([`waits_for_restart`]), short enough for the menu's one line; the line
-/// above it says why and that nothing generates until then
-/// ([`needs_restart`]).
-fn restart_line(name: &str) -> String {
-    format!("{name} frame generation needs a restart; not available in this run.")
+/// This module's generators may generate: XeSS is neither asked for nor
+/// presenting.
+fn host_generates() -> bool {
+    !xess_asked() && !crate::xefg::live()
 }
 
 /// For the settings menu: why choosing generator `which` (as
-/// [`ask_generator`] takes it) takes effect only at the next start, where it
-/// does; `None` where it takes effect at once.
-pub fn needs_restart(which: Option<u32>) -> Option<&'static str> {
-    let xess_run = crate::xefg::swap_chain_kind();
-    waits_for_restart(generator_value(which), xess_run).then_some(if xess_run == Some(true) {
-        "this run's swap chain is XeSS's own, made at the start; nothing generates until then"
+/// [`ask_generator`] takes it) is for the next start only, where it is;
+/// `None` where it is taken at once. Meanwhile this run keeps the
+/// generator it started with ([`next_start_status`]).
+pub fn next_start_only(which: Option<u32>) -> Option<&'static str> {
+    next_start_only_in(which, xess_run())
+}
+
+/// How this run's swap chain was made: with XeSS under it (`Some(true)`),
+/// without (`Some(false)`), or not yet (`None`).
+pub fn xess_run() -> Option<bool> {
+    crate::xefg::swap_chain_kind()
+}
+
+/// [`next_start_only`] in a run whose swap chain was made as `xess_run`
+/// says ([`xess_run`]).
+pub fn next_start_only_in(which: Option<u32>, xess_run: Option<bool>) -> Option<&'static str> {
+    other_swap_chain(generator_value(which), xess_run).then_some(if xess_run == Some(true) {
+        "this run's swap chain is XeSS's own, made at the start"
     } else {
-        "XeSS presents through a swap chain of its own, made at the start; nothing generates until then"
+        "XeSS presents through a swap chain of its own, made at the start"
     })
+}
+
+/// For the settings menu, while generator `which` is chosen for the next
+/// start ([`next_start_only`]): the generator this run keeps until then
+/// and how it stands, after why XeSS would not start, where it would not.
+pub fn next_start_status(which: Option<u32>) -> String {
+    let keeps = if xess_asked() { "XeSS" } else { chosen().name() };
+    let mut said = format!("Until a restart this run keeps {keeps} frame generation.");
+    if generator_value(which) == XESS_ID
+        && let Err(why) = crate::xefg::offered_at_restart()
+    {
+        said = format!("XeSS would not start: {why}. {said}");
+    }
+    let now = status();
+    if !now.is_empty() {
+        said.push(' ');
+        said.push_str(&now);
+    }
+    said
 }
 
 /// The value [`ask_generator`] keeps for `which`: a generator's, XeSS's,
@@ -378,41 +369,34 @@ pub fn offered() -> Result<(Generator, u32), String> {
 /// generated: `count` within what [`offered`] says, 0 where it offers none.
 pub fn ask(count: u32) -> u32 {
     ASKED.store(count.min(MOST_GENERATED), Relaxed);
-    match generates_now() {
-        Generates::Xess => count.min(crate::xefg::most()),
-        Generates::Nothing => 0,
-        Generates::Host => wanted().1,
+    if xess_asked() {
+        return if crate::xefg::live() { count.min(crate::xefg::most()) } else { 0 };
     }
+    wanted().1
 }
 
 /// Asks for a generator (1 DLSS, 2 FSR, 3 ANR, 4 XeSS; `None`: the default,
 /// DLSS where it can generate, else FSR), from any thread at any time;
-/// taken at the title's next present, XeSS's (and another after XeSS's) at
-/// the next start ([`crate::xefg`]).
+/// taken at the title's next present. One of the other kind than this
+/// run's swap chain (XeSS's, or another after XeSS's) is not taken: it is
+/// for the next start ([`next_start_only`]), and the generator this run
+/// started with goes on.
 pub fn ask_generator(which: Option<u32>) {
-    ASKED_GENERATOR.store(generator_value(which), Relaxed);
-    // The pacer lets go of the generated pictures still waiting where
-    // nothing of this module's generates from now on ([`pacer`]).
-    WAITING.notify_all();
+    let value = generator_value(which);
+    if other_swap_chain(value, crate::xefg::swap_chain_kind()) {
+        tracing::info!(
+            generator = value,
+            "frame generation: a generator of the other kind than this run's swap chain is for the next start; this \
+             run keeps its own"
+        );
+        return;
+    }
+    ASKED_GENERATOR.store(value, Relaxed);
 }
 
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
-    let value = ASKED_GENERATOR.load(Relaxed);
-    let xess_run = crate::xefg::swap_chain_kind();
-    // XeSS that no restart would bring (not installed, or beside AMD's
-    // swap chain) says why first. Streamline does not count: a run that
-    // starts with XeSS leaves it out.
-    if value == XESS_ID
-        && xess_run == Some(false)
-        && let Err(why) = crate::xefg::offered_at_restart()
-    {
-        return format!("Not there: XeSS: {why}. Nothing generates while it is chosen.");
-    }
-    if let Some(line) = restart_status(value, xess_run, || value_name(value)) {
-        return line;
-    }
     let asked = asked();
     if asked == 0 {
         return String::new();
@@ -512,7 +496,7 @@ fn wanted() -> (Generator, u32) {
     let generator = chosen();
     // XeSS generates through its own swap chain; while it presents, the
     // host's presenter does not hand frames to this module either.
-    if generates_now() != Generates::Host {
+    if !host_generates() {
         return (generator, 0);
     }
     match OFFERED[generator.index()].get() {
@@ -878,7 +862,7 @@ fn make_copies(
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // XeSS's swap chain (`crate::xefg`) is given the same copies at the present.
-    let xess = generates_now() == Generates::Xess && asked() != 0;
+    let xess = xess_generates() && asked() != 0;
     if generated_each() == 0 && !xess {
         return;
     }
@@ -1080,7 +1064,7 @@ pub(crate) struct Hudless<'a> {
 /// ([`tag_xess`]): frames are asked for and a dispatch's are waiting. Only
 /// then is the scene drawn without the interface for it.
 pub(crate) fn xess_inputs_waiting() -> bool {
-    generates_now() == Generates::Xess && asked() > 0 && held(&SUBMITTED).is_some()
+    xess_generates() && asked() > 0 && held(&SUBMITTED).is_some()
 }
 
 /// At a present through XeSS's swap chain: hands `presenter` the inputs of
@@ -1102,9 +1086,7 @@ pub(crate) fn tag_xess(
     hudless: Option<Hudless<'_>>,
 ) {
     let inputs = held(&SUBMITTED).take();
-    // Another generator asked for in a run that started with XeSS: XeSS
-    // generates nothing from here on (none of them can present here).
-    let fitting = inputs.filter(|_| generates_now() == Generates::Xess && asked() > 0 && !plain).and_then(|input| {
+    let fitting = inputs.filter(|_| xess_generates() && asked() > 0 && !plain).and_then(|input| {
         if !input.depth_inverted
             || input.vectors_jittered
             || input.vectors_size != input.render
@@ -1242,87 +1224,28 @@ fn take_due(waiting: &mut VecDeque<(Instant, Shown)>, now: Instant) -> Option<(S
     None
 }
 
-/// Nothing of this module's generates any more (a generator chosen that
-/// waits for a restart, [`generates_now`]): the generated pictures still
-/// waiting are let go at once, the title's own kept for their time. How
-/// many were let go.
-fn let_go_generated(waiting: &mut VecDeque<(Instant, Shown)>) -> u64 {
-    let before = waiting.len();
-    waiting.retain(|&(_, shown)| shown == Shown::Kept);
-    (before - waiting.len()) as u64
-}
-
 #[cfg(test)]
 mod xess_tests {
-    use super::{ANR_ID, Generates, XESS_ID, generates, generator_of, generator_value, restart_line, restart_status, waits_for_restart};
+    use super::{ANR_ID, XESS_ID, generator_of, generator_value, other_swap_chain};
 
     #[test]
-    fn a_switch_lets_go_of_the_generated_pictures_still_waiting() {
-        use super::{Shown, let_go_generated};
-        let now = std::time::Instant::now();
-        let step = std::time::Duration::from_millis(4);
-        let mut waiting: std::collections::VecDeque<_> =
-            [(now, Shown::Generated(1)), (now + step, Shown::Generated(2)), (now + step * 2, Shown::Kept)].into();
-        assert_eq!(let_go_generated(&mut waiting), 2);
-        assert_eq!(waiting, [(now + step * 2, Shown::Kept)], "the title's own is shown at its time");
-        assert_eq!(let_go_generated(&mut waiting), 0);
-    }
-
-    #[test]
-    fn what_generates_and_what_the_status_says_after_a_switch_to_or_from_xess() {
-        const OTHERS: [u32; 4] = [0, 1, 2, ANR_ID];
-        let name = |value: u32| move || match value {
-            XESS_ID => "XeSS",
-            1 | 0 => "DLSS",
-            2 => "FSR",
-            _ => "ANR",
-        };
-        // A run that started with FSR, DLSS or ANR (the host's swap chain):
-        // XeSS chosen stops the generator that ran at once; nothing generates.
-        assert_eq!(generates(XESS_ID, false), Generates::Nothing);
-        assert_eq!(
-            restart_status(XESS_ID, Some(false), name(XESS_ID)).as_deref(),
-            Some("XeSS frame generation needs a restart; not available in this run.")
-        );
-        // Back to one of them: it generates again, live, and says nothing of a restart.
-        for value in OTHERS {
-            assert_eq!(generates(value, false), Generates::Host, "{value}");
-            assert_eq!(restart_status(value, Some(false), name(value)), None, "{value}");
-        }
-        // A run that started with XeSS: another chosen turns XeSS off at once.
-        for value in OTHERS {
-            assert_eq!(generates(value, true), Generates::Nothing, "{value}");
-            let line = restart_status(value, Some(true), name(value)).unwrap();
-            assert_eq!(line, format!("{} frame generation needs a restart; not available in this run.", name(value)()));
-        }
-        // Back to XeSS: it generates again.
-        assert_eq!(generates(XESS_ID, true), Generates::Xess);
-        assert_eq!(restart_status(XESS_ID, Some(true), name(XESS_ID)), None);
-        // XeSS asked at the start: it generates once its swap chain is made.
-        assert_eq!(restart_status(XESS_ID, None, name(XESS_ID)), None);
-    }
-
-    #[test]
-    fn switching_to_or_from_xess_waits_for_a_restart_and_nothing_generates_meanwhile() {
+    fn a_switch_to_or_from_xess_is_for_the_next_start() {
         let (plain, xess) = (Some(false), Some(true));
-        // A run that started without XeSS: XeSS waits, the others are live.
-        assert!(waits_for_restart(XESS_ID, plain));
+        // A run that started without XeSS: XeSS is for the next start, the
+        // others are taken at once.
+        assert!(other_swap_chain(XESS_ID, plain));
         for value in [0, 1, 2, ANR_ID] {
-            assert!(!waits_for_restart(value, plain), "{value} is taken at once");
+            assert!(!other_swap_chain(value, plain), "{value} is taken at once");
         }
-        // A run that started with XeSS: every other generator waits.
-        assert!(!waits_for_restart(XESS_ID, xess));
+        // A run that started with XeSS: every other generator is for the
+        // next start, and XeSS goes on.
+        assert!(!other_swap_chain(XESS_ID, xess));
         for value in [0, 1, 2, ANR_ID] {
-            assert!(waits_for_restart(value, xess), "{value} waits for the restart");
+            assert!(other_swap_chain(value, xess), "{value} is for the next start");
         }
         // Before the swap chain is made, whatever is asked is taken with it.
         for value in [0, 1, 2, ANR_ID, XESS_ID] {
-            assert!(!waits_for_restart(value, None));
-        }
-        for name in ["XeSS", "DLSS", "FSR", "ANR"] {
-            let line = restart_line(name);
-            assert_eq!(line, format!("{name} frame generation needs a restart; not available in this run."));
-            assert!(line.len() <= 74, "the menu's status line: {line}");
+            assert!(!other_swap_chain(value, None));
         }
     }
 
@@ -2859,16 +2782,6 @@ fn pacer() {
     let Some(host) = crate::host::host() else { return };
     let mut presenting = held(&PRESENTING);
     loop {
-        // A switch to a generator that waits for a restart stops generation
-        // now, not at the title's next present.
-        if generates_now() != Generates::Host
-            && let Some(p) = presenting.as_mut()
-        {
-            let gone = let_go_generated(&mut p.waiting);
-            if gone != 0 {
-                DROPPED.fetch_add(gone, Relaxed);
-            }
-        }
         let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
         presenting = match due {
             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),

@@ -692,21 +692,14 @@ fn change(s: &mut State, o: usize, to: Pick) {
         }
     };
     let opt = &mut s.opts[o];
-    let when = match (start_only, opt.when(s.live)) {
+    // A frame generator of the other kind than this run's swap chain is for
+    // the next start only (`super::restart_bound`): this run keeps its own,
+    // and the restart page lists the change.
+    let when = match (start_only, opt.when_for(s.live, to)) {
         (true, _) => When::Start("the title asks for durable licences once, when its content starts"),
         (false, when) => when,
     };
     let when = match when {
-        // The layer takes it now all the same, to stop what cannot go on
-        // (the frame generator that ran), but what was chosen waits: this
-        // run goes on as it started, and the restart page lists it.
-        When::Now | When::Reset
-            if !def.target.in_block()
-                && let Some(why) = super::restart_bound(def.target, to.map(|i| def.choices[i].value)) =>
-        {
-            super::ours(def.target, to.map(|i| def.choices[i].value));
-            format!("after a restart ({why})")
-        }
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
             opt.custom_running = None;
@@ -734,6 +727,21 @@ fn change(s: &mut State, o: usize, to: Pick) {
     }
     s.menu.note =
         start_only.then(|| "Saved for next start; restart before loading a save with DLCs enabled.".to_owned());
+}
+
+/// The value of option `o` on its row: the file's, and where it is for the
+/// next start only and this run keeps another (`super::restart_bound`),
+/// `next start` after it, the value clipped to leave it room up to the
+/// timing column.
+fn value_text(o: &Opt) -> String {
+    let next = o.differs_from_running()
+        && super::restart_bound(o.def.target, o.wanted.map(|i| o.def.choices[i].value)).is_some();
+    if next {
+        const NEXT: &str = " (next start)";
+        format!("{}{NEXT}", clip(&o.wanted_text(), usize::from(WHEN_AT - VALUE_AT) - NEXT.len()))
+    } else {
+        clip(&o.wanted_text(), 24)
+    }
 }
 
 /// The rows under an option's description: `effect`, when its value
@@ -1197,7 +1205,7 @@ fn show(s: &State) {
             }
             (None, None) => {
                 let val_tone = if modified { Tone::Value } else { Tone::Dim };
-                spans.push(span(VALUE_AT, clip(&opt.wanted_text(), 24), val_tone));
+                spans.push(span(VALUE_AT, value_text(opt), val_tone));
                 Some(when_badge(opt.when_for(s.live, opt.wanted)))
             }
         };
@@ -1233,12 +1241,15 @@ fn show(s: &State) {
                     When::Start(_) => Tone::Fixed,
                 };
                 // In safe mode not even a value that takes effect at once
-                // was given to the title. One that waits for a restart the
-                // layer took all the same says so in its own status.
-                let says_its_restart = !s.launch.safe && !matches!(o.when(s.live), When::Start(_));
-                let held = s.launch.safe || !matches!(when, When::Now | When::Reset) && !says_its_restart;
+                // was given to the title. A frame generator for the next
+                // start only says what this run keeps meanwhile.
+                let held = s.launch.safe || !matches!(when, When::Now | When::Reset);
+                let wanted = o.wanted.map(|i| o.def.choices[i].value);
                 let running = if o.differs_from_running() && held {
-                    format!("This run: {}.", o.running_text())
+                    match super::restart_bound(o.def.target, wanted) {
+                        Some(_) if !s.launch.safe => super::next_start_status(o.def.target, wanted),
+                        _ => format!("This run: {}.", o.running_text()),
+                    }
                 } else {
                     super::opt_status(&s.opts, o)
                 };
@@ -1583,6 +1594,81 @@ mod tests {
         assert_eq!(opt.wanted_text(), opt.running_text(), "the menu shows what runs");
         assert!(changed(&s).is_empty(), "the restart page lists nothing");
         let _ = std::fs::remove_file(&s.path);
+    }
+
+    /// Option `key`'s choice `text` as the file's value and this run's.
+    fn set(s: &mut State, key: &str, text: &str) -> usize {
+        let o = option(s, key);
+        let i = s.opts[o].def.choices.iter().position(|c| c.text == text).unwrap();
+        s.opts[o].wanted = Some(i);
+        s.opts[o].running = Some(i);
+        s.launch.wanted[o] = (Some(i), None);
+        o
+    }
+
+    fn choice(s: &State, o: usize, text: &str) -> Pick {
+        Some(s.opts[o].def.choices.iter().position(|c| c.text == text).unwrap())
+    }
+
+    #[test]
+    fn a_generator_switch_to_or_from_xess_is_saved_for_the_next_start() {
+        on_card(AMD, false);
+        // A run that started with FSR: XeSS is saved, FSR goes on.
+        super::super::TEST_XESS_RUN.set(Some(Some(false)));
+        let mut s = fresh("next-start-plain");
+        s.live = true;
+        let o = set(&mut s, "frame_generator", "fsr");
+        let xess = choice(&s, o, "xess");
+        assert_eq!(s.opts[o].when_for(s.live, xess), When::Start("XeSS presents through a swap chain of its own, made at the start"));
+        change(&mut s, o, xess);
+        assert_eq!(s.opts[o].wanted_text(), "xess");
+        assert_eq!(s.opts[o].running_text(), "fsr", "this run keeps FSR");
+        assert!(s.file.text().contains("frame_generator = xess"), "{}", s.file.text());
+        assert_eq!(value_text(&s.opts[o]), "xess (next start)");
+        assert!(changed(&s)[0].waits, "the restart page lists it");
+        // Another generator of the host's is taken at once.
+        let anr = choice(&s, o, "anr");
+        change(&mut s, o, anr);
+        assert_eq!(s.opts[o].running_text(), "anr");
+        assert_eq!(value_text(&s.opts[o]), "anr");
+        let _ = std::fs::remove_file(&s.path);
+
+        // A run that started with XeSS: the others are saved, XeSS goes on.
+        super::super::TEST_XESS_RUN.set(Some(Some(true)));
+        let mut s = fresh("next-start-xess");
+        s.live = true;
+        let o = set(&mut s, "frame_generator", "xess");
+        for text in ["fsr", "anr"] {
+            let pick = choice(&s, o, text);
+            change(&mut s, o, pick);
+            assert_eq!(s.opts[o].running_text(), "xess", "{text}");
+            assert_eq!(value_text(&s.opts[o]), format!("{text} (next start)"));
+        }
+        change(&mut s, o, None);
+        assert_eq!(s.opts[o].running_text(), "xess");
+        assert_eq!(value_text(&s.opts[o]), "default (FSR) (next start)");
+        // Back to XeSS: nothing waits.
+        let xess = choice(&s, o, "xess");
+        change(&mut s, o, xess);
+        assert!(!s.opts[o].differs_from_running());
+        assert_eq!(value_text(&s.opts[o]), "xess");
+        assert!(changed(&s).is_empty());
+        let _ = std::fs::remove_file(&s.path);
+
+        // Before the swap chain is made every generator is taken at once.
+        super::super::TEST_XESS_RUN.set(Some(None));
+        let s = fresh("next-start-none");
+        let o = option(&s, "frame_generator");
+        assert_eq!(s.opts[o].when_for(true, choice(&s, o, "xess")), When::Now);
+    }
+
+    #[test]
+    fn the_frame_generation_descriptions_fit_their_rows() {
+        for key in ["frame_generation", "frame_generator"] {
+            let def = larp_game::settings::SETTINGS.iter().find(|d| d.key == key).unwrap();
+            let lines = wrap(def.about, usize::from(COLUMNS - 2));
+            assert!(lines.len() <= ABOUT_ROWS, "{key}: about takes {} lines", lines.len());
+        }
     }
 
     #[test]

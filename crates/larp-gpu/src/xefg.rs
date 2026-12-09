@@ -14,9 +14,8 @@
 //! swap chain the layer presents to is then the SDK's proxy, which shows
 //! the generated frame and the title's own, each at its time. It cannot be
 //! put under or taken from a swap chain already made, so choosing it, or
-//! another generator after it, takes effect at the next start; meanwhile
-//! nothing generates (a run that started with XeSS has it told to generate
-//! nothing, `crate::dlssfg`). It is not
+//! another generator after it, is for the next start only; meanwhile the
+//! run keeps the generator it started with (`crate::dlssfg`). It is not
 //! made beside AMD's swap chain (`LARP_FSR_FG_PROXY`), and Streamline is
 //! left out of a run that starts with it ([`crate::streamline::left_out`]):
 //! each of them owns the swap chain too.
@@ -403,7 +402,7 @@ fn offered_beside(streamline: bool) -> Result<(), String> {
 
 /// How this run's swap chain was made: with XeSS-FG under it (`Some(true)`),
 /// without (`Some(false)`), or not yet (`None`). A generator of the other
-/// kind waits for a restart (`crate::dlssfg`).
+/// kind is for the next start (`crate::dlssfg`).
 pub(crate) fn swap_chain_kind() -> Option<bool> {
     match MADE.load(Ordering::Acquire) {
         MADE_XESS => Some(true),
@@ -461,8 +460,7 @@ fn status_of(
             return format!("Not there: XeSS: {why}.");
         }
         if made == MADE_PLAIN {
-            // `crate::dlssfg::status` says it first, with the same words.
-            return "XeSS frame generation needs a restart; not available in this run.".to_owned();
+            return "XeSS: this run's swap chain was made without it; it takes effect at the next start.".to_owned();
         }
     }
     if !upscaler {
@@ -1147,7 +1145,7 @@ mod tests {
     fn the_status_line_says_why_and_when_a_restart_is_needed() {
         let on = |asked, made, live, generated| status_of(asked, made, live, generated, None, Ok(()), true);
         assert!(on(1, MADE_NONE, false, 0).contains("next present"));
-        assert!(on(1, MADE_PLAIN, false, 0).contains("restart"));
+        assert!(on(1, MADE_PLAIN, false, 0).contains("next start"));
         assert!(on(1, MADE_XESS, true, 0).contains("next present"));
         assert!(on(1, MADE_XESS, true, 1).contains("(2x)"));
         assert!(on(3, MADE_XESS, true, 1).contains("Its most is 2x"));

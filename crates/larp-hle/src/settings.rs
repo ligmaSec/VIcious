@@ -88,7 +88,7 @@ impl Opt {
     }
 
     /// When choosing `pick` takes effect in this run: as [`Opt::when`] says,
-    /// unless the layer can only take it at the next start ([`restart_bound`]).
+    /// unless it is for the next start only ([`restart_bound`]).
     fn when_for(&self, live: bool, pick: Pick) -> When {
         match restart_bound(self.def.target, pick.map(|i| self.def.choices[i].value)) {
             Some(why) => When::Start(why),
@@ -184,6 +184,9 @@ fn card() -> (Option<u32>, bool) {
 thread_local! {
     /// A test's card, in place of the host device's.
     static TEST_CARD: std::cell::Cell<Option<(Option<u32>, bool)>> = const { std::cell::Cell::new(None) };
+    /// How a test's swap chain was made ([`xess_run`]), in place of the
+    /// layer's.
+    static TEST_XESS_RUN: std::cell::Cell<Option<Option<bool>>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether the menu shows option `def` on this card: not where it is
@@ -297,15 +300,33 @@ pub fn card_known() {
     }
 }
 
-/// Why a change of `target` to `value` (`None`: its default) reaches this
-/// run only at the next start, where the layer cannot take it while the
-/// title runs: a frame generator of the other kind than the swap chain
-/// this run made (XeSS's own, or the host's), which stops the one that
-/// generates at once (`larp_gpu::dlssfg::needs_restart`).
+/// Why a change of `target` to `value` (`None`: its default) is for the
+/// next start only, where the layer cannot take it while the title runs:
+/// a frame generator of the other kind than the swap chain this run made
+/// (XeSS's own, or the host's; `larp_gpu::dlssfg::next_start_only`). The
+/// file takes it; this run keeps the generator it started with.
 fn restart_bound(target: Target, value: Option<f64>) -> Option<&'static str> {
     match target {
-        Target::FrameGenerator => larp_gpu::dlssfg::needs_restart(value.map(|v| v as u32)),
+        Target::FrameGenerator => larp_gpu::dlssfg::next_start_only_in(value.map(|v| v as u32), xess_run()),
         _ => None,
+    }
+}
+
+/// How this run's swap chain was made (`larp_gpu::dlssfg::xess_run`).
+fn xess_run() -> Option<bool> {
+    #[cfg(test)]
+    if let Some(run) = TEST_XESS_RUN.get() {
+        return run;
+    }
+    larp_gpu::dlssfg::xess_run()
+}
+
+/// The menu's line under an option whose value is for the next start only
+/// ([`restart_bound`]): what this run keeps meanwhile, and how it stands.
+fn next_start_status(target: Target, value: Option<f64>) -> String {
+    match target {
+        Target::FrameGenerator => larp_gpu::dlssfg::next_start_status(value.map(|v| v as u32)),
+        _ => String::new(),
     }
 }
 

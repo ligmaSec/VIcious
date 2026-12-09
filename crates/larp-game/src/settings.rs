@@ -562,7 +562,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (NVIDIA cards), AMD FSR's (any card), Apex Neural Rendering's (anr: installed by hand into bin/anr/dlssg, shown and paced by the layer, any card), or Intel XeSS's (xess: 2x, installed by hand into bin/xess, any card; it presents through a swap chain of its own, so switching to or from it needs a restart, and nothing generates until then). Each works with either upscaler.",
+        about: "What generates the pictures between frames: DLSS (NVIDIA cards), FSR, ANR or XeSS (anr, xess: installed by hand, any card). XeSS has a swap chain of its own: a switch to or from it is for the next start.",
         target: Target::FrameGenerator,
         // DLSS: NVIDIA's Streamline and DLSS-G, on NVIDIA's driver.
         choices: &[only(Vendor::Nvidia, "dlss", 1.0), c("fsr", 2.0), c("anr", 3.0), c("xess", 4.0)],
