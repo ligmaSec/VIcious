@@ -47,6 +47,7 @@
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use crate::pad_audio::{self, FRAME, Ring};
 use crate::sony_pad::{self, PadKind};
@@ -92,6 +93,10 @@ const PAD_HASH: u32 = 0x4a0c_ad48;
 const RATE: u32 = 48_000;
 const RING: usize = 4096;
 const BACKLOG: usize = 2048;
+/// How often the speaker routing is sent again while it plays (the audio
+/// stack and other pad reports can reset the controller's routing). The USB
+/// player and [`crate::bt_audio`] share it.
+pub(crate) const SPEAKER_REFRESH: Duration = Duration::from_secs(10);
 const DEFAULT_HAPTICS_GAIN_DB: f32 = 8.0;
 const DEFAULT_SPEAKER_GAIN_DB: f32 = 10.0;
 /// Groups the speaker can take at once: `Pad`, `ScannerPos`, `ScannerFE`.
@@ -129,6 +134,38 @@ struct Rings {
 }
 
 static RINGS: Mutex<Option<Rings>> = Mutex::new(None);
+
+/// Drains up to `want` frames of the title's actuator stream into `out_h` and of
+/// its controller-speaker stream into `out_s` (summing the captured groups;
+/// `scratch` is a buffer of `want` frames the caller keeps), and says how many of
+/// each it had. `None` when the mixer has not been hooked (or is gone), which is
+/// how a player loop knows to stop.
+pub(crate) fn drain(
+    want: usize,
+    out_h: &mut [[f32; 2]],
+    out_s: &mut [[f32; 2]],
+    scratch: &mut [[f32; 2]],
+) -> Option<(usize, usize)> {
+    let mut guard = RINGS.lock().unwrap_or_else(|e| e.into_inner());
+    let rings = guard.as_mut()?;
+    rings.haptics.trim(BACKLOG);
+    let got_h = rings.haptics.pop_into(&mut out_h[..want]);
+    out_s[..want].fill([0.0; 2]);
+    let mut got_s = 0;
+    for (group, ring) in &mut rings.speaker {
+        if *group == 0 {
+            continue;
+        }
+        ring.trim(BACKLOG);
+        let n = ring.pop_into(&mut scratch[..want]);
+        got_s = got_s.max(n);
+        for (dst, src) in out_s[..n].iter_mut().zip(&scratch[..n]) {
+            dst[0] += src[0];
+            dst[1] += src[1];
+        }
+    }
+    Some((got_h, got_s))
+}
 
 #[derive(Clone, Copy)]
 enum Target {
@@ -237,7 +274,10 @@ unsafe fn take(group: usize, target: Target) {
                 const SILENCE: [f32; FRAME] = [0.0; FRAME];
                 rings.haptics.push(&SILENCE, &SILENCE);
             }
-            Target::Haptics => rings.haptics.push(left, right),
+            Target::Haptics => {
+                crate::pad_trace::haptics(left, right);
+                rings.haptics.push(left, right)
+            }
             Target::Speaker => {
                 let slot = match rings.speaker.iter().position(|(g, _)| *g == group) {
                     Some(slot) => Some(slot),
@@ -508,16 +548,17 @@ pub unsafe fn install(hash_known: bool, base: usize, size: usize) {
         FlushInstructionCache(GetCurrentProcess(), at as *const _, patch.len());
 
         // The speaker path rides on the output-step hook just placed. Only a
-        // DualSense on USB can play it: with no pad (or a DualShock 4, or a
-        // Bluetooth pad) leaving route 6 on `Pad` would take the phone, GPS
-        // and radio sounds off the TV with nowhere to go.
+        // DualSense can play it: with no pad (or a DualShock 4) leaving route 6
+        // on `Pad` would take the phone, GPS and radio sounds off the TV with
+        // nowhere to go. Over USB that means its audio endpoint, over Bluetooth
+        // the audio reports written straight to its hidraw node.
         let setting = sony_pad::env_var("SPEAKER");
         let requested = setting.as_deref().is_none_or(|v| v.trim() != "0");
         let forced = setting.as_deref().is_some_and(|v| v.trim() == "1");
-        let possible = forced || sony_pad::dualsense_usb_present();
+        let possible = forced || sony_pad::dualsense_audio_present();
         if requested && !possible {
             tracing::info!(
-                "haptics: no DualSense on USB; controller-speaker sounds stay on the TV"
+                "haptics: no DualSense on USB or Bluetooth; controller-speaker sounds stay on the TV"
             );
         }
         let speaker = requested && possible && install_speaker(base, size);
@@ -542,9 +583,24 @@ pub unsafe fn install(hash_known: bool, base: usize, size: usize) {
             speaker,
             speaker_gain_db = format_args!("{:.1}", 20.0 * speaker_gain.log10()),
             speaker_scanner = SCANNER_ON.load(Ordering::Relaxed),
-            "haptics: hooked PadHaptics mixer for DualSense 4-ch USB audio actuators and speaker"
+            "haptics: hooked PadHaptics mixer for DualSense audio actuators and speaker"
         );
     }
+}
+
+/// The linear gain the title's actuator stream is played at.
+pub(crate) fn haptics_gain() -> f32 {
+    f32::from_bits(GAIN.load(Ordering::Relaxed))
+}
+
+/// The linear gain the controller-speaker stream is played at.
+pub(crate) fn speaker_gain() -> f32 {
+    f32::from_bits(SPEAKER_GAIN.load(Ordering::Relaxed))
+}
+
+/// Whether the controller-speaker route is installed on the title's mixer.
+pub(crate) fn speaker_played() -> bool {
+    SPEAKER_ON.load(Ordering::Relaxed)
 }
 
 /// Sets the gain of the controller-speaker sounds on the pad's speaker, in dB
@@ -562,7 +618,7 @@ pub fn speaker_status() -> String {
     if SPEAKER_ON.load(Ordering::Relaxed) {
         String::new()
     } else {
-        "the controller's speaker is not played on: it needs a DualSense on USB, and LARP_SPEAKER=0 turns it off".to_owned()
+        "the controller's speaker is not played on: it needs a DualSense on USB or Bluetooth, and LARP_SPEAKER=0 turns it off".to_owned()
     }
 }
 
@@ -681,7 +737,8 @@ mod player {
     use windows::core::GUID;
 
     use super::{
-        BACKLOG, GAIN, PadKind, RATE, RINGS, SPEAKER_GAIN, SPEAKER_ON, pad_audio, sony_pad,
+        GAIN, PadKind, RATE, RINGS, SPEAKER_GAIN, SPEAKER_ON, SPEAKER_REFRESH, drain, pad_audio,
+        sony_pad,
     };
 
     const FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
@@ -693,9 +750,6 @@ mod player {
     const FLOAT_TAG: u16 = 3;
     const EXTENSIBLE_TAG: u16 = 0xfffe;
     const FLOAT_SUBTYPE: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
-    /// How often the speaker routing is sent again while the stream plays (the
-    /// audio stack can reset the controller's routing).
-    const SPEAKER_REFRESH: Duration = Duration::from_secs(10);
 
     pub fn run() {
         // SAFETY: COM initialization for this thread.
@@ -708,6 +762,18 @@ mod player {
             if sony_pad::active_kind() == Some(PadKind::DualShock4) {
                 clear_rings();
                 std::thread::sleep(Duration::from_secs(3));
+                continue;
+            }
+            // A Bluetooth DualSense has no audio endpoint: its speaker and
+            // actuators are fed HID reports of their own, on this same thread.
+            if sony_pad::bt_audio_path().is_some() {
+                announced = false;
+                crate::bt_audio::run();
+                clear_rings();
+                // The pump returns early on a write failure or a pad swap.
+                // Without a pause here this loop rescans hidraw as fast as it
+                // can and floods the log.
+                std::thread::sleep(Duration::from_secs(1));
                 continue;
             }
             // SAFETY: COM calls on this initialized thread.
@@ -845,26 +911,10 @@ mod player {
                     continue;
                 }
                 let want = (target - pad) as usize;
-                let (got_h, got_s) = {
-                    let mut guard = RINGS.lock().unwrap_or_else(|e| e.into_inner());
-                    let Some(rings) = guard.as_mut() else { break };
-                    rings.haptics.trim(BACKLOG);
-                    let got_h = rings.haptics.pop_into(&mut haptics[..want]);
-                    speaker_mix[..want].fill([0.0; 2]);
-                    let mut got_s = 0;
-                    for (group, ring) in &mut rings.speaker {
-                        if *group == 0 {
-                            continue;
-                        }
-                        ring.trim(BACKLOG);
-                        let n = ring.pop_into(&mut part[..want]);
-                        got_s = got_s.max(n);
-                        for (dst, src) in speaker_mix[..n].iter_mut().zip(&part[..n]) {
-                            dst[0] += src[0];
-                            dst[1] += src[1];
-                        }
-                    }
-                    (got_h, got_s)
+                let Some((got_h, got_s)) =
+                    drain(want, &mut haptics[..want], &mut speaker_mix[..want], &mut part[..want])
+                else {
+                    break;
                 };
                 // Nothing to play: let the endpoint run dry (it plays silence)
                 // rather than add latency ahead of the next sound.

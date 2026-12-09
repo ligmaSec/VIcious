@@ -60,7 +60,7 @@ class OptionsTests(unittest.TestCase):
     # Options launch-linux.sh passes to the title as LARP_<name>, with an INI value, an inherited
     # LARP_<name> value and the value expected once both are given.
     FORWARDED={'SHADER_OPT':('fast','none','none'),'MESH_EDGE_FLAGS':('1','0','0'),'SONY_PAD':('0','true','1'),
-               'DUALSENSE_RUMBLE':('0','1','1'),'HAPTICS_GAIN_DB':('-6','3','3'),'HAPTICS_LOG':('0','1','1'),
+               'DUALSENSE_RUMBLE':('0','1','1'),'HAPTICS_GAIN_DB':('-6','3','3'),'HAPTICS_LOG':('0','1','1'),'PAD_TRACE':('0','1','1'),
                'PAD_EFFECTS_LOG':('0','on','1'),'DUALSENSE_ICONS':('0','auto','auto'),
                'DUALSENSE_ICONS_PATH':('/ini/icons','/env/icons','/env/icons'),'PHONE_PHOTO_BACK':('1','false','0'),
                'DSP_PASS':('4','0','0'),'DSP_PASS_GAIN':('5.0','2.5','2.5'),'DSP_PASS_MAX_IR':('65536','4096','4096'),

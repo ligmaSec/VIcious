@@ -21,6 +21,7 @@
 //!    point on a thread with the stack size the image asks for; from then
 //!    on, pass every thread start and end on to the attached images.
 
+mod bt_audio;
 pub mod callhook;
 mod console_insn;
 mod crash;
@@ -29,6 +30,7 @@ pub mod haptics;
 mod hooks;
 mod pad_audio;
 pub mod pad_effects;
+pub mod pad_trace;
 pub mod prepare;
 mod ps5_rumble;
 mod after;

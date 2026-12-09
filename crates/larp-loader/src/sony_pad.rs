@@ -17,11 +17,16 @@
 //!   on DualSense; disables motor rumble on DualShock 4 as well).
 //! - `LARP_RUMBLE_GAIN`: motor level multiplier, 0.5 to 8 (default 1; VIctory-xmem's
 //!   `VICTORY_RUMBLE_GAIN` defaults to 2).
+//! - `LARP_SUBWOOFER=0` (off switch), `LARP_SUBWOOFER_GAIN`,
+//!   `LARP_SUBWOOFER_CUTOFF`: the bass route of [`crate::bt_audio`], Bluetooth
+//!   only and on unless switched off.
 //!
 //! Once [`crate::haptics`] has the controller-speaker path in place
-//! (`LARP_SPEAKER`), every USB output report to a DualSense also carries the
-//! audio routing that unmutes its internal speaker, so no later light bar or
-//! trigger report can leave the speaker muted. Bluetooth carries no audio.
+//! (`LARP_SPEAKER`), every output report to a DualSense also carries the audio
+//! routing that unmutes its internal speaker, so no later light bar or trigger
+//! report can leave the speaker muted. Over USB that speaker and the actuator
+//! coils are played from a 4-channel audio endpoint; over Bluetooth, which has
+//! no such endpoint, [`crate::bt_audio`] writes them into HID reports.
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
@@ -105,6 +110,34 @@ pub enum Trigger {
     MultiVibration { frequency: u8, amplitudes: [u8; 10] },
 }
 
+impl Trigger {
+    /// Whether `scePadSetTriggerEffect` takes these parameters: positions
+    /// 0–9 (weapon start 2–7, end after start up to 8; slope start 0–8, end
+    /// after start up to 9), strengths and amplitudes 0–8 (slope strengths
+    /// 1–8), as the pad API checks them. The PS5 build hands the title's
+    /// bytes to it unchecked, so a value out of range there fails the call
+    /// instead of being clamped.
+    pub fn in_range(&self) -> bool {
+        match *self {
+            Trigger::Off => true,
+            Trigger::Feedback { position, strength } => position <= 9 && strength <= 8,
+            Trigger::Weapon { start, end, strength } => {
+                (2..=7).contains(&start) && end > start && end <= 8 && strength <= 8
+            }
+            Trigger::Vibration { position, amplitude, .. } => position <= 9 && amplitude <= 8,
+            Trigger::MultiFeedback(zones) => zones.iter().all(|&s| s <= 8),
+            Trigger::Slope { start, end, start_strength, end_strength } => {
+                start <= 8
+                    && end > start
+                    && end <= 9
+                    && (1..=8).contains(&start_strength)
+                    && (1..=8).contains(&end_strength)
+            }
+            Trigger::MultiVibration { amplitudes, .. } => amplitudes.iter().all(|&a| a <= 8),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Output {
     pub triggers: [Option<Trigger>; 2],
@@ -175,6 +208,12 @@ static STOPPING: AtomicBool = AtomicBool::new(false);
 static SHUTDOWN_RAN: AtomicBool = AtomicBool::new(false);
 static STARTED: Once = Once::new();
 static PAD_GEN: AtomicU64 = AtomicU64::new(0);
+/// What the writer thread last put in a report, for the pad generation it
+/// wrote to: the output after the feedback switch, and the motor levels after
+/// the hold. The writer holds this lock while it writes, and so does
+/// [`with_dualsense_state_block`], so the two writers' reports go out in the
+/// order their state was taken.
+static SENT: Mutex<Option<(u64, Output, u8, u8)>> = Mutex::new(None);
 
 fn running_under_wine() -> bool {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
@@ -226,6 +265,61 @@ fn parse_rumble_gain(text: Option<&str>) -> f32 {
         .clamp(0.5, 8.0)
 }
 
+/// `LARP_DS_RUMBLE_HOLD_MS` (0..500, default 100): a motor level that rises is
+/// held at least this long before it may fall. The title's short shakes (a
+/// popped tyre's is 35 ms) otherwise reach the pad as one report, too short
+/// for its motors to spin up. Steady rumble is not changed.
+fn rumble_hold() -> Duration {
+    static HOLD: LazyLock<Duration> = LazyLock::new(|| {
+        let ms = env_var("DS_RUMBLE_HOLD_MS")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(100)
+            .min(500);
+        Duration::from_millis(ms)
+    });
+    *HOLD
+}
+
+/// `LARP_DS_RUMBLE_POWER` (0..7, unset = not sent): the motor power the PS5
+/// sets from Vibration Intensity. Each step takes 12.5% off (0 = full).
+fn rumble_power() -> Option<u8> {
+    static POWER: LazyLock<Option<u8>> =
+        LazyLock::new(|| env_var("DS_RUMBLE_POWER").and_then(|v| v.trim().parse::<u8>().ok()).map(|v| v.min(7)));
+    *POWER
+}
+
+/// One motor's level after the hold. `held` is the level being held and until
+/// when. A rise is held for `hold`; a fall waits until that has passed. A
+/// level that stays the same does not restart the hold.
+fn hold_level(held: &mut (u8, Option<Instant>), level: u8, now: Instant, hold: Duration) -> u8 {
+    if hold.is_zero() {
+        return level;
+    }
+    if level > held.0 {
+        *held = (level, Some(now + hold));
+        return level;
+    }
+    if level == held.0 {
+        return level;
+    }
+    match held.1 {
+        Some(until) if now < until => held.0,
+        _ => {
+            *held = (level, None);
+            level
+        }
+    }
+}
+
+/// Sets the report's motor-power field when `reduction` is given: flag 1 bit 6
+/// and the high half of byte 36, as the PS5 does (triggers keep full power).
+fn apply_power(c: &mut [u8; 47], reduction: Option<u8>) {
+    if let Some(reduction) = reduction {
+        c[1] |= 0x40;
+        c[36] = reduction << 4;
+    }
+}
+
 /// A motor level scaled by [`rumble_gain`].
 fn scaled(level: u8, gain: f32) -> u8 {
     (f32::from(level) * gain).round().clamp(0.0, 255.0) as u8
@@ -241,7 +335,8 @@ pub fn active_kind() -> Option<PadKind> {
 
 /// Whether a DualSense is attached over USB. Only a USB DualSense exposes the
 /// 4-channel audio endpoint the controller-speaker path plays on; Bluetooth
-/// carries no audio.
+/// carries no such endpoint, and its audio goes out over HID reports instead
+/// (see [`crate::bt_audio`]).
 pub fn dualsense_usb_present() -> bool {
     enabled()
         && find_sony_pads()
@@ -261,6 +356,56 @@ pub fn set_feedback(on: bool) {
 
 pub fn feedback() -> bool {
     FEEDBACK.load(Ordering::Relaxed)
+}
+
+/// `out` as it reaches the pad: with feedback off both triggers are let go.
+fn with_feedback(out: Output, feedback: bool) -> Output {
+    if feedback {
+        out
+    } else {
+        Output {
+            triggers: [Some(Trigger::Off), Some(Trigger::Off)],
+            ..out
+        }
+    }
+}
+
+/// Whether any attached DualSense can be given the controller-speaker and
+/// actuator audio at all: over USB through its audio endpoint, over Bluetooth
+/// through its HID audio reports. Either one keeps route 6 off the TV.
+pub fn dualsense_audio_present() -> bool {
+    enabled()
+        && find_sony_pads()
+            .iter()
+            .any(|dev| dev.kind == PadKind::DualSense)
+}
+
+/// The hidraw node of the DualSense attached over Bluetooth, whose audio has to
+/// be written into reports rather than into an audio endpoint. The pad the
+/// writer thread drives when it has one: audio and effects belong to one pad.
+pub(crate) fn bt_audio_path() -> Option<String> {
+    if !enabled() {
+        return None;
+    }
+    let active = OUT
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .active
+        .clone();
+    if let Some(dev) = active {
+        return (dev.kind == PadKind::DualSense && dev.bluetooth).then_some(dev.path);
+    }
+    find_sony_pads()
+        .into_iter()
+        .find(|dev| dev.kind == PadKind::DualSense && dev.bluetooth)
+        .map(|dev| dev.path)
+}
+
+/// The pad generation, which changes whenever the active pad's node is reopened.
+/// A pump that writes reports of its own uses it to notice a reconnect.
+pub(crate) fn pad_generation() -> u64 {
+    PAD_GEN.load(Ordering::Relaxed)
 }
 
 pub fn set_haptics_active(active: bool) {
@@ -570,6 +715,7 @@ fn build_dualsense_common(
         c[0] |= 0x08;
         c[21..32].copy_from_slice(&encode_trigger(l2));
     }
+    apply_power(&mut c, rumble_power());
     if let Some([r, g, b]) = out.light_bar {
         c[1] |= 0x04;
         c[44] = r;
@@ -577,6 +723,53 @@ fn build_dualsense_common(
         c[46] = b;
     }
     c
+}
+
+/// The state block of the DualSense report the writer thread sent last: the
+/// trigger effects and motor levels as it sent them (after the feedback switch
+/// and the rumble hold), and the live light bar and speaker routing.
+///
+/// A second writer of pad reports - [`crate::bt_audio`]'s audio pump - has to
+/// carry this block rather than a fixed one. Its reports arrive ~94 times a
+/// second while the writer is event-driven, so a block that declares the L2/R2
+/// effect slots valid with nothing in them wipes an effect the title set a
+/// moment earlier and never re-sends it: the resistive triggers and the
+/// adaptive throttle die.
+///
+/// `f` gets the block and runs with the writer thread held off, so a report it
+/// writes cannot land after a newer one from the writer.
+pub(crate) fn with_dualsense_state_block<R>(f: impl FnOnce(&[u8; 47]) -> R) -> R {
+    let (wanted, stopping) = {
+        let s = OUT.0.lock().unwrap_or_else(|e| e.into_inner());
+        (s.wanted, s.stopping)
+    };
+    let sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
+    let feedback = feedback();
+    let (out, low, high) = match *sent {
+        // Shutting down: the reset the writer sends last (`shutdown`).
+        _ if stopping => (wanted, 0, 0),
+        Some((generation, out, low, high)) if generation == PAD_GEN.load(Ordering::Relaxed) => {
+            (Output { light_bar: wanted.light_bar, ..out }, low, high)
+        }
+        // The writer has not sent to this pad yet: what it would send, without
+        // the hold.
+        _ => {
+            let r = RUMBLE.load(Ordering::Relaxed);
+            (wanted, ((r >> 8) & 0xFF) as u8, (r & 0xFF) as u8)
+        }
+    };
+    // Feedback off reaches the pad even before the writer has sent it.
+    let out = with_feedback(out, feedback);
+    let (low, high) = if feedback { (low, high) } else { (0, 0) };
+    let block = build_dualsense_common(
+        &out,
+        low,
+        high,
+        true,
+        HAPTICS_ACTIVE.load(Ordering::Relaxed),
+        SPEAKER_ROUTING.load(Ordering::Relaxed),
+    );
+    f(&block)
 }
 
 pub fn build_ds4_usb_report(out: &Output, low: u8, high: u8, send_rumble: bool) -> Option<[u8; 32]> {
@@ -634,7 +827,7 @@ pub fn build_ds4_bt_report(out: &Output, low: u8, high: u8, send_rumble: bool) -
     Some(r)
 }
 
-fn write_all(h: HANDLE, data: &[u8]) -> bool {
+pub(crate) fn write_all(h: HANDLE, data: &[u8]) -> bool {
     let mut written = 0u32;
     // SAFETY: valid handle and slice buffer.
     let ok = unsafe {
@@ -662,6 +855,9 @@ fn write_hid_report(
     speaker: bool,
     seq: &mut u8,
 ) -> bool {
+    if crate::pad_trace::on() {
+        crate::pad_trace::wire(out, low, high, send_rumble);
+    }
     match kind {
         PadKind::DualShock4 => {
             if bluetooth {
@@ -677,8 +873,7 @@ fn write_hid_report(
             }
         }
         PadKind::DualSense => {
-            let common =
-                build_dualsense_common(out, low, high, send_rumble, audio_haptics, speaker && !bluetooth);
+            let common = build_dualsense_common(out, low, high, send_rumble, audio_haptics, speaker);
             if bluetooth {
                 let mut r = [0u8; 78];
                 *seq = (*seq + 1) & 0x0F;
@@ -879,7 +1074,7 @@ fn verify_hidraw_identity(dev: &DeviceIdentity) -> bool {
         .is_some_and(|(bus, vid, pid)| vid == SONY_VID && pid == dev.pid && (bus == 0x0005) == dev.bluetooth)
 }
 
-fn open_hidraw(path: &str, write: bool) -> Option<HANDLE> {
+pub(crate) fn open_hidraw(path: &str, write: bool) -> Option<HANDLE> {
     let wide: Vec<u16> = OsStr::new(path).encode_wide().chain([0]).collect();
     let access = if write { GENERIC_READ | GENERIC_WRITE } else { GENERIC_READ };
     // SAFETY: NUL-terminated wide path.
@@ -1061,12 +1256,24 @@ fn writer_thread() {
     let mut last_low = 0u8;
     let mut last_high = 0u8;
     let mut need_initial_stop = false;
+    let mut held: [(u8, Option<Instant>); 2] = [(0, None); 2];
+    let mut hold_deadline: Option<Instant> = None;
 
     loop {
         let (out, stopping, target_dev, cur_gen) = {
             let (lock, cv) = &*OUT;
             let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
             while taken == s.asked && !s.stopping {
+                // A held fall must be sent when its hold runs out, even if the
+                // title sends nothing more.
+                if let Some(due) = hold_deadline.filter(|_| handle.is_some()) {
+                    let left = due.saturating_duration_since(Instant::now());
+                    if !left.is_zero() {
+                        let (guard, _) = cv.wait_timeout(s, left).unwrap_or_else(|e| e.into_inner());
+                        s = guard;
+                    }
+                    break;
+                }
                 if handle.is_none() && s.active.is_some() && s.asked > 0 {
                     let (guard, _) = cv
                         .wait_timeout(s, Duration::from_secs(2))
@@ -1104,6 +1311,7 @@ fn writer_thread() {
                     handle = Some(h);
                     last_low = 0;
                     last_high = 0;
+                    held = [(0, None); 2];
                     need_initial_stop = true;
                     announced_missing = false;
                     let (lock, _) = &*OUT;
@@ -1125,25 +1333,32 @@ fn writer_thread() {
         if let (Some(h), Some(dev)) = (handle, current.as_ref()) {
             let feedback = feedback();
             let r = if feedback { RUMBLE.load(Ordering::Relaxed) } else { 0 };
-            let out = if feedback {
-                out
+            let out = with_feedback(out, feedback);
+            let audio_haptics =
+                dev.kind == PadKind::DualSense && HAPTICS_ACTIVE.load(Ordering::Relaxed);
+            let speaker = dev.kind == PadKind::DualSense && SPEAKER_ROUTING.load(Ordering::Relaxed);
+            let now = Instant::now();
+            let wanted = [((r >> 8) & 0xFF) as u8, (r & 0xFF) as u8];
+            // The hold is for the DualSense's motors (`LARP_DS_RUMBLE_HOLD_MS`).
+            let hold = if dev.kind == PadKind::DualSense { rumble_hold() } else { Duration::ZERO };
+            // Stopping or feedback off: the motors stop now, not after the hold.
+            let (low, high) = if stopping || !feedback {
+                held = [(0, None); 2];
+                (0, 0)
             } else {
-                Output {
-                    triggers: [Some(Trigger::Off), Some(Trigger::Off)],
-                    ..out
-                }
+                (
+                    hold_level(&mut held[0], wanted[0], now, hold),
+                    hold_level(&mut held[1], wanted[1], now, hold),
+                )
             };
-            let audio_haptics = dev.kind == PadKind::DualSense
-                && !dev.bluetooth
-                && HAPTICS_ACTIVE.load(Ordering::Relaxed);
-            let speaker = dev.kind == PadKind::DualSense
-                && !dev.bluetooth
-                && SPEAKER_ROUTING.load(Ordering::Relaxed);
-            let low = if stopping { 0 } else { ((r >> 8) & 0xFF) as u8 };
-            let high = if stopping { 0 } else { (r & 0xFF) as u8 };
+            hold_deadline = (0..2)
+                .filter(|&i| held[i].0 > wanted[i])
+                .filter_map(|i| held[i].1)
+                .min();
             let was_rumbling = last_low != 0 || last_high != 0;
             let rumble_changed = low != last_low || high != last_high || need_initial_stop;
             let force_stop = need_initial_stop || stopping || (was_rumbling && low == 0 && high == 0);
+            let mut sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
             if !write_hid_report(
                 h,
                 dev.kind,
@@ -1164,7 +1379,9 @@ fn writer_thread() {
                 last_low = low;
                 last_high = high;
                 need_initial_stop = false;
+                *sent = Some((bound_gen, out, low, high));
             }
+            drop(sent);
         }
 
         if stopping {
@@ -1267,6 +1484,58 @@ mod tests {
         assert_eq!((bt[6], bt[7]), (0x55, 0xAA));
         assert_eq!(&bt[8..11], &[0x11, 0x22, 0x33]);
         assert_eq!(u32::from_le_bytes(bt[74..78].try_into().unwrap()), crc32_bt(&bt[..74]));
+    }
+
+    #[test]
+    fn hold_keeps_a_rise_until_the_hold_has_passed() {
+        let hold = Duration::from_millis(100);
+        let t0 = Instant::now();
+        let mut held = (0u8, None);
+        assert_eq!(hold_level(&mut held, 200, t0, hold), 200);
+        assert_eq!(hold_level(&mut held, 0, t0 + Duration::from_millis(30), hold), 200);
+        assert_eq!(hold_level(&mut held, 0, t0 + Duration::from_millis(99), hold), 200);
+        assert_eq!(hold_level(&mut held, 0, t0 + Duration::from_millis(101), hold), 0);
+        assert_eq!(hold_level(&mut held, 50, t0 + Duration::from_millis(200), hold), 50);
+    }
+
+    #[test]
+    fn steady_level_does_not_restart_the_hold() {
+        let hold = Duration::from_millis(100);
+        let t0 = Instant::now();
+        let mut held = (0u8, None);
+        assert_eq!(hold_level(&mut held, 200, t0, hold), 200);
+        assert_eq!(hold_level(&mut held, 200, t0 + Duration::from_millis(500), hold), 200);
+        assert_eq!(hold_level(&mut held, 0, t0 + Duration::from_millis(501), hold), 0);
+    }
+
+    #[test]
+    fn zero_hold_passes_levels_through() {
+        let t0 = Instant::now();
+        let mut held = (0u8, None);
+        assert_eq!(hold_level(&mut held, 200, t0, Duration::ZERO), 200);
+        assert_eq!(hold_level(&mut held, 0, t0, Duration::ZERO), 0);
+    }
+
+    #[test]
+    fn motor_power_sets_flag_and_high_nibble_only_when_asked() {
+        let mut c = [0u8; 47];
+        apply_power(&mut c, None);
+        assert_eq!(c, [0u8; 47]);
+        apply_power(&mut c, Some(3));
+        assert_eq!(c[1] & 0x40, 0x40);
+        assert_eq!(c[36], 0x30);
+    }
+
+    #[test]
+    fn feedback_off_lets_both_triggers_go() {
+        let out = Output {
+            triggers: [Some(Trigger::Feedback { position: 3, strength: 5 }), None],
+            light_bar: Some([1, 2, 3]),
+        };
+        assert_eq!(with_feedback(out, true), out);
+        let off = with_feedback(out, false);
+        assert_eq!(off.triggers, [Some(Trigger::Off), Some(Trigger::Off)]);
+        assert_eq!(off.light_bar, Some([1, 2, 3]));
     }
 
     #[test]

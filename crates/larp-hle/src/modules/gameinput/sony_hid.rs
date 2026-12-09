@@ -54,6 +54,9 @@ impl Source for SonyHid {
         let mut inner = self.inner.rumbler();
         let mut prev_sony = false;
         Box::new(move |slot, low, high| {
+            if slot == 0 {
+                larp_loader::pad_trace::title(low as u16, high as u16);
+            }
             if slot == 0 && larp_loader::sony_pad::read_state().is_some() {
                 if !prev_sony {
                     inner(0, 0, 0);
