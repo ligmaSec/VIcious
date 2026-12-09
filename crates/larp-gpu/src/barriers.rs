@@ -99,7 +99,7 @@ pub(crate) const SYNC_ALL: u32 = 0x1;
 const SYNC_DRAW: u32 = 0x2;
 const SYNC_INDEX_INPUT: u32 = 0x4;
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
-const SYNC_COMPUTE_SHADING: u32 = 0x80;
+pub(crate) const SYNC_COMPUTE_SHADING: u32 = 0x80;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
@@ -1465,6 +1465,23 @@ pub(crate) fn sync_wait(list: &HostList) {
 pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
     record(&list.cast()?, &mut [FULL], &[]);
     Ok(())
+}
+
+/// Records one enhanced global barrier on `list` (preserving
+/// `LARP_BARRIER_PFP_SYNC=1` widening on RDNA2 DIRECT lists), falling back to
+/// a legacy NULL UAV barrier only if `ID3D12GraphicsCommandList7` is unavailable.
+pub(crate) fn global_on(list: &ID3D12GraphicsCommandList, global: Global) {
+    if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
+        record(&list7, &mut [global], &[]);
+    } else {
+        // SAFETY: an open command list.
+        unsafe {
+            resource_barrier(
+                list,
+                &[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }],
+            );
+        }
+    }
 }
 
 /// Orders earlier GPU reads and writes before subsequent copy commands on
