@@ -373,6 +373,11 @@ fn drawn_before(key: &str) -> bool {
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
+/// Signalled only when the last queued pipeline is finished ([`finished`]),
+/// for [`wait_until_all_made`]: on [`DONE`] the title's thread would wake at
+/// every pipeline made, thousands at world entry.
+static DRAINED: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+
 /// Waiting allowed per title frame, over all threads.
 const WAIT_BUDGET: Duration = Duration::from_millis(500);
 
@@ -1031,6 +1036,16 @@ const HOLD_EMPTY: Duration = Duration::from_secs(3);
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
 
+/// Waits until `waiting` reaches 0, signalled on `done` under `lock` by
+/// whoever brings it there ([`finished`]): checked under the lock, so a
+/// signal after the check cannot be missed before the wait.
+fn await_drained(lock: &Mutex<()>, done: &Condvar, waiting: &AtomicU64) {
+    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while waiting.load(Ordering::Relaxed) > 0 {
+        held = done.wait(held).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
 /// Returns when no pipeline is queued or being made: called on the
 /// title's thread where the title itself waits for all its pipeline jobs,
 /// at the end of the routine that builds its render phases
@@ -1048,9 +1063,11 @@ pub fn wait_until_all_made() {
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
-    while WAITING.load(Ordering::Relaxed) > 0 {
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    // Watched on DRAINED: the last [`finished`] to bring WAITING to 0
+    // signals it under the lock, so the title is released at the drain
+    // itself, not up to a poll interval (50 ms) past it, and is not woken
+    // before.
+    await_drained(&DRAINED.0, &DRAINED.1, &WAITING);
     AT_PHASES.store(false, Ordering::Relaxed);
     // The title's second batch is now created and made: queue a background save
     // on the blobs writer thread that publishes the world-reached marker only
@@ -1070,6 +1087,15 @@ static FINISHED: AtomicU64 = AtomicU64::new(0);
 fn finished() {
     FINISHED.fetch_add(1, Ordering::Relaxed);
     if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+        // The last one out wakes [`wait_until_all_made`]: signalled under
+        // DRAINED's lock, after the decrement, so a waiter that checked
+        // WAITING under the same lock cannot miss it between its check
+        // and its wait.
+        {
+            let (lock, drained) = &DRAINED;
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            drained.notify_all();
+        }
         say_drained();
     }
 }
@@ -1500,5 +1526,35 @@ mod tests {
             assert_eq!(left, budget);
             run_with_frame_budget(&spent, budget, 7, |_| panic!("a second budget in one frame"));
         });
+    }
+
+    #[test]
+    fn waiting_for_all_made_wakes_when_the_last_pipeline_finishes() {
+        // Local stand-ins for DONE and WAITING (the run's own are shared
+        // with pipelines sibling tests queue). One outstanding: the
+        // waiter stays, until the last finish decrements to 0 and
+        // signals under the lock, as [`finished`] does.
+        let lock = Arc::new(Mutex::new(()));
+        let done = Arc::new(Condvar::new());
+        let waiting = Arc::new(AtomicU64::new(1));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = {
+            let (lock, done, waiting, tx) = (lock.clone(), done.clone(), waiting.clone(), tx);
+            std::thread::spawn(move || {
+                await_drained(&lock, &done, &waiting);
+                let _ = tx.send(());
+            })
+        };
+        // Still outstanding after a moment: not released early. (The
+        // timeout only bounds this check; the wake below is the test.)
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "waiter released while a pipeline was outstanding");
+        assert_eq!(waiting.fetch_sub(1, Ordering::Relaxed), 1);
+        {
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            done.notify_all();
+        }
+        rx.recv_timeout(Duration::from_secs(5)).expect("waiter wakes when the last pipeline finishes");
+        waiter.join().unwrap();
+        assert_eq!(waiting.load(Ordering::Relaxed), 0);
     }
 }
