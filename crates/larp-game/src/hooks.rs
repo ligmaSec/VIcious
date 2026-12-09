@@ -736,6 +736,40 @@ pub struct SettingsManager {
     /// block otherwise. The title's menu pages change a setting so: a copy
     /// of the current block, the field changed, this call.
     pub set_slot: usize,
+    /// The player targeting settings' runtime copies, which the Free Aim
+    /// of mouse aiming overrides (`larp_hle` `gameinput::aim`).
+    pub targeting: Option<Targeting>,
+}
+
+/// The player targeting settings as the title uses them: the settings
+/// block's targeting part (block +0x238, `parStructure` 0x6C33EE0, its
+/// members at 0x6C33DB8) is copied at every settings apply, by a callback
+/// the apply calls after it made the block current, into globals that are
+/// the only place the game reads them from and that nothing else writes.
+#[derive(Debug, Clone, Copy)]
+pub struct Targeting {
+    /// The callback (registered by the player targeting's init through the
+    /// manager's vtable slot 0xD8; the apply calls it with the old and the
+    /// new block) and its code up to the last store used here, compared
+    /// before the globals are touched: its stores name them.
+    pub callback: usize,
+    pub callback_code: &'static [u8],
+    /// `lockOnModeOnFoot` (u32 enum: 0 `AssistedFull`, 1 `AssistedFreeAim`,
+    /// the default, 2 `FreeAim`): its block offset and global, read by the
+    /// mode getter (`0x954900`, which a script's override wins over).
+    pub mode_at: usize,
+    pub mode: usize,
+    /// `aimAssistModeOnFoot` (u32, 0 to 4: the assist's strength, 0.0 to
+    /// 1.0 in quarters; the default 4).
+    pub aim_assist_at: usize,
+    pub aim_assist: usize,
+    /// A bool (default 0) that turns on further assist flags of the player's
+    /// aim (`0x352E5D0`, read by `0xB3550`).
+    pub extra_assist_at: usize,
+    pub extra_assist: usize,
+    /// `enableDriveByAssist` (bool, default 1), read apart from the mode.
+    pub drive_by_assist_at: usize,
+    pub drive_by_assist: usize,
 }
 
 /// The streaming pager's entry points, which the layer's allocator
@@ -1924,6 +1958,25 @@ const HOOKS: &[Hooks] = &[Hooks {
         pending_flag_at: 0x2488,
         restart_flag_at: 0x248B,
         set_slot: 0x40,
+        targeting: Some(Targeting {
+            callback: 0x19C_6160,
+            // From `mov eax, [rdx+3A0h]` through `mov [rip+disp], al` of +0x256.
+            callback_code: &[
+                0x8B, 0x82, 0xA0, 0x03, 0x00, 0x00, 0x89, 0x05, 0x1C, 0x07, 0xDA, 0x06, 0x8B, 0x82, 0x48, 0x02, 0x00,
+                0x00, 0x89, 0x05, 0x14, 0x07, 0xDA, 0x06, 0x8B, 0x82, 0x4C, 0x02, 0x00, 0x00, 0x89, 0x05, 0x28, 0xCA,
+                0x17, 0x05, 0x8B, 0x82, 0x50, 0x02, 0x00, 0x00, 0x89, 0x05, 0x20, 0xCA, 0x17, 0x05, 0x8A, 0x82, 0x54,
+                0x02, 0x00, 0x00, 0x88, 0x05, 0xFC, 0x06, 0xDA, 0x06, 0x8A, 0x82, 0x55, 0x02, 0x00, 0x00, 0x88, 0x05,
+                0x0C, 0xCA, 0x17, 0x05, 0x8A, 0x82, 0x56, 0x02, 0x00, 0x00, 0x88, 0x05, 0x01, 0xCA, 0x17, 0x05,
+            ],
+            mode_at: 0x248,
+            mode: 0x876_688C,
+            aim_assist_at: 0x24C,
+            aim_assist: 0x6B4_2BAC,
+            extra_assist_at: 0x254,
+            extra_assist: 0x876_6898,
+            drive_by_assist_at: 0x256,
+            drive_by_assist: 0x6B4_2BB5,
+        }),
     }),
     copy_back: Some(CopyBack {
         // push rsi, rdi, rbx; sub rsp, 20h.

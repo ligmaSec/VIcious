@@ -26,6 +26,7 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+pub mod aim;
 pub mod arbiter;
 pub(crate) mod bindings;
 pub mod menuhook;
@@ -145,6 +146,8 @@ pub fn set_input_method(method: InputMethod) {
         menumouse::reset();
         // A controller the title does not read gives no feedback either.
         larp_loader::sony_pad::set_feedback(method != InputMethod::KeyboardMouse);
+        // Nor does what aimed (`aim`).
+        aim::forget();
         // Prompts follow what the title now reads.
         match method {
             InputMethod::Auto => {}
@@ -1014,6 +1017,7 @@ impl State {
                 for (slot, pad) in pads.iter().enumerate() {
                     if let Some(pad) = pad {
                         arbiter::note_pad(families[slot], pad);
+                        aim::note_pad(pad);
                     }
                 }
             }
@@ -1723,6 +1727,7 @@ mod tests {
     #[test]
     fn controller_method_leaves_the_title_pads_alone() {
         let _arbiter = arbiter::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let _aim = aim::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let _mouse = mouse::tests::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         /// Puts the method back however the test ends.
         struct Auto;

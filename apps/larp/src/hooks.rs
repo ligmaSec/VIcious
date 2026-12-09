@@ -2121,7 +2121,9 @@ static SETTINGS_ASK: AtomicUsize = AtomicUsize::new(0);
 /// In place of `frame_settings_mgr_apply(manager, settings, flag)`: the
 /// layer's settings go into the block (`larp_hle::settings`), then the
 /// function applies it. Every reader of the settings reads them from the
-/// block this makes current.
+/// block this makes current. After it, Free Aim goes back over the
+/// targeting its callbacks copied, while the mouse aims
+/// (`larp_hle::modules::gameinput::aim`).
 extern "system" fn settings_applied(manager: usize, settings: usize, flag: u32) -> u64 {
     // SAFETY: the title's settings block, 0x6F8 bytes, which it is about to
     // read whole on this thread.
@@ -2129,7 +2131,11 @@ extern "system" fn settings_applied(manager: usize, settings: usize, flag: u32) 
     // SAFETY: the function as it was, with its own arguments.
     let original: extern "system" fn(usize, usize, u32) -> u64 =
         unsafe { std::mem::transmute(SETTINGS_APPLY.load(Ordering::Acquire)) };
-    original(manager, settings, flag)
+    let applied = original(manager, settings, flag);
+    // SAFETY: the title's settings manager, on the thread of the apply that
+    // just returned.
+    unsafe { larp_hle::modules::gameinput::aim::title_applied(manager) };
+    applied
 }
 
 /// In place of `frame_settings_mgr_update(manager)`, in a diagnostics
@@ -2242,7 +2248,16 @@ pub fn settings(blake3_hex: &str, base: usize) {
     match unsafe {
         larp_loader::detour(base + f.rva, f.entry, f.rip_relative, settings_applied as *const () as usize, &SETTINGS_APPLY)
     } {
-        Ok(()) => tracing::debug!("hook: frame_settings_mgr_apply at title+{:#x} (settings)", f.rva),
+        Ok(()) => {
+            tracing::debug!("hook: frame_settings_mgr_apply at title+{:#x} (settings)", f.rva);
+            if let Some(t) = m.targeting {
+                // SAFETY: the table is for this exact image (its hash),
+                // mapped at `base`; no title code runs yet.
+                unsafe { larp_hle::modules::gameinput::aim::install(base, t, m.current_at) };
+            } else {
+                tracing::warn!("hook: no targeting table for this build: mouse aiming keeps the title's aim assist");
+            }
+        }
         Err(e) => {
             tracing::warn!("settings: frame_settings_mgr_apply at title+{:#x} not placed: {e}; the title's settings are not changed", f.rva);
             return;

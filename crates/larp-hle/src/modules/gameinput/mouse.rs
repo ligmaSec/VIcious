@@ -289,6 +289,7 @@ fn take_frame_delta_at(now: u64, block: usize) -> (i32, i32) {
     let dy = RAW_DY.swap(0, Ordering::AcqRel);
     if dx != 0 || dy != 0 {
         super::arbiter::note_mouse_motion(dx, dy);
+        super::aim::note_mouse_look(dx, dy);
     }
     *latch = (block, now, dx, dy);
     (dx, dy)
@@ -897,6 +898,7 @@ pub(super) mod tests {
         let _arbiter_guard = super::super::arbiter::TEST_LOCK
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let _aim_guard = super::super::aim::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         CAPTURED.store(true, Ordering::Relaxed);
         LAST_LOOK_US.store(0, Ordering::Relaxed);
