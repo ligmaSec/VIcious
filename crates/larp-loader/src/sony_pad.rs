@@ -289,13 +289,17 @@ fn rumble_power() -> Option<u8> {
 }
 
 /// One motor's level after the hold. `held` is the level being held and until
-/// when. A rise is held for `hold`; a fall waits until that has passed.
+/// when. A rise is held for `hold`; a fall waits until that has passed. A
+/// level that stays the same does not restart the hold.
 fn hold_level(held: &mut (u8, Option<Instant>), level: u8, now: Instant, hold: Duration) -> u8 {
     if hold.is_zero() {
         return level;
     }
-    if level >= held.0 {
+    if level > held.0 {
         *held = (level, Some(now + hold));
+        return level;
+    }
+    if level == held.0 {
         return level;
     }
     match held.1 {
@@ -740,18 +744,23 @@ pub(crate) fn with_dualsense_state_block<R>(f: impl FnOnce(&[u8; 47]) -> R) -> R
         (s.wanted, s.stopping)
     };
     let sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
+    let feedback = feedback();
     let (out, low, high) = match *sent {
+        // Shutting down: the reset the writer sends last (`shutdown`).
+        _ if stopping => (wanted, 0, 0),
         Some((generation, out, low, high)) if generation == PAD_GEN.load(Ordering::Relaxed) => {
             (Output { light_bar: wanted.light_bar, ..out }, low, high)
         }
         // The writer has not sent to this pad yet: what it would send, without
         // the hold.
         _ => {
-            let r = if feedback() { RUMBLE.load(Ordering::Relaxed) } else { 0 };
-            (with_feedback(wanted, feedback()), ((r >> 8) & 0xFF) as u8, (r & 0xFF) as u8)
+            let r = RUMBLE.load(Ordering::Relaxed);
+            (wanted, ((r >> 8) & 0xFF) as u8, (r & 0xFF) as u8)
         }
     };
-    let (low, high) = if stopping { (0, 0) } else { (low, high) };
+    // Feedback off reaches the pad even before the writer has sent it.
+    let out = with_feedback(out, feedback);
+    let (low, high) = if feedback { (low, high) } else { (0, 0) };
     let block = build_dualsense_common(
         &out,
         low,
@@ -1330,7 +1339,8 @@ fn writer_thread() {
             let speaker = dev.kind == PadKind::DualSense && SPEAKER_ROUTING.load(Ordering::Relaxed);
             let now = Instant::now();
             let wanted = [((r >> 8) & 0xFF) as u8, (r & 0xFF) as u8];
-            let hold = rumble_hold();
+            // The hold is for the DualSense's motors (`LARP_DS_RUMBLE_HOLD_MS`).
+            let hold = if dev.kind == PadKind::DualSense { rumble_hold() } else { Duration::ZERO };
             // Stopping or feedback off: the motors stop now, not after the hold.
             let (low, high) = if stopping || !feedback {
                 held = [(0, None); 2];
@@ -1486,6 +1496,16 @@ mod tests {
         assert_eq!(hold_level(&mut held, 0, t0 + Duration::from_millis(99), hold), 200);
         assert_eq!(hold_level(&mut held, 0, t0 + Duration::from_millis(101), hold), 0);
         assert_eq!(hold_level(&mut held, 50, t0 + Duration::from_millis(200), hold), 50);
+    }
+
+    #[test]
+    fn steady_level_does_not_restart_the_hold() {
+        let hold = Duration::from_millis(100);
+        let t0 = Instant::now();
+        let mut held = (0u8, None);
+        assert_eq!(hold_level(&mut held, 200, t0, hold), 200);
+        assert_eq!(hold_level(&mut held, 200, t0 + Duration::from_millis(500), hold), 200);
+        assert_eq!(hold_level(&mut held, 0, t0 + Duration::from_millis(501), hold), 0);
     }
 
     #[test]

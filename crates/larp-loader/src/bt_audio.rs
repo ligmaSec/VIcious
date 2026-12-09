@@ -124,6 +124,8 @@ fn build_report(
 /// Plays the title's controller-speaker and actuator streams on the pad, until
 /// the pad goes away, the title stops, or a stream write fails.
 pub(crate) fn run() {
+    // Taken before the pad is looked up, so a swap after this ends the pump.
+    let generation = sony_pad::pad_generation();
     let Some(path) = sony_pad::bt_audio_path() else {
         std::thread::sleep(Duration::from_secs(3));
         return;
@@ -140,7 +142,6 @@ pub(crate) fn run() {
             return;
         }
     };
-    let generation = sony_pad::pad_generation();
 
     let mut enc = match OpusEncoder::new(48_000, 2, Application::Audio) {
         Ok(e) => e,
@@ -190,6 +191,7 @@ pub(crate) fn run() {
     let mut faded = 0usize;
     let mut blocks = 0usize;
     let started = Instant::now();
+    let mut pace = started;
     let mut failed = false;
 
     while !sony_pad::is_stopping() && sony_pad::pad_generation() == generation {
@@ -229,6 +231,11 @@ pub(crate) fn run() {
 
         let mut actuator_frame = [0u8; BT_ACTUATORS];
         actuator.frame(&mixed, &mut actuator_frame);
+        // With the pad's feedback off the actuators stay still, the subwoofer
+        // route included.
+        if !sony_pad::feedback() {
+            actuator_frame = [0u8; BT_ACTUATORS];
+        }
         const SILENCE: &[u8] = &[0u8; SPEAKER_BYTES];
         let speaker = match enc.encode(&frames, BT_OPUS_FRAMES, &mut opus) {
             Ok(n) if n == SPEAKER_BYTES => &opus[..],
@@ -257,10 +264,14 @@ pub(crate) fn run() {
         }
 
         blocks += 1;
-        let deadline = started + Duration::from_nanos(blocks as u64 * BLOCK.as_nanos() as u64);
+        let deadline = pace + Duration::from_nanos(blocks as u64 * BLOCK.as_nanos() as u64);
         let now = Instant::now();
         if deadline > now {
             std::thread::sleep(deadline - now);
+        } else if now - deadline > BLOCK * 4 {
+            // Far behind (a stalled write, a suspend): start the pace again
+            // from now rather than send the missed reports back to back.
+            pace = now - BLOCK * blocks as u32;
         }
     }
 
