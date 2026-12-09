@@ -2109,6 +2109,15 @@ macro_rules! once {
     }};
 }
 
+/// Whether the vertex range `[first, first + count)` fits a buffer of `size`
+/// bytes at `stride` bytes per vertex. The sum is taken in u64: added in u32,
+/// `first + count` wraps, and a wrapped range would hand the GPU a tiny
+/// vertex span for a huge draw.
+fn vertices_fit(first: u32, count: u32, stride: u64, size: u64) -> bool {
+    let last = u64::from(first) + u64::from(count);
+    last.checked_mul(stride).is_some_and(|len| len <= size)
+}
+
 fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     let slot = slot as usize;
     if roots.len() <= slot {
@@ -5367,11 +5376,7 @@ impl State {
             built.entries.clear();
             built.bytes.clear();
             let count = tablefill::entries(described, &mut built.entries)?;
-            const SHAPE: u32 = tablefill::INDEX | 3 << tablefill::CLASS_SHIFT;
-            let from_before = from_before
-                && count == built.count
-                && built.entries.len() == built.before.len()
-                && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0);
+            let from_before = from_before && built.can_reuse_previous(count);
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
@@ -6306,7 +6311,7 @@ impl State {
             let from = v.address + u64::from(first) * stride;
             if v.address == 0
                 || stride == 0
-                || u64::from(first + count) * stride > u64::from(v.size)
+                || !vertices_fit(first, count, stride, u64::from(v.size))
                 || crate::shadow::find(from, rects * 3 * stride).is_none()
             {
                 once!(slot, "rectangles: vertices outside their buffer, not drawn");
@@ -6876,6 +6881,30 @@ fn walked(entry: u32, found: &Entry) -> u32 {
 }
 
 impl Built {
+    /// A reuse needs the same table layout and every prior record, word and entry place.
+    fn can_reuse_previous(&self, count: u32) -> bool {
+        const SHAPE: u32 = crate::tablefill::INDEX | 3 << crate::tablefill::CLASS_SHIFT;
+        if count != self.count
+            || self.entries.len() != self.before.len()
+            || self.entries.iter().zip(&self.before).any(|(entry, old)| (entry ^ old) & SHAPE != 0)
+        {
+            return false;
+        }
+        let slots = count.max(1) as usize;
+        if self.records.len() == self.entries.len() && self.words.len() == slots && self.at.len() == slots {
+            return true;
+        }
+        once!(
+            entries = self.entries.len(),
+            records = self.records.len(),
+            words = self.words.len(),
+            at = self.at.len(),
+            count,
+            "descriptor tables: rebuilding after inconsistent previous list sizes"
+        );
+        false
+    }
+
     /// Sets `owed` and `owing` by the entries that are [`OWED`].
     fn owe(&mut self) {
         self.owing.clear();
@@ -6893,6 +6922,55 @@ impl Built {
     /// Whether the entry at slot `k` of the table is owed.
     fn owes(&self, k: u32) -> bool {
         self.owing.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0)
+    }
+}
+
+#[cfg(test)]
+mod descriptor_table_reuse_tests {
+    use super::{Built, OWED};
+    use crate::tablefill::{CLASS_SHIFT, UAV};
+
+    fn previous_table() -> Built {
+        Built {
+            count: 7,
+            entries: (0..7).collect(),
+            before: (0..7).map(|index| index | OWED).collect(),
+            records: vec![Some([0; 4]); 7],
+            words: vec![0; 7],
+            at: (1..=7).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn seven_entries_with_six_records_require_a_full_build() {
+        let mut built = previous_table();
+        built.records.pop();
+        assert!(!built.can_reuse_previous(7));
+    }
+
+    #[test]
+    fn words_and_places_must_each_match_the_slot_count() {
+        let mut built = previous_table();
+        built.words.pop();
+        assert!(!built.can_reuse_previous(7));
+        built.words.resize(7, 0);
+        built.at.pop();
+        assert!(!built.can_reuse_previous(7));
+        built.at.resize(8, 0);
+        assert!(!built.can_reuse_previous(7));
+    }
+
+    #[test]
+    fn a_complete_previous_list_with_the_same_layout_is_reused() {
+        let mut built = previous_table();
+        assert!(built.can_reuse_previous(7));
+        assert!(!built.can_reuse_previous(8));
+        built.before[3] |= UAV << CLASS_SHIFT;
+        assert!(!built.can_reuse_previous(7));
+
+        let empty = Built { words: vec![0], at: vec![0], ..Default::default() };
+        assert!(empty.can_reuse_previous(0));
     }
 }
 
@@ -7320,5 +7398,22 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     {
         // SAFETY: an open list on a device that supports depth bounds.
         unsafe { l1.OMSetDepthBounds(min, max) };
+    }
+}
+
+#[cfg(test)]
+mod vertex_range_tests {
+    use super::vertices_fit;
+
+    /// Added in u32, a near-max `first` plus a small `count` wraps to a small
+    /// range that passes the size check: the sum must be taken in u64.
+    #[test]
+    fn a_range_that_wraps_in_u32_does_not_fit() {
+        let (first, count, stride, size) = (0xFFFF_FFF0u32, 0x20u32, 4u64, 4096u64);
+        assert_eq!(u64::from(first.wrapping_add(count)) * stride, 64, "the u32 sum fits");
+        assert!(!vertices_fit(first, count, stride, size));
+        assert!(!vertices_fit(u32::MAX, u32::MAX, u64::MAX, u64::MAX), "a product that overflows does not fit");
+        assert!(vertices_fit(100, 300, 16, 6400), "a range that ends at the buffer's end fits");
+        assert!(!vertices_fit(100, 301, 16, 6400));
     }
 }
