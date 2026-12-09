@@ -380,7 +380,7 @@ struct Lane {
     /// Submitted, by sequence number: reads not started (with when they
     /// were submitted, and their destination: [`Command::Read`]), status
     /// entries not written, reads running, and failures not yet reported.
-    reads: VecDeque<(u64, Request, Stamp, Option<Destination>)>,
+    reads: VecDeque<(u64, QueuedRead, Stamp, Option<Destination>)>,
     statuses: VecDeque<(u64, Status)>,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
@@ -389,16 +389,16 @@ struct Lane {
     closed: bool,
 }
 
-// SAFETY: requests point into title memory and our own objects, which stay
-// valid until the title has seen them complete; status arrays count their
-// references atomically.
+// SAFETY: requests point into title memory, which stays valid until the
+// title has seen them complete, and hold their files ([`QueuedRead`]); files
+// and status arrays count their references atomically.
 unsafe impl Send for Lane {}
 
 /// A read a worker runs.
 struct Job {
     lane: u64,
     seq: u64,
-    request: Request,
+    request: QueuedRead,
     /// Its destination ([`Command::Read`]), taken when it has run.
     into: Option<Destination>,
     staging: u64,
@@ -407,6 +407,21 @@ struct Job {
 
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
+
+/// What [`Lanes::finish`] needs of a job that has run: the job itself (and
+/// the file its read holds) can go before the lock is taken.
+#[derive(Clone, Copy)]
+struct Done {
+    lane: u64,
+    seq: u64,
+    staging: u64,
+}
+
+impl Job {
+    fn done(&self) -> Done {
+        Done { lane: self.lane, seq: self.seq, staging: self.staging }
+    }
+}
 
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
@@ -496,8 +511,14 @@ fn work(scheduler: &'static Scheduler) {
             larp_gpu::mips::landed(into, result.is_ok());
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+        // The read lets go of its file here, with no lock held and before
+        // its status is written: a file the title released closes its
+        // handles off the scheduler's lock, and is closed by the time the
+        // title sees the read done.
+        let done = job.done();
+        drop(job);
         lanes = scheduler.lock();
-        lanes.finish(&job, result.map(drop));
+        lanes.finish(done, result.map(drop));
         if std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
         }
@@ -541,7 +562,7 @@ impl Lanes {
         })
     }
 
-    fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
+    fn finish(&mut self, job: Done, result: Result<(), HRESULT>) {
         self.staged -= job.staging;
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             if let Some(dest) = lane.running.remove(&job.seq) { self.destinations.remove(dest); }
@@ -725,6 +746,49 @@ const MEMORY_SOURCE: u64 = 1 << 22;
 // Bits 5-20 select a further transform, bit 23 a source in physical pages;
 // The title's packages need neither, so requests with them fail.
 
+/// A read from enqueue until it has run or is dropped unrun (its queue
+/// closed), holding a reference on its file: DirectStorage lets the title
+/// release a file once its reads are enqueued, and the worker reads
+/// through the file object later.
+struct QueuedRead(Request);
+
+impl QueuedRead {
+    fn new(request: Request) -> QueuedRead {
+        let read = QueuedRead(request);
+        if let Some(file) = read.file() {
+            add_ref_instance(file);
+        }
+        read
+    }
+
+    /// The file it reads, if it reads one: other options name no file or
+    /// fail before the source is read ([`execute`]).
+    fn file(&self) -> Option<&Instance<File>> {
+        if self.0.options & !(ZLIB | BCPACK) != 0 {
+            return None;
+        }
+        // SAFETY: our file object (or null), which the title held at the
+        // enqueue and this read holds since.
+        unsafe { self.0.source.cast::<Instance<File>>().as_ref() }
+    }
+}
+
+impl std::ops::Deref for QueuedRead {
+    type Target = Request;
+
+    fn deref(&self) -> &Request {
+        &self.0
+    }
+}
+
+impl Drop for QueuedRead {
+    fn drop(&mut self) {
+        if self.file().is_some() {
+            release(self.0.source.cast::<Instance<File>>().cast_mut());
+        }
+    }
+}
+
 enum Command {
     /// A read, with where its address destination lies, asked at its
     /// enqueue (`larp_gpu::mips::destination`; none for page
@@ -732,7 +796,7 @@ enum Command {
     /// in a mip handle's transient buffer holds the buffer's memory until
     /// the request has run (`larp_gpu::mips::landed`) or is dropped
     /// unrun (a queue closed).
-    Read(Request, Option<Destination>),
+    Read(QueuedRead, Option<Destination>),
     Status(Status),
 }
 
@@ -766,7 +830,7 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let into = request
         .address_destination()
         .map(|(at, len)| larp_gpu::mips::destination(at, len));
-    queue(this, Command::Read(request, into));
+    queue(this, Command::Read(QueuedRead::new(request), into));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -998,8 +1062,7 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
     if request.options & MEMORY_SOURCE != 0 {
         return None;
     }
-    // SAFETY: a file object we created; the title keeps it open until the
-    // request completes.
+    // SAFETY: a file object we created; the read holds it ([`QueuedRead`]).
     unsafe { &*request.source.cast::<Instance<File>>() }
         .state
         .id
@@ -1134,7 +1197,7 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
         return Ok(());
     }
-    // SAFETY: a file object we created; the title keeps it open.
+    // SAFETY: a file object we created; the read holds it ([`QueuedRead`]).
     let file = &unsafe { &*request.source.cast::<Instance<File>>() }
         .state
         .file;
@@ -1223,6 +1286,14 @@ pub(crate) fn module() -> HleModule {
 mod queue_tests {
     use super::*;
 
+    /// The tests that run reads through the process's one scheduler take
+    /// this, so one's `start` never takes another's read.
+    static SCHEDULER_TESTS: Mutex<()> = Mutex::new(());
+
+    fn scheduler_test() -> std::sync::MutexGuard<'static, ()> {
+        SCHEDULER_TESTS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn the_staging_gate_charges_plain_files_and_the_overlapping_decode_buffers() {
         let base = Request {
@@ -1247,6 +1318,7 @@ mod queue_tests {
 
     #[test]
     fn cancelling_a_queue_leaves_an_overlapping_running_read_protected() {
+        let _serial = scheduler_test();
         let (a, b) = (queue_for_test(), queue_for_test());
         let mut bytes = [0u8; 96];
         let source = [1u8; 32];
@@ -1274,9 +1346,82 @@ mod queue_tests {
         close(b);
         assert!(!destination_in_flight(at + 64, 32));
         assert!(destination_in_flight(at + 31, 1));
-        scheduler.lock().finish(&job, Err(E_INVALIDARG));
+        scheduler.lock().finish(job.done(), Err(E_INVALIDARG));
         assert!(!destination_in_flight(at, 32));
         release(a);
         release(b);
+    }
+
+    /// A file object over a new file holding `bytes`, and the file's path.
+    fn file_for_test(name: &str, bytes: &[u8]) -> (*mut Instance<File>, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!("larp-dstorage-{name}-{}", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let file = File { file: std::fs::File::open(&path).unwrap(), id: None };
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), file);
+        (file.cast(), path)
+    }
+
+    fn file_read(file: *mut Instance<File>, size: u32) -> Request {
+        Request {
+            options: 0, destination: std::ptr::null_mut(), _page_offset: 0, destination_size: size,
+            source: file.cast(), offset: 0, source_size: size, intermediate_size: 0, tag: 0, name: std::ptr::null(),
+        }
+    }
+
+    #[test]
+    fn a_queued_read_keeps_its_file_after_the_title_releases_it() {
+        let _serial = scheduler_test();
+        let (file, path) = file_for_test("held", b"archive");
+        let q = queue_for_test();
+        // SAFETY: the test's queue, held until `release`.
+        let id = unsafe { (*q).state.id };
+        enqueue_request(q, &file_read(file, 7));
+        // SAFETY: the read holds the file.
+        let refs = || unsafe { &*file }.refs.load(Ordering::Acquire);
+        assert_eq!(refs(), 2);
+        // The title lets go once its read is enqueued.
+        assert_eq!(release(file), 1);
+        let scheduler = scheduler().unwrap();
+        let job = {
+            let mut lanes = scheduler.lock();
+            lanes.submit(id);
+            lanes.start().expect("the submitted read")
+        };
+        assert_eq!(job.lane, id, "the test's own read");
+        let mut out = [0; 7];
+        read_from(&job.request, &mut out).unwrap();
+        assert_eq!(&out, b"archive");
+        assert_eq!(refs(), 1);
+        scheduler.lock().finish(job.done(), Ok(()));
+        // The last reference: the file goes with the read.
+        drop(job);
+        close(q);
+        release(q);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn closing_a_queue_releases_the_files_of_its_reads() {
+        let _serial = scheduler_test();
+        let (file, path) = file_for_test("closed", b"archive");
+        let q = queue_for_test();
+        // SAFETY: the test's queue, held until `release`.
+        let id = unsafe { (*q).state.id };
+        enqueue_request(q, &file_read(file, 7));
+        scheduler().unwrap().lock().submit(id);
+        enqueue_request(q, &file_read(file, 7));
+        // A memory source names no file and holds none.
+        let source = [0u8; 7];
+        enqueue_request(q, &Request { options: MEMORY_SOURCE, source: source.as_ptr().cast(), ..file_read(file, 7) });
+        // SAFETY: the title's reference keeps the file.
+        let refs = || unsafe { &*file }.refs.load(Ordering::Acquire);
+        // (A worker may have started the submitted read meanwhile; close
+        // waits for it.)
+        assert!(refs() <= 3);
+        close(q);
+        assert_eq!(refs(), 1);
+        assert_eq!(release(file), 0);
+        release(q);
+        std::fs::remove_file(path).unwrap();
     }
 }
