@@ -976,4 +976,16 @@ sys.exit(0)
                     self.assertEqual(r.returncode, 0, r.stderr)
                     self.assertEqual(r.stdout.strip(), expected)
 
+    def test_perf_overlay_modes(self):
+        for raw, expected in [('0', '0'), ('off', '0'), ('1', '1'), ('true', '1'), ('bar', 'bar'), ('compact', 'compact'), ('STANDARD', 'standard'), ('Full', 'full')]:
+            with self.subTest(raw=raw):
+                with tempfile.TemporaryDirectory(dir=ROOT / 'cache/build-work', prefix='options-test-') as folder:
+                    cfg = Path(folder) / 'options.ini'
+                    cfg.write_text(f'perf_overlay={raw}\n')
+                    command = 'source "$1/launcher-options.sh"; HERE="$1"; larp_read_options "$2"; larp_validate_options; printf "%s" "$LARP_PERF_OVERLAY"'
+                    r = subprocess.run(['bash', '-euo', 'pipefail', '-c', command, 'test', str(ROOT), str(cfg)], env={'PATH': os.environ['PATH'], 'HOME': os.environ['HOME']}, text=True, capture_output=True)
+                    self.assertEqual((r.returncode, r.stdout), (0, expected), r.stderr)
+        r, _ = self.run_options('perf_overlay=invalid\n')
+        self.assertNotEqual(r.returncode, 0)
+
 if __name__=='__main__': unittest.main()

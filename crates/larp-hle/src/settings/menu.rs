@@ -14,7 +14,7 @@
 use std::time::{Duration, Instant};
 
 use larp_game::settings::{Page, Target, When};
-use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
+use larp_gpu::overlay::{self, Badge, Band, Panel, Row, Span, Tone};
 
 use crate::modules::gameinput::bindings;
 
@@ -89,7 +89,7 @@ const PAGES: [Option<Page>; PAGE_COUNT] = [
 ];
 const PAGE_NAMES: [&str; PAGE_COUNT] =
     ["Picture", "Controls", "Keys", "DLC", "Untested", "Restart/Quit"];
-const TAB_START_COLUMN: u16 = 12;
+const TAB_START_COLUMN: u16 = 16;
 /// A page's rows, whatever it shows: the title, a line about the page, the
 /// list and the lines about the row the cursor is on, with their rules, and
 /// the keys. The settings pages fill them all.
@@ -748,25 +748,86 @@ fn rule() -> Row {
     row(Band::Rule, Vec::new())
 }
 
-fn when_text(when: When) -> (&'static str, Tone) {
+// Event Horizon pill badges for timing / env status on F10 rows.
+const BADGE_LIVE: Badge = Badge {
+    text: "LIVE",
+    fg: [74, 222, 128],
+    bg: [12, 32, 20],
+    border: [34, 96, 56],
+};
+const BADGE_RESET: Badge = Badge {
+    text: "RESET",
+    fg: [216, 180, 254],
+    bg: [26, 16, 38],
+    border: [86, 48, 128],
+};
+const BADGE_RESTART: Badge = Badge {
+    text: "RESTART",
+    fg: [251, 191, 36],
+    bg: [36, 26, 10],
+    border: [108, 76, 20],
+};
+const BADGE_ENV: Badge = Badge {
+    text: "ENV",
+    fg: [252, 165, 165],
+    bg: [38, 14, 20],
+    border: [118, 36, 48],
+};
+
+fn when_badge(when: When) -> Badge {
     match when {
-        When::Now => ("now", Tone::Now),
-        When::Reset => ("now, resets", Tone::Now),
-        When::Start(_) => ("next start", Tone::Later),
+        When::Now => BADGE_LIVE,
+        When::Reset => BADGE_RESET,
+        When::Start(_) => BADGE_RESTART,
     }
 }
 
+/// Scroll-bar segment state for row `slot` out of `visible` rows over `total` items.
+fn scroll_for(slot: usize, top: usize, visible: usize, total: usize) -> Option<bool> {
+    if total <= visible {
+        return None;
+    }
+    let thumb_len = ((visible * visible) / total).clamp(2, visible);
+    let max_top = total.saturating_sub(visible).max(1);
+    let max_start = visible.saturating_sub(thumb_len);
+    let start = (top * max_start + max_top / 2) / max_top;
+    Some(slot >= start && slot < start + thumb_len)
+}
+
+fn footer_row(hints: &str) -> Row {
+    let mut spans = vec![span(1, hints, Tone::Dim)];
+    if let Some(build) = larp_gpu::build_name() {
+        let short = build.strip_suffix("-dirty").map_or(build, |b| b);
+        let shown = if build.ends_with("-dirty") { format!("{short}*") } else { short.to_owned() };
+        let tag = format!("build {shown}");
+        let col = COLUMNS.saturating_sub(tag.chars().count() as u16 + 1);
+        if usize::from(col) > hints.chars().count() + 1 {
+            spans.push(span(col, "build ", Tone::Dim));
+            spans.push(span(
+                col + 6,
+                shown,
+                if build.ends_with("-dirty") { Tone::Fixed } else { Tone::Value },
+            ));
+        }
+    }
+    row(Band::Footer, spans)
+}
+
 fn title_row(page: usize) -> Row {
-    let mut title = vec![span(1, "Settings", Tone::Heading)];
+    let mut title = vec![
+        span(2, "mythical", Tone::Heading),
+        span(10, "-", Tone::Rgb([239, 68, 68])),
+        span(11, "larp", Tone::Heading),
+    ];
     let mut column = TAB_START_COLUMN;
     for (i, name) in PAGE_NAMES.iter().enumerate() {
-        let tone = if i == page { Tone::Value } else { Tone::Dim };
+        let tone = if i == page { Tone::Heading } else { Tone::Dim };
         let text = if i == page {
             format!("[{name}]")
         } else {
             format!(" {name} ")
         };
-        let width = text.len() as u16 + 1;
+        let width = text.len() as u16 + u16::from(i + 1 < PAGE_NAMES.len());
         title.push(span(column, text, tone));
         column += width;
     }
@@ -795,6 +856,7 @@ fn show_bindings(s: &State) {
     ));
     rows.push(rule());
     for slot in 0..VISIBLE {
+        let scroll_thumb = scroll_for(slot, top, VISIBLE, rows_len);
         let Some(index) = (top + slot < rows_len).then_some(top + slot) else {
             rows.push(row(Band::Plain, Vec::new()));
             continue;
@@ -803,7 +865,12 @@ fn show_bindings(s: &State) {
         if let Some(control) = list.get(index) {
             let label_tone = if selected { Tone::Heading } else { Tone::Text };
             rows.push(row(
-                if selected { Band::Selected } else { Band::Plain },
+                Band::MenuRow {
+                    selected,
+                    modified: false,
+                    scroll_thumb,
+                    badge: None,
+                },
                 vec![
                     span(LABEL_AT, control.label, label_tone),
                     span(VALUE_AT, control.keys.clone(), Tone::Value),
@@ -813,7 +880,12 @@ fn show_bindings(s: &State) {
         } else {
             let label_tone = if selected { Tone::Heading } else { Tone::Text };
             rows.push(row(
-                if selected { Band::Selected } else { Band::Plain },
+                Band::MenuRow {
+                    selected,
+                    modified: false,
+                    scroll_thumb,
+                    badge: None,
+                },
                 vec![
                     span(LABEL_AT, "Reset all to defaults", label_tone),
                     span(
@@ -823,7 +895,7 @@ fn show_bindings(s: &State) {
                         } else {
                             "Enter"
                         },
-                        Tone::Value,
+                        Tone::Fixed,
                     ),
                 ],
             ));
@@ -839,15 +911,25 @@ fn show_bindings(s: &State) {
             "Changes save to bindings.ini and apply at once; key-cap icons refresh on reload.".to_owned()
         }),
     };
-    rows.push(row(Band::Plain, vec![span(1, note, Tone::Later)]));
+    let note_lines = wrap(&note, (COLUMNS - 2) as usize);
+    let last_i = note_lines.len().saturating_sub(1);
+    for (i, line) in note_lines.into_iter().take(2).enumerate() {
+        rows.push(row(
+            Band::Inspector {
+                top: i == 0,
+                bottom: i == last_i.min(1),
+            },
+            vec![span(1, line, Tone::Later)],
+        ));
+    }
     let hints = if s.menu.bind_capture.is_some() {
-        "Press a key or mouse button   B/Esc cancel   F10 hide"
+        "Press key/mouse  B/Esc cancel  F10 hide"
     } else if at == reset {
-        "Up/Down move   Left/Right page   A/Enter reset   B/Esc close   F10 hide"
+        "Up/Down move  Left/Right page  A/Enter reset  F10 hide"
     } else {
-        "Up/Down move   Left/Right page   A/Enter rebind   B/Esc close   F10 hide"
+        "Up/Down move  Left/Right page  A/Enter rebind  F10 hide"
     };
-    rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
+    rows.push(footer_row(hints));
     overlay::show(settled(Panel {
         columns: COLUMNS,
         rows,
@@ -952,8 +1034,8 @@ fn exit_panel(s: &State) -> Panel {
     rows.push(rule());
     let mut about = wrap(EXITS[at].about(), (COLUMNS - 2) as usize);
     about.resize(ABOUT_ROWS, String::new());
-    for line in about.into_iter().take(ABOUT_ROWS) {
-        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
+    for (i, line) in about.into_iter().take(ABOUT_ROWS).enumerate() {
+        rows.push(row(Band::Inspector { top: i == 0, bottom: false }, vec![span(1, line, Tone::Text)]));
     }
     let (effect, effect_tone) = if EXITS[at] == Exit::Quit {
         ("", Tone::Dim)
@@ -975,17 +1057,17 @@ fn exit_panel(s: &State) -> Panel {
     let mut effect = wrap(effect, (COLUMNS - 2) as usize);
     effect.resize(EFFECT_ROWS, String::new());
     for line in effect.into_iter().take(EFFECT_ROWS) {
-        rows.push(row(Band::Plain, vec![span(1, line, effect_tone)]));
+        rows.push(row(Band::Inspector { top: false, bottom: false }, vec![span(1, line, effect_tone)]));
     }
     let note = s.menu.note.clone().unwrap_or_default();
-    rows.push(row(Band::Plain, vec![span(1, note, Tone::Later)]));
+    rows.push(row(Band::Inspector { top: false, bottom: true }, vec![span(1, note, Tone::Later)]));
     rows.push(rule());
     let hints = if s.menu.exit_armed {
-        "A/Enter confirm   B/Esc cancel   Up/Down move   Left/Right page   F10 hide"
+        "A/Enter confirm  B/Esc cancel  Up/Down move  F10 hide"
     } else {
-        "Up/Down move   A/Enter choose   Left/Right page   B/Esc close   F10 hide"
+        "Up/Down move  A/Enter choose  Left/Right page  F10 hide"
     };
-    rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
+    rows.push(footer_row(hints));
     Panel {
         columns: COLUMNS,
         rows,
@@ -1029,18 +1111,20 @@ fn show(s: &State) {
     ));
     rows.push(rule());
     for slot in 0..VISIBLE {
+        let scroll_thumb = scroll_for(slot, top, VISIBLE, list.len());
         let Some(&o) = list.get(top + slot) else {
             rows.push(row(Band::Plain, Vec::new()));
             continue;
         };
         let opt = &s.opts[o];
         let selected = top + slot == at;
+        let modified = opt.env.is_some() || opt.wanted.is_some() || opt.custom_wanted.is_some();
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let mut spans = vec![span(LABEL_AT, opt.def.label, label_tone)];
-        match (&opt.env, s.menu.edit.filter(|_| selected)) {
+        let badge = match (&opt.env, s.menu.edit.filter(|_| selected)) {
             (Some((text, _)), _) => {
-                spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
-                spans.push(span(WHEN_AT, "environment", Tone::Fixed));
+                spans.push(span(VALUE_AT, clip(text, 24), Tone::Fixed));
+                Some(BADGE_ENV)
             }
             (None, Some(e)) => {
                 let edit_text = if opt.custom_wanted.is_some() {
@@ -1051,25 +1135,31 @@ fn show(s: &State) {
                 } else {
                     opt.text(pick(e))
                 };
-                spans.push(span(
-                    VALUE_AT,
-                    format!("< {edit_text} >"),
-                    Tone::Value,
-                ));
-                let (w, t) = when_text(opt.when(s.live));
-                spans.push(span(WHEN_AT, w, t));
+                let total_choices = opt.def.choices.len() + 1 + usize::from(opt.custom_wanted.is_some());
+                let val_clipped = clip(&edit_text, 18);
+                let val_len = val_clipped.chars().count() as u16;
+                spans.push(span(VALUE_AT, "<", Tone::Rgb([239, 68, 68])));
+                spans.push(span(VALUE_AT + 2, val_clipped, Tone::Heading));
+                spans.push(span(VALUE_AT + 3 + val_len, ">", Tone::Rgb([239, 68, 68])));
+                let step = format!(" {}/{}", e + 1, total_choices);
+                let step_at = VALUE_AT + 4 + val_len;
+                if step_at + step.len() as u16 <= WHEN_AT + 2 {
+                    spans.push(span(step_at, step, Tone::Dim));
+                }
+                Some(when_badge(opt.when(s.live)))
             }
             (None, None) => {
-                spans.push(span(VALUE_AT, opt.wanted_text(), Tone::Value));
-                let (w, t) = when_text(opt.when(s.live));
-                spans.push(span(WHEN_AT, w, t));
+                let val_tone = if modified { Tone::Value } else { Tone::Dim };
+                spans.push(span(VALUE_AT, clip(&opt.wanted_text(), 24), val_tone));
+                Some(when_badge(opt.when(s.live)))
             }
-        }
+        };
         rows.push(row(
-            if selected {
-                Band::Selected
-            } else {
-                Band::Plain
+            Band::MenuRow {
+                selected,
+                modified,
+                scroll_thumb,
+                badge,
             },
             spans,
         ));
@@ -1078,26 +1168,23 @@ fn show(s: &State) {
     let selected = list.get(at).map(|&o| &s.opts[o]);
     let mut about = selected.map_or_else(Vec::new, |o| wrap(o.def.about, (COLUMNS - 2) as usize));
     about.resize(ABOUT_ROWS, String::new());
-    for line in about.into_iter().take(ABOUT_ROWS) {
-        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
+    for (i, line) in about.into_iter().take(ABOUT_ROWS).enumerate() {
+        rows.push(row(Band::Inspector { top: i == 0, bottom: false }, vec![span(1, line, Tone::Text)]));
     }
     let (effect, effect_tone, state_line) = match selected {
         Some(o) => match (&o.env, o.def.env) {
             (Some((text, _)), Some(var)) => (
                 format!("Fixed by {var}={text} in the environment; the file's value is not used."),
                 Tone::Fixed,
-                // How it stands all the same: what is fixed is in use.
                 super::ours_status(o.def.target),
             ),
             _ => {
                 let when = o.when(s.live);
-                let tone = if matches!(when, When::Now | When::Reset) {
-                    Tone::Now
-                } else {
-                    Tone::Later
+                let tone = match when {
+                    When::Now => Tone::Now,
+                    When::Reset => Tone::Later,
+                    When::Start(_) => Tone::Fixed,
                 };
-                // In safe mode not even a value that takes effect at once
-                // was given to the title.
                 let held = s.launch.safe || !matches!(when, When::Now | When::Reset);
                 let running = if o.differs_from_running() && held {
                     format!("This run: {}.", o.running_text())
@@ -1112,14 +1199,14 @@ fn show(s: &State) {
     let mut effect = wrap(&effect, (COLUMNS - 2) as usize);
     effect.resize(EFFECT_ROWS, String::new());
     for line in effect.into_iter().take(EFFECT_ROWS) {
-        rows.push(row(Band::Plain, vec![span(1, line, effect_tone)]));
+        rows.push(row(Band::Inspector { top: false, bottom: false }, vec![span(1, line, effect_tone)]));
     }
     let line = s.menu.note.clone().unwrap_or(state_line);
-    rows.push(row(Band::Plain, vec![span(1, line, Tone::Later)]));
+    rows.push(row(Band::Inspector { top: false, bottom: true }, vec![span(1, line, Tone::Value)]));
     if s.manager.is_none() && selected.is_some_and(|o| o.def.target.in_block()) {
         let last = rows.len() - 1;
         rows[last] = row(
-            Band::Plain,
+            Band::Inspector { top: false, bottom: true },
             vec![span(
                 1,
                 "No hooks for this build: the title's settings are not changed.",
@@ -1129,11 +1216,11 @@ fn show(s: &State) {
     }
     rows.push(rule());
     let hints = if s.menu.edit.is_some() {
-        "Left/Right choose   A/Enter set   B/Esc cancel"
+        "Left/Right choose  A/Enter apply  B/Esc cancel"
     } else {
-        "Up/Down move   Left/Right page   A/Enter change   B/Esc close   F10 hide"
+        "Up/Down move  Left/Right page  A/Enter edit  F10 hide"
     };
-    rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
+    rows.push(footer_row(hints));
     overlay::show(Panel {
         columns: COLUMNS,
         rows,

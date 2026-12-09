@@ -241,6 +241,29 @@ pub(crate) fn upscaler() -> u32 {
     })
 }
 
+/// Active upscaler backend for the performance overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpscalerKind {
+    BuiltIn,
+    Dlss,
+    Fsr,
+}
+
+/// Active upscaler backend, optional runtime version string (for FSR), and
+/// render scale fraction (`None` when the title's own TAA2 answers).
+pub(crate) fn active_upscaler() -> (UpscalerKind, Option<String>, Option<f32>) {
+    let packed = match TAKEN.load(Relaxed) {
+        NOT_TAKEN => asked_for(),
+        taken => taken,
+    };
+    let s = f32::from_bits(packed as u32);
+    match upscaler_of(packed) {
+        DLSS => (UpscalerKind::Dlss, None, Some(s)),
+        FSR => (UpscalerKind::Fsr, crate::fsr::version(), Some(s)),
+        _ => (UpscalerKind::BuiltIn, None, None),
+    }
+}
+
 /// DLSS or FSR answers as the title was last told, or as asked before it
 /// was told anything (for the settings menu).
 pub(crate) fn on() -> bool {

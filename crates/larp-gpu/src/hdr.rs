@@ -246,6 +246,17 @@ pub fn active() -> bool {
     ENABLED.get().copied().unwrap_or(false)
 }
 
+/// Short HDR + tonemapper label for the performance overlay.
+pub(crate) fn overlay_label() -> &'static str {
+    if !active() || !HDR10.load(Ordering::Relaxed) {
+        return "SDR";
+    }
+    match look().tonemapper {
+        Tonemapper::Title => "HDR10",
+        Tonemapper::PsychoV => "HDR10 PsychoV",
+    }
+}
+
 /// How HDR output stands, a line for the menu.
 pub fn status() -> String {
     match ENABLED.get() {

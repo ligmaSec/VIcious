@@ -1,120 +1,947 @@
-//! The performance panel, in the output's top left corner
-//! ([`super::show_in_corner`]): the title's frame rate and frame time over
-//! the last second (with the rate frame generation presents at, while it
-//! runs, in brackets after the title's) and a graph of the last frames'
-//! times, the same pair
-//! for the slowest hundredth and thousandth of the last minute's frames and
-//! for its longest frame, how busy the card is and what a frame copies, the
-//! process's and the card's memory (the card's as use / the limit of the
-//! kept textures / budget), what of the card's memory each of the layer's
-//! pools holds (`crate::hostmem`), and the host pipelines made and being
-//! made. Toggled with F9 (`larp_hle`'s
-//! gameinput), shown from the start with `LARP_PERF_OVERLAY=1`. The
-//! settings menu, in the middle, shows beside it.
+//! The performance HUD over the game:
+//! - Tap F9: cycle `Off -> Bar -> Standard -> Full -> Off`.
+//! - Hold F9 + Arrow keys:
+//!   - In `Bar` (default): `Up` / `Down` moves the single-row HUD bar between
+//!     Top and Bottom edge without looping (`Left` / `Right` are no-ops).
+//!   - In `Standard` / `Full`: `Left` / `Right` / `Up` / `Down` moves the
+//!     telemetry card across all 4 corners without looping, automatically
+//!     clearing the top/bottom specs bar.
+//! - Shown from startup with `LARP_PERF_OVERLAY=1` (or `bar`, `standard`, `full`).
 //!
-//! Hidden, a present reads one atomic here. Shown, each of the title's
-//! frames at the host's present notes its time ([`frame`]), and four times a
-//! second the panel is made anew from counts kept elsewhere: atomics, the
-//! frame line's per-second figures ([`second`]) and the system's memory
-//! queries; no lock of the submission path is taken.
+//! While `Off`, [`frame`] reads one atomic byte and returns immediately.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::time::Instant;
 
-/// Toggles of the panel so far, odd while it shows; [`UNREAD`] until the
-/// environment was read.
-static TOGGLES: AtomicU32 = AtomicU32::new(UNREAD);
-const UNREAD: u32 = u32::MAX;
+use super::{BarAlign, BarEdge, Corner, Direction};
 
-/// [`TOGGLES`], read from the environment the first time.
-fn toggles() -> u32 {
-    let t = TOGGLES.load(Ordering::Acquire);
-    if t != UNREAD {
-        return t;
-    }
-    let on = std::env::var("LARP_PERF_OVERLAY").is_ok_and(|v| !matches!(v.trim(), "" | "0"));
-    let _ = TOGGLES.compare_exchange(UNREAD, u32::from(on), Ordering::AcqRel, Ordering::Acquire);
-    TOGGLES.load(Ordering::Acquire)
+/// Active display mode of the performance overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Mode {
+    Off = 0,
+    /// Default F9 mode: single-row Steam-style Event Horizon HUD bar along Top/Bottom.
+    Bar = 1,
+    /// Single-row Build/Pipeline/OS/Hardware bar + Standard live telemetry corner card.
+    Standard = 2,
+    /// Single-row Build/Pipeline/OS/Hardware bar + Full detailed card with 2-col VRAM pools.
+    Full = 3,
 }
 
-/// Shows the panel if it is hidden, hides it if it shows.
-pub fn toggle() {
-    toggles();
-    // Under the sampler's lock, so that a panel being made as it is hidden
-    // is not shown after.
-    let _sampler = sampler::lock();
-    if TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1) % 2 == 0 {
-        super::hide_corner();
+impl Mode {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Bar,
+            2 => Self::Standard,
+            3 => Self::Full,
+            _ => Self::Off,
+        }
     }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Bar,
+            Self::Bar => Self::Standard,
+            Self::Standard => Self::Full,
+            Self::Full => Self::Off,
+        }
+    }
+
+    fn from_env(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" | "bar" | "compact" => Self::Bar,
+            "standard" => Self::Standard,
+            "full" => Self::Full,
+            _ => Self::Off,
+        }
+    }
+}
+
+/// Sentinel before `LARP_PERF_OVERLAY` has been inspected.
+const UNREAD: u8 = u8::MAX;
+static MODE: AtomicU8 = AtomicU8::new(UNREAD);
+/// Incremented each time the overlay returns from `Off` to visible so
+/// frame-time history starts fresh; cycling `Bar -> Standard -> Full` keeps it.
+static GENERATION: AtomicU32 = AtomicU32::new(0);
+
+/// Process-lifetime session start timestamp (initialized at startup via [`start_session`]).
+static SESSION_START: OnceLock<Instant> = OnceLock::new();
+
+/// Marks the beginning of the game session so the HUD session timer counts from
+/// process launch even if the overlay is opened later.
+pub fn start_session() {
+    let _ = SESSION_START.get_or_init(Instant::now);
+}
+
+fn session_elapsed_secs() -> u64 {
+    SESSION_START.get_or_init(Instant::now).elapsed().as_secs()
+}
+
+/// Current mode, reading `LARP_PERF_OVERLAY` on first call.
+pub fn mode() -> Mode {
+    let cur = MODE.load(Ordering::Acquire);
+    if cur != UNREAD {
+        return Mode::from_u8(cur);
+    }
+    start_session();
+    if let Ok(raw) = std::env::var("LARP_PERF_OVERLAY_SCALE")
+        && let Some(eighths) = parse_scale_env(&raw)
+    {
+        super::set_user_scale_eighths(eighths);
+    }
+    let initial = std::env::var("LARP_PERF_OVERLAY")
+        .ok()
+        .map_or(Mode::Off, |v| Mode::from_env(&v));
+    let _ = MODE.compare_exchange(UNREAD, initial as u8, Ordering::AcqRel, Ordering::Acquire);
+    Mode::from_u8(MODE.load(Ordering::Acquire))
+}
+
+fn parse_scale_env(raw: &str) -> Option<u32> {
+    let s = raw.trim();
+    if let Some(pct) = s.strip_suffix('%') {
+        let v: f32 = pct.trim().parse().ok()?;
+        return (v > 0.0).then_some(((v / 100.0) * 8.0).round() as u32);
+    }
+    let v: f32 = s.parse().ok()?;
+    if v <= 0.0 {
+        return None;
+    }
+    let mult = if v >= 20.0 { v / 100.0 } else { v };
+    Some((mult * 8.0).round() as u32)
+}
+
+/// Whether the performance overlay is currently visible (any non-`Off` mode).
+pub fn is_shown() -> bool {
+    mode() != Mode::Off
+}
+
+/// Cycles `Off -> Bar -> Standard -> Full -> Off`.
+pub fn cycle() {
+    start_session();
+    let mut held = sampler::lock();
+    let cur = mode();
+    let next = cur.next();
+    if cur == Mode::Off && next != Mode::Off {
+        GENERATION.fetch_add(1, Ordering::AcqRel);
+    }
+    MODE.store(next as u8, Ordering::Release);
+    match next {
+        Mode::Off => {
+            super::hide_bar();
+            super::hide_corner();
+        }
+        Mode::Bar => {
+            super::hide_corner();
+            if let Some(s) = held.as_mut() {
+                s.force_redraw(next);
+            }
+        }
+        Mode::Standard | Mode::Full => {
+            if let Some(s) = held.as_mut() {
+                s.force_redraw(next);
+            }
+        }
+    }
+}
+
+/// Compatibility alias for [`cycle`].
+pub fn toggle() {
+    cycle();
+}
+
+/// Current corner the telemetry card is anchored to.
+pub fn corner() -> Corner {
+    super::corner()
+}
+
+/// Current edge the single-row bar is anchored to.
+pub fn bar_edge() -> BarEdge {
+    super::bar_edge()
+}
+
+/// Current horizontal alignment of the single-row bar in Bar-only mode.
+pub fn bar_align() -> BarAlign {
+    super::bar_align()
+}
+
+/// Steps the performance overlay scale up (`+1`) or down (`-1`) in `12.5%` steps
+/// (`0.5x..=2.0x`), returning the new percentage (e.g. `100`, `112`, `125`).
+pub fn step_scale(delta: i32) -> u32 {
+    let e = super::step_user_scale(delta);
+    (e * 100 + 4) / 8
+}
+
+/// Resets the performance overlay scale back to `100%` (`1.0x`).
+pub fn reset_scale() {
+    super::reset_user_scale();
+}
+
+/// Current performance overlay scale as a percentage (`50..=200`).
+pub fn scale_percent() -> u32 {
+    (super::user_scale_eighths() * 100 + 4) / 8
+}
+
+/// Moves the overlay in `dir` without looping:
+/// - In `Bar` mode: `Up`/`Down` moves Top <-> Bottom, `Left`/`Right` moves Left <-> Center <-> Right.
+/// - In `Standard` / `Full` mode: moves the telemetry card across the 4 corners.
+/// Returns `true` if the position changed.
+pub fn move_in(dir: Direction) -> bool {
+    match mode() {
+        Mode::Off => false,
+        Mode::Bar => match dir {
+            Direction::Up | Direction::Down => {
+                let cur = super::bar_edge();
+                let next = cur.step(dir);
+                if next != cur {
+                    super::set_bar_edge(next);
+                    true
+                } else {
+                    false
+                }
+            }
+            Direction::Left | Direction::Right => {
+                let cur = super::bar_align();
+                let next = cur.step(dir);
+                if next != cur {
+                    super::set_bar_align(next);
+                    true
+                } else {
+                    false
+                }
+            }
+        },
+        Mode::Standard | Mode::Full => {
+            let cur = super::corner();
+            let next = cur.step(dir);
+            if next != cur {
+                super::set_corner(next);
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Compatibility alias for [`move_in`].
+pub fn move_corner(dir: Direction) -> bool {
+    move_in(dir)
+}
+
+/// Current output back-buffer dimensions packed as `(width << 32) | height`.
+static OUTPUT_SIZE: AtomicU64 = AtomicU64::new(0);
+
+/// Records the current output swap-chain size for the pipeline/resolution slot.
+pub(crate) fn set_output_size(width: u32, height: u32) {
+    OUTPUT_SIZE.store((u64::from(width) << 32) | u64::from(height), Ordering::Relaxed);
+}
+
+fn output_size() -> Option<(u32, u32)> {
+    let packed = OUTPUT_SIZE.load(Ordering::Relaxed);
+    let (w, h) = ((packed >> 32) as u32, packed as u32);
+    (w > 0 && h > 0).then_some((w, h))
 }
 
 /// Swap chain presents so far, on either path (the title's frames, and
 /// frame generation's own with them).
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
-/// A swap chain present was made.
 pub(crate) fn presented() {
     PRESENTS.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Frames shown by a present beyond the one it was given: those Streamline's
-/// frame generation adds to it.
 pub(crate) fn presented_more(n: u64) {
     PRESENTS.fetch_add(n, Ordering::Relaxed);
 }
 
-/// The frame line's figures of its last second, as f32 bits (NaN before
-/// the first): the card's busy share in percent, and the megabytes of title
-/// memory a frame copied.
-static BUSY: AtomicU32 = AtomicU32::new(u32::MAX);
-static COPIED: AtomicU32 = AtomicU32::new(u32::MAX);
+/// Live 1-second metrics stored as `f32::to_bits` (`u32::MAX` = NaN = unset).
+static GPU_BUSY: AtomicU32 = AtomicU32::new(u32::MAX);
+static CPU_BUSY: AtomicU32 = AtomicU32::new(u32::MAX);
+static COPY_MB: AtomicU32 = AtomicU32::new(u32::MAX);
+static BUS_GB_S: AtomicU32 = AtomicU32::new(u32::MAX);
+static BURST_GB_S: AtomicU32 = AtomicU32::new(u32::MAX);
+static BACK_MB: AtomicU32 = AtomicU32::new(u32::MAX);
 
-/// The frame line's figures of the second just counted (`host`'s meter).
-pub(crate) fn second(busy_percent: f64, copied_mb: f64) {
-    BUSY.store((busy_percent as f32).to_bits(), Ordering::Relaxed);
-    COPIED.store((copied_mb as f32).to_bits(), Ordering::Relaxed);
+/// Receives the 1-second figures already computed by `host`'s meter (0% extra cost).
+pub(crate) fn second(
+    gpu_busy_percent: f64,
+    cpu_busy_percent: Option<f32>,
+    fps: f64,
+    copy_mb: f64,
+    copy_ms: f64,
+    back_mb: f64,
+    _back_ms: f64,
+) {
+    GPU_BUSY.store((gpu_busy_percent as f32).to_bits(), Ordering::Relaxed);
+    if let Some(cpu) = cpu_busy_percent {
+        CPU_BUSY.store(cpu.to_bits(), Ordering::Relaxed);
+    }
+    COPY_MB.store((copy_mb as f32).to_bits(), Ordering::Relaxed);
+    let sustained = ((copy_mb * fps) / 1000.0).max(0.0) as f32;
+    BUS_GB_S.store(sustained.to_bits(), Ordering::Relaxed);
+    let burst = if copy_ms > 0.05 && copy_mb > 0.05 {
+        (copy_mb / copy_ms) as f32
+    } else {
+        f32::NAN
+    };
+    BURST_GB_S.store(burst.to_bits(), Ordering::Relaxed);
+    BACK_MB.store((back_mb as f32).to_bits(), Ordering::Relaxed);
 }
 
 pub(crate) use sampler::frame;
+
+/// Cached host hardware / OS / driver / PCIe / RAM metadata, plus a lazy
+/// off-thread 1 Hz Linux sysfs poller for live PCIe link state and GPU MCLK.
+mod specs {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// Parsed PCIe link state (gen × 10 e.g. 50 = PCIe 5.0, width e.g. 16).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct PcieLink {
+        pub(super) gen_x10: u16,
+        pub(super) width: u8,
+    }
+
+    impl PcieLink {
+        pub(super) fn format(self) -> String {
+            if self.gen_x10 % 10 == 0 {
+                format!("{}.0x{}", self.gen_x10 / 10, self.width)
+            } else {
+                format!("{}.{}x{}", self.gen_x10 / 10, self.gen_x10 % 10, self.width)
+            }
+        }
+
+        fn pack(self) -> u32 {
+            (u32::from(self.gen_x10) << 8) | u32::from(self.width)
+        }
+
+        fn unpack(v: u32) -> Option<Self> {
+            let gen_x10 = (v >> 8) as u16;
+            let width = (v & 0xFF) as u8;
+            (gen_x10 > 0 && width > 0).then_some(Self { gen_x10, width })
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum RebarState {
+        Sam,
+        Rebar,
+        Off,
+        Unknown,
+    }
+
+    pub(super) struct Specs {
+        /// Concise CPU model for paired stats (e.g. `9800X3D`, `i9-13900K`).
+        pub(super) cpu_short: String,
+        /// Full cleaned CPU model + threads (e.g. `Ryzen 7 9800X3D (16T)`).
+        pub(super) cpu_threads: u32,
+        /// Concise GPU model (e.g. `RX 9070 XT`, `RTX 4090`).
+        pub(super) gpu_short: String,
+        /// Even shorter GPU tag for card row `9800X3D / 9070 XT`.
+        pub(super) gpu_tiny: String,
+        /// Dedicated GPU VRAM in GiB (rounded).
+        pub(super) gpu_vram_gb: u64,
+        /// Total system RAM in bytes.
+        pub(super) ram_total: u64,
+        /// System RAM type + speed if detected (e.g. `DDR5-6400`), else `RAM`.
+        pub(super) ram_spec: Option<String>,
+        /// OS distro + version (e.g. `CachyOS 7.3` or `Win11 26100`).
+        pub(super) os_distro: String,
+        /// Proton / Wine version (e.g. `Proton 10`), if on Linux/Wine.
+        pub(super) proton: Option<String>,
+        /// GPU driver version (e.g. `Mesa 26.3`, `NV 572.83`).
+        pub(super) gpu_driver: Option<String>,
+        /// Initial PCIe link & max link from launcher / sysfs.
+        pub(super) pcie_init: Option<PcieLink>,
+        pub(super) pcie_max: Option<PcieLink>,
+        /// SAM / ReBAR status.
+        pub(super) rebar: RebarState,
+    }
+
+    static LIVE_PCIE: AtomicU32 = AtomicU32::new(0);
+    static LIVE_MCLK_MHZ: AtomicU32 = AtomicU32::new(0);
+    static POLLER_STARTED: OnceLock<()> = OnceLock::new();
+
+    pub(super) fn get() -> &'static Specs {
+        static SPECS: OnceLock<Specs> = OnceLock::new();
+        SPECS.get_or_init(|| {
+            let raw_cpu = cpuid_brand();
+            let cpu_amd = raw_cpu.to_ascii_uppercase().contains("AMD");
+            let cpu_threads = std::thread::available_parallelism().map_or(0, |n| n.get() as u32);
+            let cpu_short = short_cpu_name(&raw_cpu);
+
+            let adapter = crate::host::host().and_then(|h| h.adapter_info()).cloned();
+            let gpu_amd = adapter.as_ref().is_some_and(|a| a.vendor_id == 0x1002);
+            let gpu_short = adapter
+                .as_ref()
+                .map(|a| clean_gpu_name(&a.name))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "GPU".to_owned());
+            let gpu_tiny = tiny_gpu_name(&gpu_short);
+            let gpu_vram_gb = adapter
+                .as_ref()
+                .map_or(0, |a| (a.dedicated_vram as f64 / f64::from(1u32 << 30)).round() as u64);
+
+            let ram_total = crate::host::total_memory();
+            let ram_spec = env_nonempty("LARP_HOST_RAM_SPEED").or_else(crate::host::smbios_ram_speed);
+
+            let (os_distro, proton, gpu_driver) = detect_os_and_drivers(adapter.as_ref());
+
+            let (pcie_init, pcie_max, rebar_flag) = env_nonempty("LARP_HOST_PCIE")
+                .and_then(|v| parse_host_pcie(&v))
+                .or_else(|| read_wine_pcie(adapter.as_ref()))
+                .unwrap_or((None, None, None));
+
+            if let Some(link) = pcie_init {
+                LIVE_PCIE.store(link.pack(), Ordering::Relaxed);
+            }
+            let rebar = match rebar_flag {
+                Some(true) if cpu_amd && gpu_amd => RebarState::Sam,
+                Some(true) => RebarState::Rebar,
+                Some(false) => RebarState::Off,
+                None => RebarState::Unknown,
+            };
+
+            if crate::host::on_wine() {
+                start_sysfs_poller();
+            }
+
+            Specs {
+                cpu_short,
+                cpu_threads,
+                gpu_short,
+                gpu_tiny,
+                gpu_vram_gb,
+                ram_total,
+                ram_spec,
+                os_distro,
+                proton,
+                gpu_driver,
+                pcie_init,
+                pcie_max,
+                rebar,
+            }
+        })
+    }
+
+    /// Live negotiated PCIe link (from 1 Hz off-thread poll if available, else startup value).
+    pub(super) fn live_pcie(s: &Specs) -> Option<PcieLink> {
+        PcieLink::unpack(LIVE_PCIE.load(Ordering::Relaxed)).or(s.pcie_init)
+    }
+
+    /// Live GPU VRAM clock in MHz (Linux/AMD `pp_dpm_mclk`), or `None`.
+    pub(super) fn live_mclk_mhz() -> Option<u32> {
+        let v = LIVE_MCLK_MHZ.load(Ordering::Relaxed);
+        (v > 0).then_some(v)
+    }
+
+    /// Spawns a single low-overhead 1 Hz background thread under Wine/Linux to
+    /// read live PCIe link state (`pp_dpm_pcie` active DPM state first, else the
+    /// minimum bottleneck along the PCIe parent bridge chain) and `pp_dpm_mclk`
+    /// from `Z:\sys\class\drm\<card>\device\`, sleeping completely while hidden.
+    fn start_sysfs_poller() {
+        let Some(card) = env_nonempty("LARP_HOST_DRM_CARD") else {
+            return;
+        };
+        if !card.starts_with("card") || !card[4..].bytes().all(|b| b.is_ascii_digit()) {
+            return;
+        }
+        POLLER_STARTED.get_or_init(|| {
+            let base = format!(r"Z:\sys\class\drm\{card}\device");
+            let dpm_pcie_path = format!(r"{base}\pp_dpm_pcie");
+            let mclk_path = format!(r"{base}\pp_dpm_mclk");
+            let _ = std::thread::Builder::new()
+                .name("perf-sysfs".into())
+                .spawn(move || loop {
+                    if super::is_shown() {
+                        let live = std::fs::read_to_string(&dpm_pcie_path)
+                            .ok()
+                            .and_then(|txt| parse_active_dpm_pcie(&txt))
+                            .or_else(|| read_pcie_chain_min(&base));
+                        if let Some(link) = live {
+                            LIVE_PCIE.store(link.pack(), Ordering::Relaxed);
+                        }
+                        if let Ok(mclk) = std::fs::read_to_string(&mclk_path)
+                            && let Some(mhz) = parse_active_mclk(&mclk)
+                        {
+                            LIVE_MCLK_MHZ.store(mhz, Ordering::Relaxed);
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                });
+        });
+    }
+
+    pub(super) fn gts_to_gen_x10(gts: f32) -> Option<u16> {
+        if gts >= 60.0 {
+            Some(60)
+        } else if gts >= 30.0 {
+            Some(50)
+        } else if gts >= 15.0 {
+            Some(40)
+        } else if gts >= 7.5 {
+            Some(30)
+        } else if gts >= 4.5 {
+            Some(20)
+        } else if gts >= 2.0 {
+            Some(10)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn parse_gts_width(speed_str: &str, width_str: &str) -> Option<PcieLink> {
+        let gts = speed_str.split_whitespace().next()?.parse::<f32>().ok()?;
+        let gen_x10 = gts_to_gen_x10(gts)?;
+        let width = width_str.trim().parse::<u8>().ok()?;
+        (width > 0).then_some(PcieLink { gen_x10, width })
+    }
+
+    pub(super) fn parse_host_pcie(raw: &str) -> Option<(Option<PcieLink>, Option<PcieLink>, Option<bool>)> {
+        let mut parts = raw.split('|');
+        let parse_pair = |s: &str| -> Option<PcieLink> {
+            let (sp, wd) = s.trim().split_once('x')?;
+            parse_gts_width(sp, wd)
+        };
+        let cur = parts.next().and_then(parse_pair);
+        let max = parts.next().and_then(parse_pair);
+        let rebar = match parts.next().map(str::trim) {
+            Some("1") => Some(true),
+            Some("0") => Some(false),
+            _ => None,
+        };
+        Some((cur, max, rebar))
+    }
+
+    /// Parses the active `*`-marked line of amdgpu `pp_dpm_pcie`, e.g.:
+    /// `2: 32.0GT/s, x8 1143Mhz *` -> `PcieLink { gen_x10: 50, width: 8 }`.
+    pub(super) fn parse_active_dpm_pcie(text: &str) -> Option<PcieLink> {
+        for line in text.lines() {
+            if !line.contains('*') {
+                continue;
+            }
+            let (mut gen_x10, mut width) = (None, None);
+            for raw in line.split_whitespace() {
+                let tok = raw.trim_matches(|c: char| matches!(c, ',' | ';'));
+                let lower = tok.to_ascii_lowercase();
+                if let Some(num) = lower.strip_suffix("gt/s")
+                    && let Ok(gts) = num.parse::<f32>()
+                {
+                    gen_x10 = gts_to_gen_x10(gts);
+                } else if let Some(num) = lower.strip_prefix('x')
+                    && let Ok(w) = num.parse::<u8>()
+                    && w > 0
+                {
+                    width = Some(w);
+                }
+            }
+            if let (Some(g), Some(w)) = (gen_x10, width) {
+                return Some(PcieLink { gen_x10: g, width: w });
+            }
+        }
+        None
+    }
+
+    /// Walks up the PCIe device hierarchy from `base` (up to 5 hops) taking the
+    /// minimum active `(gen_x10, width)` so internal GPU switches do not mask an
+    /// upstream x8/Gen4 bottleneck.
+    fn read_pcie_chain_min(base: &str) -> Option<PcieLink> {
+        let mut dir = std::fs::canonicalize(base).unwrap_or_else(|_| std::path::PathBuf::from(base));
+        let mut best: Option<PcieLink> = None;
+        for _ in 0..5 {
+            let sp = std::fs::read_to_string(dir.join("current_link_speed")).ok();
+            let wd = std::fs::read_to_string(dir.join("current_link_width")).ok();
+            if let (Some(s), Some(w)) = (sp, wd)
+                && let Some(link) = parse_gts_width(&s, &w)
+            {
+                best = Some(match best {
+                    None => link,
+                    Some(prev) => PcieLink {
+                        gen_x10: prev.gen_x10.min(link.gen_x10),
+                        width: prev.width.min(link.width),
+                    },
+                });
+            } else {
+                break;
+            }
+            if !dir.pop() {
+                break;
+            }
+        }
+        best
+    }
+
+    pub(super) fn parse_active_mclk(text: &str) -> Option<u32> {
+        for line in text.lines() {
+            if line.contains('*') {
+                for tok in line.split_whitespace() {
+                    let lower = tok.to_ascii_lowercase();
+                    if let Some(num) = lower.strip_suffix("mhz")
+                        && let Ok(mhz) = num.parse::<u32>()
+                    {
+                        return Some(mhz);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn read_wine_pcie(
+        adapter: Option<&crate::host::AdapterInfo>,
+    ) -> Option<(Option<PcieLink>, Option<PcieLink>, Option<bool>)> {
+        let card = env_nonempty("LARP_HOST_DRM_CARD").or_else(|| {
+            let want_vid = adapter.map(|a| format!("0x{:04x}", a.vendor_id));
+            let want_did = adapter.map(|a| format!("0x{:04x}", a.device_id));
+            for n in 0..8 {
+                let c = format!("card{n}");
+                let base = format!(r"Z:\sys\class\drm\{c}\device");
+                let Ok(v) = std::fs::read_to_string(format!(r"{base}\vendor")) else { continue };
+                let Ok(d) = std::fs::read_to_string(format!(r"{base}\device")) else { continue };
+                if want_vid.as_deref() == Some(v.trim())
+                    && (want_did.is_none() || want_did.as_deref() == Some(d.trim()))
+                {
+                    return Some(c);
+                }
+            }
+            None
+        })?;
+        let base = format!(r"Z:\sys\class\drm\{card}\device");
+        let cur = std::fs::read_to_string(format!(r"{base}\pp_dpm_pcie"))
+            .ok()
+            .and_then(|t| parse_active_dpm_pcie(&t))
+            .or_else(|| read_pcie_chain_min(&base));
+        let max = std::fs::read_to_string(format!(r"{base}\max_link_speed"))
+            .ok()
+            .zip(std::fs::read_to_string(format!(r"{base}\max_link_width")).ok())
+            .and_then(|(s, w)| parse_gts_width(&s, &w));
+        let rebar = std::fs::read_to_string(format!(r"{base}\mem_info_vram_total"))
+            .ok()
+            .zip(std::fs::read_to_string(format!(r"{base}\mem_info_vis_vram_total")).ok())
+            .and_then(|(vt, vv)| {
+                let total = vt.trim().parse::<u64>().ok()?;
+                let vis = vv.trim().parse::<u64>().ok()?;
+                (total > 0).then_some(vis > (512 << 20) && vis * 100 / total >= 90)
+            });
+        Some((cur, max, rebar))
+    }
+
+    fn cpuid_brand() -> String {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::__cpuid;
+            let max_ext = __cpuid(0x8000_0000).eax;
+            if max_ext < 0x8000_0004 {
+                return "x86_64 CPU".to_owned();
+            }
+            let mut bytes = [0u8; 48];
+            for (i, leaf) in [0x8000_0002u32, 0x8000_0003, 0x8000_0004].into_iter().enumerate() {
+                let r = __cpuid(leaf);
+                bytes[i * 16..i * 16 + 4].copy_from_slice(&r.eax.to_le_bytes());
+                bytes[i * 16 + 4..i * 16 + 8].copy_from_slice(&r.ebx.to_le_bytes());
+                bytes[i * 16 + 8..i * 16 + 12].copy_from_slice(&r.ecx.to_le_bytes());
+                bytes[i * 16 + 12..i * 16 + 16].copy_from_slice(&r.edx.to_le_bytes());
+            }
+            let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+            String::from_utf8_lossy(&bytes[..end]).trim().to_owned()
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            "CPU".to_owned()
+        }
+    }
+
+    /// Concise CPU model token for paired stats (e.g. `9800X3D`, `i9-13900K`, `Ultra 9 285K`).
+    pub(super) fn short_cpu_name(raw: &str) -> String {
+        let mut s = raw
+            .replace("(R)", "")
+            .replace("(TM)", "")
+            .replace("(tm)", "")
+            .replace("w/ Radeon Graphics", "")
+            .replace("with Radeon Graphics", "");
+        if let Some(idx) = s.find(" @ ") {
+            s.truncate(idx);
+        }
+        let mut tokens: Vec<&str> = s
+            .split_whitespace()
+            .filter(|tok| !matches!(*tok, "CPU" | "Processor") && !tok.ends_with("-Core"))
+            .collect();
+        if tokens.len() >= 3 && tokens[1] == "Gen" {
+            tokens.drain(0..2);
+        }
+        if matches!(tokens.first().copied(), Some("AMD" | "Intel")) && tokens.len() > 1 {
+            tokens.remove(0);
+        }
+        // "Ryzen 7 9800X3D" -> "9800X3D"; "Core i9-13900K" -> "i9-13900K".
+        if tokens.len() == 3 && tokens[0] == "Ryzen" && tokens[1].len() <= 2 {
+            return tokens[2].to_owned();
+        }
+        if tokens.len() == 2 && tokens[0] == "Core" {
+            return tokens[1].to_owned();
+        }
+        if tokens.is_empty() {
+            "CPU".to_owned()
+        } else {
+            tokens.join(" ")
+        }
+    }
+
+    pub(super) fn clean_gpu_name(raw: &str) -> String {
+        let mut s = raw.replace("(R)", "").replace("(TM)", "").replace("(tm)", "");
+        if let Some(open) = s.find(" (RADV ")
+            && let Some(close) = s[open..].find(')')
+        {
+            s.replace_range(open..open + close + 1, "");
+        }
+        let s = s.trim();
+        let s = s
+            .strip_prefix("AMD Radeon ")
+            .or_else(|| s.strip_prefix("AMD "))
+            .or_else(|| s.strip_prefix("NVIDIA GeForce "))
+            .or_else(|| s.strip_prefix("NVIDIA "))
+            .or_else(|| s.strip_prefix("Intel Arc "))
+            .or_else(|| s.strip_prefix("Intel "))
+            .unwrap_or(s);
+        s.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    fn tiny_gpu_name(short: &str) -> String {
+        short
+            .strip_prefix("RX ")
+            .or_else(|| short.strip_prefix("RTX "))
+            .or_else(|| short.strip_prefix("GTX "))
+            .unwrap_or(short)
+            .to_owned()
+    }
+
+    fn env_nonempty(key: &str) -> Option<String> {
+        std::env::var(key).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+    }
+
+    fn detect_os_and_drivers(
+        adapter: Option<&crate::host::AdapterInfo>,
+    ) -> (String, Option<String>, Option<String>) {
+        if crate::host::on_wine() || env_nonempty("LARP_HOST_OS").is_some() {
+            let distro = env_nonempty("LARP_HOST_OS")
+                .map(|d| compact_distro(&d))
+                .or_else(|| read_wine_linux_distro().map(|d| compact_distro(&d)))
+                .unwrap_or_else(|| "Linux".to_owned());
+
+            let proton = env_nonempty("LARP_HOST_PROTON")
+                .map(|p| clean_proton_name(&p))
+                .or_else(detect_proton_from_env)
+                .or_else(|| crate::host::wine_version().map(|v| format!("Wine {v}")));
+
+            let gpu_drv = env_nonempty("LARP_HOST_GPU_DRIVER")
+                .map(|d| clean_gpu_driver(&d))
+                .or_else(|| read_wine_nvidia_driver(adapter))
+                .or_else(|| adapter.and_then(|a| format_umd_driver(a.vendor_id, a.umd_version)));
+
+            (distro, proton, gpu_drv)
+        } else {
+            let os = match crate::host::windows_version() {
+                Some((major, _minor, build)) if major >= 10 && build >= 22000 => format!("Win11 {build}"),
+                Some((major, _minor, build)) if major >= 10 => format!("Win10 {build}"),
+                Some((major, minor, build)) => format!("Win {major}.{minor}.{build}"),
+                None => "Windows".to_owned(),
+            };
+            let drv = adapter.and_then(|a| format_umd_driver(a.vendor_id, a.umd_version));
+            (os, None, drv)
+        }
+    }
+
+    fn compact_distro(raw: &str) -> String {
+        // Turn "CachyOS (7.3)" -> "CachyOS 7.3" for cleaner single-row rhythm.
+        raw.replace(" (", " ").replace(')', "")
+    }
+
+    fn read_wine_linux_distro() -> Option<String> {
+        let text = std::fs::read_to_string(r"Z:\etc\os-release").ok()?;
+        let (mut pretty, mut name, mut ver) = (None, None, None);
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some(val) = line.strip_prefix("PRETTY_NAME=") {
+                pretty = Some(val.trim_matches('"').trim_matches('\'').to_owned());
+            } else if let Some(val) = line.strip_prefix("NAME=") {
+                name = Some(val.trim_matches('"').trim_matches('\'').to_owned());
+            } else if let Some(val) = line.strip_prefix("VERSION_ID=") {
+                ver = Some(val.trim_matches('"').trim_matches('\'').to_owned());
+            }
+        }
+        let mut out = pretty.or(name)?;
+        if let Some(v) = ver.filter(|v| !v.is_empty()) {
+            if !out.contains(&v) {
+                out.push(' ');
+                out.push_str(&v);
+            }
+        } else if !out.bytes().any(|b| b.is_ascii_digit())
+            && let Some(kver) = read_wine_kernel_version()
+        {
+            out.push(' ');
+            out.push_str(&kver);
+        }
+        Some(out)
+    }
+
+    fn read_wine_kernel_version() -> Option<String> {
+        let text = std::fs::read_to_string(r"Z:\proc\version").ok()?;
+        let ver = text.split_whitespace().nth(2)?;
+        let mut parts = ver.split('.');
+        let major = parts.next()?;
+        let minor = parts.next()?.split('-').next()?;
+        Some(format!("{major}.{minor}"))
+    }
+
+    fn read_wine_nvidia_driver(adapter: Option<&crate::host::AdapterInfo>) -> Option<String> {
+        if adapter.is_some_and(|a| a.vendor_id != 0x10DE) {
+            return None;
+        }
+        let text = std::fs::read_to_string(r"Z:\proc\driver\nvidia\version").ok()?;
+        let mut iter = text.split_whitespace();
+        while let Some(tok) = iter.next() {
+            if tok == "Module" {
+                let ver = iter.next()?;
+                return Some(format!("NV {ver}"));
+            }
+        }
+        None
+    }
+
+    fn detect_proton_from_env() -> Option<String> {
+        let paths = env_nonempty("STEAM_COMPAT_TOOL_PATHS")?;
+        for entry in paths.split(':').chain(paths.split(';')) {
+            let trimmed = entry.trim_end_matches(['/', '\\']);
+            let base = trimmed.rsplit(['/', '\\']).next().unwrap_or("");
+            if base.to_ascii_lowercase().contains("proton") {
+                return Some(clean_proton_name(base));
+            }
+        }
+        None
+    }
+
+    pub(super) fn clean_proton_name(raw: &str) -> String {
+        let s = raw.trim();
+        let s = match s.split_once(' ') {
+            Some((head, tail)) if !head.is_empty() && head.bytes().all(|b| b.is_ascii_digit()) => tail.trim(),
+            _ => s,
+        };
+        let lower = s.to_ascii_lowercase();
+        if lower == "proton - experimental" || lower == "experimental" {
+            return "Proton Exp".to_owned();
+        }
+        let mut out = s.to_owned();
+        for suffix in ["-slr-x86_64", "-x86_64", "-slr", "-native"] {
+            if let Some(stripped) = out.strip_suffix(suffix) {
+                out = stripped.to_owned();
+            }
+        }
+        if let Some((head, tail)) = out.rsplit_once('-')
+            && tail.len() == 8
+            && tail.bytes().all(|b| b.is_ascii_digit())
+            && !head.is_empty()
+        {
+            out = head.to_owned();
+        }
+        // Shorten verbose "proton-cachyos-10.0" or "cachyos-11.0" -> "Proton 10" / "Proton 11".
+        if let Some(rest) = out
+            .strip_prefix("proton-cachyos-")
+            .or_else(|| out.strip_prefix("Proton-cachyos-"))
+            .or_else(|| out.strip_prefix("cachyos-"))
+            .or_else(|| out.strip_prefix("Cachyos-"))
+        {
+            let major = rest.split('.').next().unwrap_or(rest);
+            if major.bytes().all(|b| b.is_ascii_digit()) && !major.is_empty() {
+                return format!("Proton {major}");
+            }
+        }
+        if out.eq_ignore_ascii_case("proton-cachyos") {
+            return "Proton CachyOS".to_owned();
+        }
+        if let Some(rest) = out.strip_prefix("GE-Proton") {
+            return format!("GE-Proton{rest}");
+        }
+        out
+    }
+
+    pub(super) fn clean_gpu_driver(raw: &str) -> String {
+        let s = raw.trim();
+        if let Some(rest) = s.strip_prefix("Mesa ") {
+            let ver = rest.split(['-', ' ', '(']).next().unwrap_or(rest);
+            return format!("Mesa {ver}");
+        }
+        s.to_owned()
+    }
+
+    fn format_umd_driver(vendor_id: u32, umd: Option<i64>) -> Option<String> {
+        let v = umd? as u64;
+        if v == 0 {
+            return None;
+        }
+        let a = (v >> 48) & 0xFFFF;
+        let b = (v >> 32) & 0xFFFF;
+        let c = (v >> 16) & 0xFFFF;
+        let d = v & 0xFFFF;
+        if vendor_id == 0x10DE {
+            let combined = (c % 10) * 10_000 + (d % 10_000);
+            if combined >= 10_000 {
+                return Some(format!("NV {}.{:02}", combined / 100, combined % 100));
+            }
+        }
+        Some(format!("drv {a}.{b}.{c}.{d}"))
+    }
+}
 
 mod sampler {
     use std::collections::VecDeque;
     use std::sync::{Mutex, MutexGuard};
     use std::time::{Duration, Instant};
 
-    use super::super::{Band, Panel, Row, Span, Tone};
+    use super::super::{Band, HudGroup, HudToken, Panel, Row, Span, Tone};
+    use super::specs::{self, RebarState};
+    use super::{
+        BACK_MB, BURST_GB_S, BUS_GB_S, COPY_MB, CPU_BUSY, GENERATION, GPU_BUSY, Mode, Ordering, PRESENTS, mode,
+        output_size, session_elapsed_secs,
+    };
+    use crate::dlss::UpscalerKind;
+    use crate::dlssfg::Generator;
     use crate::hostmem::{Place, Pool};
-    use super::{BUSY, COPIED, Ordering, PRESENTS, TOGGLES, toggles};
 
-    /// The panel's width in characters. The graph has a bar for each three
-    /// pixels of it before scaling ([`GRAPH`] frames).
-    const COLUMNS: u16 = 30;
-    const GRAPH: usize = COLUMNS as usize * 4;
-    /// How often the panel is made anew.
+    const CARD_COLUMNS: u16 = 38;
+    const GRAPH: usize = CARD_COLUMNS as usize * 4;
     const REFRESH: Duration = Duration::from_millis(250);
-    /// The frames the rate and the time are of: the last second's.
     const RATE_OVER_MS: f32 = 1000.0;
-    /// The frames the lows and the longest frame are of: the last minute's.
     const LOWS_OVER_MS: f32 = 60_000.0;
-    /// The lows have a figure from this many frames on.
     const LOWS_LEAST: usize = 100;
-    /// The samples of the presents' count the presented rate is over (the
-    /// last second's, at [`REFRESH`]).
     const PRESENT_SAMPLES: usize = 5;
 
-    /// What the panel is made from, kept while it shows.
+    // Event Horizon semantic RGB colours.
+    const CYAN: [u8; 3] = [103, 232, 249];
+    const RUBY_SPIKE: [u8; 3] = [239, 68, 68];
+    const WARM_SPIKE: [u8; 3] = [245, 158, 11];
+    const BAR_NORM: [u8; 3] = [102, 102, 118];
+    const HDR_IVORY: [u8; 3] = [232, 226, 206];
+    const CONSOLE_BG: [u8; 3] = [20, 12, 17];
+    const CONSOLE_BORDER: [u8; 3] = [60, 32, 44];
+    const SAM_FG: [u8; 3] = [74, 222, 128];
+    const SAM_BG: [u8; 3] = [14, 34, 22];
+    const SAM_BORDER: [u8; 3] = [38, 102, 62];
+    const WARN_FG: [u8; 3] = [251, 191, 36];
+    const WARN_BG: [u8; 3] = [38, 28, 10];
+    const WARN_BORDER: [u8; 3] = [110, 78, 20];
+
     pub(super) struct Sampler {
-        /// The [`TOGGLES`] it was started at: shown again, it starts anew.
-        toggles: u32,
+        generation: u32,
         last: Instant,
-        /// The last frames' times, milliseconds, oldest first.
         times: VecDeque<f32>,
-        /// The times of the last [`LOWS_OVER_MS`] of frames, oldest first,
-        /// and their sum.
         minute: VecDeque<f32>,
         minute_ms: f32,
         refreshed: Option<Instant>,
-        /// The presents' count at the last refreshes, oldest first.
         presents: VecDeque<(Instant, u64)>,
+        /// For Stages 2 & 3: cache `(mode, session_sec, pipeline_sig)` so the
+        /// static top bar only re-rasterizes at 1 Hz instead of 4 Hz.
+        last_static_bar: Option<(Mode, u64, String)>,
     }
 
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
@@ -123,27 +950,28 @@ mod sampler {
         SAMPLER.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// One of the title's frames reached the host's present (on either
-    /// path).
     pub(crate) fn frame() {
-        if toggles() % 2 == 0 {
+        let m = mode();
+        if m == Mode::Off {
             return;
         }
         let mut held = lock();
-        let t = TOGGLES.load(Ordering::Acquire);
-        if t % 2 == 0 {
+        let m = mode();
+        if m == Mode::Off {
             return;
         }
+        let generation = GENERATION.load(Ordering::Acquire);
         let now = Instant::now();
-        if held.as_ref().is_none_or(|s| s.toggles != t) {
+        if held.as_ref().is_none_or(|s| s.generation != generation) {
             *held = Some(Sampler {
-                toggles: t,
+                generation,
                 last: now,
                 times: VecDeque::with_capacity(GRAPH + 1),
                 minute: VecDeque::new(),
                 minute_ms: 0.0,
                 refreshed: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
+                last_static_bar: None,
             });
         }
         let s = held.as_mut().expect("made above");
@@ -168,34 +996,245 @@ mod sampler {
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
-        super::super::show_in_corner(s.panel());
+        s.publish(m, false);
     }
 
     fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
-        Span {
-            column,
-            text: text.into(),
-            tone,
-        }
+        Span { column, text: text.into(), tone }
     }
 
-    /// A span that ends at the panel's right edge.
-    fn right(text: impl Into<String>, tone: Tone) -> Span {
+    pub(super) fn ascii_clean(text: &str) -> String {
+        text.chars()
+            .map(|c| if (0x20..=0x7E).contains(&(c as u32)) { c } else { ' ' })
+            .collect()
+    }
+
+    pub(super) fn fit(text: &str, max: usize) -> String {
+        let ascii = ascii_clean(text);
+        let count = ascii.chars().count();
+        if count <= max {
+            return ascii;
+        }
+        if max <= 2 {
+            return ascii.chars().take(max).collect();
+        }
+        let mut out: String = ascii.chars().take(max - 2).collect();
+        out.push_str("..");
+        out
+    }
+
+    fn right(columns: u16, text: impl Into<String>, tone: Tone) -> Span {
         let text = text.into();
-        span(COLUMNS.saturating_sub(text.chars().count() as u16), text, tone)
+        let len = text.chars().count() as u16;
+        span(columns.saturating_sub(len), text, tone)
     }
 
-    /// A row of a label at the left and its value at the right.
-    fn line(label: &str, value: impl Into<String>, tone: Tone) -> Row {
-        Row {
-            band: Band::Plain,
-            spans: vec![span(0, label, Tone::Dim), right(value, tone)],
+    fn line(columns: u16, label: &str, value: impl AsRef<str>, tone: Tone) -> Row {
+        let label_len = label.chars().count();
+        let avail = usize::from(columns).saturating_sub(label_len + usize::from(label_len > 0));
+        let fitted = fit(value.as_ref(), avail);
+        let mut spans = Vec::with_capacity(2);
+        if !label.is_empty() {
+            spans.push(span(0, label, Tone::Dim));
+        }
+        spans.push(right(columns, fitted, tone));
+        Row { band: Band::Plain, spans }
+    }
+
+    fn rule() -> Row {
+        Row { band: Band::Rule, spans: Vec::new() }
+    }
+
+    pub(super) fn format_session(secs: u64) -> String {
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        let s = secs % 60;
+        format!("{h:02}:{m:02}:{s:02}")
+    }
+
+    fn short_res(w: u32, h: u32) -> String {
+        match (w, h) {
+            (3840, 2160) => "4K".to_owned(),
+            (2560, 1440) => "1440p".to_owned(),
+            (1920, 1080) => "1080p".to_owned(),
+            (1280, 720) => "720p".to_owned(),
+            _ => format!("{w}x{h}"),
         }
     }
 
-    /// A frame time as the rate it makes and itself, in the columns every
-    /// such row shares: "<rate> fps  <time> ms", the time with a decimal
-    /// under 100 ms.
+    fn short_scale_res(out_w: u32, out_h: u32, ren_w: u32, ren_h: u32, detailed: bool) -> Option<String> {
+        if ren_w == 0 || ren_h == 0 || (ren_w == out_w && ren_h == out_h) {
+            return None;
+        }
+        if detailed {
+            Some(format!("({ren_w}x{ren_h})"))
+        } else {
+            // Concise "(960p)" on standard 16:9 ratios, else "(WxH)".
+            let is_16_9 = (ren_w * 9).abs_diff(ren_h * 16) <= 144;
+            if is_16_9 {
+                Some(format!("({ren_h}p)"))
+            } else {
+                Some(format!("({ren_w}x{ren_h})"))
+            }
+        }
+    }
+
+    /// Builds the Render Pipeline tokens prefixed by the compact console pill:
+    /// `[XSX]  [Resolution] [(scale)] · [Upscaler+ver] · [FGx#+ver] · [SDR/HDR+tonemap]`.
+    fn pipeline_tokens(detailed_scale: bool) -> (Vec<HudToken>, String) {
+        let mut toks = vec![console_pill()];
+        let mut sig = String::new();
+        let mut has_stat = false;
+
+        let (kind, fsr_ver, _scale) = crate::dlss::active_upscaler();
+        if let Some((ow, oh)) = output_size() {
+            let out_s = short_res(ow, oh);
+            sig.push_str(&out_s);
+            toks.push(HudToken::Text { text: out_s, tone: Tone::Heading, gap_before: 12 });
+            let (rw, rh) = match kind {
+                UpscalerKind::BuiltIn => {
+                    let rw = ((ow * 2 / 3) / 16).max(1) * 16;
+                    let rh = ((oh * 2 / 3) / 16).max(1) * 16;
+                    (rw, rh)
+                }
+                UpscalerKind::Dlss | UpscalerKind::Fsr => {
+                    let (w, h) = crate::dlss::render_size(ow as i32, oh as i32);
+                    (w.max(0) as u32, h.max(0) as u32)
+                }
+            };
+            if let Some(sc) = short_scale_res(ow, oh, rw, rh, detailed_scale) {
+                sig.push_str(&sc);
+                toks.push(HudToken::Text { text: sc, tone: Tone::Dim, gap_before: 6 });
+            }
+            has_stat = true;
+        }
+
+        let up_text = match kind {
+            UpscalerKind::BuiltIn => "Built-in".to_owned(),
+            UpscalerKind::Dlss => "DLSS".to_owned(),
+            UpscalerKind::Fsr => match fsr_ver {
+                Some(v) => format!("FSR {}", v.trim_end_matches(" *").trim()),
+                None => "FSR".to_owned(),
+            },
+        };
+        sig.push('|');
+        sig.push_str(&up_text);
+        if has_stat {
+            toks.push(HudToken::Dot { gap_before: 12 });
+        }
+        toks.push(HudToken::Text {
+            text: ascii_clean(&up_text),
+            tone: Tone::Later,
+            gap_before: 12,
+        });
+        has_stat = true;
+
+        if let Some((gen_kind, mult, ver)) = crate::dlssfg::fg_summary() {
+            let fg_text = match (gen_kind, ver) {
+                (Generator::Fsr, Some(v)) => format!("FG{mult}x {v}"),
+                (Generator::Fsr, None) => format!("FG{mult}x FSR"),
+                (Generator::Dlss, _) => format!("FG{mult}x DLSS"),
+            };
+            sig.push('|');
+            sig.push_str(&fg_text);
+            if has_stat {
+                toks.push(HudToken::Dot { gap_before: 12 });
+            }
+            toks.push(HudToken::Text { text: ascii_clean(&fg_text), tone: Tone::Now, gap_before: 12 });
+        }
+
+        let hdr_text = crate::hdr::overlay_label();
+        sig.push('|');
+        sig.push_str(hdr_text);
+        // Reserve amber strictly for warnings; HDR uses clean warm-ivory.
+        let hdr_tone = if hdr_text.starts_with("HDR") { Tone::Rgb(HDR_IVORY) } else { Tone::Dim };
+        if has_stat {
+            toks.push(HudToken::Dot { gap_before: 12 });
+        }
+        toks.push(HudToken::Text { text: hdr_text.to_owned(), tone: hdr_tone, gap_before: 12 });
+
+        (toks, sig)
+    }
+
+    fn os_group(s: &specs::Specs) -> HudGroup {
+        let mut tokens = vec![HudToken::Text {
+            text: ascii_clean(&s.os_distro),
+            tone: Tone::Text,
+            gap_before: 0,
+        }];
+        if let Some(p) = &s.proton {
+            tokens.push(HudToken::Dot { gap_before: 14 });
+            tokens.push(HudToken::Text { text: ascii_clean(p), tone: Tone::Dim, gap_before: 14 });
+        }
+        if let Some(d) = &s.gpu_driver {
+            tokens.push(HudToken::Dot { gap_before: 14 });
+            tokens.push(HudToken::Text { text: ascii_clean(d), tone: Tone::Dim, gap_before: 14 });
+        }
+        HudGroup { tokens }
+    }
+
+    fn console_pill() -> HudToken {
+        let label = match crate::console::current() {
+            crate::console::Console::SeriesX => "XSX",
+            crate::console::Console::SeriesS => "XSS",
+        };
+        HudToken::Pill {
+            text: label.to_owned(),
+            fg: [250, 250, 250],
+            bg: CONSOLE_BG,
+            border: CONSOLE_BORDER,
+            gap_before: 0,
+        }
+    }
+
+    fn brand_group(build: &str) -> HudGroup {
+        let clean = ascii_clean(build);
+        let (base, dirty) = match clean.strip_suffix("-dirty") {
+            Some(b) => (b.to_owned(), true),
+            None => (clean, false),
+        };
+        let mut tokens = vec![
+            HudToken::Emblem,
+            HudToken::Text { text: base, tone: Tone::Dim, gap_before: 8 },
+        ];
+        if dirty {
+            tokens.push(HudToken::Text { text: "*".to_owned(), tone: Tone::Fixed, gap_before: 0 });
+        }
+        HudGroup { tokens }
+    }
+
+    fn pcie_is_degraded(s: &specs::Specs, cur: specs::PcieLink) -> bool {
+        s.pcie_max
+            .is_some_and(|m| cur.gen_x10 < m.gen_x10 || cur.width < m.width)
+    }
+
+    fn rebar_pill(rebar: RebarState, gap_before: u16) -> Option<HudToken> {
+        match rebar {
+            RebarState::Sam => Some(HudToken::Pill {
+                text: "SAM".to_owned(),
+                fg: SAM_FG,
+                bg: SAM_BG,
+                border: SAM_BORDER,
+                gap_before,
+            }),
+            RebarState::Rebar => Some(HudToken::Pill {
+                text: "ReBAR".to_owned(),
+                fg: SAM_FG,
+                bg: SAM_BG,
+                border: SAM_BORDER,
+                gap_before,
+            }),
+            RebarState::Off => Some(HudToken::Pill {
+                text: "No ReBAR".to_owned(),
+                fg: WARN_FG,
+                bg: WARN_BG,
+                border: WARN_BORDER,
+                gap_before,
+            }),
+            RebarState::Unknown => None,
+        }
+    }
+
     fn rate_and_time(ms: f32) -> String {
         let time = if ms < 99.95 { format!("{ms:.1}") } else { format!("{ms:.0}") };
         format!("{:>3.0} fps {time:>6} ms", 1000.0 / ms.max(0.001))
@@ -205,24 +1244,81 @@ mod sampler {
         bytes as f64 / f64::from(1u32 << 30)
     }
 
-    /// A size as the pools' rows give it: GB with a decimal from 1 GB on,
-    /// else MB.
-    fn size(bytes: u64) -> String {
-        if bytes >= 1 << 30 { format!("{:.1} GB", gb(bytes)) } else { format!("{} MB", bytes >> 20) }
+    /// Snaps OS-reported total RAM (which omits BIOS/iGPU carveouts, e.g. 60.4 GiB
+    /// on a 64 GiB system) to the installed physical DIMM tier when within 12%.
+    pub(super) fn physical_ram_gb(bytes: u64) -> u64 {
+        let raw = gb(bytes);
+        const TIERS: [u64; 12] = [4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256];
+        for tier in TIERS {
+            let t = tier as f64;
+            if raw >= t * 0.88 && raw <= t * 1.02 {
+                return tier;
+            }
+        }
+        raw.round() as u64
     }
 
-    /// A pool's colour, distinct from the others' on the panel's dark
-    /// ground.
-    fn colour(pool: Pool) -> [u8; 3] {
+    /// Formats PCIe bus throughput cleanly without dead `0.0G/s` values.
+    pub(super) fn format_bus_rate(gb_s: f32, compact: bool) -> String {
+        if gb_s >= 0.95 {
+            if compact { format!("{gb_s:.1}G/s") } else { format!("{gb_s:.1} GB/s") }
+        } else {
+            let mb_s = (gb_s * 1000.0).max(0.0);
+            if compact { format!("{mb_s:.0}M/s") } else { format!("{mb_s:.0} MB/s") }
+        }
+    }
+
+    /// Fixed-width `(value_4ch, unit_3ch)` PCIe bus rate for zero-jitter single-row bar slots
+    /// so the numeric value and dimmed unit align cleanly (`" 1.9"` + `"G/s"`, `" 320"` + `"M/s"`).
+    pub(super) fn format_bus_rate_parts(gb_s: f32) -> (String, &'static str) {
+        if gb_s >= 0.95 {
+            (format!("{gb_s:>4.1}"), "G/s")
+        } else {
+            let mb_s = (gb_s * 1000.0).clamp(0.0, 999.0);
+            (format!("{mb_s:>4.0}"), "M/s")
+        }
+    }
+
+    /// Formats a degraded PCIe link concisely, e.g. `5.0 x8/16` (same gen) or `4.0x8/5.0x16` (gen drop).
+    pub(super) fn format_pcie_degraded(cur: specs::PcieLink, max: specs::PcieLink) -> String {
+        if cur.gen_x10 == max.gen_x10 {
+            let gen_s = if cur.gen_x10 % 10 == 0 {
+                format!("{}.0", cur.gen_x10 / 10)
+            } else {
+                format!("{}.{}", cur.gen_x10 / 10, cur.gen_x10 % 10)
+            };
+            format!("{gen_s} x{}/{}", cur.width, max.width)
+        } else {
+            format!("{}/{}", cur.format(), max.format())
+        }
+    }
+
+    fn format_mb_per_frame(mb: f32) -> String {
+        if mb >= 9.95 {
+            format!("{mb:.0}M/f")
+        } else {
+            format!("{mb:.1}M/f")
+        }
+    }
+
+    fn short_size(bytes: u64) -> String {
+        if bytes >= 1 << 30 {
+            format!("{:.1}G", gb(bytes))
+        } else {
+            format!("{}M", bytes >> 20)
+        }
+    }
+
+    fn pool_colour(pool: Pool) -> [u8; 3] {
         match pool {
-            Pool::Streamed => [86, 156, 255],
-            Pool::Textures => [255, 146, 72],
-            Pool::Copies => [96, 206, 124],
-            Pool::FedHeap => [236, 206, 76],
-            Pool::Geometry => [184, 124, 255],
-            Pool::RayTracing => [255, 98, 124],
+            Pool::Streamed => [239, 68, 68],
+            Pool::Textures => [249, 115, 22],
+            Pool::Geometry => [168, 85, 247],
+            Pool::FedHeap => [234, 179, 8],
+            Pool::Copies => [74, 222, 128],
+            Pool::RayTracing => [236, 72, 153],
             Pool::Bind => [80, 214, 214],
-            Pool::FrameGen => [244, 124, 206],
+            Pool::FrameGen => [244, 114, 182],
             Pool::Sharpen => [140, 232, 176],
             Pool::Upload => [168, 196, 92],
             Pool::ReadBack => [204, 164, 126],
@@ -231,76 +1327,70 @@ mod sampler {
         }
     }
 
-    /// The rate frame generation presents at, in the head.
-    const GENERATED: [u8; 3] = [132, 204, 148];
-
-    /// The free space of the layer's heaps, what is under [`ROW_LEAST`]
-    /// together, and the card's memory no pool names.
-    const FREE: [u8; 3] = [112, 132, 162];
-    const OTHER: [u8; 3] = [136, 140, 150];
-    const UNNAMED: [u8; 3] = [84, 92, 110];
-
-    /// A pool with less than this on the card has no row of its own.
-    const ROW_LEAST: u64 = 64 << 20;
-
-    /// The card's memory by the layer's pools, under the `VRAM` row: a bar
-    /// of the pools and the free space of the layer's heaps stacked,
-    /// largest first, and the memory no pool names after them, on a scale
-    /// whose whole width is the larger of `budget` and `used` (or of what
-    /// the pools hold), with a mark at the budget; then, largest first, a
-    /// row for each of these of [`ROW_LEAST`] or more, its name in its
-    /// colour and its size, with a bar of its share of the same scale
-    /// under it; the smaller ones, whatever they are, in one row.
-    fn memory(rows: &mut Vec<Row>, budget: u64, used: u64) {
-        let a = crate::hostmem::now();
-        let mut parts: Vec<(&str, u64, [u8; 3])> =
-            a.largest(Place::Card).into_iter().map(|(p, bytes)| (p.name(), bytes, colour(p))).collect();
-        if a.free[Place::Card as usize] > 0 {
-            parts.push(("heaps' free space", a.free[Place::Card as usize], FREE));
-        }
-        parts.sort_by_key(|&(_, bytes, _)| std::cmp::Reverse(bytes));
-        let named = a.total(Place::Card);
-        let unnamed = used.saturating_sub(named);
-        let scale = budget.max(used).max(named).max(1);
-        let share = |bytes: u64| (u128::from(bytes) * u128::from(u16::MAX) / u128::from(scale)) as u16;
-        let meter = |parts: Vec<(u16, [u8; 3])>, mark: Option<u16>, thick: u8| Row {
-            band: Band::Meter { parts, mark, thick },
-            spans: Vec::new(),
-        };
-        let stacked = parts.iter().map(|&(_, bytes, c)| (share(bytes), c)).chain([(share(unnamed), UNNAMED)]).collect();
-        rows.push(meter(stacked, Some(share(budget)), 4));
-        if unnamed > 0 {
-            let at = parts.iter().position(|p| p.1 < unnamed).unwrap_or(parts.len());
-            parts.insert(at, ("named by no pool", unnamed, UNNAMED));
-        }
-        let small: u64 = parts.iter().filter(|p| p.1 < ROW_LEAST).map(|p| p.1).sum();
-        parts.retain(|p| p.1 >= ROW_LEAST);
-        if small > 0 {
-            parts.push(("the smaller ones", small, OTHER));
-        }
-        for (name, bytes, c) in parts {
-            // The remainder's name in the panel's dim tone: its colour is
-            // dimmer, as its bar's place is.
-            let tone = if c == UNNAMED { Tone::Dim } else { Tone::Rgb(c) };
-            let spans = vec![span(0, name, tone), right(size(bytes), Tone::Text)];
-            rows.push(Row { band: Band::Plain, spans });
-            rows.push(meter(vec![(share(bytes), c)], None, 2));
+    fn short_pool_name(pool: Pool) -> &'static str {
+        match pool {
+            Pool::Streamed => "streamed",
+            Pool::Textures => "textures",
+            Pool::Geometry => "geometry",
+            Pool::FedHeap => "fed heap",
+            Pool::Copies => "copies",
+            Pool::RayTracing => "ray trace",
+            Pool::Bind => "bind",
+            Pool::FrameGen => "frame gen",
+            Pool::Sharpen => "sharpen",
+            Pool::Upload => "upload",
+            Pool::ReadBack => "readback",
+            Pool::Diagnostics => "diag",
+            Pool::AliasPool => "alias",
         }
     }
 
+    const FREE_COL: [u8; 3] = [100, 116, 139];
+    const OTHER_COL: [u8; 3] = [113, 113, 122];
+    const UNNAMED_COL: [u8; 3] = [63, 63, 70];
+    const ROW_LEAST: u64 = 64 << 20;
+
     impl Sampler {
-        fn panel(&self) -> Panel {
-            // The title's frames: the last second's rate, large, and its
-            // frame time; after the rate, in brackets, what the swap chain
-            // was given while frame generation runs.
+        pub(super) fn force_redraw(&mut self, m: Mode) {
+            self.refreshed = Some(Instant::now());
+            self.last_static_bar = None;
+            self.publish(m, true);
+        }
+
+        fn publish(&mut self, m: Mode, force_bar: bool) {
+            match m {
+                Mode::Off => {
+                    super::super::hide_bar();
+                    super::super::hide_corner();
+                }
+                Mode::Bar => {
+                    super::super::hide_corner();
+                    super::super::show_bar(self.stage1_bar());
+                }
+                Mode::Standard | Mode::Full => {
+                    let sec = session_elapsed_secs();
+                    let (pipe_toks, pipe_sig) = pipeline_tokens(true);
+                    let bar_stale = force_bar
+                        || self
+                            .last_static_bar
+                            .as_ref()
+                            .is_none_or(|(pm, ps, psig)| *pm != m || *ps != sec || *psig != pipe_sig);
+                    if bar_stale {
+                        self.last_static_bar = Some((m, sec, pipe_sig));
+                        super::super::show_bar(self.specs_bar(pipe_toks, sec));
+                    }
+                    super::super::show_in_corner(self.telemetry_card(m == Mode::Full));
+                }
+            }
+        }
+
+        /// Computes current `(avg_fps, avg_ms, fg_shown_fps)`.
+        fn current_pacing(&self) -> (Option<f32>, Option<f32>, Option<f64>) {
             let each = crate::dlssfg::generated_each();
             let shown = match (self.presents.front(), self.presents.back()) {
                 (Some(&(t0, c0)), Some(&(t1, c1))) if each > 0 && t1 > t0 => {
                     let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
-                    // Under AMD's swap chain only the title's own pictures
-                    // are presented by the layer; the swap chain shows the
-                    // generated ones besides (`crate::fsrfg::proxy`).
-                    let amd = crate::fsrfg::proxy() && crate::dlssfg::running() == Some(crate::dlssfg::Generator::Fsr);
+                    let amd = crate::fsrfg::proxy() && crate::dlssfg::running() == Some(Generator::Fsr);
                     Some(if amd { rate * f64::from(each + 1) } else { rate })
                 }
                 _ => None,
@@ -312,47 +1402,354 @@ mod sampler {
                 }
                 (n, sum) = (n + 1, sum + ms);
             }
-            let longest = self.times.iter().copied().fold(0.0f32, f32::max);
-            let mut head = Vec::new();
             if n > 0 {
-                let rate = format!("{:.0}", n as f32 * 1000.0 / sum);
-                let mut after = rate.chars().count() as u16 * 2 + 1;
-                head.push(span(0, rate, Tone::Heading));
-                if let Some(shown) = shown {
-                    let shown = format!("({shown:.0})");
-                    let width = shown.chars().count() as u16;
-                    head.push(span(after, shown, Tone::Rgb(GENERATED)));
-                    after += width + 1;
-                }
-                head.push(span(after, "fps", Tone::Dim));
-                head.push(right(format!("{:.1} ms", sum / n as f32), Tone::Value));
+                (Some(n as f32 * 1000.0 / sum), Some(sum / n as f32), shown)
             } else {
-                head.push(span(0, "-", Tone::Dim));
-                head.push(span(3, "fps", Tone::Dim));
+                (None, None, shown)
             }
-            let mut rows = vec![Row { band: Band::Head, spans: head }];
-            // The frames' times, a bar each, the top of the graph the
-            // longest (at least 33.3 ms, a frame at 30 fps); one more than
-            // half again as long as the median is a hitch.
-            let mut sorted: Vec<f32> = self.times.iter().copied().collect();
+        }
+
+        /// Recent bars scaled to `0..=255` with Event Horizon ruby/amber spike colouring.
+        fn scaled_bars(&self, count: usize) -> (Vec<(u8, Tone)>, f32) {
+            let slice_start = self.times.len().saturating_sub(count);
+            let mut sorted: Vec<f32> = self.times.iter().skip(slice_start).copied().collect();
+            let longest = sorted.iter().copied().fold(0.0f32, f32::max);
             sorted.sort_by(f32::total_cmp);
-            let median = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
+            let median = sorted.get(sorted.len() / 2).copied().unwrap_or(16.6);
             let top = longest.max(1000.0 / 30.0);
             let bars = self
                 .times
                 .iter()
+                .skip(slice_start)
                 .map(|&ms| {
-                    let tone = if ms > 1.5 * median { Tone::Fixed } else { Tone::Value };
+                    let tone = if ms > 1.5 * median {
+                        Tone::Rgb(RUBY_SPIKE)
+                    } else if ms > 1.25 * median {
+                        Tone::Rgb(WARM_SPIKE)
+                    } else {
+                        Tone::Rgb(BAR_NORM)
+                    };
                     ((ms / top * 255.0).clamp(0.0, 255.0) as u8, tone)
                 })
                 .collect();
+            (bars, top)
+        }
+
+        /// Pure builder for Stage 1 Bar (used by both production and unit tests).
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn build_stage1_bar(
+            build: &str,
+            avg_fps: Option<f32>,
+            avg_ms: Option<f32>,
+            fg_fps: Option<f64>,
+            spark_bars: Vec<(u8, Tone)>,
+            top_ms: f32,
+            pipe_toks: Vec<HudToken>,
+            s: &specs::Specs,
+            cpu_busy: f32,
+            gpu_busy: f32,
+            vram: Option<(u64, u64)>,
+            link: Option<specs::PcieLink>,
+            bus_gb: f32,
+            ram_used: u64,
+            session_secs: u64,
+        ) -> Panel {
+            let g_brand = brand_group(build);
+
+            // Group 2: [FPS] [(FG)] [ms] [36-bar framed frametime sparkline]
+            let mut pace_toks = Vec::new();
+            if let (Some(fps), Some(ms)) = (avg_fps, avg_ms) {
+                pace_toks.push(HudToken::Text { text: format!("{fps:>3.0}"), tone: Tone::Heading, gap_before: 0 });
+                if let Some(fg) = fg_fps {
+                    // Pad OUTSIDE parentheses (`" (68)"`, `"(240)"`) for zero jitter with clean typography.
+                    pace_toks.push(HudToken::Text {
+                        text: format!("{:>5}", format!("({fg:.0})")),
+                        tone: Tone::Now,
+                        gap_before: 6,
+                    });
+                }
+                let ms_tone = if ms >= 50.0 {
+                    Tone::Rgb(RUBY_SPIKE)
+                } else if ms >= 33.4 {
+                    Tone::Fixed
+                } else {
+                    Tone::Text
+                };
+                pace_toks.push(HudToken::Text { text: format!("{ms:>5.1}"), tone: ms_tone, gap_before: 10 });
+                pace_toks.push(HudToken::Text { text: "ms".to_owned(), tone: Tone::Dim, gap_before: 0 });
+            } else {
+                pace_toks.push(HudToken::Text { text: "  -".to_owned(), tone: Tone::Dim, gap_before: 0 });
+                if fg_fps.is_some() {
+                    pace_toks.push(HudToken::Text { text: "  (-)".to_owned(), tone: Tone::Dim, gap_before: 6 });
+                }
+                pace_toks.push(HudToken::Text { text: "  -.-".to_owned(), tone: Tone::Dim, gap_before: 10 });
+                pace_toks.push(HudToken::Text { text: "ms".to_owned(), tone: Tone::Dim, gap_before: 0 });
+            }
+            const BAR_SPARK_SLOTS: usize = 36;
+            let ref_16 = ((16.667 / top_ms) * 255.0).clamp(0.0, 255.0) as u8;
+            pace_toks.push(HudToken::Spark {
+                bars: spark_bars,
+                slots: BAR_SPARK_SLOTS as u16,
+                ref_line: (top_ms >= 20.0).then_some(ref_16),
+                gap_before: 12,
+            });
+            let g_pace = HudGroup { tokens: pace_toks };
+
+            // Group 3: [XSX] [Resolution (scale) Upscaler FG HDR]
+            let g_pipe = HudGroup { tokens: pipe_toks };
+
+            // Group 4: [OS · Proton · Driver] (OS > CPU > GPU > RAM)
+            let g_os = os_group(s);
+
+            // Group 5: [Hardware + Paired Live Stats in exact CPU > GPU > RAM order]
+            // Dot gap = 15 + 3 + 15 = 33px > max 1-digit internal label->value gap (6 + 24 = 30px)
+            // so every percentage stays visually bound to its own hardware label!
+            let mut hw_toks = Vec::new();
+            // CPU: `9800X3D  49%` (`%` dimmed)
+            hw_toks.push(HudToken::Text { text: ascii_clean(&s.cpu_short), tone: Tone::Dim, gap_before: 0 });
+            if !cpu_busy.is_nan() {
+                hw_toks.push(HudToken::Text { text: format!("{cpu_busy:>3.0}"), tone: Tone::Heading, gap_before: 6 });
+                hw_toks.push(HudToken::Text { text: "%".to_owned(), tone: Tone::Dim, gap_before: 0 });
+            }
+            // GPU: `· RX 9070 XT 100%  VRAM 11.8/13.6G  PCIe 5.0x8 [SAM]  BUS  1.9G/s`
+            hw_toks.push(HudToken::Dot { gap_before: 15 });
+            hw_toks.push(HudToken::Text { text: ascii_clean(&s.gpu_short), tone: Tone::Dim, gap_before: 15 });
+            if !gpu_busy.is_nan() {
+                hw_toks.push(HudToken::Text { text: format!("{gpu_busy:>3.0}"), tone: Tone::Heading, gap_before: 6 });
+                hw_toks.push(HudToken::Text { text: "%".to_owned(), tone: Tone::Dim, gap_before: 0 });
+            }
+            if let Some((used, budget)) = vram {
+                let over = used > budget;
+                hw_toks.push(HudToken::Text { text: "VRAM".to_owned(), tone: Tone::Dim, gap_before: 12 });
+                hw_toks.push(HudToken::Text {
+                    text: format!("{:>4.1}", gb(used)),
+                    tone: if over { Tone::Fixed } else { Tone::Heading },
+                    gap_before: 6,
+                });
+                hw_toks.push(HudToken::Text {
+                    text: format!("/{:>4.1}G", gb(budget)),
+                    tone: Tone::Dim,
+                    gap_before: 0,
+                });
+            }
+            if let Some(l) = link {
+                let deg = pcie_is_degraded(s, l);
+                hw_toks.push(HudToken::Text { text: "PCIe".to_owned(), tone: Tone::Dim, gap_before: 12 });
+                hw_toks.push(HudToken::Text {
+                    text: l.format(),
+                    tone: if deg { Tone::Fixed } else { Tone::Rgb(CYAN) },
+                    gap_before: 6,
+                });
+            }
+            if let Some(pill) = rebar_pill(s.rebar, 6) {
+                hw_toks.push(pill);
+            }
+            if !bus_gb.is_nan() {
+                let (val, unit) = format_bus_rate_parts(bus_gb);
+                hw_toks.push(HudToken::Text { text: "BUS".to_owned(), tone: Tone::Dim, gap_before: 12 });
+                hw_toks.push(HudToken::Text { text: val, tone: Tone::Rgb(CYAN), gap_before: 6 });
+                hw_toks.push(HudToken::Text { text: unit.to_owned(), tone: Tone::Dim, gap_before: 0 });
+            }
+            // RAM: `· DDR5-6400  7.6/64G`
+            hw_toks.push(HudToken::Dot { gap_before: 15 });
+            let ram_label = s.ram_spec.as_deref().unwrap_or("RAM");
+            hw_toks.push(HudToken::Text { text: ascii_clean(ram_label), tone: Tone::Dim, gap_before: 15 });
+            hw_toks.push(HudToken::Text { text: format!("{:>4.1}", gb(ram_used)), tone: Tone::Heading, gap_before: 6 });
+            if s.ram_total > 0 {
+                hw_toks.push(HudToken::Text {
+                    text: format!("/{}G", physical_ram_gb(s.ram_total)),
+                    tone: Tone::Dim,
+                    gap_before: 0,
+                });
+            } else {
+                hw_toks.push(HudToken::Text { text: "G".to_owned(), tone: Tone::Dim, gap_before: 0 });
+            }
+            let g_hw = HudGroup { tokens: hw_toks };
+
+            let g_sess = HudGroup {
+                tokens: vec![HudToken::Text {
+                    text: format_session(session_secs),
+                    tone: Tone::Dim,
+                    gap_before: 0,
+                }],
+            };
+
+            Panel {
+                columns: 120,
+                rows: vec![Row {
+                    band: Band::HudBar {
+                        groups: vec![g_brand, g_pace, g_pipe, g_os, g_hw, g_sess],
+                        right: Vec::new(),
+                    },
+                    spans: Vec::new(),
+                }],
+            }
+        }
+
+        /// Pure builder for Stages 2 & 3 Static Specs Top Bar (used by both production and unit tests).
+        pub(super) fn build_specs_bar(
+            build: &str,
+            pipe_toks: Vec<HudToken>,
+            s: &specs::Specs,
+            link: Option<specs::PcieLink>,
+            session_secs: u64,
+        ) -> Panel {
+            let g_brand = brand_group(build);
+            let g_pipe = HudGroup { tokens: pipe_toks };
+            let g_os = os_group(s);
+
+            // Hardware in exact CPU > GPU > RAM order (label-first, consistent with Stage 1!)
+            let mut hw_toks = Vec::new();
+            hw_toks.push(HudToken::Text { text: ascii_clean(&s.cpu_short), tone: Tone::Heading, gap_before: 0 });
+            if s.cpu_threads > 0 {
+                hw_toks.push(HudToken::Text {
+                    text: format!("({}T)", s.cpu_threads),
+                    tone: Tone::Dim,
+                    gap_before: 6,
+                });
+            }
+            hw_toks.push(HudToken::Dot { gap_before: 14 });
+            hw_toks.push(HudToken::Text { text: ascii_clean(&s.gpu_short), tone: Tone::Heading, gap_before: 14 });
+            if s.gpu_vram_gb > 0 {
+                hw_toks.push(HudToken::Text { text: "VRAM".to_owned(), tone: Tone::Dim, gap_before: 12 });
+                hw_toks.push(HudToken::Text {
+                    text: format!("{}G", s.gpu_vram_gb),
+                    tone: Tone::Text,
+                    gap_before: 6,
+                });
+            }
+            if let Some(l) = link {
+                let deg = pcie_is_degraded(s, l);
+                let text = if deg && let Some(m) = s.pcie_max {
+                    format_pcie_degraded(l, m)
+                } else {
+                    l.format()
+                };
+                hw_toks.push(HudToken::Text { text: "PCIe".to_owned(), tone: Tone::Dim, gap_before: 12 });
+                hw_toks.push(HudToken::Text {
+                    text,
+                    tone: if deg { Tone::Fixed } else { Tone::Rgb(CYAN) },
+                    gap_before: 6,
+                });
+            }
+            if let Some(pill) = rebar_pill(s.rebar, 6) {
+                hw_toks.push(pill);
+            }
+            if s.ram_total > 0 || s.ram_spec.is_some() {
+                hw_toks.push(HudToken::Dot { gap_before: 14 });
+                let ram_label = s.ram_spec.as_deref().unwrap_or("RAM");
+                hw_toks.push(HudToken::Text { text: ascii_clean(ram_label), tone: Tone::Heading, gap_before: 14 });
+                if s.ram_total > 0 {
+                    hw_toks.push(HudToken::Text {
+                        text: format!("{}G", physical_ram_gb(s.ram_total)),
+                        tone: Tone::Dim,
+                        gap_before: 8,
+                    });
+                }
+            }
+            let g_hw = HudGroup { tokens: hw_toks };
+
+            let g_sess = HudGroup {
+                tokens: vec![HudToken::Text {
+                    text: format_session(session_secs),
+                    tone: Tone::Dim,
+                    gap_before: 0,
+                }],
+            };
+
+            Panel {
+                columns: 120,
+                rows: vec![Row {
+                    band: Band::HudBar {
+                        groups: vec![g_brand, g_pipe, g_os, g_hw, g_sess],
+                        right: Vec::new(),
+                    },
+                    spans: Vec::new(),
+                }],
+            }
+        }
+
+        /// Stage 1 (`F9 x 1`, Default): Single-row grouped bar in exact user order.
+        fn stage1_bar(&self) -> Panel {
+            let s = specs::get();
+            let build = crate::host::build_name().unwrap_or("unknown");
+            let (avg_fps, avg_ms, fg_fps) = self.current_pacing();
+            let (spark_bars, top_ms) = self.scaled_bars(36);
+            let (pipe_toks, _) = pipeline_tokens(false);
+            let cpu_busy = f32::from_bits(CPU_BUSY.load(Ordering::Relaxed));
+            let gpu_busy = f32::from_bits(GPU_BUSY.load(Ordering::Relaxed));
+            let vram = crate::host::host()
+                .and_then(|h| h.video_memory_groups())
+                .map(|g| (g[0][1], g[0][0]));
+            let link = specs::live_pcie(s);
+            let bus_gb = f32::from_bits(BUS_GB_S.load(Ordering::Relaxed));
+            let ram_used = crate::host::private_resident();
+            Self::build_stage1_bar(
+                build,
+                avg_fps,
+                avg_ms,
+                fg_fps,
+                spark_bars,
+                top_ms,
+                pipe_toks,
+                s,
+                cpu_busy,
+                gpu_busy,
+                vram,
+                link,
+                bus_gb,
+                ram_used,
+                session_elapsed_secs(),
+            )
+        }
+
+        /// Stages 2 & 3 Top Bar: compact static identity (1 Hz refresh for session clock).
+        fn specs_bar(&self, pipe_toks: Vec<HudToken>, session_secs: u64) -> Panel {
+            let s = specs::get();
+            let build = crate::host::build_name().unwrap_or("unknown");
+            Self::build_specs_bar(build, pipe_toks, s, specs::live_pcie(s), session_secs)
+        }
+
+        /// Standard (`full = false`) or Full (`full = true`) corner telemetry card.
+        fn telemetry_card(&self, full: bool) -> Panel {
+            let cols = CARD_COLUMNS;
+            let s = specs::get();
+            let mut rows = Vec::new();
+
+            // 1. Head row: big FPS + (FG) + fps + ms.
+            let (avg_fps, avg_ms, fg_fps) = self.current_pacing();
+            let mut head = Vec::new();
+            if let (Some(fps), Some(ms)) = (avg_fps, avg_ms) {
+                let rate = format!("{fps:.0}");
+                let mut after = rate.chars().count() as u16 * 2 + 1;
+                head.push(span(0, rate, Tone::Heading));
+                if let Some(fg) = fg_fps {
+                    let fg_s = format!("({fg:.0})");
+                    let w = fg_s.chars().count() as u16;
+                    head.push(span(after, fg_s, Tone::Now));
+                    after += w + 1;
+                }
+                head.push(span(after, "fps", Tone::Dim));
+                head.push(right(cols, format!("{ms:.1} ms"), Tone::Value));
+            } else {
+                head.push(span(0, "-", Tone::Dim));
+                head.push(span(3, "fps", Tone::Dim));
+            }
+            rows.push(Row { band: Band::Head, spans: head });
+
+            // 2. Frametime graph with 16.6ms reference hairline.
+            let (bars, top_ms) = self.scaled_bars(GRAPH);
+            let ref_16 = ((16.667 / top_ms) * 255.0).clamp(0.0, 255.0) as u8;
             rows.push(Row {
-                band: Band::Bars(bars),
+                band: Band::Graph {
+                    bars,
+                    ref_line: (top_ms >= 20.0).then_some(ref_16),
+                    ref_label: Some("16.6ms"),
+                },
                 spans: Vec::new(),
             });
-            // The last minute's frames: the slowest hundredth and the
-            // slowest thousandth of them, each as the mean of those
-            // frames' times (at least one frame), and the longest.
+
+            // 3. 1-minute lows (always full 3 rows in both Standard and Full!).
             let mut slowest: Vec<f32> = self.minute.iter().copied().collect();
             slowest.sort_by(|a, b| b.total_cmp(a));
             let low = |share: f32| {
@@ -360,44 +1757,441 @@ mod sampler {
                 slowest[..k].iter().sum::<f32>() / k as f32
             };
             if slowest.len() >= LOWS_LEAST {
-                rows.push(line("1% low", rate_and_time(low(0.01)), Tone::Value));
-                rows.push(line("0.1% low", rate_and_time(low(0.001)), Tone::Value));
-                rows.push(line("longest", rate_and_time(slowest[0]), Tone::Dim));
+                rows.push(line(cols, "1% low", rate_and_time(low(0.01)), Tone::Heading));
+                rows.push(line(cols, "0.1% low", rate_and_time(low(0.001)), Tone::Text));
+                rows.push(line(cols, "longest", rate_and_time(slowest[0]), Tone::Value));
             } else {
                 for label in ["1% low", "0.1% low", "longest"] {
-                    rows.push(line(label, "-", Tone::Dim));
+                    rows.push(line(cols, label, "-", Tone::Dim));
                 }
             }
-            // The card's last second, from the frame line.
-            let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
-            if !busy.is_nan() {
-                rows.push(line("GPU", format!("{busy:.0}%  {copied:.0} MB/frame"), Tone::Value));
-            }
-            // Memory: the process's private memory in the PC's physical
-            // memory (`crate::host::private_resident`); the card's own memory in
-            // use, the target the layer aims to stay under
-            // (`crate::cardmem`) and the budget, then that memory by the
-            // layer's pools ([`memory`]); and the PC's memory shared with
-            // the card once it is used.
-            rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
-            if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
-                let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
-                let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
-                rows.push(line("VRAM", format!("{:.1} / {:.1} / {:.1} GB", gb(g[0][1]), gb(target), gb(g[0][0])), over(g[0])));
-                memory(&mut rows, g[0][0], g[0][1]);
-                if g[1][1] >= 1 << 29 {
-                    rows.push(line("shared", format!("{:.1} / {:.1} GB", gb(g[1][1]), gb(g[1][0])), over(g[1])));
+
+            rows.push(rule());
+
+            // 4. Hardware utilization paired with concise component names.
+            let cpu_busy = f32::from_bits(CPU_BUSY.load(Ordering::Relaxed));
+            let gpu_busy = f32::from_bits(GPU_BUSY.load(Ordering::Relaxed));
+            let hw_label = fit(&format!("{} / {}", s.cpu_short, s.gpu_tiny), 18);
+            let cpu_s = if cpu_busy.is_nan() { "-".to_owned() } else { format!("{cpu_busy:.0}%") };
+            let gpu_s = if gpu_busy.is_nan() { "-".to_owned() } else { format!("{gpu_busy:.0}%") };
+            let hw_val = if full && let Some(mclk) = specs::live_mclk_mhz() {
+                format!("{cpu_s} / {gpu_s} {mclk}MHz")
+            } else {
+                format!("{cpu_s} / {gpu_s}")
+            };
+            rows.push(line(cols, &hw_label, hw_val, Tone::Heading));
+
+            // 5. PCIe bus throughput + link/SAM/readback.
+            let bus_gb = f32::from_bits(BUS_GB_S.load(Ordering::Relaxed));
+            let burst_gb = f32::from_bits(BURST_GB_S.load(Ordering::Relaxed));
+            let copy_mb = f32::from_bits(COPY_MB.load(Ordering::Relaxed));
+            let back_mb = f32::from_bits(BACK_MB.load(Ordering::Relaxed));
+            let link_opt = specs::live_pcie(s);
+            let link_deg = link_opt.is_some_and(|l| pcie_is_degraded(s, l));
+
+            if full {
+                if !bus_gb.is_nan() {
+                    let rate_s = format_bus_rate(bus_gb, true);
+                    let mpf_s = format_mb_per_frame(copy_mb);
+                    let up_val = if !burst_gb.is_nan() {
+                        format!("{rate_s} {burst_gb:.1}b {mpf_s}")
+                    } else {
+                        format!("{rate_s} {mpf_s}")
+                    };
+                    rows.push(line(cols, "PCIe up", up_val, Tone::Rgb(CYAN)));
                 }
+                let link_s = link_opt.map_or_else(|| "-".to_owned(), specs::PcieLink::format);
+                let rb_s = match s.rebar {
+                    RebarState::Sam => " SAM",
+                    RebarState::Rebar => " ReBAR",
+                    RebarState::Off => " No ReBAR",
+                    RebarState::Unknown => "",
+                };
+                let dn_s = if !back_mb.is_nan() && back_mb >= 0.05 {
+                    format!(" {back_mb:.1}M/f dn")
+                } else {
+                    String::new()
+                };
+                let link_tone = if link_deg || s.rebar == RebarState::Off {
+                    Tone::Fixed
+                } else {
+                    Tone::Now
+                };
+                rows.push(line(cols, "PCIe link", format!("{link_s}{rb_s}{dn_s}"), link_tone));
+            } else if !bus_gb.is_nan() {
+                let pcie_lbl = match (link_opt, s.rebar) {
+                    (Some(l), RebarState::Sam) => format!("PCIe {} SAM", l.format()),
+                    (Some(l), RebarState::Rebar) => format!("PCIe {} ReBAR", l.format()),
+                    (Some(l), RebarState::Off) => format!("PCIe {} NoRB", l.format()),
+                    (Some(l), RebarState::Unknown) => format!("PCIe {}", l.format()),
+                    (None, _) => "PCIe bus".to_owned(),
+                };
+                let rate_s = format_bus_rate(bus_gb, false);
+                let bus_val = if !burst_gb.is_nan() {
+                    format!("{rate_s}  {burst_gb:.1}b")
+                } else {
+                    rate_s
+                };
+                rows.push(line(
+                    cols,
+                    &fit(&pcie_lbl, 18),
+                    bus_val,
+                    if link_deg { Tone::Fixed } else { Tone::Rgb(CYAN) },
+                ));
             }
-            // Host pipelines made and loaded so far; and, while any is being
-            // made, those being made now and those queued behind them (the
-            // queue's count holds both).
+
+            // 6. VRAM + stacked DualMeter (+ compact 2-column pool grid in Full mode) [CPU > GPU > RAM order].
+            let vmem = crate::host::host().and_then(|h| h.video_memory_groups());
+            if let Some(g) = vmem {
+                let budget = g[0][0];
+                let used = g[0][1];
+                let target = crate::cardmem::figures().map_or(budget, |f| f.target());
+                let over = used > budget;
+                let vram_tone = if over { Tone::Fixed } else { Tone::Value };
+                if full {
+                    rows.push(line(
+                        cols,
+                        "VRAM",
+                        format!("{:.1} / {:.1}t / {:.1}G", gb(used), gb(target), gb(budget)),
+                        vram_tone,
+                    ));
+                } else {
+                    rows.push(line(cols, "VRAM", format!("{:.1} / {:.1} GB", gb(used), gb(budget)), vram_tone));
+                }
+                push_vram_meter(&mut rows, budget, target, used, full);
+            }
+
+            // 7. RAM (and shared memory in Full mode) [CPU > GPU > RAM order].
+            let ram_used = crate::host::private_resident();
+            let ram_lbl = s.ram_spec.as_deref().unwrap_or("RAM");
+            if full && let Some(g) = vmem && g[1][1] >= 64 << 20 {
+                let ram_val = if s.ram_total > 0 {
+                    format!("{:.1}/{}G  {:.1}G sh", gb(ram_used), physical_ram_gb(s.ram_total), gb(g[1][1]))
+                } else {
+                    format!("{:.1}G  {:.1}G sh", gb(ram_used), gb(g[1][1]))
+                };
+                rows.push(line(cols, &format!("{ram_lbl} / Sh"), ram_val, Tone::Text));
+            } else {
+                let ram_val = if s.ram_total > 0 {
+                    format!("{:.1} / {} GB", gb(ram_used), physical_ram_gb(s.ram_total))
+                } else {
+                    format!("{:.1} GB", gb(ram_used))
+                };
+                rows.push(line(cols, ram_lbl, ram_val, Tone::Text));
+            }
+
+            rows.push(rule());
+
+            // 8. Pipelines + live compile queue.
             let [made, loaded, making, waiting] = crate::pipeline::host_counts();
-            rows.push(line("pipelines", format!("{}", made + loaded), Tone::Value));
             if waiting > 0 {
-                rows.push(line("compiling", format!("{making} now, {} queued", waiting.saturating_sub(making)), Tone::Fixed));
+                rows.push(line(
+                    cols,
+                    "Pipelines",
+                    format!("{}  {making}/{} comp", made + loaded, waiting),
+                    Tone::Fixed,
+                ));
+            } else {
+                rows.push(line(cols, "Pipelines", format!("{}", made + loaded), Tone::Dim));
             }
-            Panel { columns: COLUMNS, rows }
+
+            Panel { columns: cols, rows }
         }
+    }
+
+    fn push_vram_meter(rows: &mut Vec<Row>, budget: u64, target: u64, used: u64, pool_grid: bool) {
+        let a = crate::hostmem::now();
+        let mut parts: Vec<(&'static str, u64, [u8; 3])> = a
+            .largest(Place::Card)
+            .into_iter()
+            .map(|(p, bytes)| (short_pool_name(p), bytes, pool_colour(p)))
+            .collect();
+        if a.free[Place::Card as usize] > 0 {
+            parts.push(("free", a.free[Place::Card as usize], FREE_COL));
+        }
+        parts.sort_by_key(|&(_, bytes, _)| std::cmp::Reverse(bytes));
+        let named = a.total(Place::Card);
+        let unnamed = used.saturating_sub(named);
+        let scale = budget.max(used).max(named).max(target).max(1);
+        let share = |bytes: u64| (u128::from(bytes) * u128::from(u16::MAX) / u128::from(scale)) as u16;
+        let stacked = parts
+            .iter()
+            .map(|&(_, bytes, c)| (share(bytes), c))
+            .chain((unnamed > 0).then_some((share(unnamed), UNNAMED_COL)))
+            .collect();
+        rows.push(Row {
+            band: Band::DualMeter {
+                parts: stacked,
+                target: (target > 0 && target != budget).then(|| share(target)),
+                budget: Some(share(budget)),
+                thick: 5,
+            },
+            spans: Vec::new(),
+        });
+        if !pool_grid {
+            return;
+        }
+        if unnamed > 0 {
+            let at = parts.iter().position(|p| p.1 < unnamed).unwrap_or(parts.len());
+            parts.insert(at, ("unnamed", unnamed, UNNAMED_COL));
+        }
+        let small: u64 = parts.iter().filter(|p| p.1 < ROW_LEAST).map(|p| p.1).sum();
+        parts.retain(|p| p.1 >= ROW_LEAST);
+        if small > 0 {
+            parts.push(("other", small, OTHER_COL));
+        }
+        for pair in parts.chunks(2) {
+            let left = (pair[0].0, short_size(pair[0].1), pair[0].2);
+            let right = pair.get(1).map(|p| (p.0, short_size(p.1), p.2));
+            rows.push(Row { band: Band::PoolRow { left, right }, spans: Vec::new() });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mode_cycles_in_order() {
+        assert_eq!(Mode::Off.next(), Mode::Bar);
+        assert_eq!(Mode::Bar.next(), Mode::Standard);
+        assert_eq!(Mode::Standard.next(), Mode::Full);
+        assert_eq!(Mode::Full.next(), Mode::Off);
+    }
+
+    #[test]
+    fn env_parsing_maps_bar_as_default_enabled() {
+        assert_eq!(Mode::from_env(""), Mode::Off);
+        assert_eq!(Mode::from_env("0"), Mode::Off);
+        assert_eq!(Mode::from_env("off"), Mode::Off);
+        assert_eq!(Mode::from_env("1"), Mode::Bar);
+        assert_eq!(Mode::from_env("bar"), Mode::Bar);
+        assert_eq!(Mode::from_env("compact"), Mode::Bar);
+        assert_eq!(Mode::from_env("standard"), Mode::Standard);
+        assert_eq!(Mode::from_env("FULL"), Mode::Full);
+    }
+
+    #[test]
+    fn bar_edge_and_corner_movement_do_not_loop() {
+        assert_eq!(BarEdge::Top.step(Direction::Up), BarEdge::Top);
+        assert_eq!(BarEdge::Top.step(Direction::Down), BarEdge::Bottom);
+        assert_eq!(BarEdge::Bottom.step(Direction::Down), BarEdge::Bottom);
+        assert_eq!(BarEdge::Bottom.step(Direction::Up), BarEdge::Top);
+
+        assert_eq!(BarAlign::Left.step(Direction::Left), BarAlign::Left);
+        assert_eq!(BarAlign::Left.step(Direction::Right), BarAlign::Center);
+        assert_eq!(BarAlign::Center.step(Direction::Right), BarAlign::Right);
+        assert_eq!(BarAlign::Right.step(Direction::Right), BarAlign::Right);
+        assert_eq!(BarAlign::Right.step(Direction::Left), BarAlign::Center);
+        assert_eq!(BarAlign::Center.step(Direction::Left), BarAlign::Left);
+
+        assert_eq!(Corner::TopLeft.step(Direction::Left), Corner::TopLeft);
+        assert_eq!(Corner::TopLeft.step(Direction::Up), Corner::TopLeft);
+        assert_eq!(Corner::TopLeft.step(Direction::Right), Corner::TopRight);
+        assert_eq!(Corner::TopLeft.step(Direction::Down), Corner::BottomLeft);
+        assert_eq!(Corner::BottomRight.step(Direction::Right), Corner::BottomRight);
+        assert_eq!(Corner::BottomRight.step(Direction::Down), Corner::BottomRight);
+        assert_eq!(Corner::BottomRight.step(Direction::Left), Corner::BottomLeft);
+        assert_eq!(Corner::BottomRight.step(Direction::Up), Corner::TopRight);
+    }
+
+    #[test]
+    fn hardware_and_pcie_parsers_format_concisely() {
+        assert_eq!(specs::short_cpu_name("AMD Ryzen 7 9800X3D 8-Core Processor"), "9800X3D");
+        assert_eq!(specs::short_cpu_name("13th Gen Intel(R) Core(TM) i9-13900K CPU @ 3.00GHz"), "i9-13900K");
+        assert_eq!(specs::clean_gpu_name("AMD Radeon RX 9070 XT (RADV GFX1201)"), "RX 9070 XT");
+        assert_eq!(specs::clean_gpu_driver("Mesa 26.3.1-arch3.5"), "Mesa 26.3.1");
+        assert_eq!(specs::clean_proton_name("1740123456 proton-cachyos-10.0-20260401-slr-x86_64"), "Proton 10");
+        assert_eq!(specs::clean_proton_name("cachyos-11.0-20260501-slr-x86_64"), "Proton 11");
+        assert_eq!(specs::clean_proton_name("Proton - Experimental"), "Proton Exp");
+        let parsed = specs::parse_host_pcie("32.0x8|32.0x16|1").unwrap();
+        assert_eq!(parsed.0.unwrap().format(), "5.0x8");
+        assert_eq!(parsed.1.unwrap().format(), "5.0x16");
+        assert_eq!(parsed.2, Some(true));
+        assert_eq!(
+            specs::parse_active_dpm_pcie("0: 2.5GT/s, x8 250Mhz\n2: 32.0GT/s, x8 1143Mhz *\n")
+                .unwrap()
+                .format(),
+            "5.0x8"
+        );
+        assert_eq!(specs::parse_active_mclk("0: 96Mhz\n5: 1258Mhz *\n"), Some(1258));
+        assert_eq!(sampler::physical_ram_gb((60.4 * (1u64 << 30) as f64) as u64), 64);
+        assert_eq!(sampler::format_bus_rate(1.24, true), "1.2G/s");
+        assert_eq!(sampler::format_bus_rate(0.32, true), "320M/s");
+        assert_eq!(sampler::format_bus_rate(0.32, false), "320 MB/s");
+        assert_eq!(sampler::format_bus_rate_parts(1.92), (" 1.9".to_owned(), "G/s"));
+        assert_eq!(sampler::format_bus_rate_parts(12.4), ("12.4".to_owned(), "G/s"));
+        assert_eq!(sampler::format_bus_rate_parts(0.32), (" 320".to_owned(), "M/s"));
+        assert_eq!(sampler::format_bus_rate_parts(0.018), ("  18".to_owned(), "M/s"));
+        assert_eq!(
+            sampler::format_pcie_degraded(
+                specs::PcieLink { gen_x10: 50, width: 8 },
+                specs::PcieLink { gen_x10: 50, width: 16 },
+            ),
+            "5.0 x8/16"
+        );
+        assert_eq!(sampler::format_session(2538), "00:42:18");
+    }
+
+    #[test]
+    fn bar_tabular_slots_have_zero_horizontal_jitter() {
+        use super::super::{Band, HudToken, Panel, Tone, hud_bar_natural_width, raster_bar_for_test};
+
+        let test_specs = specs::Specs {
+            cpu_short: "9800X3D".to_owned(),
+            cpu_threads: 16,
+            gpu_short: "RX 9070 XT".to_owned(),
+            gpu_tiny: "9070 XT".to_owned(),
+            gpu_vram_gb: 16,
+            ram_total: (60.4 * (1u64 << 30) as f64) as u64,
+            ram_spec: Some("DDR5-6400".to_owned()),
+            os_distro: "CachyOS 7.3".to_owned(),
+            proton: Some("Proton 11".to_owned()),
+            gpu_driver: Some("Mesa 26.3.1".to_owned()),
+            pcie_init: Some(specs::PcieLink { gen_x10: 50, width: 8 }),
+            pcie_max: Some(specs::PcieLink { gen_x10: 50, width: 16 }),
+            rebar: specs::RebarState::Sam,
+        };
+        let bars: Vec<(u8, Tone)> = (0..36)
+            .map(|i| {
+                let h = if i == 11 {
+                    235
+                } else if i == 24 {
+                    175
+                } else {
+                    105 + ((i * 17) % 35) as u8
+                };
+                let tone = if i == 11 {
+                    Tone::Rgb([239, 68, 68])
+                } else if i == 24 {
+                    Tone::Rgb([245, 158, 11])
+                } else {
+                    Tone::Rgb([102, 102, 118])
+                };
+                (h, tone)
+            })
+            .collect();
+        let make_pipe = |scale: &str| -> Vec<HudToken> {
+            vec![
+                HudToken::Pill {
+                    text: "XSX".to_owned(),
+                    fg: [250, 250, 250],
+                    bg: [20, 12, 17],
+                    border: [60, 32, 44],
+                    gap_before: 0,
+                },
+                HudToken::Text { text: "4K".to_owned(), tone: Tone::Heading, gap_before: 12 },
+                HudToken::Text { text: scale.to_owned(), tone: Tone::Dim, gap_before: 6 },
+                HudToken::Dot { gap_before: 12 },
+                HudToken::Text { text: "FSR 4.1.2".to_owned(), tone: Tone::Later, gap_before: 12 },
+                HudToken::Dot { gap_before: 12 },
+                HudToken::Text { text: "FG2x 4.0.2".to_owned(), tone: Tone::Now, gap_before: 12 },
+                HudToken::Dot { gap_before: 12 },
+                HudToken::Text { text: "HDR10 PsychoV".to_owned(), tone: Tone::Rgb([232, 226, 206]), gap_before: 12 },
+            ]
+        };
+
+        let gib = |v: f64| (v * (1u64 << 30) as f64) as u64;
+        let low = sampler::Sampler::build_stage1_bar(
+            "5033284-dirty",
+            Some(9.0),
+            Some(9.4),
+            Some(18.0),
+            bars.clone(),
+            36.0,
+            make_pipe("(1440p)"),
+            &test_specs,
+            8.0,
+            9.0,
+            Some((gib(4.2), gib(13.6))),
+            test_specs.pcie_init,
+            0.32,
+            gib(7.6),
+            312,
+        );
+        let mid = sampler::Sampler::build_stage1_bar(
+            "5033284-dirty",
+            Some(34.0),
+            Some(29.4),
+            Some(68.0),
+            bars.clone(),
+            36.0,
+            make_pipe("(1440p)"),
+            &test_specs,
+            49.0,
+            98.0,
+            Some((gib(11.8), gib(13.6))),
+            test_specs.pcie_init,
+            1.9,
+            gib(8.4),
+            312,
+        );
+        let high = sampler::Sampler::build_stage1_bar(
+            "5033284-dirty",
+            Some(120.0),
+            Some(102.4),
+            Some(240.0),
+            bars,
+            36.0,
+            make_pipe("(1440p)"),
+            &test_specs,
+            100.0,
+            100.0,
+            Some((gib(13.5), gib(13.6))),
+            test_specs.pcie_init,
+            12.4,
+            gib(16.4),
+            312,
+        );
+
+        let width_of = |p: &Panel| match &p.rows[0].band {
+            Band::HudBar { groups, right } => hud_bar_natural_width(groups, right),
+            _ => unreachable!(),
+        };
+        assert_eq!(width_of(&low), width_of(&mid));
+        assert_eq!(width_of(&mid), width_of(&high));
+
+        if let Ok(dir) = std::env::var("LARP_DUMP_BAR_DIR") {
+            let dump = |name: &str, p: &Panel| {
+                let pic = raster_bar_for_test(p, 1.0);
+                let mut buf = format!("P6\n{} {}\n255\n", pic.width, pic.height).into_bytes();
+                buf.reserve(pic.pixels.len() * 3);
+                for [r, g, b] in pic.pixels {
+                    buf.extend_from_slice(&[r, g, b]);
+                }
+                let _ = std::fs::write(format!("{dir}/{name}.ppm"), buf);
+            };
+            dump("stage1_low", &low);
+            dump("stage1_mid", &mid);
+            dump("stage1_high", &high);
+
+            let specs = sampler::Sampler::build_specs_bar(
+                "5033284-dirty",
+                make_pipe("(2560x1440)"),
+                &test_specs,
+                test_specs.pcie_init,
+                312,
+            );
+            dump("stage2_specs", &specs);
+        }
+    }
+
+    #[test]
+    fn scale_steps_clamp_and_reset() {
+        reset_scale();
+        assert_eq!(scale_percent(), 100);
+        assert_eq!(step_scale(1), 113);
+        assert_eq!(step_scale(1), 125);
+        for _ in 0..20 {
+            step_scale(1);
+        }
+        assert_eq!(scale_percent(), 200);
+        for _ in 0..30 {
+            step_scale(-1);
+        }
+        assert_eq!(scale_percent(), 50);
+        reset_scale();
+        assert_eq!(scale_percent(), 100);
     }
 }

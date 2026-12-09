@@ -291,6 +291,28 @@ fn fsr_version() -> String {
     })
 }
 
+/// Active frame-generation summary for the overlay: `(generator, multiplier, fsr_version)`.
+/// Returns `None` while frame generation is inactive.
+pub(crate) fn fg_summary() -> Option<(Generator, u32, Option<String>)> {
+    let each = generated_each();
+    if each == 0 {
+        return None;
+    }
+    let generator = running()?;
+    let ver = match generator {
+        Generator::Fsr => {
+            let raw = fsr_version();
+            let clean = raw
+                .trim_end_matches(" (offered)")
+                .trim_end_matches(" *")
+                .trim();
+            (!clean.is_empty() && clean != "?").then(|| clean.to_owned())
+        }
+        Generator::Dlss => None,
+    };
+    Some((generator, each + 1, ver))
+}
+
 /// What was asked for.
 fn asked() -> u32 {
     ASKED.load(Relaxed)
