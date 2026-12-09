@@ -2109,6 +2109,15 @@ macro_rules! once {
     }};
 }
 
+/// Whether the vertex range `[first, first + count)` fits a buffer of `size`
+/// bytes at `stride` bytes per vertex. The sum is taken in u64: added in u32,
+/// `first + count` wraps, and a wrapped range would hand the GPU a tiny
+/// vertex span for a huge draw.
+fn vertices_fit(first: u32, count: u32, stride: u64, size: u64) -> bool {
+    let last = u64::from(first) + u64::from(count);
+    last.checked_mul(stride).is_some_and(|len| len <= size)
+}
+
 fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     let slot = slot as usize;
     if roots.len() <= slot {
@@ -6306,7 +6315,7 @@ impl State {
             let from = v.address + u64::from(first) * stride;
             if v.address == 0
                 || stride == 0
-                || u64::from(first + count) * stride > u64::from(v.size)
+                || !vertices_fit(first, count, stride, u64::from(v.size))
                 || crate::shadow::find(from, rects * 3 * stride).is_none()
             {
                 once!(slot, "rectangles: vertices outside their buffer, not drawn");
@@ -7320,5 +7329,22 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     {
         // SAFETY: an open list on a device that supports depth bounds.
         unsafe { l1.OMSetDepthBounds(min, max) };
+    }
+}
+
+#[cfg(test)]
+mod vertex_range_tests {
+    use super::vertices_fit;
+
+    /// Added in u32, a near-max `first` plus a small `count` wraps to a small
+    /// range that passes the size check: the sum must be taken in u64.
+    #[test]
+    fn a_range_that_wraps_in_u32_does_not_fit() {
+        let (first, count, stride, size) = (0xFFFF_FFF0u32, 0x20u32, 4u64, 4096u64);
+        assert_eq!(u64::from(first.wrapping_add(count)) * stride, 64, "the u32 sum fits");
+        assert!(!vertices_fit(first, count, stride, size));
+        assert!(!vertices_fit(u32::MAX, u32::MAX, u64::MAX, u64::MAX), "a product that overflows does not fit");
+        assert!(vertices_fit(100, 300, 16, 6400), "a range that ends at the buffer's end fits");
+        assert!(!vertices_fit(100, 301, 16, 6400));
     }
 }
