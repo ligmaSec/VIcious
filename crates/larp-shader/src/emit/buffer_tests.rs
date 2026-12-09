@@ -190,6 +190,26 @@ pub(in crate::emit) mod gpu {
     /// `ResourceHeap` parameter; the body sets `s7`), for descriptors the
     /// body picks from it.
     fn build_cs(body: &[u32], heap: bool) -> HostShader {
+        build_cs_full(body, heap, None, |_| {})
+    }
+
+    /// [`build_cs`] with a second used-resource entry of the table at dword
+    /// `extra_view.0`, of kind `extra_view.1`, and `check` given the lowering.
+    fn build_cs_with_table_entry(
+        body: &[u32],
+        heap: bool,
+        extra_view: Option<(u32, ResourceType)>,
+        check: impl FnOnce(&lower::Lowered),
+    ) -> HostShader {
+        build_cs_full(body, heap, extra_view, check)
+    }
+
+    fn build_cs_full(
+        body: &[u32],
+        heap: bool,
+        extra_view: Option<(u32, ResourceType)>,
+        check: impl FnOnce(&lower::Lowered),
+    ) -> HostShader {
         let mut words = vec![s_mov_b32(5, 0x80)];
         words.extend_from_slice(&s_load_dwordx4(8, 4));
         for i in 0..4u8 {
@@ -236,6 +256,9 @@ pub(in crate::emit) mod gpu {
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
+        if let Some((table_offset_dwords, kind)) = extra_view {
+            native.used.push(UsedResource { table_offset_dwords, kind, ..native.used[0] });
+        }
         if heap {
             native.layout.push(RootParam {
                 root: RootType::ResourceHeap,
@@ -266,6 +289,7 @@ pub(in crate::emit) mod gpu {
             mesh_stride: 0,
         })
         .expect("lower");
+        check(&l);
         let shader = HostShader {
             stage: HwStage::Cs,
             dxil: l.dxil,
@@ -288,6 +312,38 @@ pub(in crate::emit) mod gpu {
             v.validate(&mut copy).expect("DXIL validation failed");
         }
         shader
+    }
+
+    #[test]
+    fn scalar_table_srv_reads_at_computed_offsets_take_a_bounded_view_by_hash() {
+        use super::super::by_hash::{Lowering, enter_lowering};
+
+        let mut descriptor = s_load_dwordx4(12, 4);
+        descriptor[1] |= 32; // table slot 1, entry 1
+        // s_buffer_load_dwordx2 s[16:17], s[12:15], immediate 8 or register s0.
+        for listed in [false, true] {
+            let _lowering = enter_lowering(Lowering {
+                bounded_scalar_reads: listed,
+                ..Lowering::default()
+            });
+            for (offset, computed) in [((125 << 25) | 8, false), (0, true)] {
+                let mut body = descriptor.to_vec();
+                body.extend([0xf424_0406, offset]);
+                body.push(vop1(0x001, 0, sgpr(17)));
+                build_cs_with_table_entry(&body, false, Some((8, ResourceType::Srv)), |lowered| {
+                    // Only a read the code places may pass the view's end, and only a
+                    // program `by_hash` names is bound by it: every other keeps the heap form.
+                    assert_eq!(
+                        lowered.slot_views.contains(&(1, 1)),
+                        listed && computed,
+                        "listed {listed}, computed {computed}"
+                    );
+                });
+                build_cs_with_table_entry(&body, false, Some((8, ResourceType::Cbv)), |lowered| {
+                    assert!(!lowered.slot_views.contains(&(1, 1)));
+                });
+            }
+        }
     }
 
     /// Stores `v1` to the buffer, then reads it back into `v0` with the
