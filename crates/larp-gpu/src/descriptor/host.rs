@@ -3742,7 +3742,7 @@ fn make_event_found(
             return None;
         }
     };
-    // (Made here if neither the texture thread nor a drain needed it yet;
+    // (Made here if neither a texture thread nor a drain needed it yet;
     // none: the host had no memory for it.)
     let Some(texture) = hosted.texture(crate::texevents::Maker::Slot) else {
         #[cfg(feature = "diagnostics")]
