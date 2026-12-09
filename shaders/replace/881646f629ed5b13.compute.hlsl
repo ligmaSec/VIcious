@@ -79,6 +79,8 @@
 //   after a far site reads past the record R[contribution + geometry] (the readers' [I]).
 // The rest is the translation as it came: every name is a number of the decompile.
 
+#include "traced_tmin.hlsli"
+
 static uint _914;
 static bool _31187;
 
@@ -2796,7 +2798,7 @@ void comp_main()
                         {
                             float3 rq_origin = float3(asfloat(_3392), asfloat(_3393), asfloat(_3394));
                             float3 rq_direction = float3(_1735, _1739, _1746);
-                            float rq_tmin = max(_3500, 0.0f);
+                            float rq_tmin = traced_tmin(_3500);
                             float rq_tmax = asfloat(1166016512u);
                             bool rq_hit = false;
                             float rq_t = 0.0f;
@@ -5342,7 +5344,7 @@ void comp_main()
                                 {
                                     float3 rq_origin = float3(asfloat(_10706), asfloat(_10707), asfloat(_10708));
                                     float3 rq_direction = float3(_8881, _8884, _8890);
-                                    float rq_tmin = max(_10808, 0.0f);
+                                    float rq_tmin = traced_tmin(_10808);
                                     float rq_tmax = asfloat(1166016512u);
                                     bool rq_hit = false;
                                     float rq_t = 0.0f;
@@ -8008,7 +8010,7 @@ void comp_main()
                         {
                             float3 rq_origin = float3(asfloat(_18091), asfloat(_18092), asfloat(_18093));
                             float3 rq_direction = float3(_16510, _16514, _16521);
-                            float rq_tmin = max(_18189, 0.0f);
+                            float rq_tmin = traced_tmin(_18189);
                             float rq_tmax = asfloat(1166016512u);
                             bool rq_hit = false;
                             float rq_t = 0.0f;
@@ -10538,7 +10540,7 @@ void comp_main()
                                 {
                                     float3 rq_origin = float3(asfloat(_25331), asfloat(_25332), asfloat(_25333));
                                     float3 rq_direction = float3(_23512, _23515, _23521);
-                                    float rq_tmin = max(_25433, 0.0f);
+                                    float rq_tmin = traced_tmin(_25433);
                                     float rq_tmax = asfloat(1166016512u);
                                     bool rq_hit = false;
                                     float rq_t = 0.0f;

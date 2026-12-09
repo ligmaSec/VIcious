@@ -171,8 +171,12 @@ struct Ready {
     device: ID3D12Device5,
     decode: Pass,
     positions: Pass,
-    /// The empty top level (built and run before anything could bind it).
+    /// The empty top level (built and run before anything could bind it). "Empty" for the
+    /// title: no ray hits it ([`make_empty`]).
     empty: ID3D12Resource,
+    /// The bottom level its one instance names, held for the process's life; `None` with
+    /// `LARP_RT_EMPTY_TOP=0` (a top level of no instances).
+    _empty_bottom: Option<ID3D12Resource>,
     /// The sites' counters (`larp_shader::emit::sites::RT_COUNTS` dwords), then the
     /// instance misses: written by shaders, read here.
     counts: ID3D12Resource,
@@ -252,7 +256,7 @@ fn make_ready() -> Option<Ready> {
     }
     let device = host.device.cast::<ID3D12Device5>().ok()?;
     let decode = pass(&host.device, "packed indices", DECODE, &DECODE_ROOT)?;
-    let positions = pass(&host.device, "quantised positions", POSITIONS, &DECODE_ROOT)?;
+    let positions = pass(&host.device, "quantised positions", POSITIONS, &POSITIONS_ROOT)?;
     let size = pool_bytes();
     let Some(copies) = make_copies(&host.device, size) else {
         tracing::warn!(
@@ -270,12 +274,13 @@ fn make_ready() -> Option<Ready> {
     crate::host::name(&counts, || "host ray tracing counts".into());
     // SAFETY: the mapping of a buffer of that many bytes.
     unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
-    let empty = make_empty(host, &device)?;
+    let (empty, _empty_bottom) = make_empty(host, &device)?;
     Some(Ready {
         device,
         decode,
         positions,
         empty,
+        _empty_bottom,
         counts,
         #[cfg(feature = "diagnostics")]
         counts_data: data as usize,
@@ -615,29 +620,125 @@ const X_WITHOUT: usize = 8;
 const X_ARRAYS_MOVED: usize = 9;
 static POS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
-/// The empty top level, built on a list of ours and run now.
-fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Option<ID3D12Resource> {
+/// `LARP_RT_EMPTY_TOP=0`: the empty top level has no instances ([`make_empty`]).
+fn empty_top_bare() -> bool {
+    std::env::var("LARP_RT_EMPTY_TOP").is_ok_and(|v| v.trim() == "0")
+}
+
+/// The empty top level, built on a list of ours and run now; and the bottom level it names.
+///
+/// "Empty" for the title, not for the card: one instance (mask 0xFF) of a bottom level of one
+/// triangle of 1 m, 17 000 km from the origin, far past any t max the title gives (the
+/// furthest known is CS_GatherAlphaVBuffer_WithFar's 10 km), so no ray hits it. A top level
+/// of no instances hung an RX 6650 XT (RDNA 2, `DXGI_ERROR_DEVICE_HUNG` ~2.6 s into the world
+/// in a build where every query traced it): the driver's walk of a structure with no root. A
+/// view shows it where the title's structure is not built yet ([`show`], [`structure`]).
+/// `LARP_RT_EMPTY_TOP=0` builds the top level of no instances, as before.
+fn make_empty(
+    host: &'static crate::host::Host,
+    device: &ID3D12Device5,
+) -> Option<(ID3D12Resource, Option<ID3D12Resource>)> {
+    let bare = empty_top_bare();
+    // The inputs, in memory of ours the card reads: the triangle's 3 vertices (36 bytes),
+    // then at 64 the instance (64 bytes, on 16).
+    let inputs_buffer = if bare { None } else { Some(host.shared_buffer(crate::hostmem::Pool::RayTracing, 128)?) };
+    // SAFETY: a live buffer.
+    let inputs_gpu = inputs_buffer.as_ref().map_or(0, |(b, _)| unsafe { b.GetGPUVirtualAddress() });
+    // Read by the bottom level's prebuild and build (through `bottom_inputs`) only.
+    let geometry = D3D12_RAYTRACING_GEOMETRY_DESC {
+        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+        Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+            Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                Transform3x4: 0,
+                IndexFormat: DXGI_FORMAT_UNKNOWN,
+                VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                IndexCount: 0,
+                VertexCount: 3,
+                IndexBuffer: 0,
+                VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: inputs_gpu, StrideInBytes: 12 },
+            },
+        },
+    };
+    let bottom_inputs = (!bare).then(|| D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+        Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+        NumDescs: 1,
+        DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: &geometry },
+        ..Default::default()
+    });
     let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+        NumDescs: u32::from(!bare),
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+            InstanceDescs: if bare { 0 } else { inputs_gpu + 64 },
+        },
         ..Default::default()
     };
     let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-    // SAFETY: plain inputs, no descriptions.
+    // SAFETY: plain inputs; the instance's address is only read by the build.
     unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+    let mut scratch_size = info.ScratchDataSizeInBytes;
+    let bottom = match &bottom_inputs {
+        Some(b) => {
+            let mut bottom_info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+            // SAFETY: inputs naming one geometry description that lives through the call.
+            unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(b, &mut bottom_info) };
+            scratch_size = scratch_size.max(bottom_info.ScratchDataSizeInBytes);
+            let made = buffer_in(
+                crate::heaps::Kind::CardSmall,
+                bottom_info.ResultDataMaxSizeInBytes,
+                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                "ray tracing structure",
+            )?;
+            crate::host::name(&made, || "host ray tracing: the empty top level's bottom level".into());
+            Some(made)
+        }
+        None => None,
+    };
     let structure = buffer_in(
         crate::heaps::Kind::CardSmall,
         info.ResultDataMaxSizeInBytes,
         D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
         "ray tracing structure",
     )?;
-    let scratch =
-        scratch_buffer(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?;
+    let scratch = scratch_buffer(scratch_size.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?;
     crate::host::name(&structure, || "host ray tracing: the empty top level".into());
+    if let (Some(bottom), Some(&(_, data))) = (&bottom, inputs_buffer.as_ref()) {
+        const FAR: f32 = 1.0e7;
+        let vertices: [f32; 9] = [FAR, -FAR, FAR, FAR + 1.0, -FAR, FAR, FAR, -FAR, FAR + 1.0];
+        let instance = D3D12_RAYTRACING_INSTANCE_DESC {
+            Transform: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            // Instance id 0, mask 0xFF.
+            _bitfield1: 0xFF << 24,
+            // Hit group 0, no flags.
+            _bitfield2: 0,
+            // SAFETY: a live buffer.
+            AccelerationStructure: unsafe { bottom.GetGPUVirtualAddress() },
+        };
+        const _: () = assert!(size_of::<D3D12_RAYTRACING_INSTANCE_DESC>() == 64);
+        // SAFETY: the mapping of a buffer of 128 bytes: 36 bytes at its start, 64 at 64.
+        unsafe {
+            std::ptr::copy_nonoverlapping(vertices.as_ptr().cast::<u8>(), data, 36);
+            std::ptr::write_unaligned(data.add(64).cast::<D3D12_RAYTRACING_INSTANCE_DESC>(), instance);
+        }
+    }
     let list = host.new_list().ok()?;
     let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
     // SAFETY: an open list of ours and live buffers.
     unsafe {
+        if let (Some(b), Some(bi)) = (&bottom, &bottom_inputs) {
+            let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                DestAccelerationStructureData: b.GetGPUVirtualAddress(),
+                Inputs: *bi,
+                SourceAccelerationStructureData: 0,
+                ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
+            };
+            l4.BuildRaytracingAccelerationStructure(&desc, None);
+            // The top level reads the bottom one and reuses the scratch.
+            l4.ResourceBarrier(&[uav_barrier()]);
+        }
         let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
             DestAccelerationStructureData: structure.GetGPUVirtualAddress(),
             Inputs: inputs,
@@ -647,9 +748,17 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
         l4.BuildRaytracingAccelerationStructure(&desc, None);
     }
     list.keep(&scratch);
+    if let Some((b, _)) = &inputs_buffer {
+        list.keep(b);
+    }
     list.close();
     host.execute(&[&list]);
-    Some(structure)
+    if bare {
+        tracing::info!("host ray tracing: the empty top level has no instances (LARP_RT_EMPTY_TOP=0)");
+    } else {
+        tracing::info!("host ray tracing: the empty top level holds one instance that no ray reaches");
+    }
+    Some((structure, bottom))
 }
 
 /// A long-lived device-local buffer that shaders may write, starting in `state`;
@@ -3389,8 +3498,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             for &(g, (source, bias), triangles, swap, bytes) in &job.decodes {
                 // SAFETY: an open list, live buffers (the copy is held by the list).
                 unsafe {
-                    let constants = [triangles, u32::from(swap), bias as u32, bytes];
-                    l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                    let vertices = job.geometries[g].Anonymous.Triangles.VertexCount;
+                    let constants = [triangles, u32::from(swap), bias as u32, bytes, vertices];
+                    l.list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
                     l.list.SetComputeRootShaderResourceView(1, source);
                     l.list.SetComputeRootUnorderedAccessView(2, base + at);
                     l.list.Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
@@ -4105,7 +4215,8 @@ struct RootShape {
     uavs: u32,
 }
 
-const DECODE_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
+const DECODE_ROOT: RootShape = RootShape { constants: 5, srvs: 1, uavs: 1 };
+const POSITIONS_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
 /// [`INSTANCES`]: the copies' offsets beside the table (t2), the instance array (u2).
 const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 3 };
 const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
@@ -4178,10 +4289,12 @@ fn decoded_indices(triangles: u32) -> u64 {
 /// 16:0 the block records, dword 1 the triangle dwords), the 16-byte block records, a dword per
 /// triangle (corners in bits 6:0, 13:7, 20:14, block in 31:21), then the 16-bit indices; a
 /// block's base in indices is its record's dword 0 bit 14 << 16 | dword 1 bits 15:0. A triangle
-/// past the triangle dwords is 0 0 0. `swap`: corners 0 and 2 change places (the geometry's
+/// past the triangle dwords is 0 0 0, and so is one with a corner past the buffer's `bytes` or
+/// an index past the geometry's `vertices` (the build would read past its vertex buffer): no
+/// ray hits a triangle of one vertex. `swap`: corners 0 and 2 change places (the geometry's
 /// stride bit 15).
 const DECODE: &str = r"
-cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint bytes; };
+cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint bytes; uint vertices; };
 ByteAddressBuffer ib : register(t0);
 RWByteAddressBuffer outb : register(u0);
 uint u16at(uint o) {
@@ -4205,7 +4318,12 @@ uint3 corners(uint t, uint blocks, uint first, uint words) {
     uint c1 = (tri >> 7) & 0x7Fu;
     uint c2 = (tri >> 14) & 0x7Fu;
     if (swap != 0u) { uint c = c0; c0 = c2; c2 = c; }
-    return uint3(u16at(at + 2u * (base + c0)), u16at(at + 2u * (base + c1)), u16at(at + 2u * (base + c2)));
+    uint3 o = at + 2u * (base + uint3(c0, c1, c2));
+    uint last = max(o.x, max(o.y, o.z)) & ~3u;
+    if (last >= bytes || bytes - last < 4u) return uint3(0u, 0u, 0u);
+    uint3 v = uint3(u16at(o.x), u16at(o.y), u16at(o.z));
+    if (any(v >= vertices)) return uint3(0u, 0u, 0u);
+    return v;
 }
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -4252,7 +4370,12 @@ fn quantised(header: &[u32; 8], d0: u32, d1: u32) -> [f64; 3] {
 /// floats) at -16. A vertex is two dwords d0, d1 at the stride's step: a = d0 bits 31:8, b = d1
 /// bits 15:0 << 8 | d0 bits 7:0, c = d1 bits 31:16, as unsigned integers;
 /// p = (a, b, c) * scale + offset per component. The mode orders p's components as x, y, z:
-/// 0 (p2, p1, p0), 1 (p1, p2, p0), any other (p0, p1, p2).
+/// 0 (p2, p1, p0), 1 (p1, p2, p0), any other (p0, p1, p2). A position with a component that is
+/// not finite (a header of NaN or infinite floats, or one whose product overflows) is written
+/// as three NaNs: every triangle that uses it is inactive in the host's build (a vertex whose
+/// x is NaN), as on the console no ray hits one: its node test misses a triangle with a NaN
+/// coordinate and gives one with an infinite coordinate no finite distance. The build would
+/// otherwise take the infinities into its boxes.
 const POSITIONS: &str = r"
 cbuffer C : register(b0) { uint vertices; uint stride; uint bias; uint unused; };
 ByteAddressBuffer vb : register(t0);
@@ -4268,7 +4391,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     float3 q = float3(float(d.x >> 8), float(((d.y & 0xFFFFu) << 8) | (d.x & 0xFFu)), float(d.y >> 16));
     float3 p = q * scale + offset;
     float3 o = head.w == 0u ? p.zyx : (head.w == 1u ? p.yzx : p);
-    outb.Store3(12u * v, asuint(o));
+    uint3 u = asuint(o);
+    if (any((u & 0x7FFFFFFFu) >= 0x7F800000u)) u = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
+    outb.Store3(12u * v, u);
 }
 ";
 
@@ -5459,6 +5584,178 @@ pub(crate) fn report(frames: f64) {
     );
     if !examples.is_empty() {
         tracing::debug!("  host ray tracing, committed hits' samples (lanes since the last report):\n{}", examples.join("\n"));
+    }
+}
+
+/// [`DECODE`] and [`POSITIONS`] on the host GPU: packed indices out of the buffer's bytes or the
+/// geometry's vertices give triangles of 0 0 0; positions that are not finite, three NaNs. (After
+/// the GitHub larp project's PR #2004.)
+#[cfg(test)]
+mod decode_tests {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+    use super::{DECODE, DECODE_ROOT, POSITIONS, POSITIONS_ROOT, Pass, pass};
+
+    /// Runs `p` once (one group) on `device` with `input` at t0 and `constants`; the first
+    /// `out_len` bytes of u0, which starts as 0xEE bytes.
+    fn run(device: &ID3D12Device, p: &Pass, input: &[u8], constants: &[u32], out_len: usize) -> Vec<u8> {
+        let buffer = |heap: D3D12_HEAP_TYPE, size: u64, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES| {
+            let props = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: size,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: flags,
+                ..Default::default()
+            };
+            let mut r: Option<ID3D12Resource> = None;
+            // SAFETY: valid descriptions and out pointer.
+            unsafe { device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut r) }
+                .expect("CreateCommittedResource");
+            r.expect("a buffer")
+        };
+        let (in_size, out_size) = (input.len().max(256) as u64, out_len.max(256) as u64);
+        let upload = buffer(D3D12_HEAP_TYPE_UPLOAD, in_size, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let poison = buffer(D3D12_HEAP_TYPE_UPLOAD, out_size, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let output = buffer(
+            D3D12_HEAP_TYPE_DEFAULT,
+            out_size,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        let back = buffer(D3D12_HEAP_TYPE_READBACK, out_size, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+        // SAFETY: D3D12 calls on live objects; the mappings are of buffers of those sizes; the
+        // list's execution is waited for before the readback is read.
+        unsafe {
+            let mut at = std::ptr::null_mut();
+            upload.Map(0, None, Some(&mut at)).expect("map");
+            std::ptr::write_bytes(at.cast::<u8>(), 0, in_size as usize);
+            std::ptr::copy_nonoverlapping(input.as_ptr(), at.cast::<u8>(), input.len());
+            upload.Unmap(0, None);
+            poison.Map(0, None, Some(&mut at)).expect("map");
+            std::ptr::write_bytes(at.cast::<u8>(), 0xEE, out_size as usize);
+            poison.Unmap(0, None);
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .expect("a queue");
+            let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("an allocator");
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, Some(&p.pso)).expect("a list");
+            list.CopyBufferRegion(&output, 0, &poison, 0, out_size);
+            list.ResourceBarrier(&[crate::host::transition(
+                &output,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+            list.SetComputeRootSignature(&p.root);
+            list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+            list.SetComputeRootShaderResourceView(1, upload.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(2, output.GetGPUVirtualAddress());
+            list.Dispatch(1, 1, 1);
+            list.ResourceBarrier(&[crate::host::transition(
+                &output,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list.CopyBufferRegion(&back, 0, &output, 0, out_size);
+            list.Close().expect("the list closes");
+            queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&list).expect("a command list"))]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("a fence");
+            queue.Signal(&fence, 1).expect("a signal");
+            let start = std::time::Instant::now();
+            while fence.GetCompletedValue() < 1 {
+                assert!(device.GetDeviceRemovedReason().is_ok(), "device removed");
+                assert!(start.elapsed().as_secs() <= 60, "the dispatch did not complete");
+                std::thread::yield_now();
+            }
+            back.Map(0, None, Some(&mut at)).expect("map");
+            let out = std::slice::from_raw_parts(at.cast::<u8>(), out_len).to_vec();
+            back.Unmap(0, None);
+            out
+        }
+    }
+
+    /// A packed index buffer after `bias` bytes: the header, one block record with base `base`,
+    /// the triangle dwords `triangles`, the 16-bit `indices`; then 64 indices of 1 to 64 past
+    /// its bytes, which a read past them would decode. With its bytes (from `bias`).
+    fn packed(bias: usize, blocks: u32, words: u32, base: u32, triangles: &[u32], indices: &[u16]) -> (Vec<u8>, u32) {
+        let mut b = vec![0u8; bias];
+        for d in [blocks, words, 0, ((base >> 16) & 1) << 14, base & 0xFFFF, 0, 0] {
+            b.extend_from_slice(&d.to_le_bytes());
+        }
+        triangles.iter().for_each(|t| b.extend_from_slice(&t.to_le_bytes()));
+        indices.iter().for_each(|i| b.extend_from_slice(&i.to_le_bytes()));
+        while b.len() % 4 != 0 {
+            b.push(0);
+        }
+        let bytes = (b.len() - bias) as u32;
+        (1u16..=64).for_each(|s| b.extend_from_slice(&s.to_le_bytes()));
+        (b, bytes)
+    }
+
+    /// A triangle dword: block, corners.
+    fn tri(block: u32, c0: u32, c1: u32, c2: u32) -> u32 {
+        (block << 21) | (c2 << 14) | (c1 << 7) | c0
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device and a native d3dcompiler_47.dll"]
+    fn decode_and_positions_keep_to_their_inputs_on_the_gpu() {
+        let host = larp_shader::emit::host::Host::new().expect("a D3D12 device");
+        let device = &host.device;
+        let decode = pass(device, "test decode", DECODE, &DECODE_ROOT).expect("the DECODE pipeline");
+        let positions = pass(device, "test positions", POSITIONS, &POSITIONS_ROOT).expect("the POSITIONS pipeline");
+        // Two triangles: [triangles, swap, bias, bytes, vertices].
+        let decoded = |input: &[u8], constants: [u32; 5]| -> Vec<u16> {
+            run(device, &decode, input, &constants, 12).chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
+        };
+        let two = [tri(0, 0, 1, 2), tri(0, 1, 2, 3)];
+        let (good, bytes) = packed(4, 1, 2, 0, &two, &[10, 20, 30, 40]);
+        assert_eq!(decoded(&good, [2, 0, 4, bytes, 50]), [10, 20, 30, 20, 30, 40]);
+        assert_eq!(decoded(&good, [2, 1, 4, bytes, 50]), [30, 20, 10, 40, 30, 20], "swapped");
+        let (b, n) = packed(0, 1000, 2, 0, &two, &[10, 20, 30, 40]);
+        assert_eq!(decoded(&b, [2, 0, 0, n, 50]), [0; 6], "block records past the bytes");
+        let (b, n) = packed(0, 1, u32::MAX, 0, &two, &[10, 20, 30, 40]);
+        assert_eq!(decoded(&b, [2, 0, 0, n, 50]), [0; 6], "triangle dwords past 2^32");
+        let (b, n) = packed(0, 1, 64, 0, &two, &[10, 20, 30, 40]);
+        assert_eq!(decoded(&b, [2, 0, 0, n, 50]), [0; 6], "triangle dwords past the bytes");
+        let (b, n) = packed(0, 1, 2, 16, &two, &[10, 20, 30, 40]);
+        assert_eq!(decoded(&b, [2, 0, 0, n, 50]), [0; 6], "a block base past the bytes");
+        let (b, n) = packed(0, 1, 2, 0, &[tri(0, 0, 1, 2), tri(0, 1, 2, 4)], &[10, 20, 30, 40]);
+        assert_eq!(decoded(&b, [2, 0, 0, n, 50]), [10, 20, 30, 0, 0, 0], "one corner past the bytes");
+        let (b, n) = packed(0, 1, 2, 0, &[tri(1, 0, 1, 2), tri(0, 1, 2, 3)], &[10, 20, 30, 40]);
+        assert_eq!(decoded(&b, [2, 0, 0, n, 50]), [0, 0, 0, 20, 30, 40], "a block past the records");
+        assert_eq!(decoded(&good, [2, 0, 4, bytes, 35]), [10, 20, 30, 0, 0, 0], "an index past the vertices");
+        assert_eq!(decoded(&good, [2, 0, 4, bytes, 0]), [0; 6], "no vertices");
+        assert_eq!(decoded(&good, [2, 0, 4, 8, 50]), [0; 6], "less than a header");
+
+        // One vertex (1, 1, 1) after a header of `offset`, mode 2 (x y z) and `scale`.
+        let position = |offset: [f32; 3], scale: [f32; 3]| -> [u32; 3] {
+            let mut b = Vec::new();
+            offset.iter().for_each(|f| b.extend_from_slice(&f.to_le_bytes()));
+            b.extend_from_slice(&2u32.to_le_bytes());
+            scale.iter().for_each(|f| b.extend_from_slice(&f.to_le_bytes()));
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&((1u32 << 8) | 1).to_le_bytes());
+            b.extend_from_slice(&(1u32 << 16).to_le_bytes());
+            let out = run(device, &positions, &b, &[1, 8, 0, 0], 12);
+            std::array::from_fn(|i| u32::from_le_bytes(out[4 * i..4 * i + 4].try_into().unwrap()))
+        };
+        assert_eq!(position([1.0, 2.0, 3.0], [0.5; 3]), [1.5f32, 2.5, 3.5].map(f32::to_bits));
+        assert_eq!(position([0.0, 0.0, -2.0e10], [1.0; 3]), [1.0f32, 1.0, -2.0e10 + 1.0].map(f32::to_bits), "far but finite");
+        for (offset, scale) in [
+            ([f32::NAN, 0.0, 0.0], [1.0; 3]),
+            ([0.0, f32::INFINITY, 0.0], [1.0; 3]),
+            ([0.0, 0.0, f32::NEG_INFINITY], [1.0; 3]),
+            ([0.0, f32::MAX, 0.0], [1.0, f32::MAX, 1.0]),
+        ] {
+            assert_eq!(position(offset, scale), [0x7FC0_0000; 3], "offset {offset:?}, scale {scale:?}");
+        }
     }
 }
 

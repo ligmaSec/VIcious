@@ -77,6 +77,8 @@
 //   after a far site reads past the record R[contribution + geometry] (the readers' [I]).
 // The rest is the translation as it came: every name is a number of the decompile.
 
+#include "traced_tmin.hlsli"
+
 static uint _189;
 static bool _32396;
 
@@ -2386,7 +2388,7 @@ void comp_main()
                         {
                             float3 rq_origin = float3(asfloat(_3774), asfloat(_3775), asfloat(_3776));
                             float3 rq_direction = float3(_1972, _1974, _1984);
-                            float rq_tmin = max(_3841, 0.0f);
+                            float rq_tmin = traced_tmin(_3841);
                             float rq_tmax = asfloat(1166016512u);
                             bool rq_hit = false;
                             float rq_t = 0.0f;
@@ -8194,7 +8196,7 @@ void comp_main()
                         {
                             float3 rq_origin = float3(asfloat(_19256), asfloat(_19257), asfloat(_19258));
                             float3 rq_direction = float3(_17526, _17539, _17528);
-                            float rq_tmin = max(_19318, 0.0f);
+                            float rq_tmin = traced_tmin(_19318);
                             float rq_tmax = asfloat(1166016512u);
                             bool rq_hit = false;
                             float rq_t = 0.0f;

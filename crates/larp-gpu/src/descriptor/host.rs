@@ -72,7 +72,8 @@ pub(crate) struct HostHeap {
     strides: Option<(ID3D12Resource, u64, usize)>,
     /// View heaps: the bytes (0, 4, 8 or 12) by which the raw buffer view
     /// at each host slot begins before the console's view it was made from
-    /// (`larp_shader::emit::SLOT_SHIFTS`; 0 for any other view), written
+    /// (`larp_shader::emit::SLOT_SHIFTS`; `SHIFT_STRUCTURE` for a slot
+    /// that shows a host structure, 0 for any other view), written
     /// with the slot's descriptor ([`HostHeap::set_shift`]): as the
     /// stride table, `SLOT_STRIDES_COUNT` dwords, its GPU address and its
     /// mapping ([`Shifts`]). Every slot of the heap lies below that count.
@@ -1235,8 +1236,8 @@ impl HostHeap {
 
     /// Host slot `index` now holds a view that begins `shift` bytes before
     /// the console's view it was made from (0: any view but a raw buffer
-    /// view made so; see the field). Written with the slot's descriptor,
-    /// before any list that reads it is submitted.
+    /// view made so or a structure's; see the field). Written with the
+    /// slot's descriptor, before any list that reads it is submitted.
     pub(crate) fn set_shift(&self, index: u32, shift: u32) {
         write_shift(self.shifts.as_ref().map(|s| &*s.2), index, shift);
     }
@@ -1485,6 +1486,7 @@ impl HostHeap {
             }
         }
         self.set_slot_kind(index, KIND_NONE);
+        self.set_shift(index, 0);
         self.keep(index, None);
     }
 
@@ -2231,8 +2233,10 @@ impl HostHeap {
                 None
             } else if let Some(title) = super::structure_address(&view) {
                 // A structure view: the host top level at its address
-                // (`crate::rt`, programs that pick it from the heap).
-                crate::rt::show(handle, title, self.cpu(index)).map(|k| (Some(k), 0))
+                // (`crate::rt`, programs that pick it from the heap), its
+                // shift the mark those programs trace only a slot with.
+                crate::rt::show(handle, title, self.cpu(index))
+                    .map(|k| (Some(k), larp_shader::emit::SHIFT_STRUCTURE))
             } else if let Some(found) = judged {
                 crate::rt::unshow(handle);
                 // A placed texture of the registry (every such record was
@@ -2665,7 +2669,8 @@ fn raw_window(offset: u64, first: u64, count: u32, element: u32) -> Option<(u64,
 /// never read back.
 pub(crate) struct Shifts {
     card: *mut u32,
-    /// The shift each dword holds (0, 4, 8 or 12: `raw_window`).
+    /// The shift each dword holds (0, 4, 8 or 12: `raw_window`; or
+    /// `larp_shader::emit::SHIFT_STRUCTURE`).
     held: Box<[std::sync::atomic::AtomicU8]>,
 }
 // SAFETY: the mapping stands for the run; a slot's dword has one writer at a
@@ -4419,6 +4424,28 @@ mod tests {
         }
         // SAFETY: the device made above.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    /// A slot that shows a structure has the structure mark in the table of
+    /// shifts, which no raw view's shift equals, and a later making of the
+    /// slot as another view takes it away.
+    #[test]
+    fn a_structure_slot_and_only_it_holds_the_structure_mark() {
+        use larp_shader::emit::{SHIFT_STRUCTURE, SLOT_STRIDES_COUNT};
+        let mut card = vec![0u32; SLOT_STRIDES_COUNT as usize];
+        let shifts = Shifts::new(card.as_mut_ptr());
+        for (offset, first) in [(0, 0), (4, 0), (8, 0), (12, 0), (0, 3), (36, 1)] {
+            let (_, _, shift) = raw_window(offset, first, 4, 4).unwrap();
+            assert_ne!(shift, SHIFT_STRUCTURE, "a raw view beginning at {offset} + {first} dwords");
+        }
+        write_shift(Some(&shifts), 7, SHIFT_STRUCTURE);
+        assert_eq!(card[7], SHIFT_STRUCTURE);
+        assert_eq!(card[6] | card[8], 0);
+        write_shift(Some(&shifts), 7, 4);
+        assert_eq!(card[7], 4, "made again as a raw view");
+        write_shift(Some(&shifts), 7, SHIFT_STRUCTURE);
+        write_shift(Some(&shifts), 7, 0);
+        assert_eq!(card[7], 0, "made again as any other view");
     }
 }
 
