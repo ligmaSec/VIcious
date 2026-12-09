@@ -1053,6 +1053,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
+    list.noted_barrier();
     record(&list.list7, &mut [wait.global()], &[]);
 }
 
@@ -1270,6 +1271,7 @@ pub(crate) unsafe fn resource_barrier(list: &ID3D12GraphicsCommandList, barriers
 /// Like [`resource_barrier`], using `HostList`'s cached
 /// `ID3D12GraphicsCommandList7` interface.
 pub(crate) unsafe fn resource_barrier_host(list: &HostList, barriers: &[D3D12_RESOURCE_BARRIER]) {
+    list.noted_barrier();
     unsafe { list.list.ResourceBarrier(barriers) };
     if !pfp_sync() || !legacy_needs_pfp_sync(barriers) {
         return;
@@ -1370,6 +1372,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
+            list.noted_barrier();
             record(&list.list7, &mut read.kept, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
@@ -1410,6 +1413,7 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 pub(crate) fn sync_wait(list: &HostList) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
+    list.noted_barrier();
     record(&list.list7, &mut [FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);

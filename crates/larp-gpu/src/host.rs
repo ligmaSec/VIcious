@@ -2363,6 +2363,16 @@ pub(crate) struct HostList {
     /// signature, pipeline, target, viewport, scissor and topology
     /// ([`HostList::pass_state_left`]).
     pass_state: std::sync::atomic::AtomicBool,
+    /// A barrier was recorded into it since it was opened
+    /// ([`HostList::noted_barrier`]): work [`HostList::untouched`] does not
+    /// count (a global barrier, a buffer's), which keeps the list in its
+    /// submission ([`HostList::idle`]).
+    barrier: std::sync::atomic::AtomicBool,
+    /// The host side of a title list (`crate::list`, [`HostList::mark_title`]):
+    /// only such a list is left out of a submission when it holds nothing
+    /// ([`HostList::idle`]). The layer's own lists (the present's, the
+    /// copies behind a submission, captures) record straight into theirs.
+    title: bool,
     /// How often the last use of a texture the list names changed
     /// ([`HostList::uses_key`]), and how often to one that writes it
     /// ([`HostList::texture_writes`]).
@@ -2978,6 +2988,36 @@ static CLAMP_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atom
 fn timing() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LARP_GPU_TIMING").is_some())
+}
+
+/// Whether each host list is timed on its own ([`timing`]): every list of
+/// a submission then stays in it, its timestamps read once it has run.
+fn timed_lists() -> bool {
+    #[cfg(feature = "diagnostics")]
+    return timing();
+    #[cfg(not(feature = "diagnostics"))]
+    false
+}
+
+/// `LARP_OPT_SKIP_UNTOUCHED_LISTS` (default on; `0` or `off` turns it
+/// off): a submission leaves out the host side of a title list into which
+/// nothing that runs was recorded ([`HostList::idle`]), as it leaves out one
+/// given back ([`HostList::released`]). Such a list is the part after a
+/// title list's last bottom-of-pipe write (`crate::list` `end_at_write`), or
+/// one with only state set; sent, each was one more command list for the
+/// host's `ExecuteCommandLists`.
+fn skip_idle_lists() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_OPT_SKIP_UNTOUCHED_LISTS")
+            .map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off"));
+        tracing::info!(
+            on,
+            "host lists: title lists into which nothing that runs was recorded are left out of their submissions \
+             (LARP_OPT_SKIP_UNTOUCHED_LISTS)"
+        );
+        on
+    })
 }
 
 /// [`timing`] for the other modules.
@@ -6780,6 +6820,8 @@ impl Host {
                 away: Mutex::default(),
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
+                barrier: std::sync::atomic::AtomicBool::new(false),
+                title: false,
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
                 prelude,
@@ -9659,6 +9701,8 @@ impl Host {
                     }
                 }
             }
+            // (Before its steps run: they empty some of what it checks.)
+            let idle = !own && skip_idle_lists() && list.idle() && !crate::pix::capturing() && !timed_lists();
             list.run_deferred(&mut batch);
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             firsts.push(lists.len());
@@ -9678,6 +9722,12 @@ impl Host {
             // allocator may have been reset since.
             if list.released() {
                 crate::allocators::skipped();
+            } else if idle {
+                // A title list's host side into which nothing that runs was
+                // recorded ([`HostList::idle`]): not run either. Its marks of
+                // the card's clock were never reached.
+                crate::allocators::skipped_idle();
+                list.zones.reset();
             } else {
                 #[cfg(feature = "diagnostics")]
                 if list.untouched() {
@@ -10505,6 +10555,7 @@ impl HostList {
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
+        self.barrier.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -10774,6 +10825,7 @@ impl HostList {
             named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
+        self.noted_barrier();
         self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
         record_twin_copy(&self.list, depth, twin, sub, colour);
         self.own_use(&twin.colour, UNORDERED_ACCESS);
@@ -10990,6 +11042,64 @@ impl HostList {
             }
         }
         self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// Marks the list as a title list's host side ([`HostList::idle`]).
+    pub(crate) fn mark_title(&mut self) {
+        self.title = true;
+    }
+
+    /// A barrier was recorded into the list (`crate::barriers`): it does
+    /// work, though [`HostList::untouched`] does not count it.
+    pub(crate) fn noted_barrier(&self) {
+        self.barrier.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the list may be left out of its submission ([`Host::submit`]):
+    /// a title list's host side ([`HostList::mark_title`]) into which nothing
+    /// that runs was recorded since it was opened. Nothing [`HostList::untouched`]
+    /// counts (a draw or dispatch keeps its pipeline, a copy, clear or resolve
+    /// names a texture or defers a step, a bottom-of-pipe write is deferred),
+    /// no barrier ([`HostList::noted_barrier`]), no occlusion query
+    /// (`crate::query::OnList::recorded`), no layout or twin copy of the
+    /// title's barriers, no texture of ours moved, nothing read on the card
+    /// for its constants or held for after its run. Such a list is the part
+    /// after a title list's last bottom-of-pipe write (`crate::list`
+    /// `end_at_write`), or one with only state set. Checked before its steps
+    /// run ([`HostList::run_deferred`] empties some of what is checked).
+    fn idle(&self) -> bool {
+        if !self.title || self.barrier.load(Ordering::Relaxed) || self.queries.recorded() {
+            return false;
+        }
+        {
+            let d = self.deferred();
+            let empty = d.copies.is_empty()
+                && d.uploads.is_empty()
+                && d.kept.is_empty()
+                && d.copies_held.is_empty()
+                && d.held.is_empty()
+                && d.textures.is_empty()
+                && d.writes.is_empty()
+                && d.backs.is_empty()
+                && d.wrote.is_empty()
+                && d.texture_backs.is_empty()
+                && d.readbacks.is_empty()
+                && d.readback_backs.is_empty()
+                && d.open_uses.is_empty()
+                && d.at_close.is_empty()
+                && !d.budget_zeroed
+                && d.indirect_used == 0
+                && !d.ends_at_write;
+            if !empty {
+                return false;
+            }
+        }
+        self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            && self.entries.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            && self.away.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            && self.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            && self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            && self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
     /// Notes a pipeline the list binds.
@@ -14724,6 +14834,48 @@ fn is_rdna2_device_id(device_id: u32) -> bool {
             | 0x164e
             | 0x1681
     )
+}
+
+#[cfg(test)]
+mod idle_list_tests {
+    /// Only a title list's host side with nothing that runs recorded into
+    /// it is left out of a submission: a barrier, a kept object (a draw's
+    /// pipeline) or a texture named keeps it in, until it is cleared.
+    #[test]
+    #[ignore = "requires D3D12"]
+    fn only_an_empty_title_list_is_idle() {
+        let mut list = super::host().unwrap().new_list().unwrap();
+        assert!(list.untouched());
+        assert!(!list.idle(), "a list of the layer's own is always sent");
+        list.mark_title();
+        assert!(list.idle());
+        // A global or buffer barrier: work `untouched` does not count.
+        list.noted_barrier();
+        assert!(list.untouched());
+        assert!(!list.idle());
+        list.clear();
+        assert!(list.idle());
+        // A draw keeps its pipeline: any kept object.
+        list.keep(&list.list);
+        assert!(!list.idle());
+        list.clear();
+        assert!(list.idle());
+        // A barrier recorded the way the layer records its own.
+        // SAFETY: an open list; a UAV barrier names no resource.
+        unsafe {
+            crate::barriers::resource_barrier_host(
+                &list,
+                &[windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER {
+                    Type: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    ..Default::default()
+                }],
+            )
+        };
+        assert!(!list.idle());
+        list.close();
+        list.release();
+        assert!(list.idle());
+    }
 }
 
 #[cfg(test)]
