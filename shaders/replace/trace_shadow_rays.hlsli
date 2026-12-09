@@ -26,6 +26,8 @@
 // The names are the decompile's numbers of 07c9's translation, its descriptor-heap
 // arrays put back as ResourceDescriptorHeap (README "Descriptors").
 
+#include "traced_tmin.hlsli"
+
 struct BindlessCBV_1_1_1
 {
     float4 _m0[4096];
@@ -614,7 +616,7 @@ ShadowRaysHit shadow_rays_trace_at(RaytracingAccelerationStructure scene, float3
                                    float tmax, ShadowRaysPass p, SamplerState s0, uint kind, float bound)
 {
     ShadowRaysHit h = shadow_rays_miss(tmax);
-    float t0 = max(tmin, 0.0f);
+    float t0 = traced_tmin(tmin);
     if (!(t0 < tmax) || isnan(tmin) || any(isnan(origin)) || any(isnan(direction)))
     {
         return h;

@@ -29,6 +29,8 @@
 //   read and wrote, are not bound or declared.
 // The rest is the translation as it came: every name is a number of the decompile.
 
+#include "traced_tmin.hlsli"
+
 static uint _11989;
 static bool _12032;
 
@@ -461,19 +463,19 @@ void comp_main()
                         // 0x13B0-0x13D0), so the host decides from the geometry's and the instance's
                         // flags. Mask 0xA0 (instance +48 & 0xA0000000, 0xBC4). The walk's lanes are
                         // _1159 (the launch lanes of E's EXEC; the root is 1). A lane traces where the
-                        // ray is valid (no NaN, 0 <= t min < t max). Outputs at X: v28 (triangle) and
-                        // v29 (instance) committed ? 1 : 0; the reads after X through them are the
-                        // committed values kept here. The 4096-step return of the translation's loop
-                        // (_12155) is gone with the loop.
+                        // ray is valid (no NaN, t min < t max, t min as traced_tmin.hlsli gives it).
+                        // Outputs at X: v28 (triangle) and v29 (instance) committed ? 1 : 0; the reads
+                        // after X through them are the committed values kept here. The 4096-step
+                        // return of the translation's loop (_12155) is gone with the loop.
                         precise float _1167 = 4096.0f - _1082;
                         float3 rq1_origin = float3(_1146, _1149, _1150);
                         float3 rq1_direction = float3(_984, _975, _990);
                         bool rq1_hit = false;
-                        if (_1159 && (0.0f <= _1082) && (_1082 < _1167) && !any(isnan(rq1_origin)) && !any(isnan(rq1_direction)))
+                        if (_1159 && tmin_ordered(_1082) && (traced_tmin(_1082) < _1167) && !any(isnan(rq1_origin)) && !any(isnan(rq1_direction)))
                         {
                             uint rq1_count = 0u;
                             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq1;
-                            RayDesc rq1_ray = { rq1_origin, _1082, rq1_direction, _1167 };
+                            RayDesc rq1_ray = { rq1_origin, traced_tmin(_1082), rq1_direction, _1167 };
                             rq1.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq1_ray);
                             while (rq1.Proceed())
                             {
@@ -682,11 +684,11 @@ void comp_main()
                                 float3 rq2_direction = float3(_984, _975, _990);
                                 bool rq2_hit = false;
                                 float rq2_t = 0.0f;
-                                if ((0.0f <= _1153) && (_1153 < _4636) && !any(isnan(rq2_origin)) && !any(isnan(rq2_direction)))
+                                if (tmin_ordered(_1153) && (traced_tmin(_1153) < _4636) && !any(isnan(rq2_origin)) && !any(isnan(rq2_direction)))
                                 {
                                     uint rq2_count = 0u;
                                     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq2;
-                                    RayDesc rq2_ray = { rq2_origin, _1153, rq2_direction, _4636 };
+                                    RayDesc rq2_ray = { rq2_origin, traced_tmin(_1153), rq2_direction, _4636 };
                                     rq2.TraceRayInline(scene1, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq2_ray);
                                     while (rq2.Proceed())
                                     {

@@ -202,6 +202,10 @@ RayQuery<RAY_FLAG_NONE> q; q.TraceRayInline(scene, flags, mask, ray); ...
   slot's dword in `t253` (`view_shifts`) is `SHIFT_STRUCTURE` (0x80) only while the slot shows a host structure.
   A slot holding another view, traced, sent AMD RDNA 2's walk to an address of no allocation (page fault or GPU
   hang at the world's first frames).
+- A t min that is not a constant of at least 0 goes to `TraceRayInline` as `traced_tmin` (`traced_tmin.hlsli`)
+  gives it, and the ray is valid only where `tmin_ordered` holds: the title's t min where it is a positive normal
+  number or +infinity, else +0, as the translation traces it (`emit/rayquery.rs`). DXR takes no negative TMin,
+  and the console flushes a denormal t min to 0.
 - A candidate loop (the loop over a query's `Proceed()` that runs the title's code for a non-opaque candidate)
   stops where the console's walk at that site stops: it counts its passes and tests the count against the cap
   the walk tests, with the walk's comparison (a dword the program loads from its constants, or a literal in
