@@ -317,16 +317,119 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     }
 }
 
-/// The performance panel's key, F9 (`larp_gpu::overlay::perf`): each
-/// press shows or hides the panel. The title is not given the key.
+/// The performance panel's key, F9 (`larp_gpu::overlay::perf`):
+/// - Tap F9: cycle Off -> Bar -> Standard -> Full -> Off.
+/// - Hold F9 + Arrow keys (while visible):
+///   - Bar mode: Up/Down moves Top <-> Bottom; Left/Right moves Left <-> Center <-> Right.
+///   - Standard/Full mode: Arrow keys move the telemetry card across all 4 corners.
+/// - Hold F9 + `+`/`-`/`0` (main or numpad, while visible): step scale up/down or reset to 100%.
+/// Never wraps around edges and never cycles mode when F9 is released after a chord.
+///
+/// The title is not given F9, nor chord keys consumed by an F9 chord.
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+    use std::sync::atomic::{AtomicBool, AtomicU16};
+    use larp_gpu::overlay::Direction;
+
     const F9: u8 = 0x78;
-    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let held = keys.iter().any(|k| k.virtual_key == F9);
-    if HELD.swap(held, Ordering::Relaxed) != held && held {
-        larp_gpu::overlay::perf::toggle();
+    #[derive(Clone, Copy)]
+    enum Action {
+        Move(Direction),
+        ScaleUp,
+        ScaleDown,
+        ScaleReset,
     }
-    keys.retain(|k| k.virtual_key != F9);
+    const CHORDS: [(u8, u16, Action); 10] = [
+        (0x25, 1 << 0, Action::Move(Direction::Left)),
+        (0x26, 1 << 1, Action::Move(Direction::Up)),
+        (0x27, 1 << 2, Action::Move(Direction::Right)),
+        (0x28, 1 << 3, Action::Move(Direction::Down)),
+        (0xBB, 1 << 4, Action::ScaleUp),    // VK_OEM_PLUS (`=`/`+`)
+        (0x6B, 1 << 5, Action::ScaleUp),    // VK_ADD (numpad `+`)
+        (0xBD, 1 << 6, Action::ScaleDown),  // VK_OEM_MINUS (`-`)
+        (0x6D, 1 << 7, Action::ScaleDown),  // VK_SUBTRACT (numpad `-`)
+        (0x30, 1 << 8, Action::ScaleReset), // `0`
+        (0x60, 1 << 9, Action::ScaleReset), // VK_NUMPAD0
+    ];
+
+    static F9_HELD: AtomicBool = AtomicBool::new(false);
+    static CHORD_USED: AtomicBool = AtomicBool::new(false);
+    static CHORDS_HELD: AtomicU16 = AtomicU16::new(0);
+    static SWALLOW_CHORDS: AtomicU16 = AtomicU16::new(0);
+
+    let f9 = keys.iter().any(|k| k.virtual_key == F9);
+    let was_f9 = F9_HELD.swap(f9, Ordering::Relaxed);
+
+    let mut chords_now = 0u16;
+    for &(vk, bit, _) in &CHORDS {
+        if keys.iter().any(|k| k.virtual_key == vk) {
+            chords_now |= bit;
+        }
+    }
+
+    let mut strip_chords = 0u16;
+    if f9 {
+        if !was_f9 {
+            CHORD_USED.store(false, Ordering::Relaxed);
+        }
+        if larp_gpu::overlay::perf::is_shown() {
+            let prev = CHORDS_HELD.swap(chords_now, Ordering::Relaxed);
+            let pressed = chords_now & !prev;
+            if pressed != 0 {
+                for &(_, bit, action) in &CHORDS {
+                    if pressed & bit != 0 {
+                        match action {
+                            Action::Move(dir) => {
+                                larp_gpu::overlay::perf::move_in(dir);
+                            }
+                            Action::ScaleUp => {
+                                larp_gpu::overlay::perf::step_scale(1);
+                            }
+                            Action::ScaleDown => {
+                                larp_gpu::overlay::perf::step_scale(-1);
+                            }
+                            Action::ScaleReset => {
+                                larp_gpu::overlay::perf::reset_scale();
+                            }
+                        }
+                    }
+                }
+                CHORD_USED.store(true, Ordering::Relaxed);
+            }
+            strip_chords = chords_now;
+        } else {
+            CHORDS_HELD.store(0, Ordering::Relaxed);
+        }
+    } else {
+        if was_f9 {
+            let prev_chords = CHORDS_HELD.swap(0, Ordering::Relaxed);
+            let used = CHORD_USED.swap(false, Ordering::Relaxed);
+            if used {
+                SWALLOW_CHORDS.store(prev_chords & chords_now, Ordering::Relaxed);
+            } else {
+                larp_gpu::overlay::perf::cycle();
+            }
+        }
+        let swallow = SWALLOW_CHORDS.load(Ordering::Relaxed);
+        if swallow != 0 {
+            let remaining = swallow & chords_now;
+            SWALLOW_CHORDS.store(remaining, Ordering::Relaxed);
+            strip_chords = remaining;
+        }
+    }
+
+    keys.retain(|k| {
+        if k.virtual_key == F9 {
+            return false;
+        }
+        if strip_chords != 0 {
+            for &(vk, bit, _) in &CHORDS {
+                if k.virtual_key == vk && strip_chords & bit != 0 {
+                    return false;
+                }
+            }
+        }
+        true
+    });
     keys
 }
 
@@ -1632,6 +1735,109 @@ mod tests {
         poll(&mut state, [None; PADS]);
         assert!(newest(&state, FALLBACK) == Some(&Value::Pad(PadState::default())));
         assert!(newest(&state, KEYBOARD) == Some(&Value::Keys(Vec::new())));
+    }
+
+    #[test]
+    fn perf_key_cycles_bar_standard_full_and_moves_non_looping() {
+        use larp_gpu::overlay::{BarAlign, BarEdge, Corner};
+        use larp_gpu::overlay::perf;
+
+        const F9: u8 = 0x78;
+        const LEFT: u8 = 0x25;
+        const UP: u8 = 0x26;
+        const RIGHT: u8 = 0x27;
+        const DOWN: u8 = 0x28;
+        const PLUS: u8 = 0xBB;
+        const MINUS: u8 = 0xBD;
+        const ZERO: u8 = 0x30;
+        const A: u8 = b'A';
+
+        let key = |vk: u8| KeyState { virtual_key: vk, ..Default::default() };
+
+        while perf::is_shown() {
+            perf::cycle();
+        }
+        perf::reset_scale();
+        assert_eq!(perf::mode(), perf::Mode::Off);
+        assert_eq!(perf::bar_edge(), BarEdge::Top);
+        assert_eq!(perf::bar_align(), BarAlign::Center);
+        assert_eq!(perf::corner(), Corner::TopLeft);
+
+        // Tap F9 -> Bar (default); F9 stripped, unrelated keys pass through.
+        let out = perf_key(vec![key(F9), key(A)]);
+        assert_eq!(out.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), vec![A]);
+        assert_eq!(perf::mode(), perf::Mode::Off); // cycles on release
+        let _ = perf_key(vec![key(A)]);
+        assert_eq!(perf::mode(), perf::Mode::Bar);
+
+        // In Bar mode: Left/Right move Left <-> Center <-> Right, Up/Down move Top <-> Bottom, no wrap/cycle.
+        let _ = perf_key(vec![key(F9), key(RIGHT)]);
+        assert_eq!(perf::bar_align(), BarAlign::Right);
+        let _ = perf_key(vec![key(F9)]);
+        let _ = perf_key(vec![key(F9), key(RIGHT)]);
+        assert_eq!(perf::bar_align(), BarAlign::Right); // no wrap
+        let _ = perf_key(vec![key(F9)]);
+        let _ = perf_key(vec![key(F9), key(LEFT)]);
+        assert_eq!(perf::bar_align(), BarAlign::Center);
+        let _ = perf_key(vec![key(F9)]);
+        let _ = perf_key(vec![key(F9), key(LEFT)]);
+        assert_eq!(perf::bar_align(), BarAlign::Left);
+        let _ = perf_key(vec![key(F9)]);
+        let _ = perf_key(vec![key(F9), key(LEFT)]);
+        assert_eq!(perf::bar_align(), BarAlign::Left); // no wrap
+        let _ = perf_key(vec![key(F9), key(DOWN)]);
+        assert_eq!(perf::bar_edge(), BarEdge::Bottom);
+        let _ = perf_key(vec![key(F9), key(DOWN)]);
+        assert_eq!(perf::bar_edge(), BarEdge::Bottom); // no wrap
+        let _ = perf_key(vec![key(F9), key(UP)]);
+        assert_eq!(perf::bar_edge(), BarEdge::Top);
+        // F9 + +/-/0 adjusts scale without cycling mode and swallows chord keys.
+        let out = perf_key(vec![key(F9), key(PLUS), key(A)]);
+        assert_eq!(out.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), vec![A]);
+        assert_eq!(perf::scale_percent(), 113);
+        let _ = perf_key(vec![key(F9), key(MINUS)]);
+        assert_eq!(perf::scale_percent(), 100);
+        let _ = perf_key(vec![key(F9), key(MINUS)]);
+        let _ = perf_key(vec![key(F9)]);
+        let _ = perf_key(vec![key(F9), key(MINUS)]);
+        assert_eq!(perf::scale_percent(), 88);
+        let _ = perf_key(vec![key(F9), key(ZERO)]);
+        assert_eq!(perf::scale_percent(), 100);
+        // Release F9 after chord: mode remains Bar!
+        let _ = perf_key(vec![]);
+        assert_eq!(perf::mode(), perf::Mode::Bar);
+
+        // Tap F9 -> Standard: F9 + Arrows move corner across all 4 corners without looping.
+        let _ = perf_key(vec![key(F9)]);
+        let _ = perf_key(vec![]);
+        assert_eq!(perf::mode(), perf::Mode::Standard);
+
+        let out = perf_key(vec![key(F9), key(RIGHT), key(A)]);
+        assert_eq!(out.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), vec![A]);
+        assert_eq!(perf::corner(), Corner::TopRight);
+        // Release F9 while Right is still held: Right is swallowed until released.
+        let out = perf_key(vec![key(RIGHT), key(A)]);
+        assert_eq!(out.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), vec![A]);
+        let _ = perf_key(vec![]);
+        let out = perf_key(vec![key(RIGHT)]);
+        assert_eq!(out.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), vec![RIGHT]);
+
+        // Move Down -> BottomRight, Left -> BottomLeft; mode remains Standard.
+        let _ = perf_key(vec![key(F9), key(DOWN)]);
+        assert_eq!(perf::corner(), Corner::BottomRight);
+        let _ = perf_key(vec![key(F9), key(LEFT)]);
+        assert_eq!(perf::corner(), Corner::BottomLeft);
+        let _ = perf_key(vec![]);
+        assert_eq!(perf::mode(), perf::Mode::Standard);
+
+        // Tap F9 -> Full, then Tap F9 -> Off.
+        let _ = perf_key(vec![key(F9)]);
+        let _ = perf_key(vec![]);
+        assert_eq!(perf::mode(), perf::Mode::Full);
+
+        let _ = perf_key(vec![key(F9)]);
+        let _ = perf_key(vec![]);
+        assert_eq!(perf::mode(), perf::Mode::Off);
     }
 }
 

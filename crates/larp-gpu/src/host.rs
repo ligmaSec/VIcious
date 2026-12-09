@@ -114,6 +114,18 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// Static adapter name, VRAM, vendor/device ID, and UMD version cached once at init.
+    adapter_info: Option<AdapterInfo>,
+}
+
+/// Static information about the host D3D12 adapter for the performance overlay.
+#[derive(Debug, Clone)]
+pub(crate) struct AdapterInfo {
+    pub(crate) name: String,
+    pub(crate) dedicated_vram: u64,
+    pub(crate) vendor_id: u32,
+    pub(crate) device_id: u32,
+    pub(crate) umd_version: Option<i64>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -635,12 +647,13 @@ mod copy_runs_tests {
 /// The report's line of the copy queue, per frame: copies and
 /// megabytes by [`CopyClass`], lists and fence signals, and the host
 /// submissions put behind it ([`Host::behind_copies`]) with those it had
-/// not reached. Said only when there is something to say.
-pub(crate) fn copy_line(frames: f64) {
+/// not reached. Returns the total copy-queue megabytes per frame (for the
+/// performance overlay's live PCIe upload throughput).
+pub(crate) fn copy_line(frames: f64) -> f64 {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     if c.iter().all(|&v| v == 0) && waits == [0, 0] {
-        return;
+        return 0.0;
     }
     let n = |v: u64| v as f64 / frames;
     let mb = |v: u64| v as f64 / 1e6 / frames;
@@ -663,6 +676,7 @@ pub(crate) fn copy_line(frames: f64) {
         n(waits[0]),
         n(waits[1]),
     );
+    h.1 + o.1 + t.1 + w.1
 }
 
 /// A retired object, dropped on whatever thread finishes the submission.
@@ -1648,11 +1662,167 @@ pub(crate) fn private_bytes() -> u64 {
     c.PagefileUsage as u64
 }
 
-/// The process's private memory that is in the PC's physical memory (the
-/// performance panel's RAM row). The private bytes are not that on
-/// Windows: they count every page committed, touched or not, and whatever
-/// else the system charges to the process's commit. Windows reports the
-/// private working set in the longer form of the counters
+impl Host {
+    /// Static info about the host adapter (cached once at device creation).
+    pub(crate) fn adapter_info(&self) -> Option<&AdapterInfo> {
+        self.adapter_info.as_ref()
+    }
+}
+
+/// Total installed physical RAM in bytes (`GlobalMemoryStatusEx`), or 0 on failure.
+pub(crate) fn total_memory() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut mem = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: plain query with initialized dwLength.
+    if unsafe { GlobalMemoryStatusEx(&raw mut mem) } != 0 {
+        mem.ullTotalPhys
+    } else {
+        0
+    }
+}
+
+/// Host Windows `(major, minor, build)` version from `ntdll!RtlGetVersion`.
+pub(crate) fn windows_version() -> Option<(u32, u32, u32)> {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    #[repr(C)]
+    struct OsVersionInfoW {
+        size: u32,
+        major: u32,
+        minor: u32,
+        build: u32,
+        platform_id: u32,
+        csd: [u16; 128],
+    }
+    type RtlGetVersionFn = unsafe extern "system" fn(*mut OsVersionInfoW) -> i32;
+    // SAFETY: ntdll is always loaded; plain query into zeroed struct.
+    unsafe {
+        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+        if ntdll.is_null() {
+            return None;
+        }
+        let proc = GetProcAddress(ntdll, c"RtlGetVersion".as_ptr().cast())?;
+        let rtl: RtlGetVersionFn = std::mem::transmute(proc);
+        let mut info: OsVersionInfoW = std::mem::zeroed();
+        info.size = size_of::<OsVersionInfoW>() as u32;
+        if rtl(&raw mut info) == 0 && info.major > 0 {
+            Some((info.major, info.minor, info.build))
+        } else {
+            None
+        }
+    }
+}
+
+/// System-wide CPU utilization percent since the previous call (`GetSystemTimes`).
+/// Zero-overhead (~5 us), intended to be called once per second.
+pub(crate) fn cpu_usage_percent() -> Option<f32> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetSystemTimes;
+    static PREV: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+    let to_u64 = |ft: FILETIME| (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+    let (mut idle, mut kernel, mut user) = (
+        FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 },
+        FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 },
+        FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 },
+    );
+    // SAFETY: plain OS query into stack FILETIMEs.
+    if unsafe { GetSystemTimes(&raw mut idle, &raw mut kernel, &raw mut user) } == 0 {
+        return None;
+    }
+    let idle_now = to_u64(idle);
+    let total_now = to_u64(kernel).saturating_add(to_u64(user));
+    let mut prev = PREV.lock().unwrap_or_else(|e| e.into_inner());
+    let out = prev.and_then(|(idle_prev, total_prev)| {
+        let dt = total_now.saturating_sub(total_prev);
+        if dt == 0 {
+            return None;
+        }
+        let di = idle_now.saturating_sub(idle_prev);
+        let busy = dt.saturating_sub(di) as f64 / dt as f64 * 100.0;
+        Some(busy.clamp(0.0, 100.0) as f32)
+    });
+    *prev = Some((idle_now, total_now));
+    out
+}
+
+/// Reads system RAM type + configured MT/s from SMBIOS Type 17 via
+/// `GetSystemFirmwareTable('RSMB', 0, ...)` (works on native Windows without admin).
+pub(crate) fn smbios_ram_speed() -> Option<String> {
+    use windows_sys::Win32::System::SystemInformation::GetSystemFirmwareTable;
+    const RSMB: u32 = u32::from_be_bytes(*b"RSMB");
+    // SAFETY: two-call buffer size query then read into exact-sized Vec.
+    let size = unsafe { GetSystemFirmwareTable(RSMB, 0, std::ptr::null_mut(), 0) };
+    if size < 16 || size > 4 * 1024 * 1024 {
+        return None;
+    }
+    let mut buf = vec![0u8; size as usize];
+    // SAFETY: `buf` has `size` writable bytes.
+    let got = unsafe { GetSystemFirmwareTable(RSMB, 0, buf.as_mut_ptr().cast(), size) };
+    if got < 16 {
+        return None;
+    }
+    // RawSMBIOSData header is 8 bytes, followed by SMBIOS structures.
+    let data = &buf[8..got as usize];
+    let mut i = 0usize;
+    let mut best_type: Option<&'static str> = None;
+    let mut best_speed: u32 = 0;
+    while i + 4 <= data.len() {
+        let kind = data[i];
+        let len = usize::from(data[i + 1]);
+        if len < 4 || i + len > data.len() {
+            break;
+        }
+        if kind == 17 && len >= 0x17 {
+            let mem_size = u16::from_le_bytes([data[i + 0x0C], data[i + 0x0D]]);
+            if mem_size != 0 && mem_size != 0xFFFF {
+                let mem_type = match data[i + 0x12] {
+                    0x18 => Some("DDR3"),
+                    0x1A => Some("DDR4"),
+                    0x1E => Some("LPDDR4"),
+                    0x22 => Some("DDR5"),
+                    0x23 => Some("LPDDR5"),
+                    _ => None,
+                };
+                let speed = if len >= 0x22 {
+                    let cfg = u16::from_le_bytes([data[i + 0x20], data[i + 0x21]]);
+                    if cfg != 0 && cfg != 0xFFFF {
+                        u32::from(cfg)
+                    } else {
+                        u32::from(u16::from_le_bytes([data[i + 0x15], data[i + 0x16]]))
+                    }
+                } else {
+                    u32::from(u16::from_le_bytes([data[i + 0x15], data[i + 0x16]]))
+                };
+                if speed > best_speed && speed <= 20_000 {
+                    best_speed = speed;
+                    best_type = mem_type.or(best_type);
+                } else if best_type.is_none() {
+                    best_type = mem_type;
+                }
+            }
+        }
+        // Skip string-set terminator (double NUL).
+        let mut next = i + len;
+        while next + 1 < data.len() && !(data[next] == 0 && data[next + 1] == 0) {
+            next += 1;
+        }
+        i = next + 2;
+        if kind == 127 {
+            break;
+        }
+    }
+    match (best_type, best_speed) {
+        (Some(t), s) if s > 0 => Some(format!("{t}-{s}")),
+        (None, s) if s > 0 => Some(format!("DDR-{s}")),
+        (Some(t), 0) => Some(t.to_owned()),
+        _ => None,
+    }
+}
+
+/// What the process's private memory uses in the host's RAM now, bytes:
+/// the private working set where the system gives it
 /// (`PROCESS_MEMORY_COUNTERS_EX2`, Windows 10 22H2 on); a system that
 /// fills only the short form leaves the field 0, or refuses the longer
 /// one, and the private bytes stand in: an older Windows, and Wine, whose
@@ -2065,6 +2235,20 @@ fn create() -> windows::core::Result<Host> {
                 "barriers: RDNA2 Mesa 26.3+ PFP_SYNC_ME workaround active (LARP_BARRIER_PFP_SYNC=1)"
             );
         }
+        let adapter_info = adapter_desc.map(|d| {
+            let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+            let name = String::from_utf16_lossy(&d.Description[..end]).trim().to_owned();
+            let umd_version = adapter
+                .as_ref()
+                .and_then(|a| a.CheckInterfaceSupport(&IDXGIDevice::IID).ok());
+            AdapterInfo {
+                name,
+                dedicated_vram: d.DedicatedVideoMemory as u64,
+                vendor_id: d.VendorId,
+                device_id: d.DeviceId,
+                umd_version,
+            }
+        });
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
@@ -2088,6 +2272,7 @@ fn create() -> windows::core::Result<Host> {
             messages,
             presenter: Mutex::new(None),
             adapter,
+            adapter_info,
         })
     }
 }
@@ -12374,17 +12559,32 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-/// Whether we run under Wine (ntdll exports `wine_get_version`).
-pub(crate) fn on_wine() -> bool {
-    static WINE: OnceLock<bool> = OnceLock::new();
-    *WINE.get_or_init(|| {
+/// Wine version string from `ntdll!wine_get_version`, or `None` on native Windows.
+pub(crate) fn wine_version() -> Option<&'static str> {
+    static VER: OnceLock<Option<&'static str>> = OnceLock::new();
+    *VER.get_or_init(|| {
         use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-        // SAFETY: plain lookups in ntdll, always loaded.
+        type WineGetVersionFn = unsafe extern "C" fn() -> *const std::ffi::c_char;
+        // SAFETY: plain lookup in ntdll; returned string has static lifetime in Wine.
         unsafe {
             let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
-            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+            if ntdll.is_null() {
+                return None;
+            }
+            let proc = GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast())?;
+            let get_ver: WineGetVersionFn = std::mem::transmute(proc);
+            let ptr = get_ver();
+            if ptr.is_null() {
+                return None;
+            }
+            std::ffi::CStr::from_ptr(ptr).to_str().ok()
         }
     })
+}
+
+/// Whether we run under Wine (ntdll exports `wine_get_version`).
+pub(crate) fn on_wine() -> bool {
+    wine_version().is_some()
 }
 
 /// Copies host memory into title memory after a submission (what shaders
@@ -12732,6 +12932,12 @@ static BUILD: OnceLock<&'static str> = OnceLock::new();
 /// the name (`apps/larp` `stamp.rs`); set before the title starts.
 pub fn name_build(build: &'static str) {
     let _ = BUILD.set(build);
+    crate::overlay::perf::start_session();
+}
+
+/// The short build hash passed to [`name_build`], if set.
+pub fn build_name() -> Option<&'static str> {
+    BUILD.get().copied()
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -12923,10 +13129,18 @@ impl Meter {
         crate::skinstat::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
-        crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
+        let copy_queue_mb = copy_line(frames);
+        crate::overlay::perf::second(
+            card_clock_line(frames, ms),
+            cpu_usage_percent(),
+            fps,
+            copy_mb + copy_queue_mb,
+            copy_ms,
+            back_mb,
+            back_ms,
+        );
         crate::hostmem::second();
         crate::heapfeed::line(frames);
-        copy_line(frames);
         presents_ahead_line();
         crate::shadow::back_line(frames);
         {
@@ -13276,6 +13490,7 @@ impl Host {
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         // The colour spaces of what is laid: the picture's, then the planes'.
         let laid_in: Vec<u32> = std::iter::once(space_of(0)).chain(over.iter().map(|plane| plane.4)).collect();
+        crate::overlay::perf::set_output_size(width, height);
         if crate::dlssfg::present(
             self,
             &p.swap_chain,

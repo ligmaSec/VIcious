@@ -1500,6 +1500,132 @@ if [ -n "$USER_HEAP_FIRST_LANE" ]; then export LARP_HEAP_FIRST_LANE="$USER_HEAP_
 if [ -n "$USER_HEAP_NONUNIFORM" ]; then export LARP_HEAP_NONUNIFORM="$USER_HEAP_NONUNIFORM"; fi
 if [ -n "$USER_MESH_COUNTS" ]; then export LARP_MESH_COUNTS="$USER_MESH_COUNTS"; fi
 if [ -n "$USER_CACHE_GC" ]; then export LARP_CACHE_GC="$USER_CACHE_GC"; fi
+# Host OS, Proton, GPU driver, RAM speed, and PCIe/ReBAR metadata for the F9 overlay.
+if [ -z "${LARP_HOST_OS:-}" ] && [ -r /etc/os-release ]; then
+  _os_pretty=$(sed -n 's/^PRETTY_NAME=//p' /etc/os-release | head -n1 | tr -d "\"'")
+  _os_ver=$(sed -n 's/^VERSION_ID=//p' /etc/os-release | head -n1 | tr -d "\"'")
+  if [ -n "$_os_pretty" ]; then
+    LARP_HOST_OS="$_os_pretty"
+    if [ -n "$_os_ver" ] && [[ "$LARP_HOST_OS" != *"$_os_ver"* ]]; then
+      LARP_HOST_OS="$LARP_HOST_OS $_os_ver"
+    elif [[ ! "$LARP_HOST_OS" =~ [0-9] ]]; then
+      _kver=$(uname -r 2>/dev/null | sed -E 's/^([0-9]+\.[0-9]+).*/\1/')
+      [ -n "$_kver" ] && LARP_HOST_OS="$LARP_HOST_OS ($_kver)"
+    fi
+    export LARP_HOST_OS
+  fi
+fi
+if [ -z "${LARP_HOST_PROTON:-}" ]; then
+  if [ -n "${PROTON_VER:-}" ]; then
+    LARP_HOST_PROTON=$(printf '%s' "$PROTON_VER" | sed -E 's/^[0-9]+[[:space:]]+//')
+  elif [ -n "${PROTON:-}" ]; then
+    LARP_HOST_PROTON="$(basename "$PROTON")"
+  fi
+  [ -n "${LARP_HOST_PROTON:-}" ] && export LARP_HOST_PROTON
+fi
+if [ -z "${LARP_HOST_GPU_DRIVER:-}" ]; then
+  if [ "$NVIDIA_ON" -eq 1 ] && [ -r /proc/driver/nvidia/version ]; then
+    _nv_ver=$(awk '/NVRM version:/{for(i=1;i<=NF;i++) if($i=="Module") {print $(i+1); exit}}' /proc/driver/nvidia/version)
+    [ -n "$_nv_ver" ] && LARP_HOST_GPU_DRIVER="NV $_nv_ver"
+  fi
+  if [ -z "${LARP_HOST_GPU_DRIVER:-}" ] && command -v vulkaninfo >/dev/null 2>&1; then
+    LARP_HOST_GPU_DRIVER=$(vulkaninfo --summary 2>/dev/null | awk -F= '/driverInfo[[:space:]]*=/{gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); if ($2 !~ /LLVM|llvmpipe|lavapipe/) { print $2; exit }}')
+  fi
+  if [ -z "${LARP_HOST_GPU_DRIVER:-}" ] && command -v glxinfo >/dev/null 2>&1; then
+    LARP_HOST_GPU_DRIVER=$(glxinfo -B 2>/dev/null | sed -nE 's/.*(Mesa [0-9]+\.[0-9]+(\.[0-9]+)?).*/\1/p' | head -n1)
+  fi
+  [ -n "${LARP_HOST_GPU_DRIVER:-}" ] && export LARP_HOST_GPU_DRIVER
+fi
+if [ -z "${LARP_HOST_RAM_SPEED:-}" ] && command -v udevadm >/dev/null 2>&1; then
+  LARP_HOST_RAM_SPEED=$(udevadm info -q property /sys/class/dmi/id 2>/dev/null | awk -F= '
+    /^MEMORY_DEVICE_[0-9]+_TYPE=/ && $2 ~ /^(DDR|LPDDR)/ { typ[$1] = $2; sub(/_TYPE$/, "", $1); t[$1] = $2 }
+    /^MEMORY_DEVICE_[0-9]+_CONFIGURED_SPEED_MTS=/ && $2+0 > 0 { k=$1; sub(/_CONFIGURED_SPEED_MTS$/, "", k); cs[k] = $2+0 }
+    /^MEMORY_DEVICE_[0-9]+_SPEED_MTS=/ && $2+0 > 0 { k=$1; sub(/_SPEED_MTS$/, "", k); rs[k] = $2+0 }
+    END {
+      best=0; bt=""
+      for (k in t) {
+        s = (cs[k] > 0) ? cs[k] : rs[k]
+        if (s > best) { best = s; bt = t[k] }
+      }
+      if (bt != "" && best > 0) printf "%s-%d", bt, best
+      else if (best > 0) printf "DDR-%d", best
+      else if (bt != "") printf "%s", bt
+    }')
+  [ -n "${LARP_HOST_RAM_SPEED:-}" ] && export LARP_HOST_RAM_SPEED
+fi
+if [ -z "${LARP_HOST_DRM_CARD:-}" ] || [ -z "${LARP_HOST_PCIE:-}" ]; then
+  _want_vid="" _want_did=""
+  if [ "$NVIDIA_ON" -eq 1 ]; then
+    _want_vid="0x10de"
+  elif [[ "${MESA_SELECT:-}" =~ ^([0-9a-fA-F]{4}):([0-9a-fA-F]{4}) ]]; then
+    _want_vid="0x${BASH_REMATCH[1],,}"
+    _want_did="0x${BASH_REMATCH[2],,}"
+  fi
+  _best_card="" _best_vram=-1
+  for _c in /sys/class/drm/card[0-9]*; do
+    [[ "$_c" =~ /card[0-9]+$ ]] || continue
+    [ -r "$_c/device/vendor" ] || continue
+    _v=$(tr '[:upper:]' '[:lower:]' < "$_c/device/vendor" 2>/dev/null | tr -d '[:space:]')
+    _d=$(tr '[:upper:]' '[:lower:]' < "$_c/device/device" 2>/dev/null | tr -d '[:space:]')
+    if [ -n "$_want_vid" ] && [ "$_v" = "$_want_vid" ] && { [ -z "$_want_did" ] || [ "$_d" = "$_want_did" ]; }; then
+      _best_card="$_c"
+      break
+    fi
+    _vr=0
+    [ -r "$_c/device/mem_info_vram_total" ] && _vr=$(cat "$_c/device/mem_info_vram_total" 2>/dev/null || echo 0)
+    if [ "${_vr:-0}" -gt "$_best_vram" ] && [ -r "$_c/device/current_link_speed" ]; then
+      _best_vram="${_vr:-0}"
+      _best_card="$_c"
+    fi
+  done
+  if [ -n "$_best_card" ]; then
+    [ -z "${LARP_HOST_DRM_CARD:-}" ] && export LARP_HOST_DRM_CARD="$(basename "$_best_card")"
+    if [ -z "${LARP_HOST_PCIE:-}" ]; then
+      # Walk the real PCIe hierarchy from the GPU up to its root port so AMD's
+      # internal PCIe switch (e.g. Navi 3x/4x reporting 5.0x16 internally on an
+      # x8 motherboard slot) reports the true bottleneck link instead of capability.
+      _dev_real=$(readlink -f "$_best_card/device" 2>/dev/null || echo "$_best_card/device")
+      _ms=$(cat "$_dev_real/max_link_speed" 2>/dev/null | awk '{print $1}')
+      _mw=$(cat "$_dev_real/max_link_width" 2>/dev/null | tr -d '[:space:]')
+      _cs="" _cw=""
+      if [ -r "$_dev_real/pp_dpm_pcie" ]; then
+        _dpm=$(awk '/\*/ {
+          for (i=1; i<=NF; i++) {
+            if ($i ~ /GT\/s/) { s=$i; sub(/GT\/s.*/, "", s) }
+            if ($i ~ /^x[0-9]+/) { w=$i; sub(/^x/, "", w); sub(/[^0-9].*/, "", w) }
+          }
+          if (s != "" && w != "") { print s, w; exit }
+        }' "$_dev_real/pp_dpm_pcie" 2>/dev/null)
+        if [ -n "$_dpm" ]; then
+          _cs="${_dpm%% *}"
+          _cw="${_dpm##* }"
+        fi
+      fi
+      _walk="$_dev_real"
+      for _hop in 1 2 3 4 5; do
+        [ -r "$_walk/current_link_speed" ] || break
+        _hs=$(cat "$_walk/current_link_speed" 2>/dev/null | awk '{print $1}')
+        _hw=$(cat "$_walk/current_link_width" 2>/dev/null | tr -d '[:space:]')
+        if [[ "$_hs" =~ ^[0-9]+(\.[0-9]+)?$ ]] && [[ "$_hw" =~ ^[0-9]+$ ]] && [ "$_hw" -gt 0 ]; then
+          if [ -z "$_cs" ] || awk -v a="$_hs" -v b="$_cs" 'BEGIN{exit !(a+0 < b+0)}'; then _cs="$_hs"; fi
+          if [ -z "$_cw" ] || [ "$_hw" -lt "$_cw" ]; then _cw="$_hw"; fi
+        fi
+        _walk="${_walk%/*}"
+      done
+      _rb="?"
+      if [ -r "$_best_card/device/mem_info_vram_total" ] && [ -r "$_best_card/device/mem_info_vis_vram_total" ]; then
+        _vt=$(cat "$_best_card/device/mem_info_vram_total" 2>/dev/null || echo 0)
+        _vv=$(cat "$_best_card/device/mem_info_vis_vram_total" 2>/dev/null || echo 0)
+        if [ "${_vt:-0}" -gt 0 ]; then
+          if [ "${_vv:-0}" -gt 536870912 ] && [ $((_vv * 100 / _vt)) -ge 90 ]; then _rb="1"; else _rb="0"; fi
+        fi
+      fi
+      if [ -n "$_cs" ] && [ -n "$_cw" ]; then
+        export LARP_HOST_PCIE="${_cs}x${_cw}|${_ms:-$_cs}x${_mw:-$_cw}|${_rb}"
+      fi
+    fi
+  fi
+fi
 # On an RDNA2 card with RT_COPY_SRV neither chosen nor declined: say that the RT
 # workaround exists (scoped strictly to ray-tracing artifacts).
 if [ -z "$USER_RT_COPY_SRV" ] && [ "$NVIDIA_ON" -eq 0 ] && has_rdna2_gpu "$MESA_SELECT"; then
