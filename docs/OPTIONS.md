@@ -194,6 +194,7 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 |---|---|---|
 | `LARP_BOOT_SCREEN` | auto (on with `-skipToIIS`, off with `INTRO=1`) | Full-screen OLED Event Horizon boot/pipeline-progress screen (`1` forces on, `0` disables and shows the compact top progress bar). |
 | `LARP_PERF_OVERLAY` (ini: `perf_overlay`) | `0` | Set `1` to display the `F9` performance panel immediately at startup. |
+| `LARP_PERF_LOWS` (ini: `LARP_PERF_LOWS`) | `1` | Set `0` to hide the `F9` panel's 1% low, 0.1% low and longest rows. |
 | `LARP_HDR_UI_WHITE` (env: `HDR_UI_WHITE`) | paper white | Brightness of SDR UI planes and layer overlays in nits (`80`–`1000`, HDR10 only; no `F10` row). |
 | `LARP_DLSS_PATH` (env/ini: `DLSS_PATH` / `dlss_path`) | `bin/dlss` | Folder containing `nvngx_dlss.dll`. |
 | `LARP_DLSS_PRESET` | `M` | DLSS render preset letter or number. |

@@ -89,6 +89,11 @@ class OptionsTests(unittest.TestCase):
                 self.assertEqual(r.returncode,0,r.stderr);self.assertIn(f'\nSONY_PAD={expected}\n',r.stdout)
         r,_=self.run_options('sony_pad = 0\n',{'LARP_SONY_PAD':'maybe'})
         self.assertNotEqual(r.returncode,0)
+    def test_perf_lows_option_accepts_boolean(self):
+        script = 'source "$1/launcher-options.sh"; larp_option_target LARP_PERF_LOWS; test "$REPLY" = LARP_PERF_LOWS; LARP_PERF_LOWS=false; larp_validate_options; test "$LARP_PERF_LOWS" = 0'
+        result = subprocess.run(['bash', '-c', script, 'test', str(ROOT)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_larp_environment_over_ini_reaches_the_title(self):
         source=(ROOT/'launch-linux.sh').read_text()
         start=source.index('# Save supported user overrides before cleaning inherited LARP_* variables')
