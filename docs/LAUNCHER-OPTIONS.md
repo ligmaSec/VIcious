@@ -222,10 +222,3 @@ checked and normalized like the short name (`LARP_SONY_PAD=true` reaches the
 title as `1`; an invalid value stops the launch). An empty one counts as set,
 as for `owned_durables`: it keeps `options.ini` out and leaves the title's
 default.
-
-Steam's inherited gameoverlayrenderer preload entries are removed at the
-start of start.sh and launch-linux.sh. This disables Steam Overlay injection
-for this launch to avoid mixed-architecture errors in Wine helper processes;
-unrelated preload entries are preserved. Keep launcher-preload.sh beside the
-scripts when copying them. An already-started parent process can have printed
-its own loader warning before any shell code gets a chance to run.

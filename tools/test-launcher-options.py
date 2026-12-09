@@ -625,7 +625,7 @@ finally:
         import shutil
         root = Path(folder) / 'root'
         root.mkdir()
-        for name in ('start.sh', 'launch-linux.sh', 'launcher-options.sh', 'launcher-preload.sh'):
+        for name in ('start.sh', 'launch-linux.sh', 'launcher-options.sh'):
             shutil.copy2(ROOT / name, root / name)
         if include_gamescope_session:
             shutil.copy2(ROOT / 'gamescope-session.sh', root / 'gamescope-session.sh')

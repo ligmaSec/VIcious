@@ -79,7 +79,7 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 
 ## 3. `start.sh` / `launch-linux.sh` Flags & `options.ini`
 
-`start.sh` strips Steam's inherited `gameoverlayrenderer` preload and `exec`s `launch-linux.sh "$@"`. See [docs/LAUNCHER-OPTIONS.md](LAUNCHER-OPTIONS.md) for full `options.ini` syntax, valid sections (`launcher`, `environment`, `mesa`, `proton`, `vkd3d`, `fsr`, `controller`, `overlay`, `gamemode`), and quoting rules.
+`start.sh` `exec`s `launch-linux.sh "$@"`. See [docs/LAUNCHER-OPTIONS.md](LAUNCHER-OPTIONS.md) for full `options.ini` syntax, valid sections (`launcher`, `environment`, `mesa`, `proton`, `vkd3d`, `fsr`, `controller`, `overlay`, `gamemode`), and quoting rules.
 
 ### CLI Flags
 

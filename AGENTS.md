@@ -49,7 +49,7 @@ Follow this file as the single source of truth for agents working in this reposi
 | [`crates/larp-pipeline`](crates/larp-pipeline) | Offline user-side asset conversion. |
 | [`crates/larp-tracy`](crates/larp-tracy) | Optional Tracy profiler instrumentation (`--profile tracy --features tracy`). |
 | [`shaders/replace/`](shaders/replace/) | Hand-written HLSL replacement shaders and `.views`/`.interface` manifests (read [`shaders/replace/README.md`](shaders/replace/README.md) before touching any file here). |
-| [`start.sh`](start.sh), [`launch-linux.sh`](launch-linux.sh), [`launcher-options.sh`](launcher-options.sh), [`launcher-preload.sh`](launcher-preload.sh), [`gamemode-session.sh`](gamemode-session.sh), [`gamescope-session.sh`](gamescope-session.sh), [`radv-rdna2.sh`](radv-rdna2.sh), [`radv-build.sh`](radv-build.sh) | Linux Proton launcher, `options.ini` parser, Steam preload sanitizer, GameMode/gamescope session helpers, and RDNA 2 Mesa 26.3+ RADV detection/builder. |
+| [`start.sh`](start.sh), [`launch-linux.sh`](launch-linux.sh), [`launcher-options.sh`](launcher-options.sh), [`gamemode-session.sh`](gamemode-session.sh), [`gamescope-session.sh`](gamescope-session.sh), [`radv-rdna2.sh`](radv-rdna2.sh), [`radv-build.sh`](radv-build.sh) | Linux Proton launcher, `options.ini` parser, GameMode/gamescope session helpers, and RDNA 2 Mesa 26.3+ RADV detection/builder. |
 | [`build.sh`](build.sh) | Linux → `x86_64-pc-windows-msvc` cross-compiler and license-gated SDK/DLL fetcher. |
 | [`update.sh`](update.sh) | Fast-forward-only updater (Radicle, falling back to git over HTTPS) that builds when `larp.exe` is not a build of the newest commit. |
 | [`patches/`](patches/), [`vkd3d-proton/`](vkd3d-proton/), [`vkd3d-proton-strix-halo/`](vkd3d-proton-strix-halo/) | AMD RADV / Strix Halo `vkd3d-proton` & `dxil-spirv` patches and prebuilt DLLs. |
@@ -72,13 +72,12 @@ cargo test -p larp-core -p larp-pe -p larp-formats -p larp-shader -p larp-game -
 # 3. Launcher & build-script Python tests (cache/build-work must exist in a fresh worktree!)
 mkdir -p cache/build-work
 python3 tools/test-launcher-options.py
-python3 tools/test-launcher-preload.py
 python3 tools/test-radv-rdna2.py
 python3 tools/test-build-dxc.py
 
 # 4. Shell syntax & lint
-bash -n build.sh start.sh launch-linux.sh launcher-options.sh launcher-preload.sh gamemode-session.sh gamescope-session.sh radv-rdna2.sh radv-build.sh update.sh
-shellcheck build.sh start.sh launch-linux.sh launcher-options.sh launcher-preload.sh gamemode-session.sh gamescope-session.sh radv-rdna2.sh radv-build.sh update.sh
+bash -n build.sh start.sh launch-linux.sh launcher-options.sh gamemode-session.sh gamescope-session.sh radv-rdna2.sh radv-build.sh update.sh
+shellcheck build.sh start.sh launch-linux.sh launcher-options.sh gamemode-session.sh gamescope-session.sh radv-rdna2.sh radv-build.sh update.sh
 
 # 5. Config dry-run (no Wine / no game required)
 ./start.sh --check-config
@@ -92,7 +91,7 @@ shellcheck build.sh start.sh launch-linux.sh launcher-options.sh launcher-preloa
 
 1. **Shader-cache keys (`SWITCHES`).** Any `LARP_*` env var read during shader translation must be listed in `SWITCHES` in [`crates/larp-shader/src/lib.rs`](crates/larp-shader/src/lib.rs). *Why:* Otherwise cached DXIL from a previous switch value replays silently.
 2. **Build-stamp path parity.** `SOURCE` in [`apps/larp/build.rs`](apps/larp/build.rs) and `SOURCE_PATHS` in [`launch-linux.sh`](launch-linux.sh) must stay identical. *Why:* Stale-binary detection compares the embedded stamp against the same path set; docs-only edits must not dirty the binary.
-3. **`options.ini` is pure data.** Never `source`, `eval`, or shell-expand values in [`launcher-options.sh`](launcher-options.sh). Keep companion helpers (`launcher-options.sh`, `launcher-preload.sh`, `gamemode-session.sh`) decoupled and self-contained; update `tools/test-launcher-options.py` for any parser change.
+3. **`options.ini` is pure data.** Never `source`, `eval`, or shell-expand values in [`launcher-options.sh`](launcher-options.sh). Keep companion helpers (`launcher-options.sh`, `gamemode-session.sh`) decoupled and self-contained; update `tools/test-launcher-options.py` for any parser change.
 4. **Byte-checked title patches.** Every runtime detour or patch to title code (`crates/larp-loader/src/{haptics,vehicle_notch,ps5_rumble}.rs`, `apps/larp/src/{hooks,widescreen}.rs`, `crates/larp-hle/src/modules/gameinput/menuhook.rs`) must validate expected prologue/target bytes and abort cleanly on mismatch. *Why:* Prevents silent memory corruption if an unexpected build is loaded.
 5. **GPU resource lifetimes.** Never free or unmap host buffers, textures, or readback blocks while a submission referencing them is still in flight on the GPU.
 6. **Keep `docs/OPTIONS.md` in sync.** When adding, renaming, or removing a CLI flag, `options.ini` key, `F10` setting, or `LARP_*` switch, update [`docs/OPTIONS.md`](docs/OPTIONS.md) (and [`docs/LAUNCHER-OPTIONS.md`](docs/LAUNCHER-OPTIONS.md) if it affects `options.ini`) in the same patch.

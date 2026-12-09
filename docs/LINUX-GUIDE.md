@@ -25,7 +25,7 @@ Detailed Linux/Proton guide for **mythical - larp** covering controllers, HDR10,
   - If running `xwin` manually, use `xwin --accept-license splat --use-winsysroot-style --preserve-ms-arch-notation --output deps/msvc` (plain `xwin splat` layout is rejected).
 - **DXC:** Auto-downloads DXC `v1.10.2611` into `./deps/dxc` on `x86_64` Linux (or reuses a manual `deps/dxc/bin/dxc` + `lib/libdxcompiler.so`). Set `DXC=/path/to/dxc` or `DXC_FETCH=0`. Precompiled `SHADER_REPLACE_DIR` covers replacement shaders only — without an HLSL 2021-capable `dxc` (and `DXC` unset), the build falls back to SDR-only mode.
 - **Running `--diag` builds:** `launch-linux.sh` runs `bin/larp.exe` or `target/.../release/larp.exe` by default. To run a `--diag` build, use `./build.sh --diag --deploy bin`, `LARP_EXE=target/x86_64-pc-windows-msvc/diag/larp.exe ./start.sh`, or `PROFILE=diag ./start.sh --rebuild`.
-- **Extracted-release layout:** If copying the launcher into an extracted folder outside the git checkout, keep `start.sh`, `launch-linux.sh`, `launcher-options.sh`, `launcher-preload.sh`, `gamemode-session.sh`, `gamescope-session.sh`, `radv-rdna2.sh`, `radv-build.sh`, `patches/`, and `vkd3d-proton/` together beside `bin/`.
+- **Extracted-release layout:** If copying the launcher into an extracted folder outside the git checkout, keep `start.sh`, `launch-linux.sh`, `launcher-options.sh`, `gamemode-session.sh`, `gamescope-session.sh`, `radv-rdna2.sh`, `radv-build.sh`, `patches/`, and `vkd3d-proton/` together beside `bin/`.
 
 ### Build Stamp & Stale-Build Detection
 
@@ -155,7 +155,6 @@ Provide a native **64-bit** Microsoft `d3dcompiler_47.dll` via any of:
 
 ## Steam Non-Steam Shortcut & Game Mode
 
-- `start.sh` and `launch-linux.sh` strip Steam's inherited `gameoverlayrenderer` preload (`launcher-preload.sh`) to avoid mixed-architecture Wine helper errors.
 - `launch-linux.sh` strips conflicting Steam-exported `WINEDLLOVERRIDES` entries (`d3d12`, `d3d12core`, `dxgi`, `d3d11`, `d3dcompiler_47`, `mmdevapi`, `winemenubuilder.exe`, plus `nvapi64`/`nvofapi64` when NVIDIA setup is active) so Wine built-ins do not take over.
 - Steam's Fossilize layer is disabled (`DISABLE_VK_LAYER_VALVE_steam_fossilize_1=1`), and Steam's Mesa cache env vars are replaced with `cache/mesa` (`32G`) unless `LARP_KEEP_STEAM_MESA_CACHE=1` is set.
 - **Repo write guard & cache GC:** Inside a git checkout, `launch-linux.sh` adds `.gitignore` (`*`) in `cache/`, `data/`, `logs/`, and `prefix/` (if absent) and excludes an in-checkout game dir via `.git/info/exclude`. Pipeline and shader caches auto-prune stale entries (>7 days unused / >8 GiB unseen) after a complete menu warm-up (`CACHE_GC=0` disables).

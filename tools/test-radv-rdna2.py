@@ -674,7 +674,6 @@ class TestRadvRdna2(unittest.TestCase):
             for name in (
                 "launch-linux.sh",
                 "launcher-options.sh",
-                "launcher-preload.sh",
                 "gamescope-session.sh",
                 "radv-rdna2.sh",
                 "radv-build.sh",
