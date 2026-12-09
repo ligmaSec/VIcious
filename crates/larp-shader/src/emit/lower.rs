@@ -2066,6 +2066,9 @@ fn lane_constant_masks(st: &Structured) -> bool {
 /// The widest wave the host GPU runs (0: not known – no host-specific forms); see
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The narrowest wave the host GPU may compile for (`WaveLaneCountMin`, default 32); see
+/// [`set_host_min_wave`].
+static HOST_MIN_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(32);
 static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HOST_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -2235,6 +2238,28 @@ pub(super) fn in_lane_pairs() -> bool {
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
 pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn normalize_min_wave(lanes: u32) -> u32 {
+    if lanes == 0 { 32 } else { lanes }
+}
+
+/// The host GPU's `WaveLaneCountMin` (default 32; 0 resets to 32): values below 32
+/// (such as Intel Arc SIMD8/SIMD16) cause compute shaders with LDS to require
+/// `WaveSize(32)` so 32-lane console waves are not split across narrower subgroups
+/// without barriers.
+pub fn set_host_min_wave(lanes: u32) {
+    HOST_MIN_WAVE.store(normalize_min_wave(lanes), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The host GPU's narrowest wave width (`WaveLaneCountMin`, default 32).
+pub fn host_min_wave() -> u32 {
+    let ov = OVERRIDE_MIN_WAVE.get();
+    if ov != 0 {
+        ov
+    } else {
+        HOST_MIN_WAVE.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 thread_local! {
@@ -2434,6 +2459,8 @@ pub fn host_uses_wave32() -> bool {
 thread_local! {
     /// See [`with_forced_wave32`].
     static FORCED_WAVE32: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Per-thread override for [`host_min_wave`] (0: defer to [`HOST_MIN_WAVE`]).
+    static OVERRIDE_MIN_WAVE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether `native` may also be translated with the forms for 32-lane waves
@@ -2916,7 +2943,17 @@ impl<'a> Lower<'a> {
                 gone_slot = Some(s.lds_dwords);
                 s.lds_dwords += group.div_ceil(wave);
             }
-            if console_lanes || one_wave && orig_lds > 0 || gone_slot.is_some() {
+            let max_wave = HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed);
+            // Sub-32-lane hosts (e.g., Intel Arc Alchemist min=8 / Battlemage min=16) may
+            // compile unset compute shaders at SIMD8/SIMD16, splitting a 32-lane console
+            // wave across multiple subgroups without barriers. Enforce `WaveSize(32)` when
+            // the shader uses LDS; `flat_group()` automatically flattens non-32-multiple
+            // X dimensions for Vulkan full-subgroup legality.
+            let sub_32_lds = wave == 32
+                && s.lds_dwords > 0
+                && host_min_wave() < 32
+                && (max_wave == 0 || max_wave >= 32);
+            if console_lanes || one_wave && orig_lds > 0 || gone_slot.is_some() || sub_32_lds {
                 s.wave_size = Some(wave);
             }
         }
@@ -16550,5 +16587,145 @@ mod image_lod_clamp_tests {
             );
             assert_eq!(call_opcodes(&cl_lo, "dx.op.sampleLevel.f32"), vec![62]);
         }
+    }
+}
+
+#[cfg(test)]
+mod sub_32_lds_wave_size_tests {
+    use crate::dxbc::{Container, FourCC};
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+    use crate::{io, ir, resource, structure};
+
+    fn with_host_min_wave<R>(lanes: u32, f: impl FnOnce() -> R) -> R {
+        struct Restore(u32);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                super::OVERRIDE_MIN_WAVE.set(self.0);
+            }
+        }
+        let _restore = Restore(super::OVERRIDE_MIN_WAVE.replace(super::normalize_min_wave(lanes)));
+        f()
+    }
+
+    /// Minimal Wave32 compute shader with no cross-lane ops and optional LDS allocation
+    /// (`rsrc2 = 1 << 15` allocates 512 bytes = 128 dwords of LDS).
+    fn lower_cs(threads: [u32; 3], lds: bool, wave64: bool) -> super::Lowered {
+        let words = [
+            0xBE85_0380u32, // s_mov_b32 s5, 0
+            0xBE84_0300,    // s_mov_b32 s4, s0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0xE070_0000,
+            0x8002_0000, // buffer_store_dword v0, off, s[8:11], 0
+            0xBF81_0000, // s_endpgm
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64,
+            vgprs: 4,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: if lds { 1 << 15 } else { 0 },
+                threads,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower")
+    }
+
+    /// Reads `(min_wave, max_wave, threads)` from the container's `PSV0` part.
+    fn psv_wave_and_threads(container: &[u8]) -> (u32, u32, [u32; 3]) {
+        let c = Container::parse(container).expect("valid DXBC");
+        let psv = c.part(FourCC(*b"PSV0")).expect("PSV0 part").data;
+        let info = &psv[4..52];
+        let u = |off: usize| u32::from_le_bytes(info[off..off + 4].try_into().unwrap());
+        (u(16), u(20), [u(36), u(40), u(44)])
+    }
+
+    #[test]
+    fn normalize_min_wave_defaults_zero_to_32() {
+        assert_eq!(super::normalize_min_wave(0), 32);
+        assert_eq!(super::normalize_min_wave(8), 8);
+        assert_eq!(super::normalize_min_wave(16), 16);
+        assert_eq!(super::normalize_min_wave(32), 32);
+        assert_eq!(super::normalize_min_wave(64), 64);
+    }
+
+    #[test]
+    fn sub_32_host_enforces_wave32_and_flattens_lds_compute_group() {
+        // Default (32-lane min wave): 8x8x1 Wave32 CS with LDS keeps wave_size=None and
+        // unflattened [8, 8, 1] threads.
+        let default = lower_cs([8, 8, 1], true, false);
+        let min32 = with_host_min_wave(32, || lower_cs([8, 8, 1], true, false));
+        assert_eq!(default.wave_size, None);
+        assert_eq!(min32.wave_size, None);
+        assert_eq!(default.dxil, min32.dxil, "host_min_wave=32 must be byte-identical to default");
+        assert_eq!(psv_wave_and_threads(&min32.dxil), (0, u32::MAX, [8, 8, 1]));
+
+        // Sub-32-lane hosts (Intel Arc Alchemist min=8, Battlemage min=16): must emit
+        // WaveSize(32) and trigger flat_group() ([8, 8, 1] -> [64, 1, 1]).
+        for min_lanes in [8u32, 16u32] {
+            let sub = with_host_min_wave(min_lanes, || lower_cs([8, 8, 1], true, false));
+            assert_eq!(sub.wave_size, Some(32), "min_lanes={min_lanes} must set WaveSize(32)");
+            assert_eq!(
+                psv_wave_and_threads(&sub.dxil),
+                (32, 32, [64, 1, 1]),
+                "min_lanes={min_lanes} must flatten 8x8x1 to 64x1x1 for full subgroups"
+            );
+
+            // 64x1x1 already has X % 32 == 0, so it keeps [64, 1, 1] with WaveSize(32).
+            let row = with_host_min_wave(min_lanes, || lower_cs([64, 1, 1], true, false));
+            assert_eq!(row.wave_size, Some(32));
+            assert_eq!(psv_wave_and_threads(&row.dxil), (32, 32, [64, 1, 1]));
+        }
+    }
+
+    #[test]
+    fn sub_32_host_leaves_non_lds_and_wave64_compute_unchanged() {
+        // Without LDS, sub-32-lane hosts must NOT force WaveSize(32).
+        let no_lds_32 = with_host_min_wave(32, || lower_cs([8, 8, 1], false, false));
+        let no_lds_16 = with_host_min_wave(16, || lower_cs([8, 8, 1], false, false));
+        assert_eq!(no_lds_32.wave_size, None);
+        assert_eq!(no_lds_16.wave_size, None);
+        assert_eq!(no_lds_32.dxil, no_lds_16.dxil);
+
+        // Multi-wave console Wave64 CS with wave == 64 (not lowered to 32) is unaffected.
+        let w64_16 = with_host_min_wave(16, || lower_cs([128, 1, 1], true, true));
+        assert_eq!(w64_16.wave_size, None);
     }
 }
