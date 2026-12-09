@@ -398,7 +398,11 @@ fn act_on(s: &mut State, act: u32) {
                 let start = if s.opts[o].custom_wanted.is_some() {
                     0
                 } else {
-                    picks(&s.opts[o]).iter().position(|&p| p == s.opts[o].wanted).unwrap_or(0)
+                    let picks = picks(&s.opts[o]);
+                    // A value above what this run's generator makes starts
+                    // at the most it offers (`super::capped`).
+                    let capped = s.opts[o].wanted.is_some_and(|i| super::capped(s.opts[o].def, s.opts[o].def.choices[i].value).is_some());
+                    picks.iter().position(|&p| p == s.opts[o].wanted).unwrap_or(if capped { picks.len() - 1 } else { 0 })
                 };
                 s.menu.edit = Some(start);
             }
@@ -1180,8 +1184,12 @@ fn show(s: &State) {
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let mut spans = vec![span(LABEL_AT, opt.def.label, label_tone)];
         let badge = match (&opt.env, s.menu.edit.filter(|_| selected)) {
-            (Some((text, _)), _) => {
-                spans.push(span(VALUE_AT, clip(text, 24), Tone::Fixed));
+            (Some((text, v)), _) => {
+                let text = match super::capped(opt.def, *v) {
+                    Some(here) => format!("{text} ({here})"),
+                    None => text.clone(),
+                };
+                spans.push(span(VALUE_AT, clip(&text, 24), Tone::Fixed));
                 Some(BADGE_ENV)
             }
             (None, Some(e)) => {
@@ -1228,8 +1236,11 @@ fn show(s: &State) {
     }
     let (effect, effect_tone, state_line) = match selected {
         Some(o) => match (&o.env, o.def.env) {
-            (Some((text, _)), Some(var)) => (
-                format!("Fixed by {var}={text} in the environment; the file's value is not used."),
+            (Some((text, v)), Some(var)) => (
+                match super::capped(o.def, *v) {
+                    Some(here) => format!("Fixed by {var}={text} in the environment ({here}); the file's value is not used."),
+                    None => format!("Fixed by {var}={text} in the environment; the file's value is not used."),
+                },
                 Tone::Fixed,
                 super::opt_status(&s.opts, o),
             ),
@@ -1660,6 +1671,41 @@ mod tests {
         let s = fresh("next-start-none");
         let o = option(&s, "frame_generator");
         assert_eq!(s.opts[o].when_for(true, choice(&s, o, "xess")), When::Now);
+    }
+
+    #[test]
+    fn frame_generation_offers_no_more_than_the_running_generator_makes() {
+        on_card(AMD, false);
+        let mut s = fresh("most-generated");
+        // Before the generator is known: every count.
+        super::super::TEST_MOST.set(Some(None));
+        assert_eq!(texts(&s, "frame_generation"), ["default (off)", "off", "2x", "3x", "4x"]);
+        // XeSS off Intel's cards, or FSR: one generated frame.
+        super::super::TEST_MOST.set(Some(Some(1)));
+        assert_eq!(texts(&s, "frame_generation"), ["default (off)", "off", "2x"]);
+        super::super::TEST_MOST.set(Some(Some(2)));
+        assert_eq!(texts(&s, "frame_generation"), ["default (off)", "off", "2x", "3x"]);
+        // A saved 4x is kept, shown with what it gives here.
+        super::super::TEST_MOST.set(Some(Some(1)));
+        let o = set(&mut s, "frame_generation", "4x");
+        gate(&mut s);
+        assert_eq!(s.opts[o].wanted_text(), "4x (2x here)");
+        assert_eq!(s.opts[o].def.choices[s.opts[o].wanted.unwrap()].text, "4x", "the file's value stays");
+        // The editor starts at the most there is, and cycles through no more.
+        let page = PAGES.iter().position(|p| *p == Some(Page::Picture)).unwrap();
+        s.menu.page = page;
+        s.menu.cursor[page] = on_page(&s, page).iter().position(|&i| i == o).unwrap();
+        act_on(&mut s, CONFIRM);
+        assert_eq!(s.opts[o].text(pick_at(&s.opts[o], s.menu.edit.unwrap()).unwrap()), "2x");
+        act_on(&mut s, RIGHT);
+        assert_eq!(s.menu.edit, Some(0), "three picks, then round again");
+        act_on(&mut s, BACK);
+        // The environment's value is shown capped the same way.
+        assert_eq!(super::super::capped(s.opts[o].def, 3.0).as_deref(), Some("2x here"));
+        assert_eq!(super::super::capped(s.opts[o].def, 1.0), None);
+        // Other options are not capped.
+        let generator = &s.opts[option(&s, "frame_generator")];
+        assert_eq!(super::super::capped(generator.def, 4.0), None);
     }
 
     #[test]

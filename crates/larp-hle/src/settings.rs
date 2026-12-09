@@ -98,7 +98,10 @@ impl Opt {
 
     fn text(&self, pick: Pick) -> String {
         match pick {
-            Some(i) => self.def.choices[i].text.to_owned(),
+            Some(i) => match capped(self.def, self.def.choices[i].value) {
+                Some(here) => format!("{} ({here})", self.def.choices[i].text),
+                None => self.def.choices[i].text.to_owned(),
+            },
             None if self.def.key == TAA && taa_default_off() => "default (0)".to_owned(),
             None if let Some(ours) = self.def.target.layer_default_on(every_choice_shown(self.def)) => {
                 if self.def.target.default_is_a_mode() {
@@ -184,8 +187,9 @@ fn card() -> (Option<u32>, bool) {
 thread_local! {
     /// A test's card, in place of the host device's.
     static TEST_CARD: std::cell::Cell<Option<(Option<u32>, bool)>> = const { std::cell::Cell::new(None) };
-    /// How a test's swap chain was made ([`xess_run`]), in place of the
-    /// layer's.
+    /// A test's most generated frames ([`most_generated`]), and how its
+    /// swap chain was made ([`xess_run`]), in place of the layer's.
+    static TEST_MOST: std::cell::Cell<Option<Option<u32>>> = const { std::cell::Cell::new(None) };
     static TEST_XESS_RUN: std::cell::Cell<Option<Option<bool>>> = const { std::cell::Cell::new(None) };
 }
 
@@ -196,10 +200,32 @@ fn shown(def: &Setting) -> bool {
     def.offered(host, all).is_ok()
 }
 
-/// Whether the menu offers choice `i` of option `def` on this card.
+/// Whether the menu offers choice `i` of option `def` on this card: not
+/// another maker's feature alone, nor more generated frames than the
+/// generator of this run makes ([`capped`]).
 fn choice_shown(def: &Setting, i: usize) -> bool {
     let (host, all) = card();
-    def.choice_offered(i, host, all).is_ok()
+    def.choice_offered(i, host, all).is_ok() && capped(def, def.choices[i].value).is_none()
+}
+
+/// The most frames the generator of this run generates to each of the
+/// title's (`larp_gpu::dlssfg::most_generated`), once it is known.
+fn most_generated() -> Option<u32> {
+    #[cfg(test)]
+    if let Some(most) = TEST_MOST.get() {
+        return most;
+    }
+    larp_gpu::dlssfg::most_generated()
+}
+
+/// Where `value` of option `def` asks for more generated frames than the
+/// generator of this run makes, what it gives here instead (`2x here`):
+/// the menu offers no more, and a value of the file or the environment
+/// above it is shown with it. The file keeps its value, for a run whose
+/// generator makes more.
+fn capped(def: &Setting, value: f64) -> Option<String> {
+    let most = most_generated().filter(|_| def.target == Target::FrameGeneration)?;
+    (value > f64::from(most)).then(|| format!("{}x here", most + 1))
 }
 
 /// Whether every choice of `def` is offered on this card.

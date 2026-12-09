@@ -267,6 +267,26 @@ pub fn next_start_status(which: Option<u32>) -> String {
     said
 }
 
+/// For the settings menu: the most frames the generator of this run
+/// generates to each of the title's (XeSS's as its swap chain was made,
+/// FSR 1, DLSS and ANR as their providers say), once that is known; `None`
+/// before, and where nothing can generate. DLSS's is known once
+/// Streamline has said it with its frame generation on ([`DLSS_MOST`]),
+/// ANR's once its provider was loaded: until then [`offered`] has only a
+/// floor or a ceiling, and the menu offers every count.
+pub fn most_generated() -> Option<u32> {
+    if xess_asked() {
+        return crate::xefg::live().then(crate::xefg::most);
+    }
+    let (generator, most) = offered().ok()?;
+    let known = match generator {
+        Generator::Dlss => DLSS_MOST.load(Relaxed) != 0,
+        Generator::Anr => crate::anrfg::max_generated().is_some(),
+        Generator::Fsr => true,
+    };
+    known.then_some(most)
+}
+
 /// The value [`ask_generator`] keeps for `which`: a generator's, XeSS's,
 /// else 0 (the default).
 fn generator_value(which: Option<u32>) -> u32 {
