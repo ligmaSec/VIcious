@@ -715,8 +715,9 @@ fn step(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Taken>) ->
         }
     }
     // The write block is the decoder's alone to move, and the title takes nothing past it:
-    // the samples go in before the ring's lock.
-    let write = context.field(0, 27, 5);
+    // the samples go in before the ring's lock. The title sets it too: taken modulo the
+    // ring before the first write, which would otherwise land past the ring's end.
+    let write = context.field(0, 27, 5) % size;
     let address = context.get(7) as usize + write as usize * BLOCK_BYTES;
     let Some(out) = heap_bytes(address as u32, BLOCK_BYTES) else {
         return false;
@@ -1110,5 +1111,138 @@ pub(crate) fn module() -> HleModule {
             hle_export!(ApuMapApuAddress),
             hle_export!(ApuMapVirtualAddress),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The context arrays and the heap are process-wide: tests that use them
+    /// run one at a time.
+    static CONTEXT_TESTS: Mutex<()> = Mutex::new(());
+
+    /// Two packets of three silent mono frames each: a fixed one-subframe
+    /// layout, no transmitted coefficients.
+    fn silent_stream() -> Vec<u8> {
+        let mut data = vec![0xffu8; 2 * xma::PACKET_BYTES];
+        let mut put = |at: usize, value: u32, width: usize| {
+            for i in 0..width {
+                let (p, bit) = (at + i, (value >> (width - 1 - i)) & 1);
+                data[p / 8] = (data[p / 8] & !(0x80 >> (p % 8))) | ((bit as u8) << (7 - p % 8));
+            }
+        };
+        for packet in 0..2 {
+            let base = packet * xma::PACKET_BYTES * 8;
+            put(base, 3 << 26, 32);
+            for frame in 0..3 {
+                let at = base + 32 + frame * 31;
+                put(at, 31, 15); // length
+                put(at + 15, 0b10, 2); // fixed layout, one 512-sample subframe
+                put(at + 17, 0, 8 + 1 + 3 + 2); // gain, no trim, empty subframe
+            }
+        }
+        data
+    }
+
+    /// A context's field under its ring's lock, as the decoder writes them.
+    fn context_field(index: u32, word: usize, shift: u32, bits: u32) -> u32 {
+        let xma = xma();
+        let _ring = lock(&xma.slots[index as usize].ring);
+        xma.context(index).unwrap().field(word, shift, bits)
+    }
+
+    fn set_context_field(index: u32, word: usize, shift: u32, bits: u32, value: u32) {
+        let xma = xma();
+        let _ring = lock(&xma.slots[index as usize].ring);
+        xma.context(index).unwrap().set_field(word, shift, bits, value);
+    }
+
+    /// One XMA pass over a looping silent stream into a ring of four 256-byte
+    /// blocks with a guard area after it, from `write_block` with the title's
+    /// read block at `read_block`: whether the pass ended, the write block and
+    /// writable bit after it, and the ring with its guard area.
+    fn fill_ring(write_block: u32, read_block: u32) -> (bool, u32, u32, Vec<u8>) {
+        let mut request = ShapeContexts {
+            counts: [0, 0, 0, 0, 4, 0],
+            arrays: [std::ptr::null_mut(); 6],
+            apu: [0; 6],
+        };
+        assert_eq!(AcpHalAllocateShapeContexts(&mut request), S_OK);
+        let context = Context(request.arrays[4].cast::<u32>().wrapping_add(16));
+        let (mut input, mut input_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut input, &mut input_apu, 0x1000, 0x800, 1), S_OK);
+        let stream = silent_stream();
+        // SAFETY: two packets were allocated.
+        unsafe { std::ptr::copy_nonoverlapping(stream.as_ptr(), input.cast(), stream.len()) };
+        let (mut output, mut output_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut output, &mut output_apu, 0x800, 0x100, 2), S_OK);
+        // SAFETY: the allocation was just made: the ring (four blocks) and a guard
+        // area after it, which the pass must not touch.
+        unsafe { output.cast::<u8>().write_bytes(0x55, 0x800) };
+
+        // Two packets, looping forever from the first frame to the last, input 0
+        // valid, a ring of four blocks, the write block given, writable, 48 kHz
+        // mono, the read block given.
+        context.set(0, 2 | 255 << 12 | 1 << 20 | 4 << 22 | write_block << 27);
+        context.set(1, 1 << 31 | 3 << 27);
+        context.set(2, 32);
+        context.set(3, 32);
+        context.set(4, (xma::PACKET_BYTES * 8 + 32 + 2 * 31) as u32);
+        context.set(5, input_apu);
+        context.set(7, output_apu);
+        context.set(9, read_block);
+
+        let mut acp = std::ptr::null_mut();
+        assert_eq!(AcpHalCreate(&mut acp), S_OK);
+        // SAFETY: just created.
+        let m = unsafe { (*acp).vtable };
+        assert_eq!((m.connect)(acp, 0x1000, 0x1000), S_OK);
+        let submit = |command: u32, words: &[u32]| {
+            assert_eq!((m.submit)(acp, command, 0xf1, u32::MAX, words.as_ptr().cast(), 0), S_OK);
+        };
+        submit(ENABLE_XMA, &[1]);
+        // A pass on a thread of its own (the decoding thread runs them too),
+        // so that one that never ends fails this test instead of hanging it.
+        let (done, passed) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            xma().pump(&mut Vec::new());
+            let _ = done.send(());
+        });
+        let five = std::time::Duration::from_secs(5);
+        let wait = || passed.recv_timeout(five).is_ok();
+        let ended = wait();
+        if !ended {
+            // End it as a full ring would, to release the contexts below.
+            set_context_field(1, 1, 31, 1, 0);
+            assert!(wait(), "the XMA pass did not end on a full ring either");
+        }
+        let (write, writable) = (context_field(1, 0, 27, 5), context_field(1, 1, 31, 1));
+        // SAFETY: the ring.
+        let ring = unsafe { std::slice::from_raw_parts(output.cast::<u8>(), 0x800) }.to_vec();
+
+        submit(DISABLE_XMA, &[1]);
+        (m.release)(acp);
+        ApuFree(input);
+        ApuFree(output);
+        assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+        (ended, write, writable, ring)
+    }
+
+    /// A write block past the end of the ring (6 on a ring of four) is block
+    /// 2 of it: blocks 2, 3 and 0 are filled, up to the read block (1). It
+    /// used to write block 6 first, past the ring's end.
+    #[test]
+    fn xma_write_blocks_past_the_ring_end_wrap() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (ended, write, writable, ring) = fill_ring(6, 1);
+        assert!(ended, "the XMA pass never ended");
+        // Blocks 2, 3 and 0 written (silence), 1 left for the title, and
+        // nothing past the ring.
+        assert_eq!((write, writable), (1, 0));
+        assert!(ring[0x400..].iter().all(|&b| b == 0x55), "written past the ring");
+        let block = |n: usize| &ring[n * 0x100..(n + 1) * 0x100];
+        assert!([0, 2, 3].iter().all(|&n| block(n).iter().all(|&b| b == 0)));
+        assert!(block(1).iter().all(|&b| b == 0x55));
     }
 }
