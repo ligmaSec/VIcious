@@ -624,6 +624,16 @@ mod tests {
             assert!(idle_lds_reads_of(h), "{h:#018x}");
         }
     }
+
+    /// The screen-space reflections' ray pre-passes: their stripped forms leave 4x4 squares in
+    /// the reflections on car paint and glass on a host of 32-lane waves; wave-wide, every skip
+    /// kept, they do not.
+    #[test]
+    fn ssr_ray_pre_passes_run_wave_wide() {
+        for h in [0x7168dd781ca7efb9, 0xd2b169b82f67ec5b] {
+            assert_eq!(rule_of(h), Some(Rule::WaveWide), "{h:#018x}");
+        }
+    }
 }
 
 #[cfg(test)]
