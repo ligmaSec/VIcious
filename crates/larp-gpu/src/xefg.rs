@@ -69,8 +69,11 @@ fn succeeded(code: i32) -> bool {
 }
 
 // xefg_swapchain.h / xefg_swapchain_d3d12.h, xell.h (XeSS SDK 3.0.2).
-/// One generated frame to each of the title's (2x).
-pub(crate) const INTERPOLATED_FRAMES: u32 = 1;
+/// `maxInterpolatedFrames` asking for the most the SDK supports on the
+/// adapter (`XEFG_SWAPCHAIN_USE_MAX_SUPPORTED_INTERPOLATED_FRAMES`).
+const USE_MAX_SUPPORTED: u32 = u32::MAX;
+/// The most the layer asks for (4x), as for the other generators.
+const MOST_ASKED: u32 = 3;
 const INIT_INVERTED_DEPTH: u32 = 1 << 0;
 const RES_HUDLESS_COLOR: u32 = 0;
 const RES_DEPTH: u32 = 1;
@@ -169,6 +172,8 @@ struct Api {
     ) -> i32,
     swap_chain_ptr: unsafe extern "C" fn(Handle, *const GUID, *mut *mut c_void) -> i32,
     set_enabled: unsafe extern "C" fn(Handle, u32) -> i32,
+    init_params: Option<unsafe extern "C" fn(Handle, *mut InitParams) -> i32>,
+    set_count: Option<unsafe extern "C" fn(Handle, u32) -> i32>,
     set_ui_composition: Option<unsafe extern "C" fn(Handle, u32) -> i32>,
     tag_resource: unsafe extern "C" fn(Handle, *mut c_void, u32, *const ResourceData) -> i32,
     tag_constants: unsafe extern "C" fn(Handle, u32, *const FrameConstants) -> i32,
@@ -247,6 +252,8 @@ fn load(dir: &Path) -> Result<Api, String> {
             init_from_desc: t(find(&fg, c"xefgSwapChainD3D12InitFromSwapChainDesc")?),
             swap_chain_ptr: t(find(&fg, c"xefgSwapChainD3D12GetSwapChainPtr")?),
             set_enabled: t(find(&fg, c"xefgSwapChainSetEnabled")?),
+            init_params: find(&fg, c"xefgSwapChainD3D12GetInitializationParameters").ok().map(|f| t(f)),
+            set_count: find(&fg, c"xefgSwapChainSetNumInterpolatedFrames").ok().map(|f| t(f)),
             set_ui_composition: find(&fg, c"xefgSwapChainSetUiCompositionState").ok().map(|f| t(f)),
             tag_resource: t(find(&fg, c"xefgSwapChainD3D12TagFrameResource")?),
             tag_constants: t(find(&fg, c"xefgSwapChainTagFrameConstants")?),
@@ -286,6 +293,16 @@ fn sdk() -> Result<&'static Api, String> {
 static LIVE: AtomicBool = AtomicBool::new(false);
 /// Generated frames the SDK reported for the last present.
 static GENERATED: AtomicU32 = AtomicU32::new(0);
+
+/// The most frames the proxy can generate to each of the title's, as the
+/// SDK applied at its making (1 until then).
+static MOST: AtomicU32 = AtomicU32::new(1);
+
+/// The most frames XeSS-FG generates to each of the title's in this run (1
+/// until its swap chain is made).
+pub(crate) fn most() -> u32 {
+    MOST.load(Ordering::Relaxed)
+}
 /// How the swap chain was made: [`MADE_NONE`] before it is.
 static MADE: AtomicU32 = AtomicU32::new(MADE_NONE);
 const MADE_NONE: u32 = 0;
@@ -456,8 +473,8 @@ fn status_of(
     } else {
         "XeSS: taken at the title's next present.".to_owned()
     };
-    if asked > INTERPOLATED_FRAMES {
-        said.push_str(&format!(" Its most is {}x.", INTERPOLATED_FRAMES + 1));
+    if asked > most() {
+        said.push_str(&format!(" Its most is {}x.", most() + 1));
     }
     said
 }
@@ -500,6 +517,8 @@ pub(crate) struct Frame<'a> {
     pub jitter: [f32; 2],
     pub motion_scale: [f32; 2],
     pub reset: bool,
+    /// The frames asked for to each of the title's (1 or more).
+    pub generated: u32,
 }
 
 fn ui_mode(can_toggle_composition: bool) -> u32 {
@@ -635,6 +654,12 @@ pub(crate) struct Presentation {
     /// Why the last frame with an interface plane was given no generated
     /// frame, while that is so ([`hud_handling`]).
     hud_skipped: Option<&'static str>,
+    /// The frames the SDK is set to generate to each of the title's (its
+    /// default: the most it was made for).
+    count: u32,
+    /// A count the SDK refused to be set to: not asked again until another
+    /// is asked for (the SDK says its calls are costly).
+    count_refused: Option<u32>,
 }
 
 // SAFETY: the host presenter's mutex owns and serializes the SDK handles.
@@ -726,11 +751,19 @@ impl Presentation {
             warned: Vec::new(),
             hud_skipped: None,
             slept: false,
+            count: 1,
+            count_refused: None,
         };
         let params = InitParams {
             application_swap_chain: null_mut(),
             init_flags: INIT_INVERTED_DEPTH,
-            max_interpolated_frames: INTERPOLATED_FRAMES,
+            // The most where the count can be read back and changed;
+            // else one, the SDK's floor.
+            max_interpolated_frames: if api.init_params.is_some() && api.set_count.is_some() {
+                USE_MAX_SUPPORTED
+            } else {
+                1
+            },
             creation_node_mask: 0,
             visible_node_mask: 0,
             temp_buffer_heap: null_mut(),
@@ -765,17 +798,53 @@ impl Presentation {
         let proxy = unsafe { IDXGISwapChain4::from_raw(chain) }
             .cast::<IDXGISwapChain3>()
             .map_err(|e| format!("its swap chain is no IDXGISwapChain3 ({e})"))?;
+        let applied = api.init_params.and_then(|get| {
+            let mut back = InitParams { max_interpolated_frames: 0, ..params };
+            // SAFETY: an initialized context; the struct has the header's layout.
+            succeeded(unsafe { get(fg, &mut back) }).then_some(back.max_interpolated_frames)
+        });
+        made.count = applied.unwrap_or(1).max(1);
+        // Made for the most the SDK supports and that not read back: it
+        // is told one, the count the layer then goes by.
+        if applied.is_none() && params.max_interpolated_frames == USE_MAX_SUPPORTED && !made.set_count(1) {
+            tracing::warn!(
+                "XeSS frame generation: the count it was made for could not be read, nor set to one; it may \
+                 generate more to each of the title's frames than the layer counts"
+            );
+        }
+        if made.count > MOST_ASKED && !made.set_count(MOST_ASKED) {
+            made.count = 1;
+            if let Some(set) = api.set_count {
+                // SAFETY: as above; one is always within the SDK's range.
+                unsafe { set(fg, 1) };
+            }
+        }
+        MOST.store(made.count, Ordering::Relaxed);
         *XELL.write().unwrap_or_else(|e| e.into_inner()) = made.xell as usize;
         LIVE.store(true, Ordering::Release);
         tracing::info!(
             width = desc.Width,
             height = desc.Height,
             format = desc.Format.0,
-            max_multiplier = INTERPOLATED_FRAMES + 1,
+            max_multiplier = made.count + 1,
+            sdk_most = ?applied,
             ui_composition = api.set_ui_composition.is_some(),
             "XeSS frame generation: proxy swap chain initialized"
         );
         Ok((proxy, made))
+    }
+
+    /// Sets the SDK to generate `count` frames to each of the title's.
+    fn set_count(&mut self, count: u32) -> bool {
+        let Some(set) = self.api.set_count else { return false };
+        // SAFETY: an initialized context, under the presenter's lock.
+        let code = unsafe { set(self.fg, count) };
+        let done = self.result("number of generated frames", code);
+        if done {
+            tracing::info!(multiplier = count + 1, "XeSS frame generation: generated frames to each of the title's set");
+            self.count = count;
+        }
+        done
     }
 
     fn enable(&mut self, on: bool) -> bool {
@@ -867,6 +936,17 @@ impl Presentation {
         let (number, slept) = crate::reflex::presenting();
         self.id = if number != 0 { frame_id(number) } else { self.id.wrapping_add(1) };
         self.slept = slept && number != 0;
+        // The count asked for, before anything of the frame is tagged; one
+        // the SDK refused is not asked again until another is.
+        if let Some(input) = &input {
+            let wanted = input.generated.clamp(1, most());
+            if self.count_refused.is_some_and(|refused| refused != wanted) {
+                self.count_refused = None;
+            }
+            if wanted != self.count && self.count_refused.is_none() {
+                self.count_refused = (!self.set_count(wanted)).then_some(wanted);
+            }
+        }
         // A frame whose interface would be interpolated (its HUD-less
         // colour cannot be used) is shown without a generated frame.
         let input = input.and_then(|input| {
@@ -1012,7 +1092,7 @@ impl Presentation {
         let code = unsafe { (self.api.last_status)(self.fg, &mut status) };
         let status_read = self.result("present status", code);
         let generated = if success && status_read && succeeded(status.frame_gen_result) && status.is_frame_gen_enabled != 0 {
-            status.frames_presented.saturating_sub(1).min(INTERPOLATED_FRAMES)
+            status.frames_presented.saturating_sub(1).min(self.count)
         } else {
             0
         };
@@ -1023,7 +1103,7 @@ impl Presentation {
         if generated > 0 && !self.logged_presents {
             tracing::info!(
                 frames_presented = status.frames_presented,
-                multiplier = INTERPOLATED_FRAMES + 1,
+                multiplier = self.count + 1,
                 "XeSS frame generation: first generated frame presented"
             );
             self.logged_presents = true;

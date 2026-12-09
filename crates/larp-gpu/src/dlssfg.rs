@@ -379,7 +379,7 @@ pub fn offered() -> Result<(Generator, u32), String> {
 pub fn ask(count: u32) -> u32 {
     ASKED.store(count.min(MOST_GENERATED), Relaxed);
     match generates_now() {
-        Generates::Xess => count.min(crate::xefg::INTERPOLATED_FRAMES),
+        Generates::Xess => count.min(crate::xefg::most()),
         Generates::Nothing => 0,
         Generates::Host => wanted().1,
     }
@@ -592,12 +592,10 @@ pub fn prepare() -> Vec<String> {
         });
     }
     lines.push(match crate::xefg::offered() {
-        Ok(()) => format!(
-            "frame generation by XeSS available: at most {} generated to each frame of the title ({}x); through its \
-             own swap chain, so chosen at the start",
-            crate::xefg::INTERPOLATED_FRAMES,
-            crate::xefg::INTERPOLATED_FRAMES + 1
-        ),
+        Ok(()) => "frame generation by XeSS available: as many generated to each frame of the title as the SDK \
+                   offers on the card (read when its swap chain is made); through its own swap chain, so chosen at \
+                   the start"
+            .to_owned(),
         Err(why) => format!("frame generation by XeSS not there: {why}"),
     });
     if xess_asked() {
@@ -1164,6 +1162,7 @@ pub(crate) fn tag_xess(
             jitter: inputs.jitter.map(|v| v.clamp(-0.5, 0.5)),
             motion_scale: inputs.vectors_scale,
             reset: inputs.reset,
+            generated: asked(),
         }),
     );
     if let Some(h) = &hudless {
