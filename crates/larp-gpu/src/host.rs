@@ -2358,6 +2358,10 @@ pub(crate) struct HostList {
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
     /// (`crate::barriers`): cast once when the list is made.
     pub(crate) list7: ID3D12GraphicsCommandList7,
+    /// Cached `list7.GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT` (immutable
+    /// for the list's lifetime; avoids per-barrier COM vcalls under
+    /// `LARP_BARRIER_PFP_SYNC=1`).
+    pub(crate) is_direct: bool,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Copies the list holds (`Deferred::copies_held`), each at the place
@@ -2370,7 +2374,7 @@ pub(crate) struct HostList {
     scratch: Mutex<Scratch>,
     /// The title textures the list names, by host copy: by a use of a
     /// command of the title's ([`HostList::uses`]) or by a barrier of the
-    /// title's ([`HostList::stated`]). The list moves none of them itself
+    /// title's ([`HostList::stated_batch`]). The list moves none of them itself
     /// (`crate::barriers`): what it reads and writes is for the order
     /// between the host queues ([`Touch`]). Holding the copies keeps every
     /// texture the list names alive until it is reset, even if the title
@@ -6839,9 +6843,12 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::passes::watch(&list);
             let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
+            // SAFETY: a plain query; a command list's type never changes.
+            let is_direct = unsafe { list7.GetType() } == D3D12_COMMAND_LIST_TYPE_DIRECT;
             Ok(HostList {
                 list,
                 list7,
+                is_direct,
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
                 scratch: Mutex::default(),
@@ -10751,19 +10758,31 @@ impl HostList {
         (self.id(), self.uses_changed.load(Ordering::Relaxed))
     }
 
-    /// A barrier of the title's just read for this list leaves the
-    /// subresources `sub` of host texture `copy` in host layout `layout`
-    /// (`crate::barriers` `title_groups`); `written`: the title writes
-    /// the texture in the layout the entry goes to. Kept for the list's
-    /// submission ([`HostList::layouts_submitted`]); the list names the
-    /// texture for the order between the host queues ([`Touch`]), as
+    /// Batched recording of title texture barriers for this list
+    /// (`crate::barriers` `title_groups`): locks `self.named` once and
+    /// `self.entries` once across every texture entry in the call. Kept for
+    /// the list's submission ([`HostList::layouts_submitted`]); the list names
+    /// each texture for the order between the host queues ([`Touch`]), as
     /// written where the entry says so.
-    pub(crate) fn stated(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool) {
+    pub(crate) fn stated_batch<'a>(
+        &self,
+        items: impl ExactSizeIterator<Item = (&'a std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32, bool)>
+            + Clone,
+    ) {
+        if items.len() == 0 {
+            return;
+        }
         {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
+            for (copy, _, _, written) in items.clone() {
+                named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
+            }
         }
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, layout));
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.reserve(items.len());
+        for (copy, sub, layout, _) in items {
+            entries.push((copy.clone(), sub, layout));
+        }
     }
 
     /// The host layout subresource `subresource` (by its index) of title
