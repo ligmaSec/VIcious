@@ -614,6 +614,16 @@ mod tests {
             assert!(twice.is_empty(), "{name} names {twice:?} more than once");
         }
     }
+
+    /// The water culling, plane-shot, alpha resolve and RT classification programs read LDS
+    /// from lanes outside EXEC (an LDS fault in Aftermath captures): their idle lanes read
+    /// dword 0.
+    #[test]
+    fn faulting_lds_readers_have_idle_lds_reads() {
+        for h in [0xcbf9b65f2249ba96, 0xbad01f53f53248e5, 0x34992f2b65a789a5, 0x67353810417f6c19] {
+            assert!(idle_lds_reads_of(h), "{h:#018x}");
+        }
+    }
 }
 
 #[cfg(test)]
