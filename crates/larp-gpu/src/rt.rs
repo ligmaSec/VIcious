@@ -3980,6 +3980,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         write_copies(&ready.copies, l, &jobs, &writes);
         passes = true;
     }
+    if barrier_after_copies(!writes.is_empty()) {
+        // SAFETY: an open list.
+        unsafe { crate::barriers::resource_barrier_host(l, &[uav_barrier()]) };
+    }
     crate::cardzones::own(l, "layer: ray-tracing structure builds");
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
     // them; the geometry descriptions live through the calls.
@@ -4033,22 +4037,43 @@ fn kept_whole(updatable: bool, wine: bool, nvidia: bool) -> bool {
 /// [`kept_whole`] on this host; said once. `LARP_RT_KEEP_WHOLE=0` turns it off (structures
 /// that take updates are compacted as on other hosts), for an A/B.
 fn keeps_whole(updatable: bool) -> bool {
-    static HOST: OnceLock<(bool, bool)> = OnceLock::new();
+    static ON: OnceLock<bool> = OnceLock::new();
     static SAID: AtomicBool = AtomicBool::new(false);
-    let &(wine, nvidia) = HOST.get_or_init(|| {
-        let nvidia = host().and_then(|h| h.adapter_info()).is_some_and(|a| a.vendor_id == NVIDIA_VENDOR);
-        let off = std::env::var("LARP_RT_KEEP_WHOLE").is_ok_and(|v| v.trim() == "0");
-        let wine = crate::host::on_wine();
-        if off && wine && nvidia {
-            tracing::info!("host ray tracing: LARP_RT_KEEP_WHOLE=0, structures that take updates are compacted");
-        }
-        (wine && !off, nvidia)
-    });
-    let whole = kept_whole(updatable, wine, nvidia);
+    let on = *ON.get_or_init(|| wine_nvidia() && !switched_off("LARP_RT_KEEP_WHOLE"));
+    let whole = kept_whole(updatable, on, on);
     if whole && !SAID.swap(true, Ordering::Relaxed) {
         tracing::info!("host ray tracing: NVIDIA under Wine, structures that take updates are not compacted (#2426)");
     }
     whole
+}
+
+/// An NVIDIA adapter under Wine (vkd3d-proton): where the workarounds for its ray-tracing
+/// hangs apply ([`keeps_whole`], [`barrier_after_copies`]).
+fn wine_nvidia() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::host::on_wine()
+            && host().and_then(|h| h.adapter_info()).is_some_and(|a| a.vendor_id == NVIDIA_VENDOR)
+    })
+}
+
+/// Whether the workaround switch `name` is set to `0` (said once, when it is).
+fn switched_off(name: &str) -> bool {
+    let off = std::env::var(name).is_ok_and(|v| v.trim() == "0");
+    if off {
+        tracing::info!("host ray tracing: {name}=0, its NVIDIA-under-Wine workaround is off");
+    }
+    off
+}
+
+/// Whether a UAV barrier goes between the copies of the positions and the first build of a
+/// call: on an NVIDIA adapter under Wine, unless `LARP_RT_COPY_BARRIER=0`. D3D12 asks for none
+/// (the copies write only the positions' pool, which no build reads or writes), but there an
+/// acceleration-structure build that starts while those dispatches still run hung the card
+/// (Xid 109 CTX SWITCH TIMEOUT) and one barrier between them stopped it.
+fn barrier_after_copies(copied: bool) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    copied && *ON.get_or_init(|| wine_nvidia() && !switched_off("LARP_RT_COPY_BARRIER"))
 }
 
 /// A [`PostBuild`] of `qwords` qwords, zeroed; `None` (counted: no buffer) when it cannot be

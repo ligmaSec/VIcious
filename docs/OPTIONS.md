@@ -223,6 +223,8 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 | `LARP_RT_POSITIONS_MB` | default | Ray-tracing vertex positions pool size in MiB (`1`–`4095`). |
 | `LARP_RT_EMPTY_TOP` | `1` | Set `0` to build the stand-in top level (traced where the title's structure is not built yet) with no instances, as before. By default it holds one instance no ray reaches: a top level of no instances hung an RDNA 2 card. |
 | `LARP_RT_WHOLE` | `0` | Set `1` to allocate whole (non-sparse) RT buffers (useful for captures/replays). |
+| `LARP_RT_KEEP_WHOLE` | on (NVIDIA under Wine) | Set `0` to compact ray-tracing structures that take updates, as on other hosts (NVIDIA Xid 109 workaround off). |
+| `LARP_RT_COPY_BARRIER` | on (NVIDIA under Wine) | Set `0` to drop the barrier between the positions copies and the structure builds (NVIDIA Xid 109 workaround off). |
 | `LARP_ALIAS_SHARE` | auto | Force `1` or `0` for host alias-pool resource sharing regardless of card VRAM. |
 | `LARP_ONE_QUEUE` | `0` | Set `1` to collapse async compute onto a single D3D12 queue (fault isolation). |
 | `LARP_OPT_SKIP_UNTOUCHED_LISTS` | on | Set `0` to send the host side of a title command list into which nothing that runs was recorded (no draw, dispatch, copy, clear, barrier, query or bottom-of-pipe write; the part after a list's last fence write) instead of leaving it out of its submission, for A/B comparison. |
