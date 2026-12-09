@@ -31,6 +31,9 @@ pub(crate) struct HostHeap {
     /// title's ([`HostHeap::title_null`]).
     dynamic_base: u32,
     sampler: bool,
+    /// Sampler heaps: how many slots of the static sampler lists
+    /// ([`sampler_list`]) it holds, from [`SAMPLER_LISTS_BASE`] on.
+    lists_written: std::sync::atomic::AtomicU32,
     /// View heaps: the title memory the raw view at the first dynamic slot
     /// shows, its first address and its end (both 0: no view), and under
     /// the lock whether its making was tried ([`HostHeap::heap_view`]).
@@ -375,7 +378,8 @@ impl HostHeap {
             // it. Under vkd3d-proton that stopped the card (an MMU fault in
             // the draw of PS_DecorationBlend, whose title heap has 128
             // samplers; its breadcrumbs named the draw). The slots past the
-            // title's hold a plain sampler.
+            // title's hold a plain sampler, from SAMPLER_LISTS_BASE on the static
+            // sampler lists once a bind reads them (`HostHeap::sampler_list_gpu`).
             let size = count.max(SAMPLERS);
             match make(size) {
                 Ok(heap) => {
@@ -490,6 +494,7 @@ impl HostHeap {
             dynamic,
             dynamic_base,
             sampler,
+            lists_written: Default::default(),
             heap_view: Default::default(),
             made: Mutex::new(vec![0; count as usize]),
             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
@@ -620,6 +625,111 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     };
     // SAFETY: a slot of a sampler heap of ours.
     unsafe { host.device.CreateSampler(&desc, at) };
+}
+
+/// Where the static sampler lists start in every host sampler heap: the
+/// static samplers of our root signatures are read through tables at a run
+/// of slots from here on (`crate::pipeline::host`), not given to the host as
+/// static samplers. Under vkd3d-proton's descriptor heap those are embedded
+/// samplers, which the NVIDIA driver places anew for each pipeline and
+/// compiles the address of into its code: such a pipeline never matched what
+/// an earlier run had cached of it (2026-12-09: 1,140 of the 1,666 compute
+/// pipelines with static samplers missed at every start, none of the 1,016
+/// without), and was compiled and written to the driver's cache again.
+pub(crate) const SAMPLER_LISTS_BASE: u32 = 256;
+
+/// The lists' samplers slot by slot from [`SAMPLER_LISTS_BASE`], and the
+/// first slot of each list by its samplers.
+type SamplerLists = (Vec<D3D12_SAMPLER_DESC>, std::collections::HashMap<Vec<u32>, u32>);
+static SAMPLER_LISTS: std::sync::LazyLock<Mutex<SamplerLists>> = std::sync::LazyLock::new(Mutex::default);
+
+/// The first slot of the list `samplers` in every host sampler heap,
+/// registered at its first sight (and written into a heap when a bind reads
+/// it there, [`HostHeap::sampler_list_gpu`]); `None` when the lists' slots
+/// are full (the root signature then keeps them as static samplers).
+pub(crate) fn sampler_list(samplers: &[D3D12_STATIC_SAMPLER_DESC]) -> Option<u32> {
+    // Only one of the three float border colours has a D3D12_SAMPLER_DESC
+    // equal: any other stays a static sampler.
+    if samplers.iter().any(|s| {
+        ![D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK, D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK, D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE]
+            .contains(&s.BorderColor)
+    }) {
+        return None;
+    }
+    let key: Vec<u32> = samplers
+        .iter()
+        .flat_map(|s| {
+            [
+                s.Filter.0 as u32,
+                s.AddressU.0 as u32,
+                s.AddressV.0 as u32,
+                s.AddressW.0 as u32,
+                s.MipLODBias.to_bits(),
+                s.MaxAnisotropy,
+                s.ComparisonFunc.0 as u32,
+                s.BorderColor.0 as u32,
+                s.MinLOD.to_bits(),
+                s.MaxLOD.to_bits(),
+            ]
+        })
+        .collect();
+    let mut lists = SAMPLER_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+    let (slots, starts) = &mut *lists;
+    if let Some(&at) = starts.get(&key) {
+        return Some(at);
+    }
+    let at = SAMPLER_LISTS_BASE + slots.len() as u32;
+    // The last slot keeps its plain sampler: shaders that pick a sampler by
+    // an index they compute clamp it there (`larp_shader::emit`), so a wild
+    // index reads a plain sampler rather than a list's.
+    if at + samplers.len() as u32 > SAMPLERS - 1 {
+        static FULL: std::sync::Once = std::sync::Once::new();
+        FULL.call_once(|| {
+            tracing::warn!(lists = starts.len(), "static sampler lists: no slots left, further ones stay static samplers")
+        });
+        return None;
+    }
+    slots.extend(samplers.iter().map(|s| D3D12_SAMPLER_DESC {
+        Filter: s.Filter,
+        AddressU: s.AddressU,
+        AddressV: s.AddressV,
+        AddressW: s.AddressW,
+        MipLODBias: s.MipLODBias,
+        MaxAnisotropy: s.MaxAnisotropy,
+        ComparisonFunc: s.ComparisonFunc,
+        BorderColor: match s.BorderColor {
+            D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK => [0.0, 0.0, 0.0, 1.0],
+            D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE => [1.0; 4],
+            _ => [0.0; 4],
+        },
+        MinLOD: s.MinLOD,
+        MaxLOD: s.MaxLOD,
+    }));
+    starts.insert(key, at);
+    Some(at)
+}
+
+/// Whether static samplers are read through the lists: only under
+/// vkd3d-proton's descriptor heap, where they would be embedded samplers that
+/// the NVIDIA driver's cache never serves across runs. With
+/// `no_descriptor_heap` (the launcher's default on AMD and other cards) they
+/// are immutable samplers, which cache fine and are cheaper to read, so they
+/// stay static samplers there.
+pub(crate) fn sampler_lists_wanted() -> bool {
+    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WANTED.get_or_init(|| {
+        let config = std::env::var("VKD3D_CONFIG").unwrap_or_default();
+        let wanted = !config.split([',', ';', ' ']).any(|o| o.trim() == "no_descriptor_heap");
+        tracing::info!(wanted, "static samplers: read through sampler lists in the heap (vkd3d-proton's descriptor heap)");
+        wanted
+    })
+}
+
+/// A sampler heap of ours with nothing but the plain sampler and the static
+/// sampler lists, bound where the title's heaps hold no sampler heap.
+pub(crate) fn lists_heap() -> Option<&'static HostHeap> {
+    static HEAP: std::sync::OnceLock<Option<HostHeap>> = std::sync::OnceLock::new();
+    HEAP.get_or_init(|| HostHeap::new(true, 0)).as_ref()
 }
 
 /// Diagnostics: what recording a draw's table entries costs, per frame
@@ -1760,6 +1870,36 @@ impl HostHeap {
         self.set_slot_kind(index, KIND_NONE);
         self.set_shift(index, 0);
         self.keep(index, None);
+    }
+
+    /// Whether this is a sampler heap.
+    pub(crate) fn samplers(&self) -> bool {
+        self.sampler
+    }
+
+    /// The shader-visible handle of the static sampler list that starts at
+    /// slot `at` ([`sampler_list`]), with the lists registered since this
+    /// heap last looked written into it first (slots nothing reads yet).
+    /// `None` in a view heap, and in a sampler heap whose title slots reach
+    /// the lists'.
+    pub(crate) fn sampler_list_gpu(&self, at: u32) -> Option<u64> {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        // ponytail: one region for every sampler heap; a title heap of more than
+        // SAMPLER_LISTS_BASE samplers has no room for the lists (this title's has 128).
+        if !self.sampler || self.count > SAMPLER_LISTS_BASE {
+            return None;
+        }
+        if self.lists_written.load(Acquire) <= at - SAMPLER_LISTS_BASE {
+            let host = host()?;
+            let lists = SAMPLER_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+            let written = self.lists_written.load(Acquire) as usize;
+            for (i, desc) in lists.0.iter().enumerate().skip(written) {
+                // SAFETY: a slot of a live sampler heap of ours, past the title's.
+                unsafe { host.device.CreateSampler(desc, self.cpu(SAMPLER_LISTS_BASE + i as u32)) };
+            }
+            self.lists_written.store(lists.0.len() as u32, Release);
+        }
+        Some(self.gpu_handle(at).ptr)
     }
 
     /// The shader-visible handle of slot `index`.
