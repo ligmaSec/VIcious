@@ -1252,7 +1252,11 @@ fn show(s: &State) {
             ),
             _ => {
                 let when = o.when_for(s.live, o.wanted);
-                let tone = match when {
+                // When the value being chosen takes effect, as its badge
+                // says ([`when_badge`]); the file's while nothing is.
+                let edited = s.menu.edit.and_then(|e| pick_at(o, e)).unwrap_or(o.wanted);
+                let shown = o.when_for(s.live, edited);
+                let tone = match shown {
                     When::Now => Tone::Now,
                     When::Reset => Tone::Later,
                     When::Start(_) => Tone::Fixed,
@@ -1270,7 +1274,7 @@ fn show(s: &State) {
                 } else {
                     super::opt_status(&s.opts, o)
                 };
-                (file::when(when), tone, running)
+                (file::when(shown), tone, running)
             }
         },
         None => (String::new(), Tone::Dim, String::new()),
