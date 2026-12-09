@@ -1836,9 +1836,329 @@ struct Meetings {
 struct LdsLeft {
     /// LDS reads in blocks every lane runs, by (IR block, instruction).
     reads: HashSet<(usize, usize)>,
+    /// Consecutive provably cross-lane-disjoint LDS writes in blocks every lane
+    /// runs, by (IR block, instruction).
+    writes: HashSet<(usize, usize)>,
     /// Per IR block: the meetings of [`lds_meetings`] at its start and before its exit.
     start: Vec<bool>,
     exit: Vec<bool>,
+}
+
+/// Provable cross-lane address family for a dword-aligned `ds_write*` address.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LdsAddr {
+    /// Compile-time constant byte address (identical across all active lanes).
+    Const(u32),
+    /// Threadgroup-uniform SGPR (user data or `GroupId`, traced through pure
+    /// scalar copies/constant additions) plus constant byte offset.
+    Uniform(Value, u32),
+    /// `(any << shift_k) + const_byte_offset` (`3 <= shift_k <= 16`): lanes can
+    /// only touch byte offsets congruent to `const_byte_offset (mod 2^shift_k)`.
+    Strided(u32, u32),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LdsWriteKey {
+    Const,
+    Uniform(Value),
+    Strided(u32),
+}
+
+/// Dword-aligned `(byte_offset, dwords)` spans written by a pure `ds_write*`
+/// instruction (excludes atomics and sub-dword RMW `b8`/`b16` writes).
+fn ds_write_byte_ranges(name: &str, offset0: u8, offset1: u8) -> Option<Vec<(u32, u32)>> {
+    let rest = name.strip_prefix("ds_write")?;
+    let offset = u32::from(offset0) | (u32::from(offset1) << 8);
+    let dwords = match rest {
+        "_b32" | "2_b32" | "2st64_b32" => 1u32,
+        "_b64" | "2_b64" | "2st64_b64" => 2,
+        "_b96" => 3,
+        "_b128" => 4,
+        _ => return None,
+    };
+    if rest.starts_with('2') {
+        let scale = 4 * dwords * if rest.contains("st64") { 64 } else { 1 };
+        Some(vec![
+            (u32::from(offset0) * scale, dwords),
+            (u32::from(offset1) * scale, dwords),
+        ])
+    } else {
+        Some(vec![(offset, dwords)])
+    }
+}
+
+fn operand_const_u32(op: &Operand) -> Option<u32> {
+    match *op {
+        Operand::Const(c) => crate::resource::inline(c),
+        Operand::Literal(k) => Some(k),
+        _ => None,
+    }
+}
+
+/// Classifies an IR `Value` used as a `ds_write*` address at `(use_b, use_guard)`
+/// into a provably cross-lane-disjoint address family, or `None` if aliasing
+/// across lanes cannot be ruled out.
+fn classify_lds_addr(
+    p: &Program,
+    st: &Structured,
+    all: &[bool],
+    defs: &HashMap<Value, (usize, usize)>,
+    input_sgprs: &HashSet<Value>,
+    use_b: usize,
+    use_guard: Option<Bool>,
+    v: Value,
+    depth: u32,
+) -> Option<LdsAddr> {
+    if depth == 0 {
+        return None;
+    }
+    let Some(&(db, di)) = defs.get(&v) else {
+        return input_sgprs.contains(&v).then_some(LdsAddr::Uniform(v, 0));
+    };
+    let inst = &p.blocks[db].insts[di];
+    let name = inst.name();
+    match &inst.fields {
+        Fields::Valu(val) => {
+            if val.sdwa.is_some()
+                || val.dpp.is_some()
+                || val.omod != 0
+                || val.clamp
+                || val.abs != 0
+                || val.neg != 0
+            {
+                return None;
+            }
+            // EXEC-masked VALU: every lane active at the ds_write must have
+            // executed this definition (same block + same guard, or
+            // unconditional in an all-lane block).
+            let dg = st.guards[db][di];
+            let uncond = dg.is_none() || dg == Some(Bool::TRUE);
+            if !((db == use_b && dg == use_guard) || (all[db] && uncond)) {
+                return None;
+            }
+            let next_b = db;
+            let next_g = dg;
+            match name {
+                "v_mov_b32" => {
+                    let src0 = val.src.first()?;
+                    if let Some(k) = operand_const_u32(src0) {
+                        return Some(LdsAddr::Const(k));
+                    }
+                    match *src0 {
+                        Operand::Scalar { code, .. } if code < 106 => {
+                            let sv = inst.read(Reg::S(code))?;
+                            classify_lds_addr(
+                                p, st, all, defs, input_sgprs, next_b, next_g, sv, depth - 1,
+                            )
+                        }
+                        Operand::Vector { reg, .. } => {
+                            let vv = inst.read(Reg::V(reg))?;
+                            classify_lds_addr(
+                                p, st, all, defs, input_sgprs, next_b, next_g, vv, depth - 1,
+                            )
+                        }
+                        _ => None,
+                    }
+                }
+                "v_add_nc_u32" | "v_add_u32" | "v_add_co_u32" => {
+                    let (s0, s1) = (val.src.first()?, val.src.get(1)?);
+                    let (other, k) = match (operand_const_u32(s0), operand_const_u32(s1)) {
+                        (Some(a), Some(b)) => return Some(LdsAddr::Const(a.wrapping_add(b))),
+                        (Some(k), None) => (s1, k),
+                        (None, Some(k)) => (s0, k),
+                        (None, None) => return None,
+                    };
+                    let ov = match *other {
+                        Operand::Vector { reg, .. } => inst.read(Reg::V(reg))?,
+                        Operand::Scalar { code, .. } if code < 106 => inst.read(Reg::S(code))?,
+                        _ => return None,
+                    };
+                    let base = classify_lds_addr(
+                        p, st, all, defs, input_sgprs, next_b, next_g, ov, depth - 1,
+                    )?;
+                    Some(match base {
+                        LdsAddr::Const(c) => LdsAddr::Const(c.wrapping_add(k)),
+                        LdsAddr::Uniform(u, off) => LdsAddr::Uniform(u, off.wrapping_add(k)),
+                        LdsAddr::Strided(sh, off) => LdsAddr::Strided(sh, off.wrapping_add(k)),
+                    })
+                }
+                "v_lshlrev_b32" => {
+                    let (sh_op, val_op) = (val.src.first()?, val.src.get(1)?);
+                    let sh = operand_const_u32(sh_op)? & 31;
+                    if let Some(c) = operand_const_u32(val_op) {
+                        return Some(LdsAddr::Const(c.wrapping_shl(sh)));
+                    }
+                    (3..=16).contains(&sh).then_some(LdsAddr::Strided(sh, 0))
+                }
+                "v_lshl_add_u32" | "v_lshl_or_b32" => {
+                    let (sh_op, add_op) = (val.src.get(1)?, val.src.get(2)?);
+                    let sh = operand_const_u32(sh_op)? & 31;
+                    let c = operand_const_u32(add_op)?;
+                    if !(3..=16).contains(&sh) {
+                        return None;
+                    }
+                    if name == "v_lshl_or_b32" && c >= (1u32 << sh) {
+                        return None;
+                    }
+                    Some(LdsAddr::Strided(sh, c))
+                }
+                "v_add_lshl_u32" => {
+                    let sh = operand_const_u32(val.src.get(2)?)? & 31;
+                    (3..=16).contains(&sh).then_some(LdsAddr::Strided(sh, 0))
+                }
+                _ => None,
+            }
+        }
+        Fields::Sop { dst, src, imm } => {
+            // Only trace pure scalar copies/constant additions back to provably
+            // threadgroup-uniform `input_sgprs` (user data / `GroupId`). Never
+            // upgrade arbitrary SGPRs (`v_readfirstlane_b32`, ballots, divergent
+            // SGPR PHIs, non-uniform `s_load`) to `LdsAddr::Uniform`.
+            match name {
+                "s_mov_b32" => {
+                    let src0 = src.first()?;
+                    if let Some(k) = operand_const_u32(src0) {
+                        return Some(LdsAddr::Const(k));
+                    }
+                    if let Operand::Scalar { code, .. } = *src0
+                        && code < 106
+                    {
+                        let sv = inst.read(Reg::S(code))?;
+                        return classify_lds_addr(
+                            p, st, all, defs, input_sgprs, use_b, use_guard, sv, depth - 1,
+                        );
+                    }
+                    None
+                }
+                "s_add_u32" | "s_add_i32" => {
+                    let (s0, s1) = (src.first()?, src.get(1)?);
+                    let (other, k) = match (operand_const_u32(s0), operand_const_u32(s1)) {
+                        (Some(a), Some(b)) => return Some(LdsAddr::Const(a.wrapping_add(b))),
+                        (Some(k), None) => (s1, k),
+                        (None, Some(k)) => (s0, k),
+                        (None, None) => return None,
+                    };
+                    let Operand::Scalar { code, .. } = *other else {
+                        return None;
+                    };
+                    if code >= 106 {
+                        return None;
+                    }
+                    let sv = inst.read(Reg::S(code))?;
+                    let base = classify_lds_addr(
+                        p, st, all, defs, input_sgprs, use_b, use_guard, sv, depth - 1,
+                    )?;
+                    Some(match base {
+                        LdsAddr::Const(c) => LdsAddr::Const(c.wrapping_add(k)),
+                        LdsAddr::Uniform(u, off) => LdsAddr::Uniform(u, off.wrapping_add(k)),
+                        LdsAddr::Strided(sh, off) => LdsAddr::Strided(sh, off.wrapping_add(k)),
+                    })
+                }
+                "s_addk_i32" => {
+                    let k = ((*imm)? as i16) as i32 as u32;
+                    let Some(Operand::Scalar { code, .. }) = dst else {
+                        return None;
+                    };
+                    if *code >= 106 {
+                        return None;
+                    }
+                    let sv = inst.read(Reg::S(*code))?;
+                    let base = classify_lds_addr(
+                        p, st, all, defs, input_sgprs, use_b, use_guard, sv, depth - 1,
+                    )?;
+                    Some(match base {
+                        LdsAddr::Const(c) => LdsAddr::Const(c.wrapping_add(k)),
+                        LdsAddr::Uniform(u, off) => LdsAddr::Uniform(u, off.wrapping_add(k)),
+                        LdsAddr::Strided(sh, off) => LdsAddr::Strided(sh, off.wrapping_add(k)),
+                    })
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Returns the cross-lane-disjoint key and touched dword keys for a pure
+/// dword-aligned `ds_write*` instruction, or `None` if it cannot be proven.
+fn disjoint_ds_write(
+    p: &Program,
+    st: &Structured,
+    all: &[bool],
+    defs: &HashMap<Value, (usize, usize)>,
+    input_sgprs: &HashSet<Value>,
+    b: usize,
+    i: usize,
+    inst: &Inst,
+) -> Option<(LdsWriteKey, Vec<u32>)> {
+    let Fields::Ds {
+        addr: Some(Operand::Vector { reg, .. }),
+        offset0,
+        offset1,
+        gds: false,
+        ..
+    } = inst.fields
+    else {
+        return None;
+    };
+    let ranges = ds_write_byte_ranges(inst.name(), offset0, offset1)?;
+    if ranges.iter().any(|&(off, _)| off % 4 != 0) {
+        return None;
+    }
+    let addr_v = inst.read(Reg::V(reg))?;
+    let addr = classify_lds_addr(
+        p,
+        st,
+        all,
+        defs,
+        input_sgprs,
+        b,
+        st.guards[b][i],
+        addr_v,
+        8,
+    )?;
+    let mut dwords = Vec::new();
+    match addr {
+        LdsAddr::Const(base) => {
+            if base % 4 != 0 {
+                return None;
+            }
+            for (off, w) in ranges {
+                for k in 0..w {
+                    dwords.push(base.wrapping_add(off).wrapping_add(4 * k) >> 2);
+                }
+            }
+            Some((LdsWriteKey::Const, dwords))
+        }
+        LdsAddr::Uniform(sgpr, base) => {
+            if base % 4 != 0 {
+                return None;
+            }
+            for (off, w) in ranges {
+                let end = base.checked_add(off)?.checked_add(4 * w)?;
+                if end >= (1 << 30) {
+                    return None;
+                }
+                for k in 0..w {
+                    dwords.push((base + off + 4 * k) >> 2);
+                }
+            }
+            Some((LdsWriteKey::Uniform(sgpr), dwords))
+        }
+        LdsAddr::Strided(sh, base) => {
+            if base % 4 != 0 {
+                return None;
+            }
+            let mod_dwords = 1u32 << (sh - 2);
+            for (off, w) in ranges {
+                for k in 0..w {
+                    let dw = base.wrapping_add(off).wrapping_add(4 * k) >> 2;
+                    dwords.push(dw & (mod_dwords - 1));
+                }
+            }
+            Some((LdsWriteKey::Strided(sh), dwords))
+        }
+    }
 }
 
 /// What an instruction is to the order of LDS accesses ([`lds_left_out`]).
@@ -1876,7 +2196,14 @@ fn lds_use(inst: &Inst) -> LdsUse {
 /// every block, which then holds all the accesses). `meet`: [`lds_meetings`]. The program's
 /// `s_barrier` in such a block counts as a meeting kept; the barriers the lowering adds for its
 /// own dwords (`group_sync`) do not count.
-fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meetings]>) -> LdsLeft {
+fn lds_left_out(
+    native: &NativeProgram,
+    io: &Io,
+    p: &Program,
+    st: &Structured,
+    all: &[bool],
+    meet: Option<&[Meetings]>,
+) -> LdsLeft {
     let n = p.blocks.len().min(st.exits.len()).min(all.len());
     let none = Meetings::default();
     let meet_at = |b: usize| meet.map_or(none, |m| m.get(b).copied().unwrap_or(none));
@@ -1896,10 +2223,40 @@ fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meeti
             LaneExit::End | LaneExit::Indirect => Vec::new(),
         }
     };
+    // SSA definitions & wave-uniform input SGPRs, for disjoint ds_write proofs.
+    let mut defs: HashMap<Value, (usize, usize)> = HashMap::new();
+    for (b, blk) in p.blocks.iter().enumerate().take(n) {
+        for (i, inst) in blk.insts.iter().enumerate() {
+            for &(_, v) in &inst.writes {
+                defs.insert(v, (b, i));
+            }
+        }
+    }
+    // Strictly threadgroup-uniform input SGPRs only: compute user data and
+    // `GroupId` (explicitly excluding `GroupInfo`, `MergedWaveInfo`, scratch
+    // wave offset, and uninitialized SGPRs).
+    let user_sgprs = match &native.io {
+        StageIo::Cs(cs) => cs.user_sgprs(),
+        _ => 0,
+    };
+    let input_sgprs: HashSet<Value> = p
+        .inputs
+        .iter()
+        .filter_map(|&(r, v)| {
+            let Reg::S(c) = r else { return None };
+            match io.inputs.iter().find(|&&(iv, _)| iv == v).map(|&(_, inp)| inp) {
+                Some(Input::GroupId(_)) => Some(v),
+                Some(_) => None,
+                None if c < user_sgprs => Some(v),
+                None => None,
+            }
+        })
+        .collect();
     // Through block `b` entered with `dirty` (a write may lie after the last meeting kept): the
     // state at its exit; with `left`, the meetings left out on the way are noted.
     let walk = |b: usize, mut dirty: bool, mut left: Option<&mut LdsLeft>| -> bool {
         let m = meet_at(b);
+        let mut write_run: Option<(LdsWriteKey, HashSet<u32>)> = None;
         if m.start {
             if !dirty && let Some(l) = left.as_deref_mut() {
                 l.start[b] = true;
@@ -1909,14 +2266,46 @@ fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meeti
         for (i, inst) in p.blocks[b].insts.iter().enumerate() {
             let lowered = !inside[b].contains(&i);
             match lds_use(inst) {
-                LdsUse::Write => dirty = true,
+                LdsUse::Write if lowered && own(b) => {
+                    dirty = true;
+                    if let Some(l) = left.as_deref_mut() {
+                        match disjoint_ds_write(p, st, all, &defs, &input_sgprs, b, i, inst) {
+                            Some((key, dwords)) => {
+                                if let Some((run_key, written)) = &mut write_run
+                                    && *run_key == key
+                                    && dwords.iter().all(|d| !written.contains(d))
+                                {
+                                    // Straight-line write provably disjoint across all lanes from
+                                    // every prior un-barriered write since the last meeting: no
+                                    // WAR (first write kept its barrier), no RAW, no WAW.
+                                    l.writes.insert((b, i));
+                                    written.extend(dwords);
+                                } else {
+                                    // First write of a run, incompatible base class, or overlap:
+                                    // keep this barrier and start a fresh disjoint run.
+                                    write_run = Some((key, dwords.into_iter().collect()));
+                                }
+                            }
+                            None => write_run = None,
+                        }
+                    }
+                }
+                LdsUse::Write => {
+                    dirty = true;
+                    write_run = None;
+                }
                 LdsUse::Read if lowered && own(b) => {
                     if !dirty && let Some(l) = left.as_deref_mut() {
                         l.reads.insert((b, i));
                     }
                     dirty = false;
+                    write_run = None;
                 }
-                LdsUse::Barrier if lowered && all[b] => dirty = false,
+                LdsUse::Read => write_run = None,
+                LdsUse::Barrier if lowered && all[b] => {
+                    dirty = false;
+                    write_run = None;
+                }
                 _ => {}
             }
         }
@@ -1947,7 +2336,12 @@ fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meeti
             break;
         }
     }
-    let mut left = LdsLeft { reads: HashSet::new(), start: vec![false; n], exit: vec![false; n] };
+    let mut left = LdsLeft {
+        reads: HashSet::new(),
+        writes: HashSet::new(),
+        start: vec![false; n],
+        exit: vec![false; n],
+    };
     for b in 0..n {
         walk(b, dirty_in[b], Some(&mut left));
     }
@@ -2898,7 +3292,7 @@ impl<'a> Lower<'a> {
                                     Some((blocks, meet)) => (&blocks[..], Some(&meet[..])),
                                     None => (&all[..], None),
                                 };
-                                lds_left = lds_left_out(p, x.st, blocks, meet);
+                                lds_left = lds_left_out(x.native, x.io, p, x.st, blocks, meet);
                             }
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
@@ -7695,8 +8089,9 @@ impl<'a> Lower<'a> {
             && !(name.starts_with("ds_swizzle") || name.contains("permute"))
             && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b]);
         if lds_barrier {
-            // (not before a read where no write lies since they met, `lds_left_out`)
-            let left = self.lds_left.reads.contains(&(b, i));
+            // (not before a read where no write lies since they met, or a
+            // consecutive provably cross-lane-disjoint write, `lds_left_out`)
+            let left = self.lds_left.reads.contains(&(b, i)) || self.lds_left.writes.contains(&(b, i));
             self.lds_counts[usize::from(left)] += 1;
             lds_barrier = !left;
         }
@@ -17043,5 +17438,210 @@ mod float_fold_tests {
         let fmac = lower_float_ps(&[0x7E04_0300, vop2(0x2b, 2, 1, 256)]);
         assert_eq!(call_opcodes(&fmac, "dx.op.tertiary.f32"), vec![46]);
         assert_eq!(count_fn_records(&fmac, 2), 0, "v_fmac_f32 must emit fmad without binops");
+    }
+}
+
+#[cfg(test)]
+mod split_lds_disjoint_tests {
+    use crate::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo};
+    use crate::{io, ir, resource, structure};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    fn ds(op: u32, offset0: u8, offset1: u8, addr: u8, data0: u8, data1: u8, vdst: u8) -> [u32; 2] {
+        [
+            (0x36 << 26) | (op << 18) | (u32::from(offset1) << 8) | u32::from(offset0),
+            (u32::from(vdst) << 24)
+                | (u32::from(data1) << 16)
+                | (u32::from(data0) << 8)
+                | u32::from(addr),
+        ]
+    }
+
+    /// Lowers a Wave64 CS with LDS (`threads=[64,1,1]`) under forced Wave32,
+    /// which enables `split_lds` (two host Wave32 halves meeting around LDS).
+    fn lower_split_cs(body: &[u32]) -> super::Lowered {
+        let mut words = body.to_vec();
+        words.push(S_ENDPGM);
+        // rsrc2: lds_size = 16 blocks (16 * 512B = 8 KiB) in bits 23:15,
+        // user_sgprs = 1 (`s0`) in bits 5:1.
+        let rsrc2 = (16 << 15) | (1 << 1);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 8,
+            layout: vec![RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2,
+                threads: [64, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        super::with_forced_wave32(|| {
+            super::lower(&super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower")
+        })
+    }
+
+    #[test]
+    fn elides_barriers_between_disjoint_const_uniform_and_strided_writes() {
+        // 1. Constant bases across two VGPRs (v2=0, v3=1024), 4 disjoint ds_write2_b32:
+        let mut const_prog = vec![
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x7E06_02FF,
+            1024, // v_mov_b32 v3, 1024
+            0x7E08_0280, // v_mov_b32 v4, 0 (data)
+        ];
+        const_prog.extend_from_slice(&ds(0x00e, 0, 1, 2, 4, 4, 0));
+        const_prog.extend_from_slice(&ds(0x00e, 2, 3, 2, 4, 4, 0));
+        const_prog.extend_from_slice(&ds(0x00e, 0, 1, 3, 4, 4, 0));
+        const_prog.extend_from_slice(&ds(0x00e, 2, 3, 3, 4, 4, 0));
+        let r = lower_split_cs(&const_prog);
+        assert_eq!(r.lds_meetings, [1, 3], "4 disjoint const ds_write2_b32 need only 1 barrier");
+
+        // 2. Threadgroup-uniform user SGPR base (v2 = s0) and s_addk_i32
+        //    derived offset (v3 = s0 + 16), 4 disjoint ds_write_b32:
+        let mut unif_prog = vec![
+            0x7E04_0200,                        // v_mov_b32 v2, s0
+            0xBE84_0300,                        // s_mov_b32 s4, s0
+            0xB000_0000 | (0x0f << 23) | (4 << 16) | 16, // s_addk_i32 s4, 16
+            0x7E06_0204,                        // v_mov_b32 v3, s4
+            0x7E08_0280,                        // v_mov_b32 v4, 0
+        ];
+        unif_prog.extend_from_slice(&ds(0x00d, 0, 0, 2, 4, 0, 0));
+        unif_prog.extend_from_slice(&ds(0x00d, 4, 0, 2, 4, 0, 0));
+        unif_prog.extend_from_slice(&ds(0x00d, 0, 0, 3, 4, 0, 0)); // s0 + 16
+        unif_prog.extend_from_slice(&ds(0x00d, 4, 0, 3, 4, 0, 0)); // s0 + 20
+        let r = lower_split_cs(&unif_prog);
+        assert_eq!(r.lds_meetings, [1, 3], "4 disjoint uniform-SGPR (+ s_addk_i32) ds_write_b32 need only 1 barrier");
+
+        // 3. Strided base (v2 = v0 << 4, stride=16B = 4 dwords): offsets 0,4,8,12 elide;
+        //    5th write at offset 16 collides with offset 0 (mod 16) and keeps its barrier!
+        let mut stride_prog = vec![
+            // v_lshlrev_b32 v2, 4 (inline const 132), v0 (VOP2 op 0x1a)
+            (0x1a << 25) | (2 << 17) | (0 << 9) | 132,
+            0x7E08_0280, // v_mov_b32 v4, 0
+        ];
+        for off in [0u8, 4, 8, 12, 16] {
+            stride_prog.extend_from_slice(&ds(0x00d, off, 0, 2, 4, 0, 0));
+        }
+        let r = lower_split_cs(&stride_prog);
+        assert_eq!(
+            r.lds_meetings,
+            [2, 3],
+            "strided writes 0,4,8,12 elide (3 left out), colliding offset 16 keeps its barrier"
+        );
+    }
+
+    #[test]
+    fn preserves_barriers_when_writes_may_alias_or_read_intervenes() {
+        // 1. Overlapping constant write (offset 0 written twice): both keep barriers!
+        let mut overlap = vec![0x7E04_0280, 0x7E08_0280];
+        overlap.extend_from_slice(&ds(0x00d, 0, 0, 2, 4, 0, 0));
+        overlap.extend_from_slice(&ds(0x00d, 0, 0, 2, 4, 0, 0));
+        assert_eq!(
+            lower_split_cs(&overlap).lds_meetings,
+            [2, 0],
+            "overlapping const ds_writes must keep barrier"
+        );
+
+        // 2. Arbitrary lane-varying VGPR base (v0 directly, no stride proof!):
+        //    thread A's v0+4 can alias thread B's v0+0 -> must keep EVERY barrier!
+        let mut varying = vec![0x7E08_0280];
+        varying.extend_from_slice(&ds(0x00d, 0, 0, 0, 4, 0, 0));
+        varying.extend_from_slice(&ds(0x00d, 4, 0, 0, 4, 0, 0));
+        varying.extend_from_slice(&ds(0x00d, 8, 0, 0, 4, 0, 0));
+        assert_eq!(
+            lower_split_cs(&varying).lds_meetings,
+            [3, 0],
+            "unproven lane-varying VGPR base must preserve every barrier"
+        );
+
+        // 3. Intervening ds_read resets write run and keeps barriers before read + next write:
+        let mut with_read = vec![0x7E04_0280, 0x7E08_0280];
+        with_read.extend_from_slice(&ds(0x00d, 0, 0, 2, 4, 0, 0)); // write 0 -> kept
+        with_read.extend_from_slice(&ds(0x00d, 4, 0, 2, 4, 0, 0)); // write 4 -> elided
+        with_read.extend_from_slice(&ds(0x036, 0, 0, 2, 0, 0, 5)); // ds_read_b32 -> kept (dirty)
+        with_read.extend_from_slice(&ds(0x00d, 8, 0, 2, 4, 0, 0)); // write 8 -> kept (fresh run!)
+        with_read.extend_from_slice(&ds(0x00d, 12, 0, 2, 4, 0, 0)); // write 12 -> elided
+        assert_eq!(
+            lower_split_cs(&with_read).lds_meetings,
+            [3, 2],
+            "intervening ds_read must keep its barrier and reset the disjoint write run"
+        );
+
+        // 4. Sub-dword RMW (ds_write_b8) and atomic (ds_add_u32) keep barriers and reset run:
+        let mut rmw = vec![0x7E04_0280, 0x7E08_0280];
+        rmw.extend_from_slice(&ds(0x00d, 0, 0, 2, 4, 0, 0)); // write 0 -> kept
+        rmw.extend_from_slice(&ds(0x01e, 4, 0, 2, 4, 0, 0)); // ds_write_b8 -> kept & resets
+        rmw.extend_from_slice(&ds(0x00d, 8, 0, 2, 4, 0, 0)); // write 8 -> kept (fresh run!)
+        rmw.extend_from_slice(&ds(0x000, 12, 0, 2, 4, 0, 0)); // ds_add_u32 -> kept & resets
+        rmw.extend_from_slice(&ds(0x00d, 16, 0, 2, 4, 0, 0)); // write 16 -> kept (fresh run!)
+        assert_eq!(
+            lower_split_cs(&rmw).lds_meetings,
+            [5, 0],
+            "ds_write_b8 and ds_add_u32 must keep barriers and reset disjoint write run"
+        );
+    }
+
+    #[test]
+    fn preserves_barriers_for_readfirstlane_and_non_uniform_sgprs() {
+        // Wave32 halves 0..31 and 32..63 get DIFFERENT values from
+        // `v_readfirstlane_b32 s4, v0`: treating `s4` (or `s_mov`/`s_add`/`s_addk`
+        // derived from it) as `LdsAddr::Uniform` would cause a cross-wave WAW
+        // race. Every ds_write MUST keep its barrier!
+        let v_readfirstlane_s4_v0 = 0x7E00_0000 | (4 << 17) | (2 << 9) | 256;
+
+        // Direct `v_mov_b32 v2, s4` from `v_readfirstlane_b32`:
+        let mut rfl = vec![
+            v_readfirstlane_s4_v0,
+            0x7E04_0204, // v_mov_b32 v2, s4
+            0x7E08_0280, // v_mov_b32 v4, 0
+        ];
+        rfl.extend_from_slice(&ds(0x00d, 0, 0, 2, 4, 0, 0));
+        rfl.extend_from_slice(&ds(0x00d, 4, 0, 2, 4, 0, 0));
+        assert_eq!(
+            lower_split_cs(&rfl).lds_meetings,
+            [2, 0],
+            "v_readfirstlane_b32 SGPR base must NOT elide split_lds barriers"
+        );
+
+        // Derived via `s_add_u32` and `s_addk_i32` from `v_readfirstlane_b32`:
+        let mut rfl_add = vec![
+            v_readfirstlane_s4_v0,
+            0x8000_0000 | (5 << 16) | ((128 + 16) << 8) | 4, // s_add_u32 s5, s4, 16
+            0xB000_0000 | (0x0f << 23) | (5 << 16) | 4,      // s_addk_i32 s5, 4
+            0x7E04_0205,                                     // v_mov_b32 v2, s5
+            0x7E08_0280,                                     // v_mov_b32 v4, 0
+        ];
+        rfl_add.extend_from_slice(&ds(0x00d, 0, 0, 2, 4, 0, 0));
+        rfl_add.extend_from_slice(&ds(0x00d, 4, 0, 2, 4, 0, 0));
+        assert_eq!(
+            lower_split_cs(&rfl_add).lds_meetings,
+            [2, 0],
+            "s_add_u32/s_addk_i32 on v_readfirstlane_b32 must NOT elide split_lds barriers"
+        );
     }
 }
