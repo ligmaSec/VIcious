@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Tests for update.sh's freshness checks (temp git repos, a fake rad, no network)."""
+"""Tests for update.sh's freshness checks and branch switching (temp git repos, a fake rad, no network)."""
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -33,7 +34,7 @@ CANCELED = (
 )
 
 
-class UpdateTest(unittest.TestCase):
+class Harness(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="larp-update-test-"))
         self.addCleanup(shutil.rmtree, self.tmp)
@@ -65,16 +66,27 @@ class UpdateTest(unittest.TestCase):
         self.write_exec(bin_dir / "timeout", '#!/bin/sh\necho "timeout $*" >> "$FAKE_LOG"\nshift 3\nexec "$@"\n')
         # Any rad:// URL the test did not redirect must fail instead of reaching a real node.
         self.write_exec(bin_dir / "git-remote-rad", "#!/bin/sh\necho 'unexpected rad:// fetch' >&2\nexit 1\n")
+        # Testers may have git older than 2.23, which has no switch or restore.
+        self.write_exec(
+            bin_dir / "git",
+            "#!/bin/sh\n"
+            'case "$1" in switch|restore) echo "git: \'$1\' is not a git command." >&2; exit 1 ;; esac\n'
+            f'exec {shutil.which("git")} "$@"\n',
+        )
         self.set_rad(FETCHED)
 
         for name in ("canonical", "delegate", "mirror"):
             self.git("init", "-q", "--bare", str(self.tmp / f"{name}.git"))
         dev = self.tmp / "dev"
         self.init(dev)
+        # Tests fetch commits by id from here; git before 2.27 only serves ref tips by default.
+        self.git("config", "uploadpack.allowAnySHA1InWant", "true", cwd=dev)
         self.commits = {}
+        # update.sh is tracked, as in the repository, so main can carry a different branch list.
+        shutil.copy(ROOT / "update.sh", dev / "update.sh")
         for name in "ABC":
             (dev / "file").write_text(name)
-            self.git("add", "file", cwd=dev)
+            self.git("add", "file", "update.sh", cwd=dev)
             self.git("commit", "-q", "-m", name, cwd=dev)
             self.commits[name] = self.git("rev-parse", "HEAD", cwd=dev)
         self.dev = dev
@@ -121,6 +133,8 @@ class UpdateTest(unittest.TestCase):
     def head(self):
         return self.git("rev-parse", "HEAD", cwd=self.checkout)
 
+
+class UpdateTest(Harness):
     def test_up_to_date(self):
         self.publish("canonical", "A")
         self.publish("mirror", "A")
@@ -279,6 +293,383 @@ class UpdateTest(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertEqual(self.head(), self.commits["B"])
         self.assertNotIn("warning:", out)
+
+
+def script(registry, crlf=False):
+    """update.sh with its branch list replaced by registry, or with no list when registry is None."""
+    text = (ROOT / "update.sh").read_text()
+    start = text.index(": <<'BRANCH_LIST'\n")
+    end = text.index("\nBRANCH_LIST\n", start) + len("\nBRANCH_LIST\n")
+    if registry is None:
+        return text[:start] + text[end:]
+    eol = "\r\n" if crlf else "\n"
+    return text[:start] + ": <<'BRANCH_LIST'" + eol + registry + "BRANCH_LIST" + eol + text[end:]
+
+
+REGISTRY = """# name | status | issue | description
+main | stable | | The released version.
+fix/test-x | active | 1234567 | Tests X | with a bar in it.
+old-branch | retired | | Merged into main (abc1234).
+experimental | unpublished | | Not published yet, maybe never.
+fix/dup | active | | One dup.
+feat/dup | active | | Another dup.
+"""
+
+FAKE_BUILD = """#!/bin/sh
+echo "build $*" >> "$FAKE_LOG"
+mkdir -p target/x86_64-pc-windows-msvc/release
+printf 'larp-build-stamp:%s;' "$(git rev-parse HEAD)" > target/x86_64-pc-windows-msvc/release/larp.exe
+"""
+
+
+class BranchTest(Harness):
+    """Switching between main and test branches, with the list read from the published main."""
+
+    def setUp(self):
+        super().setUp()
+        # Main gains the branch list after A; the checkout stays at A, which has none.
+        self.commits["R"] = self.commit("C", {"update.sh": script(REGISTRY)})
+        # Test branches start from the old main A, so they have no branch list either.
+        self.commits["T1"] = self.commit("A", {"crates/larp-shader/src/lib.rs": "one", "build.sh": FAKE_BUILD})
+        self.commits["T2"] = self.commit("A", {"crates/larp-shader/src/lib.rs": "two", "build.sh": FAKE_BUILD})
+        self.commits["O"] = self.commit("A", {"old": "x"})
+        self.publish_all("main", "R")
+        self.publish_all("fix/test-x", "T1")
+        self.publish_all("old-branch", "O")
+        (self.checkout / ".git" / "info" / "exclude").write_text("/target/\n")
+
+    def commit(self, parent, files):
+        self.git("checkout", "-q", "--detach", self.commits[parent], cwd=self.dev)
+        for name, text in files.items():
+            path = self.dev / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+            if name.endswith(".sh"):
+                path.chmod(0o755)
+        self.git("add", "-A", cwd=self.dev)
+        self.git("commit", "-q", "-m", f"on {parent}: {', '.join(files)}", cwd=self.dev)
+        return self.git("rev-parse", "HEAD", cwd=self.dev)
+
+    def publish_all(self, branch, commit):
+        """Publishes like the maintainer: main canonically, test branches in the delegate's namespace."""
+        if branch == "main":
+            self.publish("canonical", commit)
+            self.publish("mirror", commit)
+        else:
+            self.publish("delegate", commit, f"refs/heads/{branch}")
+            self.publish("mirror", commit, f"refs/namespaces/{NID}/refs/heads/{branch}")
+
+    def current(self):
+        return self.git("symbolic-ref", "--short", "HEAD", cwd=self.checkout)
+
+    def switch(self, name, *args):
+        return self.run_update("--switch", name, "--no-build", *args)
+
+    def test_switch_to_test_branch_and_back(self):
+        code, out = self.switch("test-x")
+        self.assertEqual(code, 0, out)
+        self.assertEqual((self.current(), self.head()), ("fix/test-x", self.commits["T1"]))
+        self.assertIn("Switched to fix/test-x at", out)
+        self.assertIn("To go back: ./update.sh --switch main", out)
+        code, out = self.switch("main")
+        self.assertEqual(code, 0, out)
+        self.assertEqual((self.current(), self.head()), ("main", self.commits["R"]))
+        self.assertNotIn("To go back", out)
+        # Back on the test branch, then a plain update says which branch it is on.
+        self.switch("/test-x")
+        self.assertEqual(self.current(), "fix/test-x")
+        code, out = self.run_update("--check")
+        self.assertEqual(code, 0, out)
+        self.assertIn("On the test branch fix/test-x: Tests X | with a bar in it.", out)
+        self.assertIn("Up to date (fix/test-x at", out)
+
+    def test_plain_update_of_test_branch_fast_forwards(self):
+        self.switch("test-x")
+        self.commits["T1b"] = self.commit("T1", {"more": "y"})
+        self.publish_all("fix/test-x", "T1b")
+        code, out = self.run_update("--no-build")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.head(), self.commits["T1b"])
+        self.assertIn("Updated fix/test-x", out)
+
+    def test_switch_builds_only_when_needed(self):
+        code, out = self.run_update("--switch", "test-x")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Built", out)
+        code, out = self.run_update()
+        self.assertEqual(code, 0, out)
+        self.assertIn("is already a build of", out)
+        self.assertEqual((self.tmp / "calls").read_text().count("build "), 1)
+
+    def test_list_comes_from_the_published_main(self):
+        self.switch("test-x")
+        # The branch list in the published main changes while the checkout sits on the test branch.
+        self.commits["R2"] = self.commit("R", {"update.sh": script(REGISTRY.replace("Tests X", "Now tests Y"))})
+        self.publish_all("main", "R2")
+        code, out = self.run_update("--list-branches")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Now tests Y", out)
+        self.assertRegex(out, r"\* +fix/test-x +active, issue 1234567")
+        self.assertIn("not published yet", out)
+        self.assertEqual(self.head(), self.commits["T1"])
+
+    def test_no_branch_list_on_main(self):
+        self.commits["N"] = self.commit("C", {"update.sh": script(None)})
+        self.publish_all("main", "N")
+        code, out = self.switch("test-x")
+        self.assertEqual(code, 1, out)
+        self.assertIn("the branch list is not published yet", out)
+        self.assertEqual(self.current(), "main")
+
+    def test_retired_branch_is_refused(self):
+        code, out = self.switch("old-branch")
+        self.assertEqual(code, 1, out)
+        self.assertIn("old-branch is retired: Merged into main (abc1234).", out)
+        self.assertEqual((self.current(), self.head()), ("main", self.commits["A"]))
+
+    def test_checkout_on_retired_branch_is_told(self):
+        self.git("fetch", "-q", str(self.dev), self.commits["O"], cwd=self.checkout)
+        self.git("checkout", "-q", "-b", "old-branch", self.commits["O"], cwd=self.checkout)
+        code, out = self.run_update("--check")
+        self.assertEqual(code, 0, out)
+        self.assertIn("note: old-branch is retired: Merged into main", out)
+        self.assertIn("./update.sh --switch main", out)
+
+    def test_unpublished_branch_is_refused(self):
+        code, out = self.switch("experimental")
+        self.assertEqual(code, 1, out)
+        self.assertIn("experimental is not available yet", out)
+        self.assertEqual(self.current(), "main")
+
+    def test_unknown_and_ambiguous_names(self):
+        code, out = self.switch("nope")
+        self.assertEqual(code, 1, out)
+        self.assertIn("there is no branch 'nope'", out)
+        code, out = self.switch("dup")
+        self.assertEqual(code, 1, out)
+        self.assertIn("give the full name", out)
+        code, out = self.switch("feat/dup")
+        self.assertNotIn("give the full name", out)
+
+    def test_dirty_checkout_is_refused(self):
+        (self.checkout / "file").write_text("mine")
+        code, out = self.switch("test-x")
+        self.assertEqual(code, 1, out)
+        self.assertIn("changes of yours", out)
+        self.assertIn(" M file", out)
+        self.assertIn("git checkout -- FILE", out)
+        self.assertEqual((self.current(), (self.checkout / "file").read_text()), ("main", "mine"))
+        self.assertNotIn("stash@", self.git("stash", "list", cwd=self.checkout))
+
+    def test_rewritten_test_branch_is_reset(self):
+        self.switch("test-x")
+        self.publish_all("fix/test-x", "T2")
+        code, out = self.run_update("--check")
+        self.assertEqual(code, 10, out)
+        self.assertEqual(self.head(), self.commits["T1"])
+        code, out = self.run_update("--no-build")
+        self.assertEqual(code, 0, out)
+        self.assertIn("the maintainer rewrote fix/test-x", out)
+        self.assertEqual((self.current(), self.head()), ("fix/test-x", self.commits["T2"]))
+
+    def test_rewritten_test_branch_keeps_local_commits(self):
+        self.switch("test-x")
+        (self.checkout / "mine").write_text("mine")
+        self.git("add", "mine", cwd=self.checkout)
+        self.git("commit", "-q", "-m", "mine", cwd=self.checkout)
+        mine = self.head()
+        self.publish_all("fix/test-x", "T2")
+        code, out = self.run_update("--no-build")
+        self.assertEqual(code, 1, out)
+        self.assertIn("has 1 commit(s) of its own", out)
+        self.assertEqual(self.head(), mine)
+
+    def test_rewritten_test_branch_keeps_uncommitted_changes(self):
+        self.switch("test-x")
+        (self.checkout / "file").write_text("mine")
+        self.publish_all("fix/test-x", "T2")
+        code, out = self.run_update("--no-build")
+        self.assertEqual(code, 1, out)
+        self.assertIn("changes of yours", out)
+        self.assertEqual((self.head(), (self.checkout / "file").read_text()), (self.commits["T1"], "mine"))
+
+    def test_rewritten_branch_update_sh_did_not_make_is_kept(self):
+        # Made by hand, so update.sh cannot tell the maintainer's old commits from the tester's.
+        self.git("fetch", "-q", str(self.dev), self.commits["T1"], cwd=self.checkout)
+        self.git("checkout", "-q", "-b", "fix/test-x", self.commits["T1"], cwd=self.checkout)
+        self.publish_all("fix/test-x", "T2")
+        code, out = self.run_update("--no-build")
+        self.assertEqual(code, 1, out)
+        self.assertIn("of its own", out)
+        self.assertEqual(self.head(), self.commits["T1"])
+
+    def test_diverged_main_is_never_reset(self):
+        self.switch("main")
+        self.publish_all("main", "B")
+        self.commits["M"] = self.commit("B", {"update.sh": script(REGISTRY), "m": "1"})
+        self.publish_all("main", "M")
+        code, out = self.run_update("--no-build")
+        self.assertEqual(code, 1, out)
+        self.assertIn("diverged", out)
+        self.assertEqual(self.head(), self.commits["R"])
+
+    def test_cache_note_only_when_the_translator_differs(self):
+        code, out = self.switch("test-x")
+        self.assertIn("translates shaders differently", out)
+        self.commits["T3"] = self.commit("T1", {"docs.md": "x"})
+        self.publish_all("fix/dup", "T3")
+        code, out = self.switch("fix/dup")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("translates shaders differently", out)
+
+    def test_old_update_sh_on_target_gets_a_way_back(self):
+        # The target branch's own update.sh replaces the checkout's copy.
+        self.commits["T4"] = self.commit("A", {"update.sh": "#!/bin/sh\necho old\n"})
+        self.publish_all("fix/dup", "T4")
+        code, out = self.run_update("--switch", "fix/dup", "--no-build")
+        self.assertEqual(code, 0, out)
+        self.assertIn("To go back: git checkout main && ./update.sh", out)
+
+    def test_registry_lines_are_trimmed_and_bad_ones_named(self):
+        registry = (
+            "# a comment\r\n"
+            "   # an indented comment\r\n"
+            "\r\n"
+            "   \t \r\n"
+            "main | stable | | The released version.\r\n"
+            "  fix/test-x |active| 1234567 |  Tests X.  \r\n"
+            "a line with no bars\r\n"
+            "fix/odd | aktive | | A typo in the status.\r\n"
+            "bad name | active | | Spaces in the name.\r\n"
+            "fix/short | active\r\n"
+        )
+        text = script(registry, crlf=True)
+        self.commits["R2"] = self.commit("R", {"update.sh": text})
+        self.publish_all("main", "R2")
+        lines = text.split("\n")
+        line = {name: lines.index(next(x for x in lines if x.startswith(name))) + 1
+                for name in ("a line with no bars", "fix/odd", "bad name")}
+        code, out = self.run_update("--list-branches")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("\r", out)
+        listed = re.findall(r"^[ *] {5}(\S+)", out, re.M)
+        self.assertEqual(listed, ["main", "fix/test-x", "fix/short"], out)
+        self.assertIn("Tests X.\n", out)
+        self.assertIn(f"leaves out update.sh line {line['a line with no bars']}: it does not start", out)
+        self.assertIn(f"leaves out update.sh line {line['fix/odd']} (fix/odd): its status 'aktive'", out)
+        self.assertIn(f"leaves out update.sh line {line['bad name']}: it does not start", out)
+        code, out = self.switch("test-x")
+        self.assertEqual(code, 0, out)
+        self.assertEqual((self.current(), self.head()), ("fix/test-x", self.commits["T1"]))
+
+    def test_refused_update_of_existing_branch_stays_on_the_old_one(self):
+        self.switch("test-x")
+        (self.checkout / "mine").write_text("mine")
+        self.git("add", "mine", cwd=self.checkout)
+        self.git("commit", "-q", "-m", "mine", cwd=self.checkout)
+        mine = self.head()
+        self.switch("main")
+        self.publish_all("fix/test-x", "T2")
+        code, out = self.switch("test-x")
+        self.assertEqual(code, 1, out)
+        self.assertIn("has 1 commit(s) of its own", out)
+        self.assertIn("you are still on main", out)
+        self.assertIn("git branch my-test-x fix/test-x && git branch -f fix/test-x", out)
+        self.assertEqual((self.current(), self.head()), ("main", self.commits["R"]))
+        self.assertEqual(self.git("rev-parse", "fix/test-x", cwd=self.checkout), mine)
+
+    def test_existing_branch_is_updated_in_one_step(self):
+        self.switch("test-x")
+        self.switch("main")
+        self.commits["T1b"] = self.commit("T1", {"more": "y"})
+        self.publish_all("fix/test-x", "T1b")
+        # An untracked file in the way stops the switch before anything moves.
+        (self.checkout / "more").write_text("mine")
+        code, out = self.switch("test-x")
+        self.assertEqual(code, 1, out)
+        self.assertIn("you are still on main", out)
+        self.assertEqual((self.current(), self.head()), ("main", self.commits["R"]))
+        self.assertEqual(self.git("rev-parse", "fix/test-x", cwd=self.checkout), self.commits["T1"])
+        (self.checkout / "more").unlink()
+        code, out = self.switch("test-x")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Switched to fix/test-x and updated it to", out)
+        self.assertEqual((self.current(), self.head()), ("fix/test-x", self.commits["T1b"]))
+
+    def test_test_branch_moved_back_is_followed(self):
+        self.commits["T1b"] = self.commit("T1", {"more": "y"})
+        self.publish_all("fix/test-x", "T1b")
+        self.switch("test-x")
+        self.publish_all("fix/test-x", "T1")
+        code, out = self.run_update("--check")
+        self.assertEqual(code, 10, out)
+        code, out = self.run_update("--no-build")
+        self.assertEqual(code, 0, out)
+        self.assertIn("moved fix/test-x back", out)
+        self.assertEqual((self.current(), self.head()), ("fix/test-x", self.commits["T1"]))
+
+    def test_test_branch_moved_back_keeps_local_commits(self):
+        self.commits["T1b"] = self.commit("T1", {"more": "y"})
+        self.publish_all("fix/test-x", "T1b")
+        self.switch("test-x")
+        (self.checkout / "mine").write_text("mine")
+        self.git("add", "mine", cwd=self.checkout)
+        self.git("commit", "-q", "-m", "mine", cwd=self.checkout)
+        mine = self.head()
+        self.publish_all("fix/test-x", "T1")
+        code, out = self.run_update("--no-build")
+        self.assertEqual(code, 1, out)
+        self.assertIn("was rewritten", out)
+        self.assertIn("has 1 commit(s) of its own", out)
+        self.assertEqual(self.head(), mine)
+
+    def test_local_commit_and_published_fast_forward_is_named(self):
+        self.switch("test-x")
+        (self.checkout / "mine").write_text("mine")
+        self.git("add", "mine", cwd=self.checkout)
+        self.git("commit", "-q", "-m", "mine", cwd=self.checkout)
+        mine = self.head()
+        self.commits["T1b"] = self.commit("T1", {"more": "y"})
+        self.publish_all("fix/test-x", "T1b")
+        code, out = self.run_update("--no-build")
+        self.assertEqual(code, 1, out)
+        self.assertIn("moved on to", out)
+        self.assertNotIn("rewritten", out)
+        self.assertEqual(self.head(), mine)
+
+    def test_stale_branch_list_is_flagged(self):
+        # The seeds still have R; the mirror already has a main with a longer list.
+        self.commits["R2"] = self.commit("R", {"update.sh": script(REGISTRY + "fix/new | active | | New.\n")})
+        self.publish("mirror", "R2")
+        code, out = self.run_update("--list-branches")
+        self.assertEqual(code, 0, out)
+        self.assertIn("the branch list may be out of date", out)
+        code, out = self.switch("new")
+        self.assertEqual(code, 1, out)
+        self.assertIn("the branch list may be out of date", out)
+
+    def test_detached_head_can_switch_back_to_main(self):
+        self.git("checkout", "-q", "--detach", "HEAD", cwd=self.checkout)
+        code, out = self.run_update("--check")
+        self.assertEqual(code, 1, out)
+        self.assertIn("./update.sh --switch main", out)
+        code, out = self.switch("main")
+        self.assertEqual(code, 0, out)
+        self.assertEqual((self.current(), self.head()), ("main", self.commits["R"]))
+
+    def test_deleted_retired_branch_says_so(self):
+        self.git("fetch", "-q", str(self.dev), self.commits["O"], cwd=self.checkout)
+        self.git("checkout", "-q", "-b", "old-branch", self.commits["O"], cwd=self.checkout)
+        for repo, ref in (("delegate", "refs/heads/old-branch"), ("mirror", f"refs/namespaces/{NID}/refs/heads/old-branch")):
+            self.git("push", "-q", str(self.tmp / f"{repo}.git"), f":{ref}", cwd=self.dev)
+        code, out = self.run_update("--check")
+        self.assertEqual(code, 1, out)
+        self.assertIn("old-branch is no longer published", out)
+
+    def test_list_and_switch_do_not_go_together(self):
+        code, out = self.run_update("--list-branches", "--switch", "test-x")
+        self.assertEqual(code, 1, out)
+        self.assertEqual(self.current(), "main")
 
 
 if __name__ == "__main__":
