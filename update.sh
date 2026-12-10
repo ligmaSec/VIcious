@@ -35,38 +35,105 @@ main() {
     return 1
   fi
 
-  local source=""
+  export GIT_TERMINAL_PROMPT=0
+  local ref="refs/heads/$branch" source="" new="" stored="" mirror_ref=""
   if command -v rad >/dev/null; then
-    echo "Checking Radicle..."
-    if rad sync --fetch --replicas 1 --timeout 60sec "rad:$rid" >/dev/null 2>&1 &&
-       { git fetch -q --no-tags "rad://$rid" "refs/heads/$branch" 2>/dev/null ||
-         git fetch -q --no-tags "rad://$rid/$nid" "refs/heads/$branch" 2>/dev/null; }; then
-      source="Radicle"
+    echo "Checking Radicle seeds..."
+    # rad sync exits 0 even when no seed answered, and it has no overall deadline,
+    # so bound it and count the seeds it says it fetched from.
+    local out seeds
+    out="$(limit 45 rad sync --fetch --replicas 3 "rad:$rid" 2>&1)" || true
+    seeds="$(LC_ALL=C grep -c '^🌱 Fetched from ' <<< "$out")" || true
+    # Local Radicle storage is signed, but only as new as the seeds it last fetched from.
+    if git fetch -q --no-tags "rad://$rid" "$ref" 2>/dev/null; then
+      stored="$(git rev-parse FETCH_HEAD)"
+      mirror_ref="$ref"
+    elif git fetch -q --no-tags "rad://$rid/$nid" "$ref" 2>/dev/null; then
+      stored="$(git rev-parse FETCH_HEAD)"
+      mirror_ref="refs/namespaces/$nid/$ref"
     fi
+    if [ "$seeds" -gt 0 ] && [ -n "$stored" ]; then
+      source="Radicle, $seeds seed(s)"
+      new="$stored"
+    elif [ "$seeds" -gt 0 ]; then
+      echo "Radicle has no $branch."
+    elif [ -n "$out" ]; then
+      echo "No Radicle seed answered. rad sync said:"
+      tail -n 3 <<< "$out" | sed 's/^/  /'
+    else
+      echo "No Radicle seed answered."
+    fi
+  else
+    echo "rad is not installed."
   fi
   if [ -z "$source" ]; then
-    echo "Checking $url..."
-    if git fetch -q --no-tags "$url" "refs/heads/$branch" 2>/dev/null ||
-       git fetch -q --no-tags "$url" "refs/namespaces/$nid/refs/heads/$branch"; then
-      source="git"
+    # Unlike Radicle refs, nothing checks the mirror's signatures.
+    echo "Checking $url instead (not signature-checked)..."
+    local rc=0
+    limit 120 git fetch -q --no-tags "$url" "$ref" 2>/dev/null || rc=$?
+    # 124 and 137 mean the time limit ran out.
+    if [ "$rc" != 0 ] && [ "$rc" != 124 ] && [ "$rc" != 137 ]; then
+      rc=0
+      limit 120 git fetch -q --no-tags "$url" "refs/namespaces/$nid/$ref" || rc=$?
+    fi
+    mirror_ref=""
+    # A sync cut short by the time limit can still have stored a newer signed copy.
+    if [ "$rc" = 0 ]; then
+      source="$url"
+      new="$(git rev-parse FETCH_HEAD)"
+      if [ -n "$stored" ] && [ "$stored" != "$new" ] && git merge-base --is-ancestor "$new" "$stored"; then
+        source="Radicle storage, newer than $url"
+        new="$stored"
+      fi
+    elif [ -n "$stored" ] && [ "$stored" != "$(git rev-parse HEAD)" ] &&
+         git merge-base --is-ancestor HEAD "$stored"; then
+      source="Radicle storage (no seed or mirror answered, so newer commits may exist)"
+      new="$stored"
     else
-      echo "error: could not fetch $branch from Radicle or $url" >&2
+      echo "error: could not check for updates: $branch could not be fetched from Radicle or $url" >&2
       return 1
     fi
   fi
 
-  local old new
+  local old
   old="$(git rev-parse HEAD)"
-  new="$(git rev-parse FETCH_HEAD)"
+
+  # A seed can answer with an old copy. Compare with the mirror, which only ever
+  # stops the script from claiming to be current; it is never updated from here.
+  local behind=""
+  if [ -n "$mirror_ref" ]; then
+    local listing="" sha name mirror=""
+    listing="$(limit 10 git ls-remote "$url" "$mirror_ref" 2>/dev/null)" || listing=""
+    while read -r sha name; do
+      if [ "$name" = "$mirror_ref" ]; then
+        mirror="$sha"
+      fi
+    done <<< "$listing"
+    if [ -n "$mirror" ] && [ "$mirror" != "$new" ] &&
+       ! { git cat-file -e "$mirror^{commit}" 2>/dev/null && git merge-base --is-ancestor "$mirror" "$new"; }; then
+      behind="$url has ${mirror:0:7}, which the Radicle seeds did not have"
+    fi
+  fi
 
   if git merge-base --is-ancestor "$new" "$old"; then
-    echo "Up to date ($branch at ${old:0:7}, checked on $source)."
+    if [ -n "$behind" ]; then
+      echo "error: could not confirm that $branch is current: $behind." >&2
+      echo "The seeds may not have it yet; run ./update.sh again later." >&2
+      return 1
+    elif [ "$new" = "$old" ]; then
+      echo "Up to date ($branch at ${old:0:7}, checked on $source)."
+    else
+      echo "Local $branch is $(git rev-list --count "$new..$old") commit(s) ahead of the published ${new:0:7} (checked on $source); nothing to update."
+    fi
   elif ! git merge-base --is-ancestor "$old" "$new"; then
     echo "error: local $branch has diverged from the published ${new:0:7}; rebase it by hand" >&2
     return 1
   else
     echo "Update on $source: ${old:0:7} -> ${new:0:7}"
     git --no-pager log -n 20 --format='  %h %s' "$old..$new"
+    if [ -n "$behind" ]; then
+      echo "warning: $behind; run ./update.sh again later for it." >&2
+    fi
     [ "$check" = 0 ] || return 10
 
     if ! git merge --ff-only --no-overwrite-ignore -q "$new"; then
@@ -108,6 +175,17 @@ main() {
     return 1
   fi
   echo "Built ${head:0:7}: $exe"
+}
+
+# Runs a command with a time limit in seconds, or without one when timeout is missing.
+limit() {
+  local seconds="$1"
+  shift
+  if command -v timeout >/dev/null; then
+    timeout -k 5 "$seconds" "$@"
+  else
+    "$@"
+  fi
 }
 
 menu() {
