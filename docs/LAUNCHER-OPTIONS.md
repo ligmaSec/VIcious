@@ -39,7 +39,7 @@ contains a comment marker.
 | `game_dir` | Game directory containing `game_scarlett_master.exe`; fallback `game-dir.txt`. |
 | `proton` | Proton root, including paths with spaces; otherwise auto-detect. |
 | `console` | `series-x` (default) or `series-s`. |
-| `frame_rate` | `30`, `40`, `60`, or empty for in-game settings. |
+| `frame_rate` | `30`, `40`, `60`, `90`, `120`, or empty for in-game settings. |
 | `stream_budget` | `default` or a positive MB count. |
 | `licenses` | Offline add-on licences by name: `ultimate` (Ultimate Edition Upgrade, `9PN4LLBR8RCH`) and `vice_city` (Vintage Vice City Pack, `9PLVSSH8849X`), comma-separated; empty or `none` = none. These are allowlist entries, not real entitlement checks. |
 | `owned_durables` | Raw Xbox Store durable IDs, comma-separated; added to `licenses`. Empty or `none` = none. |

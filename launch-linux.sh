@@ -49,7 +49,7 @@ Optional environment variables:
   RESOLUTION=auto|3440x1440|...        Override output resolution (LARP_RESOLUTION; auto or even WxH, 4:3..32:9)
   FOV_SCALE=1.0                        Override camera FOV multiplier 0.5-2.0 (LARP_FOV_SCALE)
   UPSCALER=off|dlss|fsr                Override upscaler selection (LARP_UPSCALER)
-  FRAME_RATE=30|40|60                  Override options.ini frame_rate cap
+  FRAME_RATE=30|40|60|90|120           Override options.ini frame_rate cap
   STREAM_BUDGET=default|<MB>           Override options.ini stream_budget
   LICENSES=ultimate,vice_city         Named offline add-ons from options.ini licenses (also LARP_LICENSES)
   OWNED_DURABLES=none|ID1,ID2          Additional raw Xbox Store durable IDs (also LARP_OWNED)

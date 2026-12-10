@@ -236,27 +236,16 @@ pub fn custom_output() -> Option<(u32, u32)> {
     (packed != 0).then_some(((packed >> 32) as u32, packed as u32))
 }
 
-/// Whether the console's mode is reported at 120 Hz instead of 60 Hz.
-static REFRESH_120: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Reports the console's mode at 120 Hz, as a Series X on a 120 Hz television,
-/// before the title queries DXGI modes. Needed for a 40 fps cap: on a 60 Hz
-/// mode the title asks for 16.667 ms frame intervals, which cannot make 25 ms
-/// frames, so frames run faster than the cap while the game clock still steps
-/// at least 25 ms a frame (the game runs fast). At 120 Hz a 40 fps frame is
-/// three 8.333 ms intervals.
-pub fn set_report_120hz(on: bool) {
-    REFRESH_120.store(on, std::sync::atomic::Ordering::Release);
-}
-
-/// The refresh rate of the reported mode, in Hz.
+/// The refresh rate of the reported mode, in Hz: 120, as a Series X on a 120 Hz
+/// television. The title takes its frame interval from a table of whole refreshes at
+/// 60 or 120 Hz (`0x1461ECE60`, by `0x247AB10`): on a 60 Hz mode a cap above 60, or of
+/// 40, gets 16.667 ms intervals while its game clock steps at least the cap's frame (40 fps:
+/// 25 ms, the game ran fast). At 120 Hz 30, 40, 60 and 120 fps are 4, 3, 2 and 1
+/// intervals, and 90 fps is one interval the frame clock stretches to its frame
+/// (`crate::frame::set_cap`). Reported always, so a cap changed while the game runs paces
+/// at once. The one other change: a cap of 0 paces by the sync interval in 120 Hz refreshes.
 fn display_refresh() -> u32 {
-    static RATE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *RATE.get_or_init(|| {
-        let rate = if REFRESH_120.load(std::sync::atomic::Ordering::Acquire) { 120 } else { 60 };
-        tracing::info!(refresh = rate, "display: the refresh rate reported to the title");
-        rate
-    })
+    120
 }
 
 /// The size of the display the console reports: the configured custom output
@@ -271,9 +260,8 @@ fn display_size() -> (u32, u32) {
     })
 }
 
-/// The console's mode list: one mode at 60 Hz, or 120 Hz for a 40 fps cap
-/// (`set_report_120hz`; the title looks for a 120 Hz one to allow 120 Hz
-/// frame intervals).
+/// The console's mode list: one mode at 120 Hz ([`display_refresh`]; the title
+/// looks for a 120 Hz one to allow 120 Hz frame intervals).
 /// shortcut: fixed mode, not the host display's; report the host's rates if
 /// a title paces by them.
 extern "system" fn modes(

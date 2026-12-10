@@ -766,12 +766,6 @@ pub fn load(path: PathBuf) {
                 }
             }
         }
-        // A 40 fps cap paces only on a 120 Hz mode (three 8.333 ms intervals);
-        // the mode is reported once, so a cap changed to 40 later in the run
-        // paces right from the next start.
-        if o.def.key == "frame_rate" && o.written().is_some_and(|v| (v - 40.0).abs() < 0.5) {
-            larp_gpu::dxgi::set_report_120hz(true);
-        }
         ours(o.def.target, o.written());
     }
     let set: Vec<String> = opts
@@ -1190,6 +1184,14 @@ pub unsafe fn applying(block: *mut u8) {
                 }
             }
         }
+    }
+    // The cap the title is about to apply, ours or its own: its frame is
+    // the frame clock's shortest interval.
+    if let Some(cap) = SETTINGS.iter().find(|d| d.key == "frame_rate")
+        // SAFETY: the caller's block.
+        && let Some(fps) = unsafe { get(block, cap.target) }
+    {
+        larp_gpu::frame::set_cap(fps as u32);
     }
     // SAFETY: the caller's block, writable.
     unsafe { ui_layout(block, first) };
