@@ -270,6 +270,20 @@ impl Drop for Placement {
     }
 }
 
+fn try_place_locked(l: &Look, bytes: u64) -> Option<Placement> {
+    let Some(f) = l.figures else {
+        return Some(Placement { bytes: 0, epoch: l.epoch });
+    };
+    // Construct `Placement` only after `reserve_placement` succeeds: eager
+    // construction (e.g. `bool::then_some`) drops `Placement` on refusal while
+    // `LOOK` is held, self-deadlocking in `Placement::drop`.
+    if reserve_placement(&PLACED_SINCE, f.used, f.budget / 10 * 8, bytes) {
+        Some(Placement { bytes, epoch: l.epoch })
+    } else {
+        None
+    }
+}
+
 /// Reserves `bytes` of card-memory placement budget and returns a [`Placement`]
 /// guard that refunds the reservation on drop unless [`Placement::commit`] is
 /// called after the allocation is confirmed to land on the card.
@@ -277,11 +291,7 @@ pub(crate) fn try_place(bytes: u64) -> Option<Placement> {
     let frame = crate::frame::current();
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut l, frame);
-    let Some(f) = l.figures else {
-        return Some(Placement { bytes: 0, epoch: l.epoch });
-    };
-    reserve_placement(&PLACED_SINCE, f.used, f.budget / 10 * 8, bytes)
-        .then_some(Placement { bytes, epoch: l.epoch })
+    try_place_locked(&l, bytes)
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -444,5 +454,58 @@ mod placement_budget_tests {
         assert!(reserve_placement(&placed, 16, 24, 8));
         release_placement(&placed, 100);
         assert_eq!(placed.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn try_place_refusal_does_not_drop_placement_under_look_lock() {
+        struct Restore {
+            figures: Option<Figures>,
+            epoch: u64,
+            placed: u64,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                (l.figures, l.epoch) = (self.figures, self.epoch);
+                PLACED_SINCE.store(self.placed, Relaxed);
+            }
+        }
+
+        // Declared before any `LOOK` guard so panic unwinding always drops in
+        // order: `LOOK` guard -> `Placement` -> `Restore` (never locking `LOOK`
+        // while `LOOK` is already held).
+        let _restore = {
+            let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let restore = Restore { figures: l.figures, epoch: l.epoch, placed: PLACED_SINCE.load(Relaxed) };
+            l.figures = Some(Figures { budget: 100, system: 100, used: 70 });
+            l.epoch = restore.epoch.wrapping_add(1);
+            PLACED_SINCE.store(0, Relaxed);
+            restore
+        };
+        let p;
+        {
+            let l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Within 80% budget (70 + 10 <= 80): reserves 10 bytes.
+            p = try_place_locked(&l, 10).expect("first placement fits");
+            assert_eq!(PLACED_SINCE.load(Relaxed), 10);
+
+            // Over 80% budget (70 + 10 + 5 > 80): must return None without
+            // constructing/dropping a `Placement` while `LOOK` is held (which
+            // would self-deadlock on `LOOK` and wrongly refund `PLACED_SINCE`).
+            assert!(try_place_locked(&l, 5).is_none());
+            assert_eq!(PLACED_SINCE.load(Relaxed), 10);
+        }
+
+        // Dropping the uncommitted guard outside `LOOK` refunds it.
+        drop(p);
+        assert_eq!(PLACED_SINCE.load(Relaxed), 0);
+
+        let committed;
+        {
+            let l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            committed = try_place_locked(&l, 10).expect("placement after refund fits");
+        }
+        committed.commit();
+        assert_eq!(PLACED_SINCE.load(Relaxed), 10);
     }
 }
