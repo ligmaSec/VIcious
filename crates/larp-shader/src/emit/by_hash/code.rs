@@ -809,5 +809,80 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             // 768 s_nop 0; 76c v_add_nc_u32 v5, s3, v5: the lane's own slot
         ],
     },
+    // CS_GenerateRayCoords: the fog's reconstruction tiles, sorted into two lists.
+    //
+    // A group of 8x8 threads takes a 2x2 block of tiles (group id s6, s7 times 2 plus thread
+    // id / 4), and from 0x718 one lane per tile (0x700: dispatch x and y both multiples of 4)
+    // appends its tile to one of two lists in a single buffer: `buffer_atomic_add` of 1 at 0x788 (each lane its own
+    // slot, no election), then the packed x:y stored at 0x7ac, at the slot plus 0 for one class
+    // and plus the list stride for the other. The stride is the product of the two dwords at
+    // 0xb90 of the constants (0x774, 0x798): the tile grid's width and height. Nothing bounds
+    // the tile, so where the grid has an odd width or height the last group's padding lanes
+    // append tiles past the grid's edge too. They take slots of the list, the list runs past
+    // its stride into the other, and visible tiles drop out of the reconstruction: for a
+    // frame, a rectangle of the moving foreground keeps the sky behind it while panning.
+    //
+    // The replacement drops a lane whose tile is outside the grid before it takes a slot: it
+    // loads the two dwords at 0xb90 early (0x70c, into s12, s13, which nothing after 0x708
+    // reads), compares x (v0) and y (v5) against them unsigned with `v_cmpx` (0x750) and
+    // leaves for the same `s_endpgm` (0x7b4) when no lane is left. The lanes inside the grid
+    // run the title's code: the same list, slot, packed coordinate and stride. To make room,
+    // the `v_xor_b32` of the list choice folds into its `v_cndmask_b32` and the packing of
+    // x:y moves after the compares; the stride is the product of s12 and s13. Every stretch
+    // keeps its length, so no branch moves and the code's last instruction stays at 0x7b8:
+    // a lookup table follows it, read PC-relative by the texture work before 0x700.
+    //
+    // The largest fog grid is 2048x2048 tiles (16384 texels, the D3D12 limit on a 2D texture
+    // axis, in tiles of 8x8), so both lists' slots stay within a signed 32-bit index. On a grid
+    // of even width and height no lane is outside it and the code does what the title's does.
+    // The program 022eb4531da1421b (the first 16 hex digits of its container's BLAKE3).
+    Code {
+        len: 2240,
+        fnv: 0x344d_95a2_00f6_26b7,
+        from: 0x708,
+        to: 0x718,
+        every_host: true,
+        words: &[
+            0xBF88_002A, // 708 s_cbranch_execz 0x7b4 (the same exit, after the last barrier)
+            0xF424_0318, // 70c s_buffer_load_dwordx2 s[12:13], s[48:51], 0xb90
+            0xFA00_0B90, // 710
+            0xBF8C_C07F, // 714 s_waitcnt lgkmcnt(0)
+        ],
+    },
+    // CS_GenerateRayCoords: the bounds check (see the first).
+    Code {
+        len: 2240,
+        fnv: 0x344d_95a2_00f6_26b7,
+        from: 0x750,
+        to: 0x75c,
+        every_host: true,
+        words: include!("fog_tile_bounds.rs"),
+    },
+    // CS_GenerateRayCoords: the list choice and the packing (see the first).
+    Code {
+        len: 2240,
+        fnv: 0x344d_95a2_00f6_26b7,
+        from: 0x76c,
+        to: 0x780,
+        every_host: true,
+        words: &[
+            0xD501_0002, // 76c v_cndmask_b32 v2, 1, 0, s4 (with the v_xor_b32 at 0x77c folded in)
+            0x0011_0081, // 770
+            0xD76F_0000, // 774 v_lshl_or_b32 v0, v0, 16, v5 (x:y, from 0x754)
+            0x0415_2100, // 778
+            0x7E02_0280, // 77c v_mov_b32 v1, 0 (from 0x750)
+        ],
+    },
+    // CS_GenerateRayCoords: the list stride (see the first).
+    Code {
+        len: 2240,
+        fnv: 0x344d_95a2_00f6_26b7,
+        from: 0x798,
+        to: 0x79c,
+        every_host: true,
+        words: &[
+            0x9304_0D0C, // 798 s_mul_i32 s4, s12, s13 (s_mul_i32 s4, s5, s4)
+        ],
+    },
 ]
 }
