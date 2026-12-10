@@ -468,6 +468,12 @@ struct Lower<'a> {
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword, and the row packed after it.
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
+    /// `LARP_PACKED_HALVES` ([`packed_halves`]): the console parameters packing two 16-bit rows
+    /// per dword that travel as one flat 32-bit element of their own ([`pack_signature`]):
+    /// first row -> the element's index in the outputs (vertex, mesh) or inputs (pixel).
+    packed: HashMap<u8, usize>,
+    /// Why [`Lower::packed`] could not be made: the program is refused.
+    packed_refused: Option<Why>,
     /// How lane masks become data.
     mask_data: MaskData,
     /// The instruction being lowered may read lane masks as data.
@@ -2628,6 +2634,99 @@ fn packed_half(
     })
 }
 
+/// `LARP_PACKED_HALVES` (on unless `0`): a console parameter that packs two 16-bit rows per dword travels
+/// from the vertex or mesh program to the pixel program as the console's own dwords, in one
+/// flat (constant) 32-bit element at the parameter's first register, and the pixel program
+/// interpolates the halves itself (`SV_Barycentrics` over the three vertices). Not as two rows
+/// of 32-bit floats: a mesh group's outputs take half the room (a group of 48 or more output
+/// components runs at half the rate of one of 44 on an NVIDIA RTX 3070). Both stages decide
+/// it from the console's metadata of the parameter alone, so they agree.
+pub(super) fn packed_halves() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PACKED_HALVES").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The semantic of [`pack_signature`]'s elements (index: the parameter's first row).
+pub(super) const PACKED_SEMANTIC: &str = "LARP_PACKED";
+
+/// [`packed_halves`]: takes out of `elements` every element that [`packed_layout`] places in
+/// a parameter of `packs`, and adds for each parameter one flat uint element of four columns at
+/// its first register. Returns first row -> the new element's index.
+///
+/// Four, whatever the parameter fills: a pixel program's input must have as many components as
+/// the mesh program's output (vkd3d-proton refuses the pipeline otherwise), and neither stage
+/// knows what the other fills or reads. Dwords nobody wrote are never read.
+fn pack_signature(
+    elements: &mut Vec<SigElement>,
+    packs: &[(u8, Option<u8>)],
+) -> Result<HashMap<u8, usize>, Why> {
+    let layout = packed_layout(elements, packs);
+    let gone: HashSet<(u32, u8)> = layout
+        .iter()
+        .flat_map(|p| p.1.iter().map(|&(_, row, col, _)| (u32::from(row), col)))
+        .collect();
+    let firsts: Vec<u8> = layout.iter().filter(|p| !p.1.is_empty()).map(|p| p.0).collect();
+    if firsts.is_empty() {
+        return Ok(HashMap::new());
+    }
+    elements.retain(|e| !e.row.is_some_and(|r| gone.contains(&(r, e.col))));
+    // (A first row whose elements are all gone: its register is free for the new element.)
+    let mut out = HashMap::new();
+    for a in firsts {
+        if elements.iter().any(|e| e.row == Some(u32::from(a))) {
+            // An element the layout could not place shares the register: refused (the other
+            // stage cannot know, so no fallback that it would mirror).
+            return Err("a packed 16-bit parameter sharing its register");
+        }
+        out.insert(a, elements.len());
+        elements.push(SigElement {
+            name: PACKED_SEMANTIC.into(),
+            index: u32::from(a),
+            kind: 0,
+            comp: 5,
+            interp: 1,
+            row: Some(u32::from(a)),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+#[test]
+fn pack_signature_puts_a_parameter_in_one_flat_element() {
+    let e = |name: &str, row: u32, col: u8, cols: u8, half: bool| SigElement {
+        name: name.into(),
+        index: row,
+        kind: 0,
+        comp: 9,
+        interp: 2,
+        row: Some(row),
+        col,
+        cols,
+        usage: 0,
+        half,
+    };
+    // Parameter 2: row 2 (four halves), row 3 (two), and row 3's second element behind them.
+    let mut els = vec![
+        e("A", 2, 0, 4, true),
+        e("B", 3, 0, 2, true),
+        e("C", 3, 2, 1, true),
+        e("D", 5, 0, 4, false),
+    ];
+    let packed = pack_signature(&mut els, &[(2, Some(3))]).expect("packed");
+    assert_eq!(els.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["D", PACKED_SEMANTIC]);
+    let p = &els[packed[&2]];
+    assert_eq!((p.row, p.col, p.cols, p.comp, p.interp, p.index), (Some(2), 0, 4, 5, 1, 2));
+    // No parameter packs: nothing changes.
+    let mut same = vec![e("D", 5, 0, 4, false)];
+    assert!(pack_signature(&mut same, &[]).expect("none").is_empty());
+    assert_eq!(same.len(), 1);
+}
+
 /// The pixel inputs packing two 16-bit rows per dword, as (first row,
 /// second row) ([`packed_layout`]).
 fn input_packs(io: &StageIo, inputs: &[SigElement]) -> Vec<(u8, Option<u8>)> {
@@ -2761,6 +2860,52 @@ impl<'a> Lower<'a> {
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
+        let packed = if !packed_halves() {
+            Ok(HashMap::new())
+        } else if x.native.stage == HwStage::Ps {
+            let packs: Vec<_> = input_packs(&x.native.io, &x.inputs);
+            let packed = pack_signature(&mut s.inputs, &packs);
+            // Inputs the program never reads leave too: the vertex or mesh program may have
+            // packed their parameter, which this program's metadata cannot tell (it names only
+            // what it reads).
+            let read_rows: HashSet<u8> = x
+                .io
+                .interps
+                .iter()
+                .map(|(_, i)| match *i {
+                    Interp::Interpolated { attribute, .. }
+                    | Interp::Weighted { attribute }
+                    | Interp::Vertex { attribute, .. } => attribute.row,
+                })
+                .collect();
+            s.inputs.retain(|e| {
+                e.kind != 0
+                    || e.name == PACKED_SEMANTIC
+                    || e.row.is_some_and(|r| u8::try_from(r).is_ok_and(|r| read_rows.contains(&r)))
+            });
+            // (Indices after the removal.)
+            packed.map(|p| {
+                p.into_keys()
+                    .filter_map(|a| {
+                        let id = s.inputs.iter().position(|e| e.name == PACKED_SEMANTIC && e.index == u32::from(a))?;
+                        Some((a, id))
+                    })
+                    .collect()
+            })
+        } else if matches!(x.native.stage, HwStage::Vs | HwStage::Ms) {
+            let packs: Vec<_> = half_outputs(&x.native.io, &x.outputs)
+                .into_iter()
+                .filter(|(_, (pack2, _))| *pack2)
+                .map(|(a, (_, b))| (a, b))
+                .collect();
+            pack_signature(&mut s.outputs, &packs)
+        } else {
+            Ok(HashMap::new())
+        };
+        let (packed, packed_refused) = match packed {
+            Ok(p) => (p, None),
+            Err(why) => (HashMap::new(), Some(why)),
+        };
         let quad_mask = s.pixel && QUAD_MASK.get();
         if quad_mask && !s.inputs.iter().any(|e| e.kind == 3) {
             // (in a row of its own after the program's)
@@ -3187,6 +3332,8 @@ impl<'a> Lower<'a> {
             alloc_region,
             mesh_live: None,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
+            packed,
+            packed_refused,
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
                 HwStage::Ps | HwStage::Vs => MaskData::Host,
@@ -3879,6 +4026,9 @@ impl<'a> Lower<'a> {
     }
 
     fn run(mut self) -> Result<Lowered, Stop> {
+        if let Some(what) = self.packed_refused {
+            return Err(Stop::Fail(ShaderError::Unsupported { offset: 0, what }));
+        }
         let p = self.x.p;
         self.halves_only = self.places_read_as_halves();
         let order = crate::ir::reverse_postorder(&p.blocks);
@@ -12870,7 +13020,8 @@ impl<'a> Lower<'a> {
                 ..
             } => {
                 let mode = interp_mode(barycentric).ok_or("pull-model interpolation")?;
-                let eval = if self.per_vertex(attribute.row) {
+                // (A packed parameter is constant on the host: weighed here too.)
+                let eval = if self.per_vertex(attribute.row) || self.packed.contains_key(&attribute.row) {
                     // The element is read per vertex elsewhere, so it is
                     // constant: weigh its vertices with SV_Barycentrics.
                     let mut ij = [None; 2];
@@ -12965,6 +13116,71 @@ impl<'a> Lower<'a> {
             })
         };
         let x = match packing {
+            // `LARP_PACKED_HALVES`: the console's dword at each vertex, the half taken and
+            // weighed here.
+            Some((true, _)) if self.packed.contains_key(&attribute.row) => {
+                let id = self.packed[&attribute.row];
+                let ch = attribute.channel;
+                if ch >= self.s.inputs[id].cols {
+                    return Err("a packed 16-bit parameter's dword past its element");
+                }
+                let whole = name != "v_interp_p1ll_f16" && !f16;
+                if whole && matches!(eval, Eval::Mode(1)) {
+                    // The whole dword of a flat input: both halves, as the console holds them.
+                    match self.load_any_input(id, ch) {
+                        Val::I32(x) => x,
+                        _ => return Err("a packed input"),
+                    }
+                } else if whole {
+                    return Err("32-bit interpolation of a 16-bit input");
+                } else {
+                    let high = attribute.high;
+                    let half_at = |l: &mut Self, k: u8| -> V {
+                        let v = l.vertex_input(id, ch, k);
+                        let c = l.cur;
+                        let x = l.as_int(v);
+                        let x = if high {
+                            let k16 = l.s.m.i32(16);
+                            l.s.m.bin(c, Bin::LShr, x, k16)
+                        } else {
+                            x
+                        };
+                        let mask = l.s.m.i32(0xFFFF);
+                        let x = l.s.m.bin(c, Bin::And, x, mask);
+                        let f32t = l.s.t.f32;
+                        l.s.op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
+                    };
+                    let f = match eval {
+                        Eval::Mode(1) => half_at(self, 0),
+                        Eval::Mode(_) => return Err("a packed 16-bit parameter interpolated by the hardware"),
+                        Eval::Weights { p0, i, j } => {
+                            let v0 = half_at(self, 0);
+                            let mut acc = p0.then_some(v0);
+                            for (k, w) in [(1, i), (2, j)] {
+                                let Some(w) = w else { continue };
+                                let vk = half_at(self, k);
+                                let c = self.cur;
+                                let d = self.s.m.bin(c, Bin::Sub, vk, v0);
+                                acc = Some(match acc {
+                                    Some(a) => self.fmad(w, d, a),
+                                    None => self.s.m.bin(c, Bin::Mul, w, d),
+                                });
+                            }
+                            acc.ok_or("an interpolation")?
+                        }
+                    };
+                    let f = match add {
+                        Some(a) => self.s.m.bin(self.cur, Bin::Add, a, f),
+                        None => f,
+                    };
+                    // `v_interp_p1ll_f16`: an f32 result from 16-bit vertex values; `v_interp_p2_f16`
+                    // a 16-bit VALU result (as below).
+                    if f16 && name != "v_interp_p1ll_f16" {
+                        return self.finish_f16(inst, f, None);
+                    }
+                    self.as_int(f)
+                }
+            }
             None if f16 || attribute.high => return Err("a 16-bit read of a 32-bit input"),
             None => {
                 let x = total(self, attribute.row, attribute.channel)?;
@@ -14579,6 +14795,20 @@ impl<'a> Lower<'a> {
             }
             _ => None,
         };
+        // `LARP_PACKED_HALVES`: the console's dwords as they are, in the parameter's element.
+        let packed = halves.and_then(|(row, (pack2, _))| pack2.then(|| self.packed.get(&row).copied()).flatten());
+        let halves = if packed.is_some() { None } else { halves };
+        if let Some(id) = packed {
+            let cols = outputs[id].cols;
+            for ch in 0..4u8 {
+                if let Some(value) = e.values[usize::from(ch)] {
+                    if ch >= cols {
+                        return Err("a packed 16-bit parameter's dword past its element");
+                    }
+                    stores.push((id, ch, value, None));
+                }
+            }
+        }
         if let Some((row, (pack2, _))) = halves {
             let packs: Vec<(u8, Option<u8>)> = self
                 .half_outputs
@@ -14613,7 +14843,7 @@ impl<'a> Lower<'a> {
             let Some(value) = e.values[usize::from(ch)] else {
                 continue;
             };
-            if halves.is_some() {
+            if halves.is_some() || packed.is_some() {
                 break;
             }
             let found = match e.target {
@@ -14849,8 +15079,9 @@ impl<'a> Lower<'a> {
                 .iter()
                 .any(|o| o.param & 0x80 == 0 && o.usage != Usage::Other(0) && u32::from(o.row) == r)
         };
+        // (The title's signature: `LARP_PACKED_HALVES` takes rows out of the host's.)
         let free: std::collections::BTreeSet<u32> = self
-            .s
+            .x
             .outputs
             .iter()
             .filter(|o| o.kind == 0)
