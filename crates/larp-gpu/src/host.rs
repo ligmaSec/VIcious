@@ -11155,27 +11155,56 @@ impl HostList {
     /// shaders wrote without the wait; title writes to them reach the copy
     /// first, through its refresh.
     pub(crate) fn card_constants(&self, shadow: &crate::shadow::Shadow, address: u64, len: u64) -> Option<u64> {
-        let (buffer, at) = self.card_constants_at(shadow, address, len)?;
+        let (buffer, at) = self.card_constants_at(shadow, address, len, len)?;
         // SAFETY: a live buffer.
         Some(unsafe { buffer.GetGPUVirtualAddress() } + at)
     }
 
     /// [`Self::card_constants`], as the buffer and the byte in it (on 256
     /// bytes) the copy is at: what a raw view of the bytes is made from (a
-    /// table's constants, `crate::draw`).
+    /// table's constants, `crate::draw`). Zeros follow the bytes up to
+    /// `zeros_to` (no further than 64 KiB past them): what a read past a
+    /// console view's size reads.
     pub(crate) fn card_constants_at(
         &self,
         shadow: &crate::shadow::Shadow,
         address: u64,
         len: u64,
+        zeros_to: u64,
     ) -> Option<(ID3D12Resource, u64)> {
-        const SIZE: u64 = 1 << 20;
-        let host = host()?;
         let offset = shadow.offset_in(address)?;
         if len == 0 || shadow.left(address) < len {
             return None;
         }
-        let room = len.next_multiple_of(256);
+        let copied = self.constants_copy(&shadow.buffer, offset, len, zeros_to)?;
+        self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
+            std::ptr::from_ref(shadow) as usize,
+            address as usize,
+            (address + len) as usize,
+        ));
+        Some(copied)
+    }
+
+    /// `len` bytes of `source` from byte `offset`, copied on the card where
+    /// the list stands into its device-local constants buffer, and zeros
+    /// after them up to `zeros_to` (no further than 64 KiB past them): the
+    /// buffer and the byte in it (on 256 bytes) the copy is at, or `None`
+    /// (no buffer, no room). The list holds `source`.
+    fn constants_copy(
+        &self,
+        source: &ID3D12Resource,
+        offset: u64,
+        len: u64,
+        zeros_to: u64,
+    ) -> Option<(ID3D12Resource, u64)> {
+        const SIZE: u64 = 1 << 20;
+        let host = host()?;
+        let zeros = zeros_to.saturating_sub(len);
+        let zero_source = match zeros {
+            0 => None,
+            _ => Some(crate::shadow::zeros_buffer().filter(|_| zeros <= crate::shadow::NULL_PAGE)?),
+        };
+        let room = len.max(zeros_to).next_multiple_of(256);
         let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
         if c.is_none() {
             let buffer = host.uav_buffer(Pool::Bind, SIZE)?;
@@ -11185,17 +11214,21 @@ impl HostList {
         let (buffer, used, readable) = c.as_mut()?;
         let buffer: &ID3D12Resource = buffer;
         if *used + room > SIZE {
+            static FULL: std::sync::Once = std::sync::Once::new();
+            FULL.call_once(|| tracing::warn!("list constants on the card: 1 MiB taken in one list, a draw reading more is dropped"));
             return None;
         }
         let at = *used;
         *used += room;
+        self.keep(source);
         // Read as a constant buffer (a root view) and through a raw view (a
         // table's constants): every read state a shader's buffer takes.
         let constants = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
             | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
             | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-        // SAFETY: an open list; both buffers are live and the ranges inside
-        // them (checked above).
+        // SAFETY: an open list; the buffers are live (`source` held by the
+        // list, the zeros for the process) and the ranges inside them
+        // (checked above, and by the callers for `source`).
         unsafe {
             if *readable {
                 crate::barriers::resource_barrier_host(
@@ -11211,17 +11244,15 @@ impl HostList {
                     ..Default::default()
                 }],
             );
-            self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
+            self.list.CopyBufferRegion(buffer, at, source, offset, len);
+            if let Some(z) = &zero_source {
+                self.list.CopyBufferRegion(buffer, at + len, z, 0, zeros);
+            }
             crate::barriers::resource_barrier_host(
                 self,
                 &[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)],
             );
             *readable = true;
-            self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
-                std::ptr::from_ref(shadow) as usize,
-                address as usize,
-                (address + len) as usize,
-            ));
             Some((buffer.clone(), at))
         }
     }

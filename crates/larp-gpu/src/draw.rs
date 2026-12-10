@@ -1465,22 +1465,24 @@ fn entries_in(heap: &crate::descriptor::Heap, table: u64) -> u32 {
 /// place to its release; a vertex copy is not filled again after a bind).
 /// None where a program was declared to write it (the card's bytes are not
 /// the system copy's) or with no scratch memory: the copy on the card is
-/// kept.
-fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants> {
+/// kept. Zeros follow the bytes up to `zeros_to`.
+fn piece_constants(list: &HostList, address: u64, size: u32, zeros_to: u64) -> Option<Constants> {
     let Some(from) = crate::pieces::readable_unwritten(address, u64::from(size), crate::pieces::Reader::Constants) else {
         crate::host::CARD_CONSTANTS[10].fetch_add(1, Ordering::Relaxed);
         return None;
     };
-    let Some((buffer, offset, _, to)) = list.scratch_view(u64::from(size)) else {
+    let len = zeros_to.max(u64::from(size));
+    let Some((buffer, offset, _, to)) = list.scratch_view(len) else {
         crate::host::CARD_CONSTANTS[11].fetch_add(1, Ordering::Relaxed);
         return None;
     };
-    // SAFETY: `size` bytes of the list's scratch memory, which it holds
-    // until its reset.
-    let into = unsafe { std::slice::from_raw_parts_mut(to, size as usize) };
-    if !crate::host::read_title(from as *const u8, into) {
+    // SAFETY: `len` bytes of the list's scratch memory, which it holds
+    // until its reset; `size <= len`.
+    let into = unsafe { std::slice::from_raw_parts_mut(to, len as usize) };
+    if !crate::host::read_title(from as *const u8, &mut into[..size as usize]) {
         return None;
     }
+    into[size as usize..].fill(0);
     Some(Constants::At(buffer.to_owned(), offset))
 }
 
@@ -1501,14 +1503,19 @@ enum Constants {
 /// flights write them; the host copy of memory the GPU owns (inside a
 /// piece, off 256 bytes: the list's scratch memory, filled now from the
 /// piece's system copy); else the list's scratch memory, filled
-/// when it is submitted (none without scratch memory).
+/// when it is submitted (none without scratch memory). With `zeros_to` past
+/// `size` (a constant buffer whose program reads past the view), always a
+/// copy, with zeros after the view's bytes up to `zeros_to`, as the console
+/// reads past a view: never read in place.
 fn table_constants(
     list: &HostList,
     host: &crate::descriptor::host::HostHeap,
     memo: &mut Memo,
     address: u64,
     size: u32,
+    zeros_to: u64,
 ) -> Option<Constants> {
+    let in_place = zeros_to <= u64::from(size);
     #[cfg(feature = "diagnostics")]
     use crate::descriptor::host::drawstat;
     // Fed in the card's memory (`crate::heapfeed`): read where it is, at its
@@ -1516,7 +1523,8 @@ fn table_constants(
     // closed (announced before, and the list's submission goes behind their
     // copies). The ask for its refresh moves no bytes: the submission reads
     // it as the list's read of that memory.
-    if crate::heapfeed::holds(address, u64::from(size))
+    if in_place
+        && crate::heapfeed::holds(address, u64::from(size))
         && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
         && shadow.fed()
     {
@@ -1559,7 +1567,7 @@ fn table_constants(
             // ([`piece_constants`]).
             if shadow.pieces_buffer() {
                 crate::host::CARD_CONSTANTS[8].fetch_add(1, Ordering::Relaxed);
-                if let Some(at) = piece_constants(list, address, size) {
+                if let Some(at) = piece_constants(list, address, size, zeros_to) {
                     crate::host::CARD_CONSTANTS[9].fetch_add(1, Ordering::Relaxed);
                     return Some(at);
                 }
@@ -1570,8 +1578,11 @@ fn table_constants(
             crate::host::CARD_CONSTANTS[which + 2].fetch_add(1, Ordering::Relaxed);
             "no room for the view in the host buffer"
         } else if let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256)) {
-            crate::host::CARD_CONSTANTS[which].fetch_add(1, Ordering::Relaxed);
-            return Some(Constants::At(shadow.buffer.clone(), offset));
+            if in_place {
+                crate::host::CARD_CONSTANTS[which].fetch_add(1, Ordering::Relaxed);
+                return Some(Constants::At(shadow.buffer.clone(), offset));
+            }
+            "a constant buffer read past the view"
         } else {
             "not on 256 bytes of the host buffer's own bytes"
         };
@@ -1589,7 +1600,7 @@ fn table_constants(
             );
         }
         drop(named);
-        list.card_constants_at(shadow, address, u64::from(size)).map(|(buffer, at)| Constants::At(buffer, at))
+        list.card_constants_at(shadow, address, u64::from(size), zeros_to).map(|(buffer, at)| Constants::At(buffer, at))
     };
     if crate::host::late()
         && crate::host::flights_write(address as usize, address as usize + size as usize)
@@ -1610,8 +1621,11 @@ fn table_constants(
     if crate::regions::touches_owned(address as usize, size as usize) {
         crate::regions::refused(crate::regions::Refused::Constants, address as usize, size as usize);
     }
-    let (buffer, offset, _, to) = list.scratch_view(u64::from(size))?;
+    let len = zeros_to.max(u64::from(size));
+    let (buffer, offset, _, to) = list.scratch_view(len)?;
     list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
+    // SAFETY: `len` bytes of scratch memory this list holds; `size <= len`.
+    unsafe { to.add(size as usize).write_bytes(0, (len - u64::from(size)) as usize) };
     #[cfg(feature = "diagnostics")]
     drawstat::add(drawstat::CONSTANTS_FILLED, 1);
     Some(Constants::At(buffer.to_owned(), offset))
@@ -5328,8 +5342,7 @@ impl State {
             // The constant views the stage reads as constant buffers: where the
             // list's word says their constants lie (`HostHeap::constants_gpu`).
             // Constants in the heap view off 256 bytes, where no constant buffer
-            // view can begin, are filled into the list's scratch memory as those
-            // outside the fed heap are ([`table_constants`]).
+            // view can begin, and reads past a view, are copied (below).
             if let Some(placed) = starts.last() {
                 for &(dword, n, end) in &table_plan.cbvs {
                     let k = (dword / 8) as usize;
@@ -5351,15 +5364,47 @@ impl State {
                         Some(_) => match constant {
                             Some((address, size)) if address != 0 && size != 0 => {
                                 // Also where the program's reads would run past the view's
-                                // size or its buffer. The view's own bytes are copied; what the program
-                                // reads past its size reads zeros, as on the console (the
-                                // title memory past a view may not be mapped).
-                                let len = size.max(end).next_multiple_of(16);
-                                let (gpu, to) = list.scratch(u64::from(len))?;
-                                list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
-                                // SAFETY: `len` bytes of scratch memory this list holds; `size <= len`.
-                                unsafe { to.add(size as usize).write_bytes(0, (len - size) as usize) };
-                                gpu
+                                // size or its buffer. The view's own bytes are taken from
+                                // where they are now: the fed heap's ranges the card alone
+                                // writes from its buffer on the card, the rest of the fed
+                                // heap from title memory (which the feed's copies carry),
+                                // and other memory where the raw loads found it
+                                // ([`table_constants`]: on the card where shaders write it,
+                                // else title memory). What the program reads past the
+                                // view's size reads zeros, as on the console.
+                                let len = u64::from(size);
+                                let zeros_to = if end <= size { len } else { u64::from(end.next_multiple_of(16)) };
+                                let fed = if crate::heapfeed::holds(address, len) {
+                                    self.memo.find(address, len, Asker::Constants).filter(|s| s.fed())
+                                } else {
+                                    None
+                                };
+                                let (buffer, at) = match fed {
+                                    Some(shadow) if crate::heapfeed::cards_own_touches(address, len) => {
+                                        shadow.refresh(list, address, len, Ask::sized(Who::TableCbv, len));
+                                        list.card_constants_at(&shadow, address, len, zeros_to)?
+                                    }
+                                    Some(_) => {
+                                        let (buffer, offset, _, to) = list.scratch_view(zeros_to)?;
+                                        list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
+                                        // SAFETY: `zeros_to` bytes of scratch memory this list
+                                        // holds; `len <= zeros_to`.
+                                        unsafe { to.add(size as usize).write_bytes(0, (zeros_to - len) as usize) };
+                                        (buffer.to_owned(), offset)
+                                    }
+                                    // On 256 bytes with room for the reads, zeros past the view
+                                    // where they read past it.
+                                    None => match table_constants(list, host, &mut self.memo, address, size, zeros_to)? {
+                                        Constants::At(buffer, offset) => {
+                                            list.keep(&buffer);
+                                            (buffer, offset)
+                                        }
+                                        // (Only bytes of the fed heap, taken above.)
+                                        Constants::InHeap(_) => return None,
+                                    },
+                                };
+                                // SAFETY: a live buffer the list holds.
+                                (unsafe { buffer.GetGPUVirtualAddress() }) + at
                             }
                             _ => 0,
                         },
@@ -6144,7 +6189,7 @@ impl State {
             }
             // A constant view: where its constants lie, for the shader's
             // raw loads (`larp_shader::emit::SLOT_TABLES`).
-            Some(View::Constant(address, size)) => match table_constants(list, host, &mut self.memo, address, size) {
+            Some(View::Constant(address, size)) => match table_constants(list, host, &mut self.memo, address, size, u64::from(size)) {
                 Some(Constants::InHeap(units)) => {
                     count(constant_kind);
                     // Diagnostics: the bytes kept for the compare once the

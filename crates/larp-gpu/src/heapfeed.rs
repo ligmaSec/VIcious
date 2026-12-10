@@ -592,6 +592,16 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
     feed().cards_own = joined;
 }
 
+/// Whether any byte of `[at, at + len)` lies in the ranges the card alone
+/// writes ([`cards_own`]): bytes title memory does not hold as the card
+/// does, read only on the card.
+pub(crate) fn cards_own_touches(at: u64, len: u64) -> bool {
+    let (at, end) = (at as usize, at.saturating_add(len) as usize);
+    let feed = feed();
+    let i = feed.cards_own.partition_point(|&(_, b)| b <= at);
+    feed.cards_own.get(i).is_some_and(|&(a, _)| a < end)
+}
+
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
 /// and pools, as the hooks know them): the check reports the bytes that
 /// differ by them. The hooks tell it at each frame flip.
