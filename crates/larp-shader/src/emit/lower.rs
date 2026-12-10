@@ -430,6 +430,9 @@ struct Lower<'a> {
     lds_left: LdsLeft,
     /// With `split_lds`: the LDS meetings made and those left out, for the log.
     lds_counts: [u32; 2],
+    /// With `split_lds` and `LARP_LDS_ONE_THREAD`: LDS writes whose meeting is left out, made
+    /// by the one thread that made the write before them ([`lds_one_thread`]).
+    lds_one: HashSet<(usize, usize)>,
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
@@ -2093,6 +2096,86 @@ fn holds_only_with(st: &Structured, b: Bool, a: Atom, memo: &mut HashMap<(Bool, 
     r
 }
 
+/// `LARP_LDS_ONE_THREAD` (on unless `0`): [`lds_one_thread`].
+fn lds_one_thread_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_LDS_ONE_THREAD").map_or(true, |v| v.trim() != "0"))
+}
+
+/// With `split_lds`: the LDS writes (block, instruction) whose meeting may be left out: the
+/// LDS access before them in their block is a write, and one thread of the group alone makes
+/// both (what a lane needs to run each, its block's `reach` or its guard, holds only where the
+/// thread id equals one constant: a group of X x 1 x 1, the id's x in `v0`).
+///
+/// The invariant: between the last meeting kept and such a write, no other thread of the group
+/// runs any LDS access, and that one thread runs its own accesses in order. A chain of such
+/// writes ends at anything else (a read, an `s_barrier`, a write that is not a `ds_*` one or not
+/// by that thread, the block's end), which resets it, so a chain always starts at a write whose
+/// meeting is kept. `lds_left_out` never leaves out a meeting on the strength of a write's own
+/// (it counts a write as dirty either way), and the access after a chain keeps its meeting (a
+/// read after a write, or a write this rule does not take).
+/// The one-lane clear of eae3498e6553afa8: 400 `ds_write2_b32` behind `v0 == 0`, each with a
+/// group barrier before.
+fn lds_one_thread(p: &Program, st: &Structured, threads: [u32; 3]) -> HashSet<(usize, usize)> {
+    let mut out = HashSet::new();
+    if threads[1] != 1 || threads[2] != 1 {
+        return out;
+    }
+    let Some(tid) = p.inputs.iter().find(|i| i.0 == Reg::V(0)).map(|i| i.1) else { return out };
+    // the lane bits of `v_cmp(x)_eq` of the thread id with a constant
+    let mut atoms = Vec::new();
+    for inst in p.blocks.iter().flat_map(|b| &b.insts) {
+        let Fields::Valu(v) = &inst.fields else { continue };
+        if !matches!(inst.name(), "v_cmp_eq_u32" | "v_cmp_eq_i32" | "v_cmpx_eq_u32" | "v_cmpx_eq_i32")
+            || v.dpp.is_some()
+            || v.sdwa.is_some()
+        {
+            continue;
+        }
+        let k = |o: &Operand| match *o {
+            Operand::Const(c) => crate::resource::inline(c).is_some(),
+            Operand::Literal(_) => true,
+            _ => false,
+        };
+        let is_tid = |o: &Operand| matches!(*o, Operand::Vector { reg, .. } if inst.read(Reg::V(reg)) == Some(tid));
+        if matches!(&v.src[..], [a, b] if k(a) && is_tid(b) || is_tid(a) && k(b)) {
+            atoms.extend(inst.writes.iter().filter(|w| matches!(w.0, Reg::S(_))).map(|w| Atom::Lane(w.1)));
+        }
+    }
+    if atoms.is_empty() {
+        return out;
+    }
+    let mut memo: HashMap<(Bool, Atom), bool> = HashMap::new();
+    let n = p.blocks.len().min(st.reach.len()).min(st.guards.len());
+    for b in 0..n {
+        // (whole-wave sections lower their instructions together: left alone)
+        if !super::wave::sections(p, b).is_empty() {
+            continue;
+        }
+        // the thread (by its atom) of the block's last LDS access, if a write by one thread
+        let mut prev: Option<Atom> = None;
+        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+            let u = lds_use(inst);
+            if u == LdsUse::None {
+                continue;
+            }
+            let conds = [Some(st.reach[b]), st.guards[b].get(i).copied().flatten()];
+            let who = (u == LdsUse::Write && matches!(inst.fields, Fields::Ds { .. }))
+                .then(|| {
+                    atoms.iter().copied().find(|&a| {
+                        conds.iter().flatten().any(|&c| holds_only_with(st, c, a, &mut memo))
+                    })
+                })
+                .flatten();
+            if who.is_some() && who == prev {
+                out.insert((b, i));
+            }
+            prev = who;
+        }
+    }
+    out
+}
+
 /// Masks held as numbers or constant lane sets in guards or lane branches: the lane tests its
 /// own bit by its console lane.
 fn lane_constant_masks(st: &Structured) -> bool {
@@ -3269,6 +3352,10 @@ impl<'a> Lower<'a> {
             Some((_, false, all)) if !LOCAL_WAVES.get() && MADE.get() => super::made::find(p, x.st, all),
             _ => Default::default(),
         };
+        let lds_one = match s.threads {
+            Some(threads) if split_lds && lds_one_thread_on() => lds_one_thread(p, x.st, threads),
+            _ => HashSet::new(),
+        };
         Lower {
             s,
             x,
@@ -3335,6 +3422,7 @@ impl<'a> Lower<'a> {
             lds_meet,
             lds_left,
             lds_counts: [0; 2],
+            lds_one,
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
             local_any: LOCAL_ANY.get(),
@@ -7903,6 +7991,13 @@ impl<'a> Lower<'a> {
             let left = self.lds_left.reads.contains(&(b, i));
             self.lds_counts[usize::from(left)] += 1;
             lds_barrier = !left;
+        }
+        if lds_barrier && self.lds_one.contains(&(b, i)) {
+            // (nor before a write by the one thread that made the write before it,
+            // `lds_one_thread`)
+            self.lds_counts[0] -= 1;
+            self.lds_counts[1] += 1;
+            lds_barrier = false;
         }
         if live.is_none() || lds_barrier {
             self.close_span();
