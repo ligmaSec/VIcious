@@ -3121,7 +3121,12 @@ impl State {
         self.watch_picks(p, compute);
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
-        if self.host_heaps != Some(self.heaps) {
+        // Without the static sampler lists (no_descriptor_heap) the heaps are
+        // set as before them: the title's only, and none after a reset until it
+        // binds some. Nothing reads our lists heap there, and binding it was
+        // followed by an RDNA 3 page fault (SQC data, 0x30000) 20-30 min in.
+        let wanted = crate::descriptor::host::sampler_lists_wanted();
+        if self.host_heaps.or((!wanted).then_some([0; 2])) != Some(self.heaps) {
             let mut hosts: Vec<&crate::descriptor::host::HostHeap> = self
                 .heaps
                 .iter()
@@ -3130,7 +3135,8 @@ impl State {
                 .collect();
             // Static samplers are read from the bound sampler heap's lists
             // (`Stage::sampler_table`): ours where the title binds none.
-            if !hosts.iter().any(|h| h.samplers())
+            if wanted
+                && !hosts.iter().any(|h| h.samplers())
                 && let Some(lists) = crate::descriptor::host::lists_heap()
             {
                 hosts.push(lists);
