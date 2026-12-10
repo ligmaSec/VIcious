@@ -2355,6 +2355,27 @@ impl Drop for Remake {
     }
 }
 
+/// Classifies snapshotted `(handle, title, is_unmade)` heap slots into
+/// `stale` (descriptor no longer names `title` and not held by `slotfree`)
+/// and `unmade` (needs initial host descriptor creation; excludes handles
+/// already classified as `stale` so they are not remade twice).
+fn classify_heap_slots(
+    entries: &[(u64, u64, bool)],
+    mut waits: impl FnMut(u64) -> bool,
+    mut view_at: impl FnMut(u64) -> Option<u64>,
+) -> (Vec<u64>, Vec<u64>) {
+    let mut stale = Vec::new();
+    let mut unmade = Vec::new();
+    for &(h, t, is_unmade) in entries {
+        if !waits(h) && view_at(h) != Some(t) {
+            stale.push(h);
+        } else if is_unmade {
+            unmade.push(h);
+        }
+    }
+    (stale, unmade)
+}
+
 /// At a bind of a program that picks structures from the view heap (`shader_replace`, a
 /// `.views` file's `heap` line) on `list`: the slots made before the host side was ready are
 /// made, and the list keeps what every slot shows and the structure at its title address now
@@ -2366,49 +2387,63 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         return false;
     }
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
+    // Single `HEAP_SLOTS` lock on the common path (no stale or unmade slots):
+    // keep every shown slot now and snapshot `(handle, title, is_unmade)` for
+    // outside-the-lock validation against title descriptor memory and `slotfree`.
+    let mut entries: Vec<(u64, u64, bool)> = Vec::new();
+    let mut titles: BTreeSet<u64> = BTreeSet::new();
+    let mut shown = 0usize;
+    {
+        let s = heap_slots();
+        if let Some(s) = s.as_ref() {
+            entries.reserve(s.by_handle.len());
+            for (&h, (title, now)) in &s.by_handle {
+                entries.push((h, *title, now.is_none()));
+                if let Some(now) = now {
+                    shown += 1;
+                    list.keep(&now.resource);
+                    keep_span(list, &now.span);
+                    if let Some(holds) = &now.holds {
+                        keep_holds(list, holds);
+                    }
+                }
+                titles.insert(*title);
+            }
+        }
+    }
     // A slot the title wrote with another view since is remade/nulled here,
     // except slots held back by `slotfree` (whose descriptor and `Shown` stay
     // coupled until `slotfree::send()` releases them).
-    let entries: Vec<(u64, u64)> = heap_slots()
-        .as_ref()
-        .map(|s| s.by_handle.iter().map(|(&h, &(t, _))| (h, t)).collect())
-        .unwrap_or_default();
-    let stale: Vec<u64> = entries
-        .iter()
-        .filter(|&&(h, t)| !crate::slotfree::waits(h) && crate::descriptor::structure_view_at(h) != Some(t))
-        .map(|&(h, _)| h)
-        .collect();
-    for handle in stale {
-        if !crate::descriptor::remake(handle, crate::descriptor::host::By::Write) {
-            unshow(handle);
+    let (stale, unmade) =
+        classify_heap_slots(&entries, crate::slotfree::waits, crate::descriptor::structure_view_at);
+    if !stale.is_empty() || !unmade.is_empty() {
+        for handle in stale {
+            if !crate::descriptor::remake(handle, crate::descriptor::host::By::Write) {
+                unshow(handle);
+            }
         }
-    }
-    let unmade: Vec<u64> = {
-        let mut s = heap_slots();
-        let s = s.get_or_insert_with(Slots::default);
-        s.by_handle.iter().filter(|(_, (_, now))| now.is_none()).map(|(&h, _)| h).collect()
-    };
-    for handle in unmade {
-        crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
-    }
-    let mut titles: Vec<u64> = Vec::new();
-    let mut shown = 0usize;
-    if let Some(s) = heap_slots().as_ref() {
-        for (title, now) in s.by_handle.values() {
-            if let Some(now) = now {
-                shown += 1;
-                list.keep(&now.resource);
-                keep_span(list, &now.span);
-                if let Some(holds) = &now.holds {
-                    keep_holds(list, holds);
+        for handle in unmade {
+            crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
+        }
+        titles.clear();
+        shown = 0;
+        if let Some(s) = heap_slots().as_ref() {
+            for (title, now) in s.by_handle.values() {
+                if let Some(now) = now {
+                    shown += 1;
+                    list.keep(&now.resource);
+                    keep_span(list, &now.span);
+                    if let Some(holds) = &now.holds {
+                        keep_holds(list, holds);
+                    }
                 }
-            }
-            if !titles.contains(title) {
-                titles.push(*title);
+                titles.insert(*title);
             }
         }
     }
-    if let Some(m) = map().as_ref() {
+    if !titles.is_empty()
+        && let Some(m) = map().as_ref()
+    {
         for title in &titles {
             if let Some(s) = m.get(title).filter(|s| s.top) {
                 list.keep(&s.resource);
@@ -5837,5 +5872,39 @@ mod live_parts_tests {
         assert_eq!(leases, [10]);
         assert_eq!(spans, [20]);
         assert_eq!(ranges, [30, 40]);
+    }
+
+    #[test]
+    fn classify_heap_slots_detects_stale_unmade_and_slotfree_holds() {
+        let entries = [
+            // Steady-state matching slot.
+            (0x100, 0xA000, false),
+            // Title overwrote descriptor memory to another view (not held by slotfree).
+            (0x120, 0xA000, false),
+            // Freed slot still held back by slotfree: must stay coupled (not stale).
+            (0x140, 0xB000, false),
+            // Unmade slot still naming its top level: needs initial remake.
+            (0x160, 0xC000, true),
+            // Unmade slot overwritten by title before remake: stale only (not double-remade).
+            (0x180, 0xD000, true),
+        ];
+        let mut waiting = true;
+        let view_at = |h| match h {
+            0x100 => Some(0xA000),
+            0x120 => Some(0x9999),
+            0x140 => None,
+            0x160 => Some(0xC000),
+            0x180 => None,
+            _ => None,
+        };
+        let (stale, unmade) = super::classify_heap_slots(&entries, |h| h == 0x140 && waiting, view_at);
+        assert_eq!(stale, [0x120, 0x180]);
+        assert_eq!(unmade, [0x160]);
+
+        // Once `slotfree::send()` releases 0x140, the next validation detects it as stale.
+        waiting = false;
+        let (stale, unmade) = super::classify_heap_slots(&entries, |h| h == 0x140 && waiting, view_at);
+        assert_eq!(stale, [0x120, 0x140, 0x180]);
+        assert_eq!(unmade, [0x160]);
     }
 }
