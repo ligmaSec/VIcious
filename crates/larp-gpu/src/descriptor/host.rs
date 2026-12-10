@@ -43,6 +43,10 @@ pub(crate) struct HostHeap {
     /// 0: none): what [`HostHeap::constants_gpu`] finds a list's word at.
     heap_view_gpu: std::sync::atomic::AtomicU64,
     raw_gpu: Vec<std::sync::atomic::AtomicU64>,
+    /// Each dynamic slot's raw view's end (GPU address past its last byte), as
+    /// [`HostHeap::raw_at`] made it: reads past it read zeros there, so a root
+    /// view of the same bytes must not reach past it ([`HostHeap::constants_gpu`]).
+    raw_end: Vec<std::sync::atomic::AtomicU64>,
     /// The record (view index and generation) each slot was last made from
     /// ([`HostHeap::make_from`]). Its lock is held by every making from the
     /// read of the record to the end of its judgement.
@@ -504,6 +508,7 @@ impl HostHeap {
             heap_view: Default::default(),
             heap_view_gpu: Default::default(),
             raw_gpu: (0..dynamic).map(|_| Default::default()).collect(),
+            raw_end: (0..dynamic).map(|_| Default::default()).collect(),
             made: Mutex::new(vec![0; count as usize]),
             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
             slot_kind: (0..if sampler { 0 } else { dynamic_base + SINGLES })
@@ -1812,9 +1817,15 @@ impl HostHeap {
         self.set_slot_kind(index, KIND_RAW_BUF_SRV);
         self.set_shift(index, 0);
         self.keep_shown(index, buffer);
-        if let Some(gpu) = index.checked_sub(self.dynamic_base).and_then(|k| self.raw_gpu.get(k as usize)) {
+        if let Some(k) = index.checked_sub(self.dynamic_base).map(|k| k as usize)
+            && let (Some(gpu), Some(end)) = (self.raw_gpu.get(k), self.raw_end.get(k))
+        {
             // SAFETY: a live buffer.
-            gpu.store(unsafe { buffer.GetGPUVirtualAddress() } + offset, std::sync::atomic::Ordering::Relaxed);
+            let at = unsafe { buffer.GetGPUVirtualAddress() } + offset;
+            // (The end before the start, the start released: a reader that
+            // takes the start acquiring finds its own end.)
+            end.store(at + u64::from(elements) * 4, std::sync::atomic::Ordering::Relaxed);
+            gpu.store(at, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -1825,7 +1836,7 @@ impl HostHeap {
     /// raw view [`HostHeap::raw_at`] made at the word's slot (always on 256).
     /// None for any other word (the null slot, a null view, another kind of
     /// view): the view reads zeros. Not on 256 also where the `end` bytes the
-    /// program reads from there run past the heap view or the slot's buffer:
+    /// program reads from there run past the heap view, or the slot's raw view or buffer:
     /// a root view has no size, so such reads would leave the resource.
     pub(crate) fn constants_gpu(&self, word: u32, end: u32) -> Option<(u64, bool)> {
         use std::sync::atomic::Ordering::{Acquire, Relaxed};
@@ -1838,7 +1849,8 @@ impl HostHeap {
             return (base != 0).then_some((base + offset, offset.is_multiple_of(256) && offset + end <= room));
         }
         let k = word.checked_sub(self.dynamic_base)? as usize;
-        let gpu = self.raw_gpu.get(k)?.load(Relaxed);
+        let gpu = self.raw_gpu.get(k)?.load(Acquire);
+        let view_end = self.raw_end.get(k)?.load(Relaxed);
         // Only inside the buffer the slot holds now: an address noted for a view
         // the slot no longer shows is not one to read.
         let kept = self.kept.get(word as usize)?.lock().unwrap_or_else(|e| e.into_inner());
@@ -1846,7 +1858,7 @@ impl HostHeap {
         // SAFETY: a live buffer (the slot holds it).
         let (start, len) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
         (gpu != 0 && start != 0 && (start..start + len).contains(&gpu))
-            .then_some((gpu, (gpu - start).is_multiple_of(256) && gpu + end <= start + len))
+            .then_some((gpu, (gpu - start).is_multiple_of(256) && gpu + end <= (start + len).min(view_end)))
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads

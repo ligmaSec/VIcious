@@ -5337,12 +5337,21 @@ impl State {
                         Source::Table(at) => self.built_ref(compute, at).words.get(k).copied(),
                         Source::Own(start) => words[start..start + placed.len].get(k).copied(),
                     };
+                    let view = crate::descriptor::view(table + k as u64 * 32);
+                    let constant = match view {
+                        Some(View::Constant(address, size)) => Some((address, size)),
+                        _ => None,
+                    };
                     let gpu = match word.and_then(|w| host.constants_gpu(w, end)) {
-                        Some((gpu, true)) => gpu,
-                        Some((_, false)) => match crate::descriptor::view(table + k as u64 * 32) {
-                            Some(View::Constant(address, size)) if address != 0 && size != 0 => {
+                        // Bound where they lie only where the program's reads stay
+                        // inside the console view's own size too: a root view has no
+                        // size, so past it a read would take the next bytes of the
+                        // buffer (another allocation's) where the console reads zeros.
+                        Some((gpu, true)) if constant.is_none_or(|(_, size)| end <= size) => gpu,
+                        Some(_) => match constant {
+                            Some((address, size)) if address != 0 && size != 0 => {
                                 // Also where the program's reads would run past the view's
-                                // buffer. The view's own bytes are copied; what the program
+                                // size or its buffer. The view's own bytes are copied; what the program
                                 // reads past its size reads zeros, as on the console (the
                                 // title memory past a view may not be mapped).
                                 let len = size.max(end).next_multiple_of(16);
@@ -5359,7 +5368,7 @@ impl State {
                             // record is another view: read through that view's slot
                             // before; zeros here, unless the word names a raw view
                             // (read as constants, as the raw loads did).
-                            if crate::descriptor::view(table + k as u64 * 32).is_some_and(|v| !matches!(v, View::Constant(..))) {
+                            if view.is_some_and(|v| !matches!(v, View::Constant(..))) {
                                 once!(slot, dword, "constant buffers: a table's constant view is another kind of view, it reads zeros");
                             }
                             0
