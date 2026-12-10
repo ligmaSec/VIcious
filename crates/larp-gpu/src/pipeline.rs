@@ -55,8 +55,9 @@ pub(crate) struct ComputeHead {
 }
 
 /// Whether the compute program `hash` is translated with its tables' constant views as
-/// constant buffers ([`Shader::constant_translated`]): every one by default.
-/// `LARP_CONSTANT_BUFFERS=off` (or `0`, `none`): none; 16-digit hashes separated by commas:
+/// constant buffers ([`Shader::constant_translated`]): none by default (review found reads past
+/// a view's own size and stale constants for views the card writes). `LARP_CONSTANT_BUFFERS=on`
+/// (or `1`, `all`): every one; `off` (or `0`, `none`): none; 16-digit hashes separated by commas:
 /// those alone. Read by the layer, which asks the translator for that variant (an entry of
 /// its own in the shader cache): the translator reads no switch.
 pub(crate) fn constant_buffers(hash: &str) -> bool {
@@ -65,8 +66,8 @@ pub(crate) fn constant_buffers(hash: &str) -> bool {
     let programs = PROGRAMS.get_or_init(|| {
         let value = std::env::var("LARP_CONSTANT_BUFFERS").unwrap_or_default();
         let programs = match value.trim().to_ascii_lowercase().as_str() {
-            "" | "all" | "on" | "1" => None,
-            "off" | "0" | "none" => Some(Vec::new()),
+            "all" | "on" | "1" => None,
+            "" | "off" | "0" | "none" => Some(Vec::new()),
             list => Some(list.split(',').map(|h| h.trim().to_owned()).filter(|h| !h.is_empty()).collect()),
         };
         if !value.trim().is_empty() || constant_buffers_compared().is_some() {
