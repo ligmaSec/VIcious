@@ -147,27 +147,43 @@ impl Pending {
         if self.made.get().is_some() {
             return;
         }
+        // A graphics pipeline nothing has asked for is made only for its
+        // blob (released below), so not at all when its blob is there
+        // already (`super::blobs::unless_on_disk`): at a start after the
+        // first, the listed ones were all read and created from their blobs
+        // and released again, 102,687 in 43 to 47 s of the menu's hold
+        // (two runs: 17 GB of blobs read). A draw asking for it
+        // since makes it now; one asking later finds it released.
+        // One a draw of an earlier run asked for is made and kept, as if
+        // asked for already ([`drawn_before`]).
+        let drawn = !self.computes() && drawn_before(&self.key);
+        let warming = !self.computes() && !drawn && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let host = || match &self.base {
             None => {
-                // A compute program that reads constant buffers
-                // (`super::constant_buffers`): its pipeline is made so, or, compared, made
+                // A pipeline with a stage that reads constant buffers
+                // (`super::constant_buffers_for`): it is made so, or, compared, made
                 // a second time so (`HostPipeline::compared`).
-                // (Nothing to make or compare where the program has no such translation;
-                // and not where it has a second version of its code to compare
-                // (`LARP_SHADER_AB`), which is made for the plain translation's bindings.)
-                let constant = matches!(&self.shaders[..], [cs] if cs.stage == "compute"
-                    && super::constant_buffers(&cs.hash)
-                    && crate::shader_replace::second(&cs.hash).is_none()
-                    && cs.constant_translated().is_some());
+                // (Nothing to make or compare where no stage has such a translation;
+                // and not where a program has a second version of its code to compare
+                // (`LARP_SHADER_AB`), which is made for the plain translation's bindings;
+                // nor for a graphics pipeline made only for its blob: the menu's warming
+                // would compile every listed pipeline anew; asked since, it is. One asked
+                // while its warming compile runs stays without for the run.)
+                let constant = !(warming && self.asked.load(Ordering::Relaxed) == u64::MAX)
+                    && self.shaders.iter().all(|s| crate::shader_replace::second(&s.hash).is_none())
+                    && self
+                        .shaders
+                        .iter()
+                        .any(|s| super::constant_buffers_for(s) && s.constant_translated().is_some());
                 let compared = super::constant_buffers_compared().filter(|_| constant);
                 let with = constant && compared.is_none();
                 let mut made = HostPipeline::new(&self.shaders, self.graphics.as_deref(), false, with);
                 if made.is_none() && with {
-                    tracing::warn!(shaders = ?self.shaders, "constant buffers: no host pipeline with them, made without");
+                    tracing::debug!(shaders = ?self.shaders, "constant buffers: no host pipeline with them, made without");
                     made = HostPipeline::new(&self.shaders, self.graphics.as_deref(), false, false);
                 }
                 if let (Some(p), Some(with)) = (&mut made, compared) {
-                    p.alt = HostPipeline::new(&self.shaders, None, false, with).map(Box::new);
+                    p.alt = HostPipeline::new(&self.shaders, self.graphics.as_deref(), false, with).map(Box::new);
                     if let Some(alt) = &mut p.alt {
                         alt.is_alt = true;
                     }
@@ -184,17 +200,6 @@ impl Pending {
                 made
             }
         };
-        // A graphics pipeline nothing has asked for is made only for its
-        // blob (released below), so not at all when its blob is there
-        // already (`super::blobs::unless_on_disk`): at a start after the
-        // first, the listed ones were all read and created from their blobs
-        // and released again, 102,687 in 43 to 47 s of the menu's hold
-        // (two runs: 17 GB of blobs read). A draw asking for it
-        // since makes it now; one asking later finds it released.
-        // One a draw of an earlier run asked for is made and kept, as if
-        // asked for already ([`drawn_before`]).
-        let drawn = !self.computes() && drawn_before(&self.key);
-        let warming = !self.computes() && !drawn && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             let released = {

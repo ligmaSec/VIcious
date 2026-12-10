@@ -621,8 +621,8 @@ impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`). With `constant`,
-    /// of a compute program's translation with constant buffers where it has
-    /// one (`Shader::constant_translated`).
+    /// each chosen stage of its program's translation with constant buffers
+    /// where it has one (`Shader::constant_translated`).
     pub(crate) fn new(
         shaders: &[Arc<Shader>],
         g: Option<&GraphicsState>,
@@ -674,17 +674,22 @@ impl HostPipeline {
         if mesh.is_some() && !host()?.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
-        // (The stages are the compute program alone where `constant` is used.)
-        let constant = constant && compute.is_some_and(|cs| cs.constant_translated().is_some());
+        // A stage runs its translation with constant buffers where `constant` is asked, its
+        // program's stage is chosen (`super::constant_buffers_for`) and it has one; a quad mask
+        // variant's stages never do.
+        fn constant_of(s: &Shader, quad: bool, constant: bool) -> bool {
+            constant && !quad && super::constant_buffers_for(s) && s.constant_translated().is_some()
+        }
         fn translation(s: &Shader, quad: bool, constant: bool) -> Option<&Translated> {
             if quad {
                 s.quad_translated()
-            } else if constant {
+            } else if constant_of(s, quad, constant) {
                 s.constant_translated()
             } else {
                 s.translated()
             }
         }
+        let constant = constant && stages.iter().any(|&(s, _, quad)| constant_of(s, quad, true));
         for &(s, _, quad) in &stages {
             translation(s, quad, constant)?;
         }
@@ -716,7 +721,7 @@ impl HostPipeline {
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                 heap_structures: crate::shader_replace::heap_structures(&shader.hash),
                 quad,
-                constant,
+                constant: constant_of(shader, quad, constant),
                 table_cbvs: Vec::new(),
                 sampler_table: None,
                 plan: Plan::of(translated),
@@ -867,9 +872,15 @@ impl HostPipeline {
                 _ => 2,
             })
             .sum();
-        let tables = !stage_samplers.is_empty()
-            && crate::descriptor::host::sampler_lists_wanted()
-            && cost + stage_samplers.len() as u32 <= 64;
+        let wanted = !stage_samplers.is_empty() && crate::descriptor::host::sampler_lists_wanted();
+        let tables = wanted && cost + stage_samplers.len() as u32 <= 64;
+        // A graphics pipeline whose constant buffers alone would leave its samplers static (made
+        // anew in every run, never served from the driver's cache): made without them (`make`).
+        let cbv_cost = 2 * bound.iter().map(|s| s.table_cbvs.len() as u32).sum::<u32>();
+        if constant && compute.is_none() && wanted && !tables && cost - cbv_cost + stage_samplers.len() as u32 <= 64 {
+            tracing::debug!(?shaders, "constant buffers: no room for the sampler tables with them");
+            return None;
+        }
         for (at_stage, visibility, these) in stage_samplers {
             let Some(at) = tables.then(|| crate::descriptor::host::sampler_list(&these)).flatten() else {
                 samplers.extend(these);
@@ -1063,7 +1074,7 @@ impl HostPipeline {
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
             let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad, constant));
-            let vs = &stages[0].0.translated()?.host.dxil;
+            let vs = &translation(stages[0].0, false, constant)?.host.dxil;
             match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),

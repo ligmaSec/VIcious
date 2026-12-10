@@ -2939,7 +2939,8 @@ impl State {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("rectangle pipeline: drawn with another topology");
         }
-        let p = self.quad_pipeline(p);
+        // (or the one made to compare with it: `HostPipeline::compared`)
+        let p = self.quad_pipeline(p.compared());
         if !self.bind(list, p, false) {
             return false;
         }

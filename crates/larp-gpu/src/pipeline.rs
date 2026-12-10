@@ -59,7 +59,6 @@ pub(crate) struct ComputeHead {
 /// `LARP_CONSTANT_BUFFERS=off` (or `0`, `none`): none; 16-digit hashes separated by commas:
 /// those alone. Read by the layer, which asks the translator for that variant (an entry of
 /// its own in the shader cache): the translator reads no switch.
-// ponytail: compute programs only; graphics stages when a comparison says it pays.
 pub(crate) fn constant_buffers(hash: &str) -> bool {
     // None: every program.
     static PROGRAMS: OnceLock<Option<Vec<String>>> = OnceLock::new();
@@ -80,6 +79,30 @@ pub(crate) fn constant_buffers(hash: &str) -> bool {
         programs
     });
     programs.as_ref().is_none_or(|p| p.iter().any(|h| h == hash))
+}
+
+/// Whether a stage of `s`'s runs its translation with constant buffers where it has one: a
+/// compute program by [`constant_buffers`]; a mesh, vertex or pixel program too where
+/// `LARP_CONSTANT_BUFFERS_GRAPHICS` names its stage (`1`, `all`: all three; else stage names
+/// separated by commas; unset: all three; `0`, `off`, `none`: none).
+pub(crate) fn constant_buffers_for(s: &Shader) -> bool {
+    static STAGES: OnceLock<Vec<String>> = OnceLock::new();
+    let stages = STAGES.get_or_init(|| {
+        let value = std::env::var("LARP_CONSTANT_BUFFERS_GRAPHICS").unwrap_or_default().trim().to_ascii_lowercase();
+        let stages: Vec<String> = match value.as_str() {
+            "0" | "off" | "none" => Vec::new(),
+            "" | "1" | "on" | "all" => ["mesh", "vertex", "pixel"].map(str::to_owned).to_vec(),
+            list => list.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect(),
+        };
+        if let Some(other) = stages.iter().find(|s| !matches!(s.as_str(), "mesh" | "vertex" | "pixel")) {
+            tracing::warn!(stage = %other, "LARP_CONSTANT_BUFFERS_GRAPHICS: not a stage name (mesh, vertex, pixel)");
+        }
+        if !stages.is_empty() {
+            tracing::info!(?stages, "LARP_CONSTANT_BUFFERS_GRAPHICS: graphics stages that read their tables' constant views as constant buffers");
+        }
+        stages
+    });
+    (s.stage == "compute" || stages.iter().any(|st| st == s.stage)) && constant_buffers(&s.hash)
 }
 
 /// `LARP_CONSTANT_BUFFERS_AB`: the programs of [`constant_buffers`] keep their pipeline and
