@@ -2212,12 +2212,19 @@ fn lane_constant_masks(st: &Structured) -> bool {
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_IS_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HOST_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator whether the host GPU is AMD (`VendorId == 0x1002`),
 /// enabling AMD-only workarounds without affecting NVIDIA GPUs.
 pub fn set_host_amd(on: bool) {
     HOST_IS_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Tells the translator whether the host GPU is NVIDIA (`VendorId == 0x10DE`): the host
+/// [`native_f16`] is on by default for.
+pub fn set_host_nvidia(on: bool) {
+    HOST_IS_NVIDIA.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Whether a reciprocal a rounding reads soon after is corrected to the correctly rounded
@@ -2739,9 +2746,10 @@ fn packed_half(
 /// `LARP_NATIVE_F16` on a host with native 16-bit shader operations ([`set_host_native16`]):
 /// console 16-bit float results rounded by the host's own conversion to half
 /// ([`Lower::f16_native`], native 16-bit types in the module) instead of on the bits; the same
-/// results but NaN payloads, a fraction of the instructions. By default on hosts that are not
-/// AMD (checked on NVIDIA only: an AMD host's conversion may round toward zero); `0|1`
-/// overrides.
+/// results, NaNs' included, in a fraction of the instructions. By default on NVIDIA hosts only
+/// ([`set_host_nvidia`]), the one checked over every input: another host's conversion may
+/// round toward zero or flush half subnormals, which `Native16BitShaderOpsSupported` does not
+/// say; `0|1` overrides.
 pub fn native_f16() -> bool {
     static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let wanted = *ON.get_or_init(|| match std::env::var("LARP_NATIVE_F16").ok().as_deref().map(str::trim) {
@@ -2750,7 +2758,7 @@ pub fn native_f16() -> bool {
         _ => None,
     });
     HOST_NATIVE16.load(std::sync::atomic::Ordering::Relaxed)
-        && wanted.unwrap_or_else(|| !HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed))
+        && wanted.unwrap_or_else(|| HOST_IS_NVIDIA.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 static HOST_NATIVE16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -5772,9 +5780,11 @@ impl<'a> Lower<'a> {
     }
 
     /// [`Self::f16_bits`] by the host's `fptrunc` to half (`LARP_NATIVE_F16`, [`native_f16`]):
-    /// the same bits but a NaN's (NVIDIA's gives 0x7FFF). Toward zero on the bits: where the
-    /// half is larger in magnitude than `f` (not a NaN), one step toward zero. (Compared on
-    /// the bits: a float compare of `fpext(fptrunc x)` with `x` the driver may fold.)
+    /// the same bits. A NaN's are made as the software's (the top of its payload, quieted, and
+    /// its sign; NVIDIA's own gives 0x7FFF), as the bits may be read as integers. Toward zero
+    /// on the bits: where the half is larger in magnitude than `f` (not a NaN), one step toward
+    /// zero. (Compared on the bits: a float compare of `fpext(fptrunc x)` with `x` the driver
+    /// may fold.)
     fn f16_native(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
         self.s.flags |= flags::NATIVE_LOW_PRECISION;
@@ -5783,20 +5793,34 @@ impl<'a> Lower<'a> {
         let h = self.s.m.cast(c, Cast::FpTrunc, f, half);
         let hb = self.s.m.cast(c, Cast::Bitcast, h, i16t);
         let hb = self.s.m.cast(c, Cast::ZExt, hb, i32t);
-        if !rtz {
-            return hb;
-        }
-        let back = self.s.m.cast(c, Cast::FpExt, h, self.s.t.f32);
-        let back = self.as_int(back);
         let x = self.as_int(f);
         let m = self.s.m.i32(0x7FFF_FFFF);
-        let (ax, aback) = (self.s.m.bin(c, Bin::And, x, m), self.s.m.bin(c, Bin::And, back, m));
+        let ax = self.s.m.bin(c, Bin::And, x, m);
         let infinity = self.s.m.i32(0x7F80_0000);
-        let not_nan = self.s.m.cmp(c, pred::IULE, ax, infinity);
-        let above = self.s.m.cmp(c, pred::IUGT, aback, ax);
-        let step = self.s.m.bin(c, Bin::And, not_nan, above);
-        let step = self.s.m.cast(c, Cast::ZExt, step, i32t);
-        self.s.m.bin(c, Bin::Sub, hb, step)
+        let r = if rtz {
+            let back = self.s.m.cast(c, Cast::FpExt, h, self.s.t.f32);
+            let back = self.as_int(back);
+            let aback = self.s.m.bin(c, Bin::And, back, m);
+            let not_nan = self.s.m.cmp(c, pred::IULE, ax, infinity);
+            let above = self.s.m.cmp(c, pred::IUGT, aback, ax);
+            let step = self.s.m.bin(c, Bin::And, not_nan, above);
+            let step = self.s.m.cast(c, Cast::ZExt, step, i32t);
+            self.s.m.bin(c, Bin::Sub, hb, step)
+        } else {
+            hb
+        };
+        // A NaN as `f16_bits` makes it.
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (k13, k16) = (k(self, 13), k(self, 16));
+        let is_nan = self.s.m.cmp(c, pred::IUGT, ax, infinity);
+        let payload = self.s.m.bin(c, Bin::LShr, ax, k13);
+        let (low10, quiet, sign) = (k(self, 0x3FF), k(self, 0x7E00), k(self, 0x8000));
+        let payload = self.s.m.bin(c, Bin::And, payload, low10);
+        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
+        let top = self.s.m.bin(c, Bin::LShr, x, k16);
+        let top = self.s.m.bin(c, Bin::And, top, sign);
+        let nan = self.s.m.bin(c, Bin::Or, nan, top);
+        self.s.m.select(c, is_nan, nan, r)
     }
 
     /// `(a >> off[4:0]) & ((1 << width) - 1)`, sign-extended from the field's

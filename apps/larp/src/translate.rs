@@ -182,8 +182,9 @@ pub fn run(
     if let Some(n) = std::env::var("LARP_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
         larp_shader::emit::set_host_max_wave(n);
     }
-    // `LARP_NATIVE_F16` as for a host with native 16-bit operations (not AMD: on unless `0`).
+    // `LARP_NATIVE_F16` as for an NVIDIA host with native 16-bit operations (on unless `0`).
     larp_shader::emit::set_host_native16(true);
+    larp_shader::emit::set_host_nvidia(true);
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;

@@ -2221,6 +2221,7 @@ fn create() -> windows::core::Result<Host> {
         let adapter_desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
         let is_amd = adapter_desc.is_some_and(|d| d.VendorId == 0x1002);
         larp_shader::emit::set_host_amd(is_amd);
+        larp_shader::emit::set_host_nvidia(adapter_desc.is_some_and(|d| d.VendorId == 0x10DE));
         // AMD RDNA 2 (GFX10.3): matched by PCI device ID (covers Linux/RADV where
         // vkd3d-proton reports byte offset views via descriptor buffers) or by lacking
         // `D3D12_OPTIONS22.CreateByteOffsetViewsSupported` (Windows RDNA 2 drivers).
