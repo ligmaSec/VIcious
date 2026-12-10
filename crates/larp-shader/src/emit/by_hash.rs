@@ -499,6 +499,11 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         });
         any = true;
     }
+    // `LARP_MESH_COUNTS` (a mesh program's alone: the switch is not among `SWITCHES`)
+    if program.as_ref().is_some_and(|p| p.stage == crate::native::HwStage::Ms) && super::lower::mesh_counts_exact(h) {
+        f.u64(8);
+        any = true;
+    }
     // the lowering lists
     let l = lowering_of(h);
     if l != Lowering::default() {

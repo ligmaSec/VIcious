@@ -154,11 +154,60 @@ const GS_ALLOC_REQ: u16 = 9;
 /// primitives whatever their meshlet holds, and write every primitive twice, lost the device
 /// (a page fault in the driver's memory); exact counts got past it. Device losses with a page
 /// fault outside every resource in indirect mesh draws look the same on AMD RDNA 2.
-fn mesh_counts_exact() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_MESH_COUNTS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("exact"))
-    })
+///
+/// The value: `exact` (every mesh program), `exact:<hash>,...` (those programs alone) or
+/// `exact-except:<hash>,...` (every mesh program but those), hashes as 16 hex digits. Each
+/// mesh program's cache key takes whether it is exact ([`super::by_hash::rules_for`]), not the
+/// switch's value, so a changed list translates again only the programs it changes.
+pub(super) fn mesh_counts_exact(hash: u64) -> bool {
+    static ON: std::sync::OnceLock<MeshCounts> = std::sync::OnceLock::new();
+    ON.get_or_init(|| parse_mesh_counts(&std::env::var("LARP_MESH_COUNTS").unwrap_or_default())).takes(hash)
+}
+
+/// [`mesh_counts_exact`]'s switch, read.
+#[derive(Debug, PartialEq)]
+enum MeshCounts {
+    Maxima,
+    Exact,
+    Only(Vec<u64>),
+    Except(Vec<u64>),
+}
+
+impl MeshCounts {
+    fn takes(&self, hash: u64) -> bool {
+        match self {
+            Self::Maxima => false,
+            Self::Exact => true,
+            Self::Only(l) => l.contains(&hash),
+            Self::Except(l) => !l.contains(&hash),
+        }
+    }
+}
+
+fn parse_mesh_counts(value: &str) -> MeshCounts {
+    let value = value.trim().to_ascii_lowercase();
+    let list = |l: &str| l.split(',').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).collect();
+    if value == "exact" {
+        MeshCounts::Exact
+    } else if let Some(l) = value.strip_prefix("exact:") {
+        MeshCounts::Only(list(l))
+    } else if let Some(l) = value.strip_prefix("exact-except:") {
+        MeshCounts::Except(list(l))
+    } else {
+        MeshCounts::Maxima
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn mesh_counts_values() {
+    let (a, b) = (0x00a5_896a_6ac7_b7c7, 0xdb87_5f50_a166_bd91);
+    assert_eq!(parse_mesh_counts(""), MeshCounts::Maxima);
+    assert_eq!(parse_mesh_counts(" Exact "), MeshCounts::Exact);
+    assert_eq!(parse_mesh_counts("exact:00a5896a6ac7b7c7, db875f50a166bd91"), MeshCounts::Only(vec![a, b]));
+    assert!(parse_mesh_counts("exact-except:db875f50a166bd91").takes(a));
+    assert!(!parse_mesh_counts("exact-except:db875f50a166bd91").takes(b));
+    assert!(!parse_mesh_counts("exact:00a5896a6ac7b7c7").takes(b));
 }
 
 /// A mesh group's shared memory, its outputs' included (D3D12: 28 KiB).
@@ -365,6 +414,11 @@ struct Lower<'a> {
     /// With [`Lower::mesh_counts`]: the IR blocks the allocation request dominates, which the
     /// requesting thread alone runs; their exports are left out.
     alloc_region: HashSet<usize>,
+    /// With [`Lower::mesh_counts`], from [`Lower::mesh_counts_now`] on: the vertex and primitive
+    /// counts the program declared to the host. A lane's write of a vertex or primitive at or
+    /// past them, or a primitive naming a vertex at or past the vertex count, is undefined on the
+    /// host (the NVIDIA driver stops the card: Xid 13); the console drops such exports.
+    mesh_live: Option<(V, V)>,
     /// A group barrier before every LDS access (a console wave run as two host waves), but where
     /// `lds_left` leaves it out.
     split_lds: bool,
@@ -2971,7 +3025,7 @@ impl<'a> Lower<'a> {
             }
             // `LARP_MESH_COUNTS=exact`: the first block after the request that every thread
             // passes once, with a barrier ahead of every export the request does not dominate.
-            if mesh_counts_exact()
+            if mesh_counts_exact(super::by_hash::current_hash())
                 && let [a] = alloc[..]
                 && s.lds_dwords + 2 <= MESH_GROUP_DWORDS
                 && let Some((all, once)) = every_thread_blocks(x.st).zip(once_per_thread(x.st))
@@ -2993,8 +3047,19 @@ impl<'a> Lower<'a> {
                     .filter(|&b| index[b] > index[a] && !alloc_region.contains(&b))
                     .filter(|&b| all.get(b).copied().unwrap_or(false) && once.get(b).copied().unwrap_or(false))
                     .find_map(|c| first(c, "s_barrier").map(|at| (c, at)));
-                let fits = site.is_some_and(|(c, at)| {
+                // Every loop after the counts' barrier: a lane the loop limit stops leaves the
+                // program (`abort_block`), and one that leaves before that barrier hangs the
+                // group there (0bd4d80ad23b106b lost the device so on NVIDIA).
+                let loops_after = |c: usize| {
                     (0..p.blocks.len()).all(|b| {
+                        index[b] == usize::MAX
+                            || !p.blocks[b].preds.iter().any(|&q| index[q] != usize::MAX && index[q] >= index[b])
+                            || dominates(c, b)
+                    })
+                };
+                let fits = site.is_some_and(|(c, at)| {
+                    loops_after(c)
+                        && (0..p.blocks.len()).all(|b| {
                         p.blocks[b].insts.iter().enumerate().all(|(k, i)| {
                             !matches!(i.fields, Fields::Exp { .. })
                                 || if alloc_region.contains(&b) {
@@ -3120,6 +3185,7 @@ impl<'a> Lower<'a> {
             no_barrier,
             mesh_counts,
             alloc_region,
+            mesh_live: None,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -6693,6 +6759,7 @@ impl<'a> Lower<'a> {
         let void = self.s.t.void;
         self.s
             .op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        self.mesh_live = Some((v, p));
         let flag = self.s.m.i32(base + 1);
         let flag = self.s.m.element(c, lds, flag);
         let flag = self.s.m.load(c, flag);
@@ -14629,7 +14696,14 @@ impl<'a> Lower<'a> {
                 0
             };
             let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
-            let mesh_guard = if limit > 0 && threads > limit {
+            let live = self.mesh_live.map(|(v, p)| if primitive { p } else { v });
+            let mesh_guard = if let Some(lim) = live {
+                let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, lim);
+                match guard {
+                    Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
+                    None => Some(in_bounds),
+                }
+            } else if limit > 0 && threads > limit {
                 let lim = self.s.m.i32(limit);
                 let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, lim);
                 match guard {
@@ -14705,7 +14779,13 @@ impl<'a> Lower<'a> {
         let v = e.values[0].ok_or("a primitive export without its indices")?;
         let x = self.i32_of(v)?;
         let flat = self.mesh_thread();
-        let guard = if let Some(mesh) = self.s.mesh {
+        let guard = if let Some((_, p)) = self.mesh_live {
+            let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, p);
+            match guard {
+                Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
+                None => Some(in_bounds),
+            }
+        } else if let Some(mesh) = self.s.mesh {
             let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
             if threads > mesh.max_primitives {
                 let p = self.s.m.i32(mesh.max_primitives);
@@ -14739,6 +14819,10 @@ impl<'a> Lower<'a> {
             if let Some(n) = written {
                 let n = self.s.m.i32(n);
                 let past = self.s.m.cmp(c, pred::IUGE, i, n);
+                culled = self.s.m.bin(c, Bin::Or, culled, past);
+            }
+            if let Some((v, _)) = self.mesh_live {
+                let past = self.s.m.cmp(c, pred::IUGE, i, v);
                 culled = self.s.m.bin(c, Bin::Or, culled, past);
             }
             *slot = i;

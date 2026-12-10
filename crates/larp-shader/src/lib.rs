@@ -54,12 +54,12 @@ pub const SOURCES: &str = env!("LARP_SHADER_SOURCES");
 pub const SOURCE_FILES: &str = env!("LARP_SHADER_SOURCE_FILES");
 
 /// The switches the translation of a shader reads (`LARP_...`): part of
-/// what a kept translation was made with.
+/// what a kept translation was made with. (`LARP_MESH_COUNTS` is not: each
+/// mesh program's own key takes whether it is exact, `emit::rules_for`.)
 pub const SWITCHES: &[&str] = &[
     "LARP_HEAP_FIRST_LANE",
     "LARP_HEAP_NONUNIFORM",
     "LARP_LOOP_REPORT",
-    "LARP_MESH_COUNTS",
     "LARP_MESH_EDGE_FLAGS",
     "LARP_RCP_ROUNDED",
     "LARP_SHADER_LOOP_LIMIT",
