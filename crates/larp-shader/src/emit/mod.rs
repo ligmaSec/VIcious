@@ -135,7 +135,7 @@ pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, TABLE_CBVS_MOST, TABLE_CBV_SPACE, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_WAVE_PART, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 
@@ -591,6 +591,22 @@ fn emit_forms(
     let _hash = by_hash::enter_hash(by_hash::hash(c));
     // and its lowering details by its own hash ([`by_hash::Lowering`])
     let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
+    // `LARP_WAVE_PARTS` on, a program named in [`by_hash::WAVE_PARTS`]: one console wave per
+    // host group, as the console runs it ([`widen`]).
+    if lower::wave_parts_on()
+        && by_hash::wave_parts(c)
+        && let Some((one, parts)) = wave_parts(native, p)
+    {
+        let r = lower::with_wave_parts(parts, || widen(c, &one, p, false));
+        // (only where the code reads the part: else the host would run one wave of each group)
+        let part = RootType::Other(USER_WAVE_PART);
+        if let Ok((shader, wave)) = r
+            && wave != Some(64)
+            && shader.user_data.iter().any(|u| u.root == part)
+        {
+            return Ok(shader);
+        }
+    }
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
     // values are the allocation idiom's ([`lower::wave_local`]), before the form that has the
     // two host waves exchange them.
@@ -802,6 +818,44 @@ fn emit_forms(
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
     emit_program(c, native, &p, &st, &io, &res).map(|(shader, _)| shader)
+}
+
+/// `native` as one console wave of its thread group, and how many console waves the group
+/// holds: for a console wave64 compute program on a host of 32-lane waves whose group of
+/// `[x, y, 1]` threads is several console waves of whole rows (`64 % x == 0`), whose waves
+/// share nothing (no LDS, no `s_barrier`), and whose user data leave room for the host's
+/// dword. The host group is then `[x, 64 / x, 1]`, one console wave, and the host runs each
+/// dispatch once per console wave of the group, with the wave's number in `USER_WAVE_PART`
+/// ([`lower::with_wave_parts`]): the console's thread ids, group ids and work, in other
+/// host groups. A console wave is two host waves that exchange through group memory, at
+/// group barriers which only that console wave's threads then wait at, so the per-lane
+/// branches around them can be taken by the console wave ([`widen`]) instead of every skip
+/// being left out.
+fn wave_parts(native: &NativeProgram, p: &ir::Program) -> Option<(NativeProgram, u32)> {
+    // (as `lower::Lower::one_dimensional`: the host's root signature holds 64 dwords)
+    const MOST: u32 = 20;
+    let crate::native::StageIo::Cs(cs) = native.io else { return None };
+    let [x, y, z] = cs.threads;
+    let group = x * y * z;
+    let words = native.layout.iter().map(|e| u32::from(e.user_data) + e.sgprs).max().unwrap_or(0);
+    // (an allow-list of programs read for this: one that grows must also leave out GDS / GWS,
+    // `ds_ordered_count` and wave ids read with `s_getreg`)
+    let shared = cs.lds_bytes() > 0 || p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_barrier");
+    if !(native.wave64 && host_uses_wave32())
+        || z != 1
+        || x == 0
+        || 64 % x != 0
+        || group <= 64
+        || group % 64 != 0
+        || shared
+        || words > MOST
+        || crate::spill::is_spilled(native)
+    {
+        return None;
+    }
+    let mut one = native.clone();
+    one.io = crate::native::StageIo::Cs(crate::native::ComputeIo { threads: [x, 64 / x, 1], ..cs });
+    Some((one, group / 64))
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane

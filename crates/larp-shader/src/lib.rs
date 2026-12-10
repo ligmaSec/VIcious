@@ -67,6 +67,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_RCP_ROUNDED",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
+    "LARP_WAVE_PARTS",
 ];
 
 #[cfg(test)]

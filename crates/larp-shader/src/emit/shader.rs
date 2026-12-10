@@ -213,6 +213,11 @@ pub const USER_GROUP_BASE: u32 = 0x104;
 /// without one gets in its variant (`super::quad_mask_ps`).
 /// (`sites::USER_RTAS` takes 0x105 to 0x108.)
 pub const USER_QUAD_MASK: u32 = 0x109;
+/// `RootType::Other` code of a user-data dword the host sets: which console wave of the
+/// console's thread group this host group runs (`LARP_WAVE_PARTS`, `super::wave_parts`). The
+/// entry's `dword` holds how many there are: the host runs each dispatch of the program that
+/// many times, with 0, 1, ... here. (0x10a is the host's `USER_SCENE_HDR`.)
+pub const USER_WAVE_PART: u32 = 0x10b;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

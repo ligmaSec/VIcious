@@ -680,6 +680,19 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let file = file(hash, stage)?;
+    // A translation run once per console wave of its group (`LARP_WAVE_PARTS`): the file is no
+    // edit of that code (the host would run it as many times, on rows it does not take).
+    if host.user_data.iter().any(|u| u.root == RootType::Other(larp_shader::emit::USER_WAVE_PART)) {
+        REFUSED.fetch_add(1, Relaxed);
+        tracing::warn!(
+            hash,
+            stage,
+            file = %file.path.display(),
+            "shader replacement refused: the translation runs once per console wave of its group \
+             (LARP_WAVE_PARTS); the translation is used"
+        );
+        return None;
+    }
     let mut with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {

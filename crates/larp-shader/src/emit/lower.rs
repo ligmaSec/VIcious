@@ -2395,6 +2395,25 @@ thread_local! {
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_made`].
     static MADE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_wave_parts`].
+    static WAVE_PARTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether `LARP_WAVE_PARTS` is on (unless `0`): the programs of `super::by_hash::WAVE_PARTS` run one console
+/// wave per host group (`super::wave_parts`).
+pub(super) fn wave_parts_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_WAVE_PARTS").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Runs `f` with a compute program lowered as one console wave of a console group of `parts`
+/// waves, the group's rows split between them (`super::wave_parts`): the thread id's y is
+/// the host group's plus its rows times the part the host sets (`USER_WAVE_PART`).
+pub(super) fn with_wave_parts<R>(parts: u32, f: impl FnOnce() -> R) -> R {
+    let was = WAVE_PARTS.replace(parts);
+    let r = f();
+    WAVE_PARTS.set(was);
+    r
 }
 
 /// Runs `f` with console wave64 programs on 32-lane hosts lowered with their first-lane
@@ -4378,6 +4397,15 @@ impl<'a> Lower<'a> {
             // The console code tests it against 0 (`v_cmp_ne_u32`), as the
             // host's value can be.
             Input::FrontFace => (13, 0),
+            Input::ThreadIdInGroup(1) if WAVE_PARTS.get() > 1 => {
+                let Val::I32(y) = self.thread_id(1) else { unreachable!() };
+                let parts = WAVE_PARTS.get();
+                let part = self.host_word(RootType::Other(super::shader::USER_WAVE_PART), 0, parts);
+                let rows = self.s.threads.expect("compute")[1];
+                let rows = self.s.m.i32(rows);
+                let first = self.s.m.bin(self.s.entry, Bin::Mul, part, rows);
+                return Val::I32(self.s.m.bin(self.s.entry, Bin::Add, y, first));
+            }
             Input::ThreadIdInGroup(c) => return self.thread_id(c),
             Input::GroupId(c) => {
                 let id = self.compute_id("groupId.i32", 94, c);

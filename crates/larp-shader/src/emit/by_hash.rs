@@ -410,6 +410,23 @@ pub(super) fn current_lowering() -> Lowering {
 /// another form with it and stays as it was.
 pub(super) const STRIPPED_GONE: &[u64] = include!("by_hash/stripped_gone.rs");
 
+/// Programs that run one console wave per host group with `LARP_WAVE_PARTS` on (the default)
+/// (`super::wave_parts`): tiled shadow programs of 8 x 16 threads, two console waves a group,
+/// which share nothing (no LDS, no `s_barrier`). In a group of two console waves the form they
+/// take is the stripped one (every skip left out, a group barrier at each exchange between the
+/// host waves, all 128 threads walking every branch); with one console wave a host group the
+/// branches around their cross-lane code are taken by that wave alone (`super::widen`) and
+/// every other skip stays.
+pub(super) const WAVE_PARTS: &[u64] = &[
+    0x922e1d0ee1e19a85, // CS_ShadowRenderTiledCascadesAlphaCB
+    0xbe6ce5d849d51127, // CS_ShadowRenderTiledCascadesCB
+];
+
+/// Whether the program in `c` is one of [`WAVE_PARTS`].
+pub(super) fn wave_parts(c: &Container) -> bool {
+    WAVE_PARTS.contains(&hash(c))
+}
+
 /// Whether the program in `c` is one of [`STRIPPED_GONE`].
 pub(super) fn stripped_gone(c: &Container) -> bool {
     stripped_gone_of(hash(c))

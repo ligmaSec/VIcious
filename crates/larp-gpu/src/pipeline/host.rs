@@ -944,7 +944,17 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
-            let second = compute.and_then(|cs| crate::shader_replace::second(&cs.hash)).and_then(|bytes| {
+            // (Not for a program run once per console wave of its group (`USER_WAVE_PART`): a
+            // second version made with another `LARP_WAVE_PARTS` would run a different number of
+            // times or rows.)
+            let parted = |cs: &Arc<Shader>| {
+                cs.translated().is_some_and(|t| {
+                    let part = larp_shader::native::RootType::Other(larp_shader::emit::USER_WAVE_PART);
+                    t.host.user_data.iter().any(|u| u.root == part)
+                })
+            };
+            let unparted = compute.filter(|cs| !parted(cs));
+            let second = unparted.and_then(|cs| crate::shader_replace::second(&cs.hash)).and_then(|bytes| {
                 let cs = D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
                 let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                     // SAFETY: a borrowed pointer the description never releases.

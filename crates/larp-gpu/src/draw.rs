@@ -2822,13 +2822,14 @@ impl State {
         memory: Option<&crate::memory::Ready>,
     ) -> u32 {
         use larp_shader::emit::{
-            USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+            USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_WAVE_PART,
         };
         if kind == crate::hdr::USER_SCENE_HDR {
             return crate::hdr::scene_word(dword);
         }
-        // Set between the parts of a large dispatch (`group_base`).
-        if kind == USER_GROUP_BASE {
+        // Set between the parts of a large dispatch (`group_base`), and between the console
+        // waves of a group run as host groups of their own (`wave_parts`).
+        if kind == USER_GROUP_BASE || kind == USER_WAVE_PART {
             return 0;
         }
         // The pixels of the quad the draw enables ([`State::quad_pipeline`]).
@@ -4140,6 +4141,29 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
+        // Once per console wave of the program's group (`wave_parts`).
+        let waves = wave_parts(p);
+        for part in 0..waves.map_or(1, |w| w.2) {
+            if let Some((param, dword, _)) = waves {
+                // SAFETY: an open list; the parameter and dword are the pipeline's.
+                unsafe { list.list.SetComputeRoot32BitConstant(param, part, dword) };
+            }
+            self.dispatch_parts(list, p, x, y, z);
+        }
+        if let Some((param, dword, _)) = waves {
+            // SAFETY: as above.
+            unsafe { list.list.SetComputeRoot32BitConstant(param, 0, dword) };
+            self.sent.forget(true, param);
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::passrec::after(list, recorded);
+        #[cfg(feature = "diagnostics")]
+        self.note_views(list, true, None);
+        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// [`Self::dispatch`]'s groups, in parts where there are more than the host runs in x.
+    fn dispatch_parts(&mut self, list: &HostList, p: &HostPipeline, x: u32, y: u32, z: u32) {
         match group_base(p) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -4159,11 +4183,6 @@ impl State {
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
-        #[cfg(feature = "diagnostics")]
-        crate::passrec::after(list, recorded);
-        #[cfg(feature = "diagnostics")]
-        self.note_views(list, true, None);
-        DISPATCHED.fetch_add(1, Ordering::Relaxed);
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -6776,28 +6795,40 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
-        // SAFETY: an open list with everything set; the scratch buffer and
-        // host copies are kept alive by the list, and the signature is cached.
-        unsafe {
-            if let Some(((param, dword), signature)) = &parts {
-                for part in 0..crate::indirect::SPLIT {
-                    list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
-                    let at = at + u64::from(part) * crate::indirect::PART_BYTES;
-                    list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
+        // Once per console wave of the program's group (`wave_parts`).
+        let waves = if kind == DISPATCH { wave_parts(p) } else { None };
+        for part in 0..waves.map_or(1, |w| w.2) {
+            // SAFETY: an open list with everything set; the scratch buffer and
+            // host copies are kept alive by the list, and the signature is cached.
+            unsafe {
+                if let Some((param, dword, _)) = waves {
+                    list.list.SetComputeRoot32BitConstant(param, part, dword);
                 }
-                list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
-                self.sent.forget(true, *param);
-            } else {
-                list.list.ExecuteIndirect(
-                    &signature,
-                    max,
-                    &bounded,
-                    at,
-                    counter.as_ref().map(|(s, _)| &s.buffer),
-                    counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-                )
-            }
-        };
+                if let Some(((param, dword), signature)) = &parts {
+                    for split in 0..crate::indirect::SPLIT {
+                        list.list.SetComputeRoot32BitConstant(*param, split * crate::indirect::PART, *dword);
+                        let at = at + u64::from(split) * crate::indirect::PART_BYTES;
+                        list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
+                    }
+                    list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
+                    self.sent.forget(true, *param);
+                } else {
+                    list.list.ExecuteIndirect(
+                        &signature,
+                        max,
+                        &bounded,
+                        at,
+                        counter.as_ref().map(|(s, _)| &s.buffer),
+                        counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                    )
+                }
+            };
+        }
+        if let Some((param, dword, _)) = waves {
+            // SAFETY: an open list with the pipeline's root signature set.
+            unsafe { list.list.SetComputeRoot32BitConstant(param, 0, dword) };
+            self.sent.forget(true, param);
+        }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -6897,6 +6928,18 @@ fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
     let base = RootType::Other(larp_shader::emit::USER_GROUP_BASE);
     let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
     Some((param, word.index))
+}
+
+/// Where a compute pipeline's program takes the console wave of its group it runs
+/// (`larp_shader::emit::USER_WAVE_PART`, `LARP_WAVE_PARTS`): the root parameter of its user
+/// data, the dword in it, and the console waves of a group (the entry's `dword`). Each
+/// dispatch of it runs once per wave, with the wave's number there.
+fn wave_parts(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32, u32)> {
+    let stage = p.stages.first().filter(|_| p.compute)?;
+    let (param, _) = stage.user_data?;
+    let part = RootType::Other(larp_shader::emit::USER_WAVE_PART);
+    let word = stage.translated().host.user_data.iter().find(|u| u.root == part)?;
+    Some((param, word.index, word.dword.max(1)))
 }
 
 /// The host command signature for one argument of `kind` with records
