@@ -353,6 +353,8 @@ pub(super) struct Lowering {
     pub exchanged_adds: bool,
     /// [`BOUNDED_SCALAR_READS`].
     pub bounded_scalar_reads: bool,
+    /// Table view containing a scalar unsigned UAV: user-data index and table dword.
+    pub uint_buffer: Option<(u8, u32)>,
 }
 
 /// The lowering details of the program in `c`.
@@ -371,6 +373,9 @@ fn lowering_of(h: u64) -> Lowering {
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
+        // The shadow and raster classifiers access packed tile flags through R32_UINT.
+        uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
+            .then_some((4, 480)),
     }
 }
 
@@ -387,6 +392,7 @@ thread_local! {
             ordered_views: false,
             exchanged_adds: false,
             bounded_scalar_reads: false,
+            uint_buffer: None,
         }) };
 }
 
@@ -528,7 +534,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         });
         any = true;
     }
-    // `LARP_MESH_COUNTS` (a mesh program's alone: the switch is not among `SWITCHES`)
+    // `LARP_MESH_COUNTS` is keyed by the effective choice for this mesh.
     if program.as_ref().is_some_and(|p| p.stage == crate::native::HwStage::Ms) && super::lower::mesh_counts_exact(h) {
         f.u64(8);
         any = true;
@@ -538,7 +544,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads,
+            bounded_scalar_reads, uint_buffer,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -553,6 +559,11 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         }
         f.bool(ordered_views);
         f.bool(exchanged_adds);
+        if let Some((user_data, dword)) = uint_buffer {
+            f.u64(10);
+            f.u64(u64::from(user_data));
+            f.u32(dword);
+        }
         // Only when on, so that the digest of every program the list does not name stays
         // as it was.
         if bounded_scalar_reads {

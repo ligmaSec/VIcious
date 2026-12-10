@@ -346,6 +346,35 @@ pub(in crate::emit) mod gpu {
         }
     }
 
+    #[test]
+    fn scalar_uint_table_uav_emits_integer_load_and_full_mask_store() {
+        use super::super::by_hash::{Lowering, enter_lowering};
+
+        let _lowering = enter_lowering(Lowering {
+            uint_buffer: Some((4, 480)),
+            ..Lowering::default()
+        });
+        for (dword, format, ty) in [(480, 0x105, "i32"), (484, 0x409, "f32")] {
+            let mut body = vec![vop1(0x001, 5, 128)]; // element 0
+            let mut descriptor = s_load_dwordx4(12, 4);
+            descriptor[1] |= dword * 4;
+            body.extend(descriptor);
+            body.extend(mubuf(0x07, 1, 5, 12, true, 0));
+            body.extend(mubuf(0x00, 0, 5, 12, true, 0));
+            // Put the next descriptor inside the same declared UAV range; it is not the UINT view.
+            build_cs_with_table_entry(&body, false, Some((480, ResourceType::Uav)), |lowered| {
+                assert_eq!(
+                    lowered.typed_buffer_accesses,
+                    [
+                        (format!("dx.op.bufferStore.{ty}"), [0x100a, format], Some(15)),
+                        (format!("dx.op.bufferLoad.{ty}"), [0x100a, format], None),
+                    ],
+                    "table dword {dword}"
+                );
+            });
+        }
+    }
+
     /// Stores `v1` to the buffer, then reads it back into `v0` with the
     /// tbuffer load `op` in buffer format `format`.
     fn tbuffer_load_of_v1(op: u8, format: u8) -> HostShader {
