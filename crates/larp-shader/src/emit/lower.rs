@@ -7078,6 +7078,11 @@ impl<'a> Lower<'a> {
             self.s.m.select(c, below, x, max)
         };
         let (v, p) = (within(v, mesh.max_vertices), within(p, mesh.max_primitives));
+        // No vertices, no primitives: the culled primitives below and the fallback for an
+        // index past the vertex count name vertex 0, which a count of 0 leaves undefined.
+        let z = self.s.m.i32(0);
+        let none = self.s.m.cmp(c, pred::EQ, v, z);
+        let p = self.s.m.select(c, none, z, p);
         let void = self.s.t.void;
         self.s
             .op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
