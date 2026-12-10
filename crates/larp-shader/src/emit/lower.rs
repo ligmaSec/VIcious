@@ -5992,19 +5992,27 @@ impl<'a> Lower<'a> {
         {
             return self.s.m.f32(0);
         }
-        // When either operand is a normal finite non-zero constant, IEEE-754
-        // `fmul` has no `0 * Inf`/`0 * NaN` hazard (`K * Inf = ±Inf`,
-        // `K * NaN = NaN`), and adding `+0.0` canonicalizes `-0.0` back to
-        // `+0.0` in IEEE-754 RNE while leaving every non-zero, Inf, and NaN
-        // bit-identical (`opt.rs` does not fold float `x + 0.0`).
+        // When both operands are normal finite non-zero constants, neither can be
+        // zero (even under FTZ), so plain `fmul` is exact (preserving `-0.0`
+        // underflow sign).
+        // When one operand is a normal finite non-zero constant, `OEQ(K, 0.0)` is
+        // unconditionally false, so test only the other operand (`dyn_v`) for zero
+        // and emit `select(OEQ(dyn_v, 0.0), +0.0, fmul(a, b))`. This saves one
+        // `OEQ` and one `Or` vs the generic path while keeping plain `fmul(a, b)`
+        // (preserving `-0.0` underflow sign, `NaN`, and `±Inf`).
         let is_normal = |bits: u32| f32::from_bits(bits).is_normal();
-        if ka.is_some_and(is_normal) || kb.is_some_and(is_normal) {
-            let m = self.s.m.bin(c, Bin::Mul, a, b);
-            let zero = self.s.m.f32(0);
-            return self.s.m.bin(c, Bin::Add, m, zero);
-        }
+        let a_norm = ka.is_some_and(is_normal);
+        let b_norm = kb.is_some_and(is_normal);
         let m = self.s.m.bin(c, Bin::Mul, a, b);
+        if a_norm && b_norm {
+            return m;
+        }
         let zero = self.s.m.f32(0);
+        if a_norm || b_norm {
+            let dyn_v = if a_norm { b } else { a };
+            let dz = self.s.m.cmp(c, pred::OEQ, dyn_v, zero);
+            return self.s.m.select(c, dz, zero, m);
+        }
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);
@@ -17472,19 +17480,40 @@ mod float_fold_tests {
 
     #[test]
     fn legacy_mul_folds_normal_finite_and_zero_constants() {
-        // v_mul_legacy_f32 v2, 2.0 (inline const 244), v0 -> fmul + fadd(+0.0),
-        // preserving +0.0 sign when v0 = -0.0, with zero cmp/select!
+        // v_mul_legacy_f32 v2, 2.0 (inline const 244), v0 -> plain fmul + single
+        // OEQ(v0, 0.0) + select(+0.0, fmul), with NO Or and NO fadd(+0.0) so
+        // non-zero products that underflow to -0.0 preserve their sign bit.
         let pos = lower_float_ps(&[vop2(0x07, 2, 0, 244)]);
-        assert_eq!(fn_binops(&pos), vec![2, 0], "expected fmul then fadd(+0.0)");
-        assert_eq!(count_fn_records(&pos, 28), 0, "finite const legacy_mul must emit no cmp");
-        assert_eq!(count_fn_records(&pos, 29), 0, "finite const legacy_mul must emit no select");
+        assert_eq!(fn_binops(&pos), vec![2], "expected plain fmul only (no fadd(+0.0), no Or)");
+        assert_eq!(count_fn_records(&pos, 28), 1, "normal const legacy_mul must emit single OEQ");
+        assert_eq!(count_fn_records(&pos, 29), 1, "normal const legacy_mul must emit single select");
 
-        // v_mul_legacy_f32 v2, -2.0 (inline const 245), v0 -> fmul + fadd(+0.0),
-        // canonicalizing (-2.0 * +0.0 = -0.0) + +0.0 -> +0.0!
+        // v_mul_legacy_f32 v2, -2.0 (inline const 245), v0 -> single OEQ(v0, 0.0) + select
+        // (returns +0.0 when v0 == ±0.0, preserves -0.0 underflow sign otherwise).
         let neg = lower_float_ps(&[vop2(0x07, 2, 0, 245)]);
-        assert_eq!(fn_binops(&neg), vec![2, 0], "negative finite const must also canonicalize -0.0 via fadd(+0.0)");
-        assert_eq!(count_fn_records(&neg, 28), 0);
-        assert_eq!(count_fn_records(&neg, 29), 0);
+        assert_eq!(fn_binops(&neg), vec![2], "negative normal const must emit plain fmul only");
+        assert_eq!(count_fn_records(&neg, 28), 1);
+        assert_eq!(count_fn_records(&neg, 29), 1);
+
+        // v_mul_legacy_f32 v2, 0x0080_0000 (min positive normal), v0 -> plain fmul +
+        // single OEQ + select so e.g. 0x0080_0000 * 0xb300_0000 stays -0.0 (no fadd(+0.0)).
+        let underflow = lower_float_ps(&[vop2(0x07, 2, 0, 255), 0x0080_0000]);
+        assert_eq!(fn_binops(&underflow), vec![2], "must not add +0.0 and erase -0.0 underflow");
+        assert_eq!(count_fn_records(&underflow, 28), 1);
+        assert_eq!(count_fn_records(&underflow, 29), 1);
+
+        // v_mul_legacy_f32 v2, v0, 2.0 (VOP3 op 0x107, normal const in src1) ->
+        // single OEQ(v0, 0.0) + select, no Or, no fadd(+0.0).
+        let rhs = lower_float_ps(&vop3(0x107, 2, [256, 244, 0]));
+        assert_eq!(fn_binops(&rhs), vec![2]);
+        assert_eq!(count_fn_records(&rhs, 28), 1);
+        assert_eq!(count_fn_records(&rhs, 29), 1);
+
+        // v_mul_legacy_f32 v2, 2.0, -2.0 (both normal constants) -> plain fmul, no cmp/select.
+        let both = lower_float_ps(&vop3(0x107, 2, [244, 245, 0]));
+        assert_eq!(fn_binops(&both), vec![2]);
+        assert_eq!(count_fn_records(&both, 28), 0);
+        assert_eq!(count_fn_records(&both, 29), 0);
 
         // v_mul_legacy_f32 v2, 0.0 (inline const 128), v0 -> +0.0 directly, no fmul/cmp/select!
         let zero = lower_float_ps(&[vop2(0x07, 2, 0, 128)]);
@@ -17492,13 +17521,18 @@ mod float_fold_tests {
         assert_eq!(count_fn_records(&zero, 28), 0);
         assert_eq!(count_fn_records(&zero, 29), 0);
 
-        // v_mul_legacy_f32 v2, +Inf (literal 0x7F80_0000), v0 -> must keep legacy zero guard!
+        // v_mul_legacy_f32 v2, +Inf (literal 0x7F80_0000), v0 -> must keep legacy zero guard on v0
+        // (so +Inf * 0.0 = +0.0 instead of NaN; opt folds constant OEQ(+Inf, 0.0) to false).
         let inf = lower_float_ps(&[vop2(0x07, 2, 0, 255), 0x7F80_0000]);
-        assert!(count_fn_records(&inf, 28) > 0 && count_fn_records(&inf, 29) > 0);
+        assert_eq!(fn_binops(&inf), vec![2]);
+        assert_eq!(count_fn_records(&inf, 28), 1);
+        assert_eq!(count_fn_records(&inf, 29), 1);
 
-        // v_mul_legacy_f32 v2, v0, v1 -> must keep legacy zero guard!
+        // v_mul_legacy_f32 v2, v0, v1 -> must keep full 2-cmp + Or guard!
         let dyn_op = lower_float_ps(&[vop2(0x07, 2, 1, 256)]);
-        assert!(count_fn_records(&dyn_op, 28) > 0 && count_fn_records(&dyn_op, 29) > 0);
+        assert_eq!(fn_binops(&dyn_op), vec![2, 11], "dynamic operands must keep fmul + Or");
+        assert_eq!(count_fn_records(&dyn_op, 28), 2);
+        assert_eq!(count_fn_records(&dyn_op, 29), 1);
     }
 
     #[test]
