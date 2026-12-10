@@ -12,6 +12,15 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// Where root CBVs and SRVs are bound: `b<root parameter index>` and
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
+/// Register space of the constant buffers of tables' constant views
+/// ([`super::HostShader::table_cbvs`]): `b<n>` is the view at position n.
+pub const TABLE_CBV_SPACE: u32 = 2;
+/// The most tables' constant views one program reads as constant buffers
+/// ([`TABLE_CBV_SPACE`]); the views past them are read as before.
+// ponytail: a fixed cap. A root signature holds 64 dwords, a root view takes
+// two, and the stages of a pipeline share them with their user data: count
+// the dwords left per pipeline if programs with more views turn out to matter.
+pub const TABLE_CBVS_MOST: usize = 8;
 
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
@@ -307,6 +316,10 @@ pub(crate) struct Shader {
     pub cmp_samplers: u64,
     /// Root CBVs read, by root parameter index, with their handles.
     pub root_cbvs: Vec<(u8, V)>,
+    /// Tables' constant views read as constant buffers, by table place
+    /// (root parameter, dword in the table), with their handles: `b<n>` in
+    /// [`TABLE_CBV_SPACE`], `n` the position here.
+    pub table_cbvs: Vec<((u8, u32), V)>,
     /// Root SRVs (raw buffers) read, likewise.
     pub root_srvs: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
@@ -399,6 +412,7 @@ impl Shader {
             samplers: 0,
             cmp_samplers: 0,
             root_cbvs: Vec::new(),
+            table_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             flags: 0,
@@ -549,6 +563,27 @@ impl Shader {
         let h = self.annotate(block, h, 13, 65536);
         self.root_cbvs.push((slot, h));
         h
+    }
+
+    /// The handle of the constant buffer of the table's constant view at
+    /// `place` ([`TABLE_CBV_SPACE`]), made in the entry block; none past
+    /// [`TABLE_CBVS_MOST`] views.
+    pub fn table_cbv_handle(&mut self, place: (u8, u32)) -> Option<V> {
+        if let Some(&(_, h)) = self.table_cbvs.iter().find(|c| c.0 == place) {
+            return Some(h);
+        }
+        if self.table_cbvs.len() >= TABLE_CBVS_MOST {
+            return None;
+        }
+        let r = self.m.i32(self.table_cbvs.len() as u32);
+        let bind = [r, r, self.m.i32(TABLE_CBV_SPACE), self.m.i8(2)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(block, "createHandleFromBinding", Attr::ReadNone, self.t.handle, 217, &[bind, r, f]);
+        let h = self.annotate(block, h, 13, 65536);
+        self.table_cbvs.push((place, h));
+        Some(h)
     }
 
     /// The handle of the root SRV (a raw buffer) of root parameter `slot`.
@@ -826,6 +861,7 @@ impl Shader {
         if self.user_data > 0
             || self.samplers > 0
             || !self.root_cbvs.is_empty()
+            || !self.table_cbvs.is_empty()
             || !self.root_srvs.is_empty()
             || !self.root_uavs.is_empty()
         {
@@ -859,24 +895,21 @@ impl Shader {
             let ty = self.m.named_struct("RootCbv", vec![blob]);
             let p = self.m.ptr(ty);
             let u = self.m.undef(p);
-            for (slot, _) in self.root_cbvs.clone() {
+            let root = self.root_cbvs.iter().map(|r| (ROOT_CBV_SPACE, u32::from(r.0)));
+            let tables = (0..self.table_cbvs.len() as u32).map(|n| (TABLE_CBV_SPACE, n));
+            for (space, register) in root.chain(tables).collect::<Vec<_>>() {
                 let ops = vec![
                     Some(i32c(&mut self, cbv_list.len() as u32)),
                     Some(self.m.md_value(u)),
                     Some(empty),
-                    Some(i32c(&mut self, ROOT_CBV_SPACE)),
-                    Some(i32c(&mut self, u32::from(slot))),
+                    Some(i32c(&mut self, space)),
+                    Some(i32c(&mut self, register)),
                     Some(i32c(&mut self, 1)),
                     Some(i32c(&mut self, 65536)),
                     None,
                 ];
                 cbv_list.push(Some(self.m.md_node(ops)));
-                bindings.push(Binding {
-                    kind: 2,
-                    space: ROOT_CBV_SPACE,
-                    register: u32::from(slot),
-                    dxil_kind: 13,
-                });
+                bindings.push(Binding { kind: 2, space, register, dxil_kind: 13 });
             }
             if !cbv_list.is_empty() {
                 cbvs = Some(self.m.md_node(cbv_list));

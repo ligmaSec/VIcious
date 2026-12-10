@@ -67,6 +67,8 @@ pub(crate) struct Lowered {
     pub half_accesses: u32,
     /// See [`super::HostShader::constant_reads`].
     pub constant_reads: Vec<(u8, u32, u32, u32)>,
+    /// See [`super::HostShader::table_cbvs`].
+    pub table_cbvs: Vec<(u8, u32)>,
     /// See [`super::HostShader::slot_views`].
     pub slot_views: Vec<(u8, u32)>,
     /// See [`super::HostShader::lds_meetings`].
@@ -2354,6 +2356,18 @@ thread_local! {
     static LANE_PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_quad_mask`].
     static QUAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_constant_buffers`].
+    static CONSTANT_BUFFERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with tables' constant views read as constant buffers
+/// ([`super::translate_constant_buffers`], [`Lower::table_constants`]). Every
+/// other translation is as before.
+pub(super) fn with_constant_buffers<R>(f: impl FnOnce() -> R) -> R {
+    let was = CONSTANT_BUFFERS.replace(true);
+    let r = f();
+    CONSTANT_BUFFERS.set(was);
+    r
 }
 
 /// Runs `f` with pixel programs lowered as their quad mask variant
@@ -3943,6 +3957,7 @@ impl<'a> Lower<'a> {
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
+        let table_cbvs = self.s.table_cbvs.iter().map(|c| c.0).collect();
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
@@ -3961,6 +3976,7 @@ impl<'a> Lower<'a> {
             half_accesses: self.half_accesses,
             lds_meetings: self.lds_counts,
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
+            table_cbvs,
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
             dxil,
             user_data,
@@ -8599,29 +8615,35 @@ impl<'a> Lower<'a> {
         };
         // A table's constant view: its bytes where they lie
         // ([`Self::table_constants`]).
-        if let Some((h, at)) = self.table_constants(src)? {
-            self.note_constants(src, constant.map(|base| base.saturating_add(4 * count)));
+        let end = constant.map(|base| base.saturating_add(4 * count));
+        if let Some((h, at)) = self.table_constants(src, end)? {
+            self.note_constants(src, end);
             let mut rows: HashMap<u32, V> = HashMap::new();
             for k in 0..count {
-                let x = match constant {
-                    Some(base) => {
+                let x = match (constant, at) {
+                    (Some(base), _) => {
                         let byte = base + 4 * k;
                         let row = match rows.get(&(byte >> 4)) {
                             Some(&r) => r,
                             None => {
-                                let r = self.constants_row(h, at, byte >> 4);
+                                let r = match at {
+                                    Some(at) => self.constants_row(h, at, byte >> 4),
+                                    None => self.cbuffer_row(h, byte >> 4),
+                                };
                                 rows.insert(byte >> 4, r);
                                 r
                             }
                         };
                         let x = self.s.m.extract(c, row, (byte >> 2) & 3);
-                        self.as_int(x)
+                        // (A constant buffer's row is integers already.)
+                        if at.is_some() { self.as_int(x) } else { x }
                     }
-                    None => {
+                    (None, Some(at)) => {
                         let off = self.s.m.i32(4 * k);
                         let a = self.s.m.bin(c, Bin::Add, addr, off);
                         self.constants_dword(h, at, a)
                     }
+                    (None, None) => unreachable!("a constant buffer is read at fixed offsets only"),
                 };
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
@@ -8636,15 +8658,7 @@ impl<'a> Lower<'a> {
                     let row = match rows.get(&(byte >> 4)) {
                         Some(&r) => r,
                         None => {
-                            let ri = self.s.m.i32(byte >> 4);
-                            let r = self.s.op(
-                                c,
-                                "cbufferLoadLegacy.i32",
-                                Attr::ReadOnly,
-                                self.s.t.cbuf_ret,
-                                59,
-                                &[h, ri],
-                            );
+                            let r = self.cbuffer_row(h, byte >> 4);
                             rows.insert(byte >> 4, r);
                             r
                         }
@@ -9009,6 +9023,12 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::S(code + k as u8), x, None);
         }
         Ok(())
+    }
+
+    /// Row `row` (16 bytes, four integers) of a constant buffer.
+    fn cbuffer_row(&mut self, h: V, row: u32) -> V {
+        let ri = self.s.m.i32(row);
+        self.s.op(self.cur, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.s.t.cbuf_ret, 59, &[h, ri])
     }
 
     /// The dword at a computed byte address of a constant buffer.
@@ -9669,18 +9689,36 @@ impl<'a> Lower<'a> {
     /// bytes, in the raw view of that memory at view-heap slot
     /// [`super::shader::heap_view_slot`]. Otherwise the dword is the heap
     /// slot of a raw view that begins at the constants.
-    fn table_constants(&mut self, src: &Source) -> Result<Option<(V, V)>, Why> {
+    ///
+    /// With [`with_constant_buffers`], a read whose bytes end at `end`
+    /// (fixed in the code, within a constant buffer's 64 KiB) of a view the
+    /// code loads from a fixed place in its table: the handle of the
+    /// constant buffer the host binds for that place
+    /// ([`super::HostShader::table_cbvs`]) and no byte: the buffer begins
+    /// at the constants. Reads at offsets the code computes stay raw loads
+    /// (a constant buffer has an end, the view in title memory has none),
+    /// as do the views past [`super::TABLE_CBVS_MOST`].
+    fn table_constants(&mut self, src: &Source, end: Option<u32>) -> Result<Option<(V, Option<V>)>, Why> {
         if !self.through_tables(src, false) {
             return Ok(None);
         }
         if !self.through_tables(src, true) {
             return Err("a constant view chosen between a table's and another descriptor");
         }
+        if CONSTANT_BUFFERS.get()
+            && end.is_some_and(|end| end <= 0x1_0000)
+            && let Source::Loaded { load, .. } = src
+            && !self.x.res.waterfall.loads.contains(load)
+            && let Some(place) = self.table_place(src)
+            && let Some(h) = self.s.table_cbv_handle(place)
+        {
+            return Ok(Some((h, None)));
+        }
         let (entry, per_lane) = match src {
             Source::Loaded { load, first } => {
                 let key = (self.cur, *load, *first);
-                if let Some(&found) = self.constants.get(&key) {
-                    return Ok(Some(found));
+                if let Some(&(h, at)) = self.constants.get(&key) {
+                    return Ok(Some((h, Some(at))));
                 }
                 let entry = self.heap_index(*load, *first, false)?;
                 // A waterfall loop's load at the first lane's offset reads
@@ -9702,7 +9740,7 @@ impl<'a> Lower<'a> {
         if let Source::Loaded { load, first } = src {
             self.constants.insert((c, *load, *first), (h, at));
         }
-        Ok(Some((h, at)))
+        Ok(Some((h, Some(at))))
     }
 
     /// The 16 bytes of row `row` of the constants at byte `at` of raw
@@ -14025,7 +14063,12 @@ impl<'a> Lower<'a> {
             };
             // A table's constant view: its bytes where they lie
             // ([`Self::table_constants`]).
-            let placed = self.table_constants(src)?;
+            // (No end: the offset is computed, so these stay raw loads.)
+            let placed = match self.table_constants(src, None)? {
+                Some((h, Some(at))) => Some((h, at)),
+                Some((_, None)) => unreachable!("a constant buffer is read at fixed offsets only"),
+                None => None,
+            };
             if placed.is_some() {
                 self.note_constants(src, None);
             }

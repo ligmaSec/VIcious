@@ -186,6 +186,14 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     translation(container, "shader.dxil", translate)
 }
 
+/// The translation that reads tables' constant views as constant buffers
+/// (`larp_shader::emit::translate_constant_buffers`), from the cache when there
+/// is one: an entry of its own, beside the program's translation.
+pub(crate) fn host_shader_constant_buffers(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| larp_shader::emit::translate_constant_buffers(c).map_err(|e| e.to_string());
+    translation(container, "shader-constant-buffers.dxil", translate)
+}
+
 /// The quad mask variant of a pixel program's translation
 /// (`larp_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
@@ -398,6 +406,11 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    word(&mut out, s.table_cbvs.len() as u32);
+    for &(slot, dword) in &s.table_cbvs {
+        word(&mut out, u32::from(slot));
+        word(&mut out, dword);
+    }
     word(&mut out, s.slot_views.len() as u32);
     for &(slot, entry) in &s.slot_views {
         word(&mut out, u32::from(slot));
@@ -484,6 +497,11 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         constant_reads.push((u8::try_from(r.word()?).ok()?, r.word()?, r.word()?, r.word()?));
     }
     let n = r.word()? as usize;
+    let mut table_cbvs = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        table_cbvs.push((u8::try_from(r.word()?).ok()?, r.word()?));
+    }
+    let n = r.word()? as usize;
     let mut slot_views = Vec::with_capacity(n.min(256));
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
@@ -502,6 +520,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         half_accesses,
         lds_meetings,
         constant_reads,
+        table_cbvs,
         slot_views,
     })
 }

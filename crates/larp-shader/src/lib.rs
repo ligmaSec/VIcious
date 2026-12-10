@@ -86,7 +86,11 @@ mod src_hash_tests {
                 if name != "src/emit/by_hash" {
                     keyed(root, &rel, out);
                 }
-            } else if name.ends_with(".rs") && name != "src/emit/sites/table.rs" && name != "src/emit/buffer_tests.rs" {
+            } else if name.ends_with(".rs")
+                && name != "src/emit/sites/table.rs"
+                && name != "src/emit/buffer_tests.rs"
+                && name != "src/emit/constant_tests.rs"
+            {
                 out.push(rel);
             }
         }

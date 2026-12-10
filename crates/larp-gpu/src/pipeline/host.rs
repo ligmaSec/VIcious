@@ -354,6 +354,12 @@ pub(crate) struct Stage {
     pub(crate) heap_structures: bool,
     /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
     pub(crate) quad: bool,
+    /// The stage runs its program's translation with constant buffers
+    /// (`Shader::constant_translated`).
+    pub(crate) constant: bool,
+    /// The root parameters of its tables' constant views bound as constant buffers
+    /// (`table_cbvs`), by position.
+    pub(crate) table_cbvs: Vec<u32>,
     /// The root parameter of the table its static samplers are read through,
     /// and the list's first slot in host sampler heaps
     /// (`crate::descriptor::host::sampler_list`).
@@ -407,6 +413,11 @@ pub(crate) struct TablePlan {
     /// view's bytes may be named by their place.
     pub(crate) slot_bits: Vec<u64>,
     pub(crate) every_slot: bool,
+    /// The constant views in the table bound as constant buffers
+    /// (`table_cbvs`): dword of the view, position in the stage's, and the
+    /// end of the bytes the program reads of it as a constant buffer (at
+    /// most 64 KiB).
+    pub(crate) cbvs: Vec<(u32, usize, u32)>,
     /// The constant views in the table the shader reads (`constant_reads`):
     /// dword of the view, end of its reads at fixed offsets, reads at
     /// computed ones. Diagnostics builds.
@@ -481,6 +492,16 @@ impl Plan {
                         bits
                     },
                     every_slot: host.slot_views.contains(&(slot, larp_shader::emit::EVERY_ENTRY)),
+                    cbvs: host
+                        .table_cbvs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| c.0 == slot)
+                        .map(|(n, c)| {
+                            let end = host.constant_reads.iter().find(|r| (r.0, r.1) == *c).map_or(0, |r| r.2);
+                            (c.1, n, end.min(0x1_0000))
+                        })
+                        .collect(),
                     #[cfg(feature = "diagnostics")]
                     constant_reads: host
                         .constant_reads
@@ -492,7 +513,9 @@ impl Plan {
             })
             .collect();
         Plan {
-            lists: host.root_srvs.contains(&SLOT_TABLES),
+            // (A table's constant view bound as a constant buffer is found through
+            // its table's list, read or not.)
+            lists: host.root_srvs.contains(&SLOT_TABLES) || !host.table_cbvs.is_empty(),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
             biased,
@@ -510,8 +533,14 @@ impl Plan {
 
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
-        if self.quad { self.shader.quad_translated() } else { self.shader.translated() }
-            .expect("host pipelines are made from translated shaders")
+        if self.quad {
+            self.shader.quad_translated()
+        } else if self.constant {
+            self.shader.constant_translated()
+        } else {
+            self.shader.translated()
+        }
+        .expect("host pipelines are made from translated shaders")
     }
 }
 
@@ -522,8 +551,13 @@ pub(crate) struct HostPipeline {
     pub(crate) mesh: bool,
     pub(crate) pso: ID3D12PipelineState,
     /// The pipeline of the program's second version (`crate::shader_replace::second`), bound
-    /// on odd frames.
+    /// in about half the frames ([`second_frame`]).
     pub(crate) second: Option<ID3D12PipelineState>,
+    /// The pipeline made a second time to compare with this one, bound in about half the frames
+    /// (`crate::pipeline::constant_buffers_compared`); it has none itself.
+    pub(crate) alt: Option<Box<HostPipeline>>,
+    /// It is another's `alt`: its time goes under the name with " [B]".
+    pub(crate) is_alt: bool,
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
@@ -554,6 +588,12 @@ pub(crate) struct HostPipeline {
     pub(crate) card_name: [std::sync::OnceLock<&'static str>; 2],
 }
 
+/// Whether this frame runs the second versions of what is compared (`HostPipeline::compared`,
+/// `crate::shader_replace::second`): about half the frames, by a bit of the frame number's hash.
+pub(crate) fn second_frame() -> bool {
+    crate::queue::presented().wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 63 != 0
+}
+
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
@@ -566,10 +606,29 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
 }
 
 impl HostPipeline {
+    /// The pipeline a dispatch runs: this one, or in about half the frames the one
+    /// made a second time to compare with it (`alt`). Taken once per dispatch,
+    /// before the bind: the two differ in their root parameters.
+    ///
+    /// Which frames: a bit of the frame number's hash, not odd and even ones nor
+    /// pairs. A pass the title runs with more work every second or fourth frame
+    /// otherwise gives all of it to one version (seen: programs at 26 times the
+    /// other version's time by odd and even, at twice by pairs).
+    pub(crate) fn compared(&self) -> &HostPipeline {
+        self.alt.as_deref().filter(|_| second_frame()).unwrap_or(self)
+    }
+
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
-    /// variant of the graphics one (`super::quad_pipeline`).
-    pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
+    /// variant of the graphics one (`super::quad_pipeline`). With `constant`,
+    /// of a compute program's translation with constant buffers where it has
+    /// one (`Shader::constant_translated`).
+    pub(crate) fn new(
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+        quad: bool,
+        constant: bool,
+    ) -> Option<HostPipeline> {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
         // has on disk from here on.
@@ -615,11 +674,19 @@ impl HostPipeline {
         if mesh.is_some() && !host()?.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
-        fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
-            if quad { s.quad_translated() } else { s.translated() }
+        // (The stages are the compute program alone where `constant` is used.)
+        let constant = constant && compute.is_some_and(|cs| cs.constant_translated().is_some());
+        fn translation(s: &Shader, quad: bool, constant: bool) -> Option<&Translated> {
+            if quad {
+                s.quad_translated()
+            } else if constant {
+                s.constant_translated()
+            } else {
+                s.translated()
+            }
         }
         for &(s, _, quad) in &stages {
-            translation(s, quad)?;
+            translation(s, quad, constant)?;
         }
         let Some(host) = host() else {
             super::cache_gc::note_host_failure();
@@ -637,7 +704,7 @@ impl HostPipeline {
         let mut stage_samplers = Vec::new();
         let mut bound = Vec::new();
         for &(shader, visibility, quad) in &stages {
-            let translated = translation(shader, quad)?;
+            let translated = translation(shader, quad, constant)?;
             let t = &translated.host;
             let mut stage = Stage {
                 shader: shader.clone(),
@@ -649,6 +716,8 @@ impl HostPipeline {
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                 heap_structures: crate::shader_replace::heap_structures(&shader.hash),
                 quad,
+                constant,
+                table_cbvs: Vec::new(),
                 sampler_table: None,
                 plan: Plan::of(translated),
             };
@@ -744,6 +813,22 @@ impl HostPipeline {
                     });
                 }
             }
+            // A table's constant view as a constant buffer: a root view at
+            // the constants (`crate::draw`'s bind).
+            for n in 0..t.table_cbvs.len() as u32 {
+                stage.table_cbvs.push(params.len() as u32);
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: n,
+                            RegisterSpace: larp_shader::emit::TABLE_CBV_SPACE,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
+            }
             let mut these = Vec::new();
             for (n, s) in t.static_samplers.iter().enumerate() {
                 these.push(D3D12_STATIC_SAMPLER_DESC {
@@ -811,13 +896,17 @@ impl HostPipeline {
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
-                super::cache_gc::note_host_failure();
+                // (With constant buffers the caller makes it again without: no failure
+                // of the host's yet.)
+                if !constant {
+                    super::cache_gc::note_host_failure();
+                }
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
                 return None;
             }
         };
         let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
+            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad, constant)).map_or(
                 D3D12_SHADER_BYTECODE::default(),
                 |t| D3D12_SHADER_BYTECODE {
                     pShaderBytecode: t.host.dxil.as_ptr().cast(),
@@ -876,6 +965,8 @@ impl HostPipeline {
                 mesh: false,
                 pso,
                 second,
+                alt: None,
+                is_alt: false,
                 root,
                 stages: bound,
                 name: format!("{shaders:?}"),
@@ -939,6 +1030,8 @@ impl HostPipeline {
                 mesh: true,
                 pso,
                 second: None,
+                alt: None,
+                is_alt: false,
                 root,
                 stages: bound,
                 name: format!("{shaders:?}"),
@@ -959,7 +1052,7 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
+            let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad, constant));
             let vs = &stages[0].0.translated()?.host.dxil;
             match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
                 Ok(gs) => rect_gs = Some(gs),
@@ -1069,6 +1162,8 @@ impl HostPipeline {
             mesh: false,
             pso,
             second: None,
+            alt: None,
+            is_alt: false,
             root,
             stages: bound,
             name: format!("{shaders:?}"),

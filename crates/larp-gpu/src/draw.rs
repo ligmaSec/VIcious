@@ -809,12 +809,17 @@ struct Scratch {
     words: Vec<u32>,
     starts: Vec<Placed>,
     selected: Vec<u32>,
+    /// [`State::table_lists`]: the host GPU address of each of the stage's
+    /// tables' constant views bound as constant buffers, by position
+    /// (`table_cbvs`); 0 where the table names no constants.
+    cbvs: Vec<u64>,
 }
 
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected } = self;
+        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected, cbvs } = self;
+        cbvs.reuse();
         values.reuse();
         made.reuse();
         addresses.reuse();
@@ -3110,8 +3115,8 @@ impl State {
         if list.pass_state_left() {
             self.set_again(list);
         }
-        // The program's second version on odd frames (`crate::shader_replace::second`).
-        let second = p.second.as_ref().filter(|_| crate::queue::presented() & 1 == 1);
+        // The program's second version in about half the frames (`crate::shader_replace::second`).
+        let second = p.second.as_ref().filter(|_| crate::pipeline::host::second_frame());
         let pso = second.unwrap_or(&p.pso);
         if compute || crate::cardzones::draws_by_pipeline() {
             crate::cardzones::mark(list, pso.as_raw() as u64, || crate::cardzones::pipeline(p, second.is_some()));
@@ -3200,6 +3205,8 @@ impl State {
             // its view tables through lists (`t<SLOT_TABLES>`).
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
+            self.scratch.cbvs.clear();
+            self.scratch.cbvs.resize(stage.table_cbvs.len(), 0);
             let list_view = if plan.lists {
                 match self.table_lists(list, t, plan, compute, &mut made) {
                     Some(view) => Some(view),
@@ -3387,6 +3394,21 @@ impl State {
                 };
                 // SAFETY: an open list; a handle in the bound sampler heap.
                 unsafe { self.sent.set(list, compute, param, Arg::Table, gpu) };
+            }
+            // The tables' constant views the program reads as constant buffers
+            // (`larp_shader::emit::HostShader::table_cbvs`): each at the constants its
+            // table's list names ([`State::stage_lists`]), zeros where it names none.
+            for (n, &param) in stage.table_cbvs.iter().enumerate() {
+                let gpu = match self.scratch.cbvs.get(n) {
+                    Some(&gpu) if gpu != 0 => gpu,
+                    _ => match crate::shadow::zeros() {
+                        Some(zeros) => zeros,
+                        None => return false,
+                    },
+                };
+                // SAFETY: an open list; the address is in memory the list holds (as the
+                // raw view of the same bytes was), the fed heap's or the zeros'.
+                unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
             }
             for &(slot, param) in &stage.root_uavs {
                 if crate::rt::is_positions_slot(slot) {
@@ -4100,6 +4122,7 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        let p = p.compared();
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
@@ -5281,6 +5304,51 @@ impl State {
                     }
                 }
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
+            }
+            // The constant views the stage reads as constant buffers: where the
+            // list's word says their constants lie (`HostHeap::constants_gpu`).
+            // Constants in the heap view off 256 bytes, where no constant buffer
+            // view can begin, are filled into the list's scratch memory as those
+            // outside the fed heap are ([`table_constants`]).
+            if let Some(placed) = starts.last() {
+                for &(dword, n, end) in &table_plan.cbvs {
+                    let k = (dword / 8) as usize;
+                    let word = match placed.source {
+                        Source::Table(at) => self.built_ref(compute, at).words.get(k).copied(),
+                        Source::Own(start) => words[start..start + placed.len].get(k).copied(),
+                    };
+                    let gpu = match word.and_then(|w| host.constants_gpu(w, end)) {
+                        Some((gpu, true)) => gpu,
+                        Some((_, false)) => match crate::descriptor::view(table + k as u64 * 32) {
+                            Some(View::Constant(address, size)) if address != 0 && size != 0 => {
+                                // Also where the program's reads would run past the view's
+                                // buffer. The view's own bytes are copied; what the program
+                                // reads past its size reads zeros, as on the console (the
+                                // title memory past a view may not be mapped).
+                                let len = size.max(end).next_multiple_of(16);
+                                let (gpu, to) = list.scratch(u64::from(len))?;
+                                list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
+                                // SAFETY: `len` bytes of scratch memory this list holds; `size <= len`.
+                                unsafe { to.add(size as usize).write_bytes(0, (len - size) as usize) };
+                                gpu
+                            }
+                            _ => 0,
+                        },
+                        None => {
+                            // A place the layout names as constants where the title's
+                            // record is another view: read through that view's slot
+                            // before; zeros here, unless the word names a raw view
+                            // (read as constants, as the raw loads did).
+                            if crate::descriptor::view(table + k as u64 * 32).is_some_and(|v| !matches!(v, View::Constant(..))) {
+                                once!(slot, dword, "constant buffers: a table's constant view is another kind of view, it reads zeros");
+                            }
+                            0
+                        }
+                    };
+                    if let Some(at) = self.scratch.cbvs.get_mut(n) {
+                        *at = gpu;
+                    }
+                }
             }
             // Diagnostics: the constant views in the heap view this stage
             // reads past their size (`crate::constcheck::read_past`).
@@ -6562,6 +6630,8 @@ impl State {
         // shortcut: in a pipeline without that stage, a rectangle with no
         // per-vertex inputs is drawn as its first triangle (three vertices,
         // half of it), and one with vertex buffers is not drawn.
+        // (A dispatch's pipeline may be the one made to compare: `HostPipeline::compared`.)
+        let p = if kind == DISPATCH { p.compared() } else { p };
         let made_rects = !p.rects
             && kind == DRAW
             && self.topology == RECTANGLES

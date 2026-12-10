@@ -195,7 +195,7 @@ pub fn open() -> Result<(), String> {
 
 /// A second version of compute program `hash` to compare with the first in one run
 /// (`LARP_SHADER_AB=<folder>` of `<hash>.compute.dxil` files, read once): the host pipeline is
-/// made of both, `crate::draw` binds the second on odd frames, and the card's time
+/// made of both, `crate::draw` binds the second in about half the frames, and the card's time
 /// (`LARP_CARD_TIMES`) is summed apart under the program's name with " [B]".
 // ponytail: compute only, and the file's bindings are not checked against the translation's
 // (the files are edits of the translation's own code); graphics stages and the check when
@@ -217,7 +217,7 @@ pub(crate) fn second(hash: &str) -> Option<&'static [u8]> {
                 _ => tracing::warn!(file = name, "second shader versions (LARP_SHADER_AB): not a container, left out"),
             }
         }
-        tracing::info!(folder = ?dir, programs = files.len(), "second shader versions (LARP_SHADER_AB): bound on odd frames");
+        tracing::info!(folder = ?dir, programs = files.len(), "second shader versions (LARP_SHADER_AB): bound in about half the frames");
         files
     });
     files.get(hash).map(Vec::as_slice)
@@ -834,6 +834,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         half_accesses: 0,
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
+        table_cbvs: Vec::new(),
         slot_views: Vec::new(),
     };
     for p in &native.layout {

@@ -101,6 +101,9 @@ mod bitcode;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
 mod buffer_tests;
+/// Tables' constant views as constant buffers.
+#[cfg(test)]
+mod constant_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;
@@ -130,7 +133,7 @@ pub use lower::{
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
+    SLOT_STRIDES_COUNT, SLOT_TABLES, TABLE_CBVS_MOST, TABLE_CBV_SPACE, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
@@ -284,6 +287,13 @@ pub struct HostShader {
     /// the code computes. For the host's diagnostics: the reads past a
     /// view's size.
     pub constant_reads: Vec<(u8, u32, u32, u32)>,
+    /// The tables' constant views the program reads as constant buffers
+    /// ([`translate_constant_buffers`]; empty in every other translation):
+    /// (root parameter, dword of the view in its table), the view at
+    /// position n bound as `b<n>` in [`TABLE_CBV_SPACE`], a constant buffer
+    /// that begins at the view's constants. The host binds zeros where the
+    /// table holds no constants there.
+    pub table_cbvs: Vec<(u8, u32)>,
     /// The table entries (root parameter, entry) whose dword the program
     /// takes as a view's heap slot alone: it reads the view's descriptor as
     /// numbers (its size), or reads or writes the view through a handle that
@@ -373,6 +383,16 @@ pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError
     lower::with_quad_mask(|| translate(container))
 }
 
+/// [`translate`] with the tables' constant views read as constant buffers
+/// ([`HostShader::table_cbvs`]) where the code loads the view from a fixed
+/// place in its table and reads it at fixed offsets: `cbufferLoadLegacy` on a
+/// binding the host sets, in place of a dword of the stage's lists, a handle
+/// from the view heap and a raw load. A variant like [`translate_quad_masked`]:
+/// the caller chooses it, no switch is read here.
+pub fn translate_constant_buffers(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_constant_buffers(|| translate(container))
+}
+
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
 /// stencil only): it reads the position the first stage writes (`first`, its
 /// translation's container, at the same row of its signature), kills the pixels
@@ -412,6 +432,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         half_views: Vec::new(),
         half_accesses: 0,
         constant_reads: Vec::new(),
+        table_cbvs: Vec::new(),
         slot_views: Vec::new(),
         lds_meetings: [0; 2],
     })
@@ -1027,6 +1048,7 @@ fn emit_program(
         half_accesses: l.half_accesses,
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
+        table_cbvs: l.table_cbvs,
         slot_views: l.slot_views,
     };
     Ok((shader, wave_size))

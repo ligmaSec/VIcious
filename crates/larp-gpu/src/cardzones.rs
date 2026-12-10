@@ -949,7 +949,7 @@ pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline, second: bool) ->
             (false, true) => "draws".to_owned(),
             (false, false) => format!("{DRAWS}{}", programs.join(" + ")),
         };
-        let text = if second { text + " [B]" } else { text };
+        let text = if second || p.is_alt { text + " [B]" } else { text };
         Box::leak(text.into_boxed_str())
     }))
 }

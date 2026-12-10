@@ -54,6 +54,50 @@ pub(crate) struct ComputeHead {
     stage: Bytecode,
 }
 
+/// Whether the compute program `hash` is translated with its tables' constant views as
+/// constant buffers ([`Shader::constant_translated`]): every one by default.
+/// `LARP_CONSTANT_BUFFERS=off` (or `0`, `none`): none; 16-digit hashes separated by commas:
+/// those alone. Read by the layer, which asks the translator for that variant (an entry of
+/// its own in the shader cache): the translator reads no switch.
+// ponytail: compute programs only; graphics stages when a comparison says it pays.
+pub(crate) fn constant_buffers(hash: &str) -> bool {
+    // None: every program.
+    static PROGRAMS: OnceLock<Option<Vec<String>>> = OnceLock::new();
+    let programs = PROGRAMS.get_or_init(|| {
+        let value = std::env::var("LARP_CONSTANT_BUFFERS").unwrap_or_default();
+        let programs = match value.trim().to_ascii_lowercase().as_str() {
+            "" | "all" | "on" | "1" => None,
+            "off" | "0" | "none" => Some(Vec::new()),
+            list => Some(list.split(',').map(|h| h.trim().to_owned()).filter(|h| !h.is_empty()).collect()),
+        };
+        if !value.trim().is_empty() || constant_buffers_compared().is_some() {
+            tracing::info!(
+                programs = ?programs.as_deref().map_or("all".to_owned(), |p| format!("{p:?}")),
+                compared = ?constant_buffers_compared(),
+                "LARP_CONSTANT_BUFFERS: the compute programs that read their tables' constant views as constant buffers"
+            );
+        }
+        programs
+    });
+    programs.as_ref().is_none_or(|p| p.iter().any(|h| h == hash))
+}
+
+/// `LARP_CONSTANT_BUFFERS_AB`: the programs of [`constant_buffers`] keep their pipeline and
+/// get a second one with constant buffers, bound in about half the frames and timed apart
+/// (`host::HostPipeline::alt`). `same`: the second is made like the first (the comparison's
+/// own check: both must take the same time).
+pub(crate) fn constant_buffers_compared() -> Option<bool> {
+    static MODE: OnceLock<Option<bool>> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let value = std::env::var("LARP_CONSTANT_BUFFERS_AB").ok()?;
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "0" | "off" => None,
+            "same" => Some(false),
+            _ => Some(true),
+        }
+    })
+}
+
 /// A shader container a title passed, shared by every pipeline with the
 /// same bytes.
 pub(crate) struct Shader {
@@ -64,6 +108,8 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// Its translation with constant buffers ([`Shader::constant_translated`]).
+    constant: OnceLock<Option<Translated>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -112,6 +158,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                constant: OnceLock::new(),
             })
         })
         .clone()
@@ -145,7 +192,7 @@ impl Shader {
             &self.translated,
             || {
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false);
+                let mut done = translate(&self.container, crate::shader_cache::host_shader);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -255,6 +302,25 @@ impl Shader {
         )
     }
 
+    /// The translation that reads its tables' constant views as constant buffers
+    /// (`larp_shader::emit::translate_constant_buffers`), made on first use. None for
+    /// a program that does not translate, one whose code is a replacement's, and one
+    /// that reads no such view: its pipelines are made of [`Shader::translated`].
+    pub(crate) fn constant_translated(&self) -> Option<&Translated> {
+        timed(&self.constant, || {
+            if self.translated()?.replaced {
+                return None;
+            }
+            match translate(&self.container, crate::shader_cache::host_shader_constant_buffers) {
+                Ok(t) => (!t.host.table_cbvs.is_empty()).then_some(t),
+                Err(e) => {
+                    tracing::warn!(hash = %self.hash, error = %e, "constant buffers: the program does not translate with them");
+                    None
+                }
+            }
+        })
+    }
+
     /// A pixel program's quad mask variant, made on first use: its translation
     /// that begins by killing the pixels the draw's quad sample mask leaves out
     /// and is depth-tested after it runs
@@ -277,7 +343,7 @@ impl Shader {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true);
+                let done = translate(&self.container, crate::shader_cache::host_shader_quad_masked);
                 drop(zone);
                 match done {
                     Ok(t) => {
@@ -380,6 +446,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),
+        constant: OnceLock::new(),
     }))
 }
 
@@ -396,9 +463,12 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
     Some(native_half(host, programs))
 }
 
-/// The translation of `container`, or with `quad_masked` its quad mask variant
-/// (`larp_shader::emit::translate_quad_masked`).
-fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
+/// The translation of `container` that `host_shader` makes (the program's, its quad
+/// mask variant, the one with constant buffers: `crate::shader_cache`).
+fn translate(
+    container: &[u8],
+    host_shader: fn(&[u8]) -> Result<larp_shader::emit::HostShader, String>,
+) -> Result<Translated, String> {
     use larp_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -407,11 +477,7 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
         Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
-    } else {
-        crate::shader_cache::host_shader(container)?
-    };
+    let host = host_shader(container)?;
     Ok(native_half(host, programs))
 }
 

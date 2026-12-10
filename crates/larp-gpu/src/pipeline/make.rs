@@ -148,9 +148,34 @@ impl Pending {
             return;
         }
         let host = || match &self.base {
-            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+            None => {
+                // A compute program that reads constant buffers
+                // (`super::constant_buffers`): its pipeline is made so, or, compared, made
+                // a second time so (`HostPipeline::compared`).
+                // (Nothing to make or compare where the program has no such translation;
+                // and not where it has a second version of its code to compare
+                // (`LARP_SHADER_AB`), which is made for the plain translation's bindings.)
+                let constant = matches!(&self.shaders[..], [cs] if cs.stage == "compute"
+                    && super::constant_buffers(&cs.hash)
+                    && crate::shader_replace::second(&cs.hash).is_none()
+                    && cs.constant_translated().is_some());
+                let compared = super::constant_buffers_compared().filter(|_| constant);
+                let with = constant && compared.is_none();
+                let mut made = HostPipeline::new(&self.shaders, self.graphics.as_deref(), false, with);
+                if made.is_none() && with {
+                    tracing::warn!(shaders = ?self.shaders, "constant buffers: no host pipeline with them, made without");
+                    made = HostPipeline::new(&self.shaders, self.graphics.as_deref(), false, false);
+                }
+                if let (Some(p), Some(with)) = (&mut made, compared) {
+                    p.alt = HostPipeline::new(&self.shaders, None, false, with).map(Box::new);
+                    if let Some(alt) = &mut p.alt {
+                        alt.is_alt = true;
+                    }
+                }
+                made
+            }
             Some(base) => {
-                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
+                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true, false);
                 if let Some(p) = &made {
                     tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
                     #[cfg(feature = "diagnostics")]
