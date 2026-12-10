@@ -193,6 +193,36 @@ pub fn open() -> Result<(), String> {
     FOLDER.get_or_init(|| folder().and_then(|dir| read(&dir))).as_ref().map(|_| ()).map_err(Clone::clone)
 }
 
+/// A second version of compute program `hash` to compare with the first in one run
+/// (`LARP_SHADER_AB=<folder>` of `<hash>.compute.dxil` files, read once): the host pipeline is
+/// made of both, `crate::draw` binds the second on odd frames, and the card's time
+/// (`LARP_CARD_TIMES`) is summed apart under the program's name with " [B]".
+// ponytail: compute only, and the file's bindings are not checked against the translation's
+// (the files are edits of the translation's own code); graphics stages and the check when
+// a comparison needs them.
+pub(crate) fn second(hash: &str) -> Option<&'static [u8]> {
+    static FILES: OnceLock<HashMap<String, Vec<u8>>> = OnceLock::new();
+    let files = FILES.get_or_init(|| {
+        let mut files = HashMap::new();
+        let Some(dir) = std::env::var_os("LARP_SHADER_AB") else { return files };
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(hash) = name.strip_suffix(".compute.dxil") else { continue };
+            match std::fs::read(entry.path()) {
+                Ok(mut bytes) if bytes.len() >= 20 && Container::parse(&bytes).is_ok() => {
+                    let digest = larp_shader::emit::container_digest(&bytes);
+                    bytes[4..20].copy_from_slice(&digest);
+                    files.insert(hash.to_owned(), bytes);
+                }
+                _ => tracing::warn!(file = name, "second shader versions (LARP_SHADER_AB): not a container, left out"),
+            }
+        }
+        tracing::info!(folder = ?dir, programs = files.len(), "second shader versions (LARP_SHADER_AB): bound on odd frames");
+        files
+    });
+    files.get(hash).map(Vec::as_slice)
+}
+
 /// The usable files, read by [`open`] at the start.
 fn files() -> &'static HashMap<(String, &'static str), File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")

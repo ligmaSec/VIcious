@@ -225,6 +225,7 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 | `LARP_MESH_EDGE_FLAGS` (env/ini: `MESH_EDGE_FLAGS` / `mesh_edge_flags`) | `0` | Set `1` to strip mesh-shader primitive edge flags before indexing. *(Shader-cache key.)* |
 | `LARP_SHADER_OPT` (env/ini: `SHADER_OPT` / `shader_opt`) | all passes | Control translator optimization passes. *(Shader-cache key.)* |
 | `LARP_SHADER_REPLACE` | `<exe>/shader-replace` or `../../shader-replace` | Override directory containing compiled `.dxil` replacement shaders. |
+| `LARP_SHADER_AB` | unset | Directory of `<hash>.compute.dxil` second versions of compute programs: each is bound on odd frames in place of the program's own code, and `LARP_CARD_TIMES` reports it apart with ` [B]` after the name (for comparing two versions of a shader in one run). |
 | `LARP_SHADER_SAVE` | unset | Directory to dump raw `.cdxil` and translated `.dxil` shaders by hash. |
 | `LARP_SKIP_PIPELINES` | unset | Skip pre-warming listed pipeline hashes. |
 | `LARP_WORKER_STACK_MB` | `64` under Wine, else system default | Stack reservation size in MiB for pipeline compilation worker threads (`0` uses the system default; capped at `1024`). |

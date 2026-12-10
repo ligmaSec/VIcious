@@ -521,6 +521,9 @@ pub(crate) struct HostPipeline {
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
     pub(crate) pso: ID3D12PipelineState,
+    /// The pipeline of the program's second version (`crate::shader_replace::second`), bound
+    /// on odd frames.
+    pub(crate) second: Option<ID3D12PipelineState>,
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
@@ -547,7 +550,8 @@ pub(crate) struct HostPipeline {
     pub(crate) quad_stage: bool,
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
-    pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// The second entry is the second version's.
+    pub(crate) card_name: [std::sync::OnceLock<&'static str>; 2],
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -851,10 +855,27 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let second = compute.and_then(|cs| crate::shader_replace::second(&cs.hash)).and_then(|bytes| {
+                let cs = D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
+                let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    // SAFETY: a borrowed pointer the description never releases.
+                    pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                    CS: cs,
+                    ..Default::default()
+                };
+                let name = super::blobs::name("compute", &root_blob, &[&code_bytes(&cs)], "");
+                // SAFETY: the description points at live data; the cached blob outlives the call.
+                super::blobs::pipeline(&name, "compute", |cached| unsafe {
+                    host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+                })
+                .inspect_err(|e| tracing::warn!(error = %e, ?shaders, "second shader version: host pipeline refused"))
+                .ok()
+            });
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
                 pso,
+                second,
                 root,
                 stages: bound,
                 name: format!("{shaders:?}"),
@@ -865,7 +886,7 @@ impl HostPipeline {
                 samples: 1,
                 sample_mask: u32::MAX,
                 quad_stage: false,
-                card_name: std::sync::OnceLock::new(),
+                card_name: Default::default(),
             });
         }
         let Some(g) = g else {
@@ -917,6 +938,7 @@ impl HostPipeline {
                 compute: false,
                 mesh: true,
                 pso,
+                second: None,
                 root,
                 stages: bound,
                 name: format!("{shaders:?}"),
@@ -927,7 +949,7 @@ impl HostPipeline {
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
-                card_name: std::sync::OnceLock::new(),
+                card_name: Default::default(),
             });
         }
 
@@ -1046,6 +1068,7 @@ impl HostPipeline {
             compute: false,
             mesh: false,
             pso,
+            second: None,
             root,
             stages: bound,
             name: format!("{shaders:?}"),
@@ -1055,7 +1078,7 @@ impl HostPipeline {
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
-            card_name: std::sync::OnceLock::new(),
+            card_name: Default::default(),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

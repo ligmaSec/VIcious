@@ -3110,8 +3110,11 @@ impl State {
         if list.pass_state_left() {
             self.set_again(list);
         }
+        // The program's second version on odd frames (`crate::shader_replace::second`).
+        let second = p.second.as_ref().filter(|_| crate::queue::presented() & 1 == 1);
+        let pso = second.unwrap_or(&p.pso);
         if compute || crate::cardzones::draws_by_pipeline() {
-            crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
+            crate::cardzones::mark(list, pso.as_raw() as u64, || crate::cardzones::pipeline(p, second.is_some()));
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
         }
@@ -3157,13 +3160,13 @@ impl State {
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        if self.host_pipeline != pso.as_raw() as usize {
             // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
-            self.host_pipeline = p.pso.as_raw() as usize;
+            unsafe { l.SetPipelineState(pso) };
+            self.host_pipeline = pso.as_raw() as usize;
             list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
+            list.keep(pso);
             list.keep(&p.root);
         }
         for stage in &p.stages {
