@@ -233,6 +233,9 @@ pub(crate) mod flags {
     pub const ROVS: u64 = 1 << 18;
     pub const RESOURCE_HEAP: u64 = 1 << 30;
     pub const SAMPLER_HEAP: u64 = 1 << 31;
+    /// Native 16-bit types (`LARP_NATIVE_F16`): LowPrecisionPresent and
+    /// UseNativeLowPrecision.
+    pub const NATIVE_LOW_PRECISION: u64 = 1 << 5 | 1 << 23;
 }
 
 pub(crate) struct Types {
@@ -846,12 +849,14 @@ impl Shader {
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
                 (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
+                (flags::NATIVE_LOW_PRECISION, used.native16),
             ] {
                 if !used {
                     self.flags &= !flag;
                 }
             }
         }
+        self.m.native16 = self.flags & flags::NATIVE_LOW_PRECISION != 0;
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -1209,6 +1214,9 @@ impl Shader {
         }
         if self.flags & flags::RAYTRACING_TIER_1_1 != 0 {
             features |= 0x10_0000;
+        }
+        if self.flags & flags::NATIVE_LOW_PRECISION != 0 {
+            features |= 0x4_0000;
         }
         let sfi0 = features.to_le_bytes();
         let isg1 = container::signature(&self.inputs, true);

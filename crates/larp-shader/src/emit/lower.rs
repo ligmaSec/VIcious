@@ -2634,6 +2634,31 @@ fn packed_half(
     })
 }
 
+/// `LARP_NATIVE_F16` on a host with native 16-bit shader operations ([`set_host_native16`]):
+/// console 16-bit float results rounded by the host's own conversion to half
+/// ([`Lower::f16_native`], native 16-bit types in the module) instead of on the bits; the same
+/// results but NaN payloads, a fraction of the instructions. By default on hosts that are not
+/// AMD (checked on NVIDIA only: an AMD host's conversion may round toward zero); `0|1`
+/// overrides.
+pub fn native_f16() -> bool {
+    static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let wanted = *ON.get_or_init(|| match std::env::var("LARP_NATIVE_F16").ok().as_deref().map(str::trim) {
+        Some("0") => Some(false),
+        Some("1") => Some(true),
+        _ => None,
+    });
+    HOST_NATIVE16.load(std::sync::atomic::Ordering::Relaxed)
+        && wanted.unwrap_or_else(|| !HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+static HOST_NATIVE16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host device runs native 16-bit shader operations
+/// (`D3D12_OPTIONS4.Native16BitShaderOpsSupported`); without them [`native_f16`] is off.
+pub fn set_host_native16(on: bool) {
+    HOST_NATIVE16.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// `LARP_PACKED_HALVES` (on unless `0`): a console parameter that packs two 16-bit rows per dword travels
 /// from the vertex or mesh program to the pixel program as the console's own dwords, in one
 /// flat (constant) 32-bit element at the parameter's first register, and the pixel program
@@ -5545,6 +5570,9 @@ impl<'a> Lower<'a> {
     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+        if native_f16() {
+            return self.f16_native(f, rtz);
+        }
         let c = self.cur;
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -5614,6 +5642,34 @@ impl<'a> Lower<'a> {
         let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
         let r = self.s.m.select(c, is_nan, nan, r);
         self.s.m.bin(c, Bin::Or, r, sign)
+    }
+
+    /// [`Self::f16_bits`] by the host's `fptrunc` to half (`LARP_NATIVE_F16`, [`native_f16`]):
+    /// the same bits but a NaN's (NVIDIA's gives 0x7FFF). Toward zero on the bits: where the
+    /// half is larger in magnitude than `f` (not a NaN), one step toward zero. (Compared on
+    /// the bits: a float compare of `fpext(fptrunc x)` with `x` the driver may fold.)
+    fn f16_native(&mut self, f: V, rtz: bool) -> V {
+        let c = self.cur;
+        self.s.flags |= flags::NATIVE_LOW_PRECISION;
+        let (half, i16t, i32t) = (self.s.m.half(), self.s.m.int(16), self.s.t.i32);
+        let f = if self.s.m.type_of(f) == self.s.t.f32 { f } else { self.as_float(f) };
+        let h = self.s.m.cast(c, Cast::FpTrunc, f, half);
+        let hb = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+        let hb = self.s.m.cast(c, Cast::ZExt, hb, i32t);
+        if !rtz {
+            return hb;
+        }
+        let back = self.s.m.cast(c, Cast::FpExt, h, self.s.t.f32);
+        let back = self.as_int(back);
+        let x = self.as_int(f);
+        let m = self.s.m.i32(0x7FFF_FFFF);
+        let (ax, aback) = (self.s.m.bin(c, Bin::And, x, m), self.s.m.bin(c, Bin::And, back, m));
+        let infinity = self.s.m.i32(0x7F80_0000);
+        let not_nan = self.s.m.cmp(c, pred::IULE, ax, infinity);
+        let above = self.s.m.cmp(c, pred::IUGT, aback, ax);
+        let step = self.s.m.bin(c, Bin::And, not_nan, above);
+        let step = self.s.m.cast(c, Cast::ZExt, step, i32t);
+        self.s.m.bin(c, Bin::Sub, hb, step)
     }
 
     /// `(a >> off[4:0]) & ((1 << width) - 1)`, sign-extended from the field's
