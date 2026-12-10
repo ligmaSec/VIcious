@@ -73,6 +73,7 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 | `--check` | Only report whether an update is waiting (exit `0` up to date, `10` update waiting). |
 | `--no-build` | Update the source only. |
 | `--rebuild` | Build even when `larp.exe` already matches. |
+| `NO_COLOR` | Set to any non-empty value for output without colour. On a terminal the output is coloured, long text is wrapped to the window and lists are chosen from with the arrow keys; output that goes to a pipe or a file, or to a `TERM=dumb` terminal, is plain text with numbered lists. |
 | `LARP_UPDATE_RID` / `LARP_UPDATE_NID` / `LARP_UPDATE_URL` | Radicle repository id, delegate whose copy of a test branch is used, and the git fallback URL (default `https://iris.radicle.network/<RID>.git`). |
 
 ---
