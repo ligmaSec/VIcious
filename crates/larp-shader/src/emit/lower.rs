@@ -488,8 +488,9 @@ struct Lower<'a> {
     /// The branches of `ask` where each console wave of the group answers for itself
     /// ([`Self::gone`]).
     wavewise: &'a HashSet<usize>,
-    /// The first of the LDS dwords the host waves of a group answer through, one each.
-    gone_slot: Option<u32>,
+    /// Base LDS dword for `gone` group answers and whether per-wave slot indexing is sound
+    /// (`true`: `group / wave` wave-aligned dwords; `false`: 1 shared atomic dword).
+    gone_slot: Option<(u32, bool)>,
     /// This thread's dword of those (made in the entry block).
     gone_own: Option<V>,
     /// Per IR block: every lane runs it ([`all_lane_blocks`]); with `left` only.
@@ -3161,7 +3162,7 @@ impl<'a> Lower<'a> {
         // by hash: the blocks every lane runs are those the whole console wave reaches together
         let mut alike: Option<super::alike::Alike> = None;
         let mut batch_slots: Option<(u32, u32)> = None;
-        let mut gone_slot: Option<u32> = None;
+        let mut gone_slot: Option<(u32, bool)> = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
@@ -3191,7 +3192,9 @@ impl<'a> Lower<'a> {
             let mut wave = if x.native.wave64 { 64 } else { 32 };
             let group = cs.threads.iter().product::<u32>();
             let one_wave = group <= wave;
-            let needs_gone = group > 32 && crate::ir::gone_on() && !crate::ir::left(p).is_empty();
+            let needs_gone = group > host_min_wave().min(32)
+                && crate::ir::gone_on()
+                && !crate::ir::left(p).is_empty();
             // A host whose waves are at most 32 lanes (NVIDIA, Intel Arc) refuses `WaveSize(64)`. A console
             // wave64 program whose cross-lane code stays inside 32-lane halves – DPP rows,
             // `ds_swizzle`, `v_permlane16` / `v_permlanex16`, which the ISA confines there – runs
@@ -3331,13 +3334,18 @@ impl<'a> Lower<'a> {
                 halves = Some(s.lds_dwords);
                 s.lds_dwords += 1;
             }
-            // a stripped form: one dword per host wave of a group, for the waves to say
-            // together whether a lane is left at a branch the form left out (`gone`)
-            if needs_gone {
-                gone_slot = Some(s.lds_dwords);
-                s.lds_dwords += group.div_ceil(wave);
-            }
             let max_wave = HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed);
+            // a stripped form: one dword per host wave of a group when the group is a
+            // multiple of the enforced host wave size (so `flat_group()` guarantees full,
+            // wave-aligned subgroups), or one shared atomic dword when the group size is
+            // not wave-aligned (where hardware/Vulkan may form partial or 2D subgroups
+            // whose count and flat-id ranges do not match `console_thread() >> log2(wave)`).
+            let gone_wave_ok = max_wave == 0 || wave <= max_wave;
+            if needs_gone {
+                let per_wave = group.is_multiple_of(wave) && gone_wave_ok;
+                gone_slot = Some((s.lds_dwords, per_wave));
+                s.lds_dwords += if per_wave { group / wave } else { 1 };
+            }
             // Sub-32-lane hosts (e.g., Intel Arc Alchemist min=8 / Battlemage min=16) may
             // compile unset compute shaders at SIMD8/SIMD16, splitting a 32-lane console
             // wave across multiple subgroups without barriers. Enforce `WaveSize(32)` when
@@ -3347,7 +3355,11 @@ impl<'a> Lower<'a> {
                 && s.lds_dwords > 0
                 && host_min_wave() < 32
                 && (max_wave == 0 || max_wave >= 32);
-            if console_lanes || one_wave && orig_lds > 0 || gone_slot.is_some() || sub_32_lds {
+            if console_lanes
+                || one_wave && orig_lds > 0
+                || (gone_slot.is_some() && gone_wave_ok)
+                || sub_32_lds
+            {
                 s.wave_size = Some(wave);
             }
         }
@@ -6477,57 +6489,74 @@ impl<'a> Lower<'a> {
         // LDS round-trip is needed when `console` holds.
         let console = group > 64 && group.is_multiple_of(64) && (ends || self.wavewise.contains(&site));
         if self.ask.contains(&site)
-            && let Some(slot) = self.gone_slot
-            && !(wave_bits == 64 && console)
+            && let Some((slot, per_wave)) = self.gone_slot
+            && !(per_wave && wave_bits == 64 && console)
         {
             if !whole {
                 need(site);
                 return Err("a branch left out before a meeting where not every lane runs");
             }
-            let own = match self.gone_own {
-                Some(v) => v,
-                None => {
-                    // (host waves of `wave_bits` hold threads `wave_bits*k..` of the group)
-                    let e = self.s.entry;
-                    let thread = self.console_thread();
-                    let shift = self.s.m.i32(wave_bits.trailing_zeros());
-                    let wave = self.s.m.bin(e, Bin::LShr, thread, shift);
-                    let base = self.s.m.i32(slot);
-                    let v = self.s.m.bin(e, Bin::Add, base, wave);
-                    self.gone_own = Some(v);
-                    v
-                }
-            };
             let i32t = self.s.t.i32;
             let lds = self.s.lds();
             let mine = self.s.m.cast(at, Cast::ZExt, some, i32t);
-            let ptr = self.s.m.element(at, lds, own);
-            self.s.m.store(at, ptr, mine);
-            self.group_sync(at);
-            let mut all = self.s.m.i32(0);
-            if console {
-                // (the console wave's host waves are 2c and 2c + 1)
-                let base = self.s.m.i32(slot);
-                let wave = self.s.m.bin(at, Bin::Sub, own, base);
-                let one = self.s.m.i32(1);
-                let other = self.s.m.bin(at, Bin::Xor, wave, one);
-                let other = self.s.m.bin(at, Bin::Add, base, other);
-                for k in [own, other] {
-                    let ptr = self.s.m.element(at, lds, k);
-                    let x = self.s.m.load(at, ptr);
-                    all = self.s.m.bin(at, Bin::Or, all, x);
-                }
-            } else {
-                for w in 0..group.div_ceil(wave_bits) {
-                    let k = self.s.m.i32(slot + w);
-                    let ptr = self.s.m.element(at, lds, k);
-                    let x = self.s.m.load(at, ptr);
-                    all = self.s.m.bin(at, Bin::Or, all, x);
-                }
-            }
-            // the dwords are written again only after every thread read them
-            self.group_sync(at);
             let z = self.s.m.i32(0);
+            let all = if per_wave {
+                let own = match self.gone_own {
+                    Some(v) => v,
+                    None => {
+                        // (host waves of `wave_bits` hold threads `wave_bits*k..` of the group)
+                        let e = self.s.entry;
+                        let thread = self.console_thread();
+                        let shift = self.s.m.i32(wave_bits.trailing_zeros());
+                        let wave = self.s.m.bin(e, Bin::LShr, thread, shift);
+                        let base = self.s.m.i32(slot);
+                        let v = self.s.m.bin(e, Bin::Add, base, wave);
+                        self.gone_own = Some(v);
+                        v
+                    }
+                };
+                let ptr = self.s.m.element(at, lds, own);
+                self.s.m.store(at, ptr, mine);
+                self.group_sync(at);
+                let mut all = z;
+                if console {
+                    // (the console wave's host waves are 2c and 2c + 1)
+                    let base = self.s.m.i32(slot);
+                    let wave = self.s.m.bin(at, Bin::Sub, own, base);
+                    let one = self.s.m.i32(1);
+                    let other = self.s.m.bin(at, Bin::Xor, wave, one);
+                    let other = self.s.m.bin(at, Bin::Add, base, other);
+                    for k in [own, other] {
+                        let ptr = self.s.m.element(at, lds, k);
+                        let x = self.s.m.load(at, ptr);
+                        all = self.s.m.bin(at, Bin::Or, all, x);
+                    }
+                } else {
+                    for w in 0..(group / wave_bits) {
+                        let k = self.s.m.i32(slot + w);
+                        let ptr = self.s.m.element(at, lds, k);
+                        let x = self.s.m.load(at, ptr);
+                        all = self.s.m.bin(at, Bin::Or, all, x);
+                    }
+                }
+                // the dwords are written again only after every thread read them
+                self.group_sync(at);
+                all
+            } else {
+                // Non-wave-aligned group size: hardware/Vulkan cannot guarantee full,
+                // wave-aligned subgroups or an exact subgroup count, so reduce across the
+                // group through one shared LDS dword with atomics instead of indexing by wave.
+                let k = self.s.m.i32(slot);
+                let ptr = self.s.m.element(at, lds, k);
+                self.s.m.atomic(at, Rmw::And, ptr, z);
+                self.group_sync(at);
+                self.s.m.atomic(at, Rmw::Or, ptr, mine);
+                self.group_sync(at);
+                let all = self.s.m.load(at, ptr);
+                // the dword is cleared again only after every thread read it
+                self.group_sync(at);
+                all
+            };
             some = self.s.m.cmp(at, pred::NE, all, z);
         }
         let mut gone = self.s.m.bin(at, Bin::Xor, some, t);
@@ -16692,9 +16721,9 @@ mod gone_wave_size_tests {
             );
         }
 
-        // For 96 threads (not a multiple of 64, so `gone()` sums every host wave's
-        // LDS dword), Wave64 allocates 2 dwords (`96.div_ceil(64)`) vs 3 on Wave32
-        // (`96.div_ceil(32)`), producing strictly fewer LDS load records.
+        // For 96 threads: Wave32 is wave-aligned (96 % 32 == 0) and uses 3 per-wave LDS
+        // dwords; Wave64 is NOT wave-aligned (96 % 64 != 0) and uses the 1-dword atomic
+        // group reduction (atomicAnd + atomicOr + 1 load) instead of wave-width indexing.
         let loads = |dxil: &[u8]| {
             let mut n = 0usize;
             super::dxil_records(dxil, |blk, code, _| {
@@ -16703,12 +16732,108 @@ mod gone_wave_size_tests {
             });
             n
         };
+        let atomic_ops = |dxil: &[u8]| {
+            let mut ops = Vec::new();
+            super::dxil_records(dxil, |blk, code, rec| {
+                // FUNCTION_BLOCK (12), FUNC_CODE_INST_ATOMICRMW (38), ops[2] = Rmw op
+                if blk == Some(12) && code == 38 && rec.len() >= 3 {
+                    ops.push(rec[2]);
+                }
+            });
+            ops
+        };
         let w32 = super::with_forced_wave32(|| lower_stripped_cs([96, 1, 1], true));
         let w64 = lower_stripped_cs([96, 1, 1], true);
         assert_eq!(w32.wave_size, Some(32));
         assert_eq!(w64.wave_size, Some(64));
         assert_eq!(loads(&w32.dxil), 3, "Wave32 gone_slot loads 96/32 = 3 dwords");
-        assert_eq!(loads(&w64.dxil), 2, "Wave64 gone_slot loads ceil(96/64) = 2 dwords");
+        assert_eq!(loads(&w64.dxil), 1, "Wave64 non-aligned gone_slot loads 1 atomic dword");
+        assert_eq!(
+            atomic_ops(&w64.dxil),
+            vec![super::Rmw::And as u64, super::Rmw::Or as u64],
+            "Wave64 non-aligned gone_slot must reduce via atomicAnd + atomicOr"
+        );
+    }
+
+    #[test]
+    fn gone_slot_non_wave_aligned_groups_use_atomic_reduction() {
+        let loads = |dxil: &[u8]| {
+            let mut n = 0usize;
+            super::dxil_records(dxil, |blk, code, _| {
+                n += usize::from(blk == Some(12) && code == 20);
+            });
+            n
+        };
+        let atomic_ops = |dxil: &[u8]| {
+            let mut ops = Vec::new();
+            super::dxil_records(dxil, |blk, code, rec| {
+                if blk == Some(12) && code == 38 && rec.len() >= 3 {
+                    ops.push(rec[2]);
+                }
+            });
+            ops
+        };
+
+        // Non-multiple-of-wave group sizes (both 1D and 2D, and < 64 on Wave64):
+        // must NOT assume wave-aligned subgroups or wave-indexed LDS slots.
+        for threads in [[48, 1, 1], [6, 8, 1], [100, 1, 1], [10, 10, 1]] {
+            for wave64 in [false, true] {
+                let w32 = super::with_forced_wave32(|| lower_stripped_cs(threads, wave64));
+                assert_eq!(w32.wave_size, Some(32), "threads={threads:?} wave64={wave64}");
+                assert_eq!(
+                    loads(&w32.dxil),
+                    1,
+                    "non-aligned Wave32 threads={threads:?} wave64={wave64} must load 1 shared dword"
+                );
+                assert_eq!(
+                    atomic_ops(&w32.dxil),
+                    vec![super::Rmw::And as u64, super::Rmw::Or as u64],
+                    "non-aligned Wave32 threads={threads:?} wave64={wave64} must use atomicAnd + atomicOr without wave_base"
+                );
+
+                if wave64 {
+                    let w64 = lower_stripped_cs(threads, true);
+                    assert_eq!(w64.wave_size, Some(64), "threads={threads:?}");
+                    assert_eq!(
+                        loads(&w64.dxil),
+                        1,
+                        "non-aligned Wave64 threads={threads:?} must load 1 shared dword"
+                    );
+                    assert_eq!(
+                        atomic_ops(&w64.dxil),
+                        vec![super::Rmw::And as u64, super::Rmw::Or as u64],
+                        "non-aligned Wave64 threads={threads:?} must use atomicAnd + atomicOr"
+                    );
+                }
+            }
+        }
+
+        // Sub-32 group (24 threads): on default 32-lane hosts, 1 wave covers the group
+        // (no gone_slot); on sub-32-lane hosts (min=8/16), must allocate atomic gone_slot
+        // so SIMD8/16 subgroups cannot diverge across the barrier.
+        let default_24 = lower_stripped_cs([24, 1, 1], false);
+        assert_eq!(default_24.wave_size, None);
+        assert_eq!(loads(&default_24.dxil), 0);
+        assert!(atomic_ops(&default_24.dxil).is_empty());
+
+        struct RestoreMin(u32);
+        impl Drop for RestoreMin {
+            fn drop(&mut self) {
+                super::OVERRIDE_MIN_WAVE.set(self.0);
+            }
+        }
+        for min_lanes in [8u32, 16u32] {
+            let _restore =
+                RestoreMin(super::OVERRIDE_MIN_WAVE.replace(super::normalize_min_wave(min_lanes)));
+            let sub_24 = lower_stripped_cs([24, 1, 1], false);
+            assert_eq!(sub_24.wave_size, Some(32), "min_lanes={min_lanes}");
+            assert_eq!(loads(&sub_24.dxil), 1, "min_lanes={min_lanes}");
+            assert_eq!(
+                atomic_ops(&sub_24.dxil),
+                vec![super::Rmw::And as u64, super::Rmw::Or as u64],
+                "min_lanes={min_lanes} sub-32 group must use atomic gone_slot"
+            );
+        }
     }
 }
 
