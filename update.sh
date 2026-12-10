@@ -3,21 +3,35 @@
 # or packs the logs of the last play session for a bug report.
 # Without arguments it shows a menu, and opens a terminal for it when started from a file manager.
 
-usage="usage: ./update.sh [--yes | --check | --no-build | --rebuild] [--switch [BRANCH] | --list-branches]
-       ./update.sh --pack-logs [--sessions N] [--dir DIR] [--out DIR]
-  --yes            update and build without the menu
-  --check          only report whether an update is waiting (exit 10 if one is)
-  --no-build       update without building
-  --rebuild        update and build even if larp.exe is already current
-  --list-branches  list the branches you can switch to, with what each is for
-  --switch         choose a branch to switch to from a numbered list
-  --switch BRANCH  switch to BRANCH (main, or a test branch such as xid109-rt), update it and build it
-  --pack-logs      pack the logs of the last play session, crash reports and a system summary for a bug
-                   report, with your user name, host name and other identifiers replaced
-    --sessions N   include the last N play sessions (default 1)
-    --dir DIR      the folder the game was started from, holding logs/, data/ and options.ini
-                   (default: this folder)
-    --out DIR      where to write the report (default: DIR/logs)"
+usage="Updates this checkout to the newest published larp and builds it, switches it to a test branch,
+or packs logs for a bug report.
+
+Usage:
+  ./update.sh                    show a menu
+  ./update.sh ACTION [OPTION]    do one thing without the menu
+
+Actions:
+  --yes              update and build
+  --check            only report whether an update is waiting (exit 10 if one is)
+  --no-build         update without building
+  --rebuild          update and build even if larp.exe is already current
+  --list-branches    list the branches you can switch to, with what each is for
+  --switch           choose a branch to switch to from a list
+  --switch BRANCH    switch to BRANCH (main, or a test branch such as xid109-rt), update it and
+                     build it; --no-build and --rebuild go with it
+  --pack-logs        pack the logs of the last play session, crash reports and a system summary
+                     for a bug report, with your user name, host name and other identifiers replaced
+
+Options of --pack-logs:
+  --sessions N       include the last N play sessions (default 1)
+  --dir DIR          the folder the game was started from, holding logs/, data/ and options.ini
+                     (default: this folder)
+  --out DIR          where to write the report (default: DIR/logs)
+
+Examples:
+  ./update.sh --switch xid109-rt          try the test branch fix/xid109-rt
+  ./update.sh --switch main               go back to the released version
+  ./update.sh --pack-logs --sessions 2    pack the last two play sessions"
 
 # ----------------------------------- Branch list -----------------------------------
 # The branches testers can switch to with ./update.sh --switch. update.sh reads this list from
@@ -30,28 +44,368 @@ usage="usage: ./update.sh [--yes | --check | --no-build | --rebuild] [--switch [
 #   active       a published test branch that can be switched to
 #   retired      no longer tested; switching is refused and the description says where the work went
 #   unpublished  announced but not published yet; switching is refused
-# issue is a Radicle issue id, or empty. The description may hold | characters. Lines starting
+# issue is a Radicle issue id, or empty. The description may hold | characters. Start it with
+# [AMD], [NVIDIA] or [Intel] when the branch is for that maker's cards only: the list then shows
+# that as a coloured label (an update.sh from before the labels shows the tag as written). Lines starting
 # with # are comments. A line without a name and a |, or with another status, is left out with
 # a warning naming its line. Keep the two BRANCH_LIST lines as they are.
 : <<'BRANCH_LIST'
 main | stable | | The released version. Play this unless a maintainer asked you to test a branch.
 experimental | active | | A community performance and fidelity patch (Radicle patch 8818936), minus the four changes its review held back: faster GPU barriers, shader translation and ray-traced replacement shaders, an HDR fix for DLSS frame generation, steadier play on cards with little VRAM. Run in game by its author on NVIDIA only; AMD and Intel reports wanted.
 experimental-plus | active | | experimental plus the four held-back changes of patch 8818936 (VRAM ticket counter and narrower barriers for card copy checks, fast-trace ray-tracing structure builds, cached ray-tracing heap checks, DLSS reactive mask). Review found possible GPU faults and stale reads in these; try it only if experimental runs well for you.
-fix/chapter3-gpu-faults | active | | AMD cards: GPU faults in a Chapter 3 mission. Pixel shaders read descriptor heap indices from the first live lane on every AMD card, not only RDNA 2, and the translator recognises more waterfall loops.
-fix/xid109-rt | active | 4248f7b | NVIDIA under Wine: the Xid 109 hang at a mission stage. Ray-tracing structures that take updates are kept whole, and one barrier separates the position copies from the builds.
-nvidia-test | retired | 7ff20a8 | Merged into main: its exact wave32 forms of the shadow and reflection passes are on main.
-fix/nvidia-cache-v4 | retired | | Merged into main (025212c): NVIDIA's shader cache is kept in the format that indexes past 4 GiB.
+fix/chapter3-gpu-faults | active | | [AMD] GPU faults in a Chapter 3 mission. Pixel shaders read descriptor heap indices from the first live lane on every AMD card, not only RDNA 2, and the translator recognises more waterfall loops.
+fix/xid109-rt | active | 4248f7b | [NVIDIA] The Xid 109 hang at a mission stage under Wine. Ray-tracing structures that take updates are kept whole, and one barrier separates the position copies from the builds.
+nvidia-test | retired | 7ff20a8 | [NVIDIA] Merged into main: its exact wave32 forms of the shadow and reflection passes are on main.
+fix/nvidia-cache-v4 | retired | | [NVIDIA] Merged into main (025212c): NVIDIA's shader cache is kept in the format that indexes past 4 GiB.
 BRANCH_LIST
 # --------------------------------- End of branch list ---------------------------------
 
-# Everything runs inside main so a pull that replaces this file cannot affect the running script.
+# -------------------------------------- Look --------------------------------------
+# Colour, symbols, the spinner and the arrow-key lists are for a terminal only. Output that goes
+# to a pipe or a file, and TERM=dumb, get plain lines, so scripts and logs read it as text.
+# NO_COLOR takes the colour away and keeps the rest.
+ui_live=0 ui_keys=0 ui_cols=80 ui_rows=24 text_width=96 busy_pid="" cursor_hidden=0 pack_work="" menu_mode=0
+pick_title="" pick_foot="" tty_saved=""
+# The exit status that takes the menu back to its list: the branch list was left without a choice.
+menu_again=113
+bold="" dim="" off="" red="" green="" blue="" magenta="" cyan="" yellow=""
+sym_ok="" sym_head="" sym_point=">" sym_arrow="->" sym_dots="..." sym_sep="-" sym_keys="Up/Down" spin='|/-\'
+
+ui_setup() {
+  if ! [ -t 1 ] || ! [ -t 2 ] || [ "${TERM:-dumb}" = dumb ]; then
+    return 0
+  fi
+  ui_live=1
+  [ ! -t 0 ] || ui_keys=1
+  ui_size
+  # Only the eight basic colours, which every theme, light or dark, keeps readable.
+  if [ -z "${NO_COLOR:-}" ]; then
+    bold=$'\e[1m' dim=$'\e[2m' off=$'\e[0m' red=$'\e[31m' green=$'\e[32m' yellow=$'\e[33m'
+    blue=$'\e[34m' magenta=$'\e[35m' cyan=$'\e[36m'
+  fi
+  sym_head="==> "
+  case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+    *[Uu][Tt][Ff]8*|*[Uu][Tt][Ff]-8*)
+      # The kernel's own console has no font for these.
+      if [ "$TERM" != linux ]; then
+        sym_ok="✓ " sym_head="▸ " sym_point="▸" sym_arrow="→" sym_dots="…" sym_sep="·" sym_keys="↑↓"
+        spin="⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+      fi
+      ;;
+  esac
+}
+
+# Measures the terminal. A terminal that does not say, or says 0 by 0, counts as 24 by 80.
+ui_size() {
+  local size rows="" cols=""
+  size="$(stty size <&2 2>/dev/null)" || size=""
+  read -r rows cols <<< "$size" || true
+  case "$rows" in ''|*[!0-9]*) rows=0 ;; esac
+  case "$cols" in ''|*[!0-9]*) cols=0 ;; esac
+  if [ "$rows" -gt 0 ] && [ "$cols" -gt 0 ]; then
+    ui_rows=$((10#$rows)) ui_cols=$((10#$cols))
+  fi
+  # Long text is easier to read in a column than across a wide window.
+  text_width=$((ui_cols > 97 ? 96 : ui_cols - 1))
+  [ "$text_width" -ge 20 ] || text_width=20
+}
+
+# Runs when the script, or the part of it the menu started, ends, however it ends.
+cleanup() {
+  # With the terminal gone a line here can fail to print; the rest still has to run.
+  set +e
+  busy_end
+  tty_restore
+  [ "$cursor_hidden" = 0 ] || printf '\e[?25h' >&2
+  [ -z "$pack_work" ] || rm -rf -- "$pack_work"
+}
+
+# Puts the terminal back as pick found it.
+tty_restore() {
+  [ -z "$tty_saved" ] || stty "$tty_saved" 2>/dev/null || true
+  tty_saved=""
+}
+
+# error:, warning: and note: lines, with the label coloured.
+err() {
+  busy_end
+  printf '%s\n' "${bold}${red}error:${off} $*" >&2
+}
+warn() {
+  busy_end
+  printf '%s\n' "${bold}${yellow}warning:${off} $*" >&2
+}
+note() {
+  busy_end
+  hang "${bold}${cyan}note:${off} " 6 "$*"
+}
+# A result: $1 after a green tick, then $2 (where it was checked, how long it took) dim.
+ok() {
+  busy_end
+  printf '%s\n' "${bold}${green}${sym_ok}${off}${bold}$1${off}${2:+ ${dim}$2${off}}"
+}
+# A line that leads into what follows: $1 bold, then $2 dim.
+headline() {
+  busy_end
+  printf '%s\n' "${bold}$1${off}${2:+ ${dim}$2${off}}"
+}
+# The heading of a step.
+step() {
+  busy_end
+  printf '\n%s\n' "${bold}${cyan}${sym_head}${off}${bold}$1${off}"
+}
+# A line that belongs to the one above it.
+info() {
+  busy_end
+  hang "  " 2 "$*" "$dim"
+}
+# A command to run: $1 says what for, $2 is the command and $3 a remark on it.
+tip() {
+  printf '  %s %s%s\n' "$1" "${bold}$2${off}" "${3:+ ${dim}$3${off}}"
+}
+
+# Splits the text $2 at its spaces into lines of at most $1 characters, into the array wrapped.
+wrap() {
+  local width="$1" word line="" words=()
+  wrapped=()
+  read -ra words <<< "$2" || true
+  for word in "${words[@]}"; do
+    if [ -z "$line" ]; then
+      line="$word"
+    elif [ $((${#line} + 1 + ${#word})) -le "$width" ]; then
+      line+=" $word"
+    else
+      wrapped+=("$line")
+      line="$word"
+    fi
+  done
+  [ -z "$line" ] || wrapped+=("$line")
+}
+
+# Prints the text $3 after the label $1, which takes $2 columns with the space that ends it. On a
+# terminal the text is wrapped at its spaces, and the lines after the first start under the first.
+# $4 is a colour for the text.
+hang() {
+  local label="$1" pad line
+  printf -v pad '%*s' "$2" ''
+  if [ "$ui_live" = 1 ]; then
+    wrap $((text_width - $2)) "$3"
+  else
+    wrapped=("$3")
+  fi
+  for line in "${wrapped[@]}"; do
+    printf '%s%s\n' "$label" "${4:-}$line${4:+$off}"
+    label="$pad"
+  done
+}
+
+# Prints the text $2 indented by $1 spaces, wrapped on a terminal.
+prose() {
+  local pad
+  printf -v pad '%*s' "$1" ''
+  hang "$pad" "$1" "$2"
+}
+
+# Says that something slow has started. On a terminal it is a line with a spinner and the
+# seconds so far, which busy_end takes away again; elsewhere an ordinary line.
+busy() {
+  busy_end
+  if [ "$ui_live" != 1 ] || [ "$ui_cols" -lt 20 ]; then
+    printf '%s\n' "$1..."
+    return 0
+  fi
+  # A line that wrapped could not be taken away again.
+  local owner="$BASHPID" text="${1:0:$((ui_cols - 10))}"
+  (
+    i=0 start=$SECONDS took=""
+    # Ctrl-C does not reach a background job of a script, so this ends itself once the script is gone.
+    while kill -0 "$owner" 2>/dev/null; do
+      [ $((SECONDS - start)) -lt 3 ] || took=" ${dim}$((SECONDS - start))s${off}"
+      printf '\r\e[K%s %s%s' "${cyan}${spin:i % ${#spin}:1}${off}" "$text" "$took" >&2
+      i=$((i + 1))
+      sleep 0.1
+    done
+  ) &
+  busy_pid=$!
+}
+
+busy_end() {
+  [ -n "$busy_pid" ] || return 0
+  kill "$busy_pid" 2>/dev/null || true
+  wait "$busy_pid" 2>/dev/null || true
+  busy_pid=""
+  printf '\r\e[K' >&2
+}
+
+# Reads one key press into key: up, down, enter, back (q or Esc) or other.
+read_key() {
+  local c seq="" wait=0.05
+  # Over a slow connection the rest of an arrow key can trail behind its first byte.
+  [ -z "${SSH_CONNECTION:-}" ] || wait=0.3
+  key=other
+  if ! IFS= read -rsn1 c; then
+    key=back
+    return 0
+  fi
+  case "$c" in
+    '') key=enter ;;
+    q|Q) key=back ;;
+    k|K) key=up ;;
+    j|J) key=down ;;
+    $'\e')
+      if ! IFS= read -rsn1 -t "$wait" c; then
+        key=back
+      elif [ "$c" = '[' ] || [ "$c" = O ]; then
+        # Read to the letter or ~ that ends the sequence, so no key leaves bytes behind.
+        while IFS= read -rsn1 -t "$wait" c; do
+          seq+="$c"
+          case "$c" in [A-Za-z~]) break ;; esac
+        done
+        case "$seq" in A) key=up ;; B) key=down ;; esac
+      fi
+      ;;
+  esac
+}
+
+# Shows pick_label as a list to choose from with the arrow keys, under the heading pick_title
+# when it is set. Beside each label goes its pick_note (pick_plain is the same text without
+# colour, for measuring), under the list the description in pick_desc of the row the pointer is
+# on, when there are descriptions, and last the remark pick_foot. $1 is the row to start on, $2
+# the word for what Enter does and $3 the word for what q does. Sets picked to the chosen row,
+# or to -1 when the user left. Returns 1, with nothing drawn, when the keys cannot be read or
+# the list does not fit the terminal.
+pick() {
+  local sel="$1" n="${#pick_label[@]}" i line key out pad drawn=0 wide=0 notes=0 tall=0 long=0 extra=2
+  local keys="$sym_keys move $sym_sep Enter $2 $sym_sep q $3"
+  picked=-1
+  [ "$ui_keys" = 1 ] && [ "$n" -gt 0 ] || return 1
+  # The window may have changed size since the script started.
+  ui_size
+  for i in "${!pick_label[@]}"; do
+    [ "${#pick_label[i]}" -le "$wide" ] || wide="${#pick_label[i]}"
+    [ "${#pick_plain[i]}" -le "$notes" ] || notes="${#pick_plain[i]}"
+    wrap $((text_width - 4)) "${pick_desc[i]:-}"
+    [ "${#wrapped[@]}" -le "$tall" ] || tall="${#wrapped[@]}"
+    # A word longer than the line is not split.
+    for line in "${wrapped[@]}"; do
+      [ "${#line}" -le "$long" ] || long="${#line}"
+    done
+  done
+  # The description area keeps the height of the longest one, so the list does not jump, and
+  # has an empty line above it.
+  [ "$tall" = 0 ] || tall=$((tall + 1))
+  # Lines beside the rows and the descriptions: the key line and the empty one above it, the
+  # heading and the empty line under it, and the remark.
+  [ -z "$pick_title" ] || extra=$((extra + 2))
+  [ -z "$pick_foot" ] || extra=$((extra + 1))
+  # Moving the cursor back up only works while no line wraps and nothing scrolls away.
+  for i in $((4 + wide + 3 + notes)) $((4 + long)) "${#pick_title}" $((${#keys} + 2)) $((${#pick_foot} + 2)); do
+    [ "$i" -lt "$ui_cols" ] || return 1
+  done
+  [ $((n + tall + extra + 1)) -lt "$ui_rows" ] || return 1
+  # A key pressed between two reads would otherwise be echoed into the list and shift it.
+  tty_saved="$(stty -g 2>/dev/null)" || tty_saved=""
+  [ -z "$tty_saved" ] || stty -echo -icanon 2>/dev/null || true
+  cursor_hidden=1
+  printf '\e[?25l' >&2
+  while true; do
+    out=""
+    [ -z "$pick_title" ] || out+="${bold}${pick_title}${off}"$'\e[K\n\e[K\n'
+    for i in "${!pick_label[@]}"; do
+      printf -v pad '%*s' $((wide - ${#pick_label[i]})) ''
+      if [ "$i" = "$sel" ]; then
+        out+="  ${bold}${cyan}${sym_point}${off} ${bold}${pick_label[i]}${off}"
+      else
+        out+="    ${pick_label[i]}"
+      fi
+      out+="$pad   ${pick_note[i]}"$'\e[K\n'
+    done
+    if [ "$tall" -gt 0 ]; then
+      wrap $((text_width - 4)) "${pick_desc[sel]:-}"
+      out+=$'\e[K\n'
+      for ((i = 0; i < tall - 1; i++)); do
+        out+="    ${wrapped[i]:-}"$'\e[K\n'
+      done
+    fi
+    out+=$'\e[K\n'"  ${dim}${keys}${off}"$'\e[K\n'
+    [ -z "$pick_foot" ] || out+="  ${dim}${pick_foot}${off}"$'\e[K\n'
+    [ "$drawn" = 0 ] || printf '\e[%dA' "$drawn" >&2
+    printf '%s' "$out" >&2
+    drawn=$((n + tall + extra))
+    read_key
+    case "$key" in
+      up) [ "$sel" = 0 ] || sel=$((sel - 1)) ;;
+      down) [ "$sel" = $((n - 1)) ] || sel=$((sel + 1)) ;;
+      enter) picked="$sel"; break ;;
+      back) break ;;
+    esac
+  done
+  # The list goes away again; what was chosen is said by what comes next.
+  printf '\e[%dA\r\e[J\e[?25h' "$drawn" >&2
+  cursor_hidden=0
+  tty_restore
+}
+
+# The same choice where pick cannot draw: numbered rows and a typed number. Returns 1 for a
+# number that is not in the list.
+pick_numbered() {
+  local i reply wide=0
+  picked=-1
+  for i in "${!pick_label[@]}"; do
+    [ "${#pick_label[i]}" -le "$wide" ] || wide="${#pick_label[i]}"
+  done
+  {
+    [ -z "$pick_title" ] || headline "$pick_title"
+    for i in "${!pick_label[@]}"; do
+      printf '%3d) %s%-*s%s  %s\n' $((i + 1)) "$bold" "$wide" "${pick_label[i]}" "$off" "${pick_plain[i]}"
+      [ -z "${pick_desc[i]:-}" ] || prose 7 "${pick_desc[i]}"
+    done
+    [ -z "$pick_foot" ] || info "$pick_foot"
+  } >&2
+  read -rp "Which number? (Enter goes back) " reply || reply=""
+  case "$reply" in
+    '') return 0 ;;
+    *[!0-9]*) ;;
+    *)
+      if [ $((10#$reply)) -ge 1 ] && [ $((10#$reply)) -le "${#pick_label[@]}" ]; then
+        picked=$((10#$reply - 1))
+        return 0
+      fi
+      ;;
+  esac
+  err "there is no number $reply in the list"
+  return 1
+}
+
+# Sets exe to the larp.exe that build.sh makes here, and deploy to the build.sh arguments for it.
+find_exe() {
+  exe="${CARGO_TARGET_DIR:-target}/x86_64-pc-windows-msvc/${PROFILE:-release}/larp.exe"
+  deploy=()
+  if [ -f bin/larp.exe ]; then
+    exe=bin/larp.exe
+    deploy=(--deploy bin)
+  fi
+}
+# ----------------------------------- End of look -----------------------------------
+
+# Everything runs inside functions so a pull that replaces this file cannot affect the running script.
 main() {
   set -euo pipefail
-  cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+  cd -- "$self_dir"
+  trap cleanup EXIT
 
   local rid="${LARP_UPDATE_RID:-z2tadPKSM3uTodtWFW6Fxwco7aksS}"
   local nid="${LARP_UPDATE_NID:-z6Mktgk3MTN39VLnQLE9cNy8kUji8gfwe364xPKrG63n8xRD}"
   local url="${LARP_UPDATE_URL:-https://iris.radicle.network/$rid.git}"
+  # What messages call the mirror: its host.
+  local mirror="$url"
+  case "$url" in
+    *://*)
+      mirror="${url#*://}"
+      mirror="${mirror%%/*}"
+      [ -n "$mirror" ] || mirror="$url"
+      ;;
+  esac
 
   local check=0 build=1 rebuild=0 list=0 switching=0 want="" pack=0 sessions="" pack_dir="" pack_out=""
   while [ $# -gt 0 ]; do
@@ -81,63 +435,64 @@ main() {
   done
   if [ "$pack" = 1 ]; then
     if [ "$check$build$rebuild$list$switching" != 01000 ]; then
-      echo "error: --pack-logs goes alone (with --sessions, --dir and --out)" >&2
+      err "--pack-logs goes alone (with --sessions, --dir and --out)"
       return 1
     fi
     pack_logs "${sessions:-1}" "${pack_dir:-$PWD}" "$pack_out"
     return
   elif [ -n "$sessions$pack_dir$pack_out" ]; then
-    echo "error: --sessions, --dir and --out go with --pack-logs" >&2
+    err "--sessions, --dir and --out go with --pack-logs"
     return 1
   fi
   if [ "$check" = 1 ] && [ "$switching" = 1 ]; then
-    echo "error: --check and --switch do not go together" >&2
+    err "--check and --switch do not go together"
     return 1
   fi
   if [ "$list" = 1 ] && [ "$switching" = 1 ]; then
-    echo "error: --list-branches and --switch do not go together" >&2
+    err "--list-branches and --switch do not go together"
     return 1
   fi
 
   local branch=""
   branch="$(git symbolic-ref --quiet --short HEAD)" || branch=""
   if [ -z "$branch" ] && [ "$list" = 0 ] && [ "$switching" = 0 ]; then
-    echo "error: no branch is checked out; to get back on main, run: ./update.sh --switch main" >&2
+    err "no branch is checked out; to get back on main, run: ./update.sh --switch main"
     return 1
   fi
 
   export GIT_TERMINAL_PROMPT=0
   # What fetch_published found for each branch, and the state of the one rad sync it runs.
   local -A published=() checked_on=() behind=()
-  local synced=0 seeds=0
+  local synced=0 seeds=0 mirror_told=0
 
   # The branch list always comes from the published main, so a checkout on an old test branch
   # still sees the current list and descriptions.
-  local reg_name=() reg_status=() reg_issue=() reg_desc=() found=-1 listed=0
+  local reg_name=() reg_status=() reg_issue=() reg_desc=() reg_tag=() found=-1 listed=0
   if [ "$list" = 1 ] || [ "$switching" = 1 ] || [ "$branch" != main ]; then
     if ! fetch_published main; then
       if [ "$list" = 1 ] || [ "$switching" = 1 ]; then
-        echo "error: could not read the branch list: main could not be fetched from Radicle or $url" >&2
+        err "could not read the branch list: main could not be fetched from Radicle or $url"
         return 1
       fi
-      echo "warning: could not read the branch list (main could not be fetched); updating $branch anyway" >&2
+      warn "could not read the branch list (main could not be fetched); updating $branch anyway"
     else
       if [ -n "${behind[main]}" ] && { [ "$list" = 1 ] || [ "$switching" = 1 ]; }; then
-        echo "warning: the branch list may be out of date: ${behind[main]}. If a branch is missing, run this again later." >&2
+        warn "the branch list may be out of date: ${behind[main]}. If a branch is missing, run this again later."
       fi
       if read_registry "${published[main]}"; then
         listed=1
       elif [ "$list" = 1 ] || [ "$switching" = 1 ]; then
-        echo "error: the branch list is not published yet: the update.sh of the published main (${published[main]:0:7}) has none" >&2
+        err "the branch list is not published yet: the update.sh of the published main (${published[main]:0:7}) has none"
         return 1
       fi
     fi
   fi
 
   if [ "$list" = 1 ]; then
-    echo "Branches on main at ${published[main]:0:7} (* = checked out here):"
-    print_branches 0
-    echo "Switch with: ./update.sh --switch NAME (the part after the last / is enough)"
+    headline "Branches" "(the list on main at ${published[main]:0:7})"
+    print_branches
+    echo
+    tip "Switch with:" "./update.sh --switch NAME" "(the part after the last / is enough)"
     return 0
   fi
 
@@ -148,7 +503,8 @@ main() {
     if [ -z "$want" ]; then
       choose_branch || return 1
       if [ -z "$want" ]; then
-        echo "Nothing was changed."
+        [ "$menu_mode" = 0 ] || return "$menu_again"
+        info "Nothing was changed."
         return 0
       fi
     fi
@@ -156,29 +512,29 @@ main() {
     local name="${reg_name[found]}" status="${reg_status[found]}" desc="${reg_desc[found]}"
     case "$status" in
       retired)
-        echo "$name is retired: $desc"
+        prose 0 "$name is retired: $desc"
         if [ "$branch" = main ]; then
           return 1
         elif ! [ -t 0 ] || ! confirm "Switch to main instead?"; then
-          echo "To switch to main: ./update.sh --switch main"
+          tip "To switch to main:" "./update.sh --switch main"
           return 1
         fi
         name=main
         ;;
       unpublished)
-        echo "$name is not available yet: $desc"
+        prose 0 "$name is not available yet: $desc"
         return 1
         ;;
     esac
 
     if [ "$name" = "$branch" ]; then
-      echo "Already on $name; updating it."
+      info "Already on $name; updating it."
     else
       if ! check_clean "switching would carry them over to $name"; then
         return 1
       fi
       if ! fetch_published "$name"; then
-        echo "error: could not fetch $name from Radicle or $url" >&2
+        err "could not fetch $name from Radicle or $url"
         return 1
       fi
       from="$(git rev-parse HEAD)"
@@ -189,21 +545,21 @@ main() {
       case "${reg_status[found]}" in
         retired)
           retired=1
-          echo "note: $branch is retired: ${reg_desc[found]}"
-          echo "note: it gets no more fixes. Switch back with: ./update.sh --switch main"
+          note "$branch is retired: ${reg_desc[found]}"
+          tip "It gets no more fixes. Switch back with:" "./update.sh --switch main"
           ;;
-        *) echo "On the test branch $branch: ${reg_desc[found]}" ;;
+        *) prose 0 "On the test branch $branch${reg_tag[found]:+ (for ${reg_tag[found]} cards)}: ${reg_desc[found]}" ;;
       esac
     else
-      echo "On $branch, which is not in the branch list on main."
+      info "On $branch, which is not in the branch list on main."
     fi
   fi
 
   if [ -z "${published[$target]+set}" ] && ! fetch_published "$target"; then
     if [ "$retired" = 1 ]; then
-      echo "error: $target is no longer published. Switch back with: ./update.sh --switch main" >&2
+      err "$target is no longer published. Switch back with: ./update.sh --switch main"
     else
-      echo "error: could not check for updates: $target could not be fetched from Radicle or $url" >&2
+      err "could not check for updates: $target could not be fetched from Radicle or $url"
     fi
     return 1
   fi
@@ -212,12 +568,17 @@ main() {
   old="$(git rev-parse -q --verify "refs/heads/$target^{commit}")" || old=""
   # Everything is decided before anything moves, so a refusal leaves the checkout as it was.
   if [ -n "$old" ] && ! plan_update; then
-    [ -z "$from" ] || echo "Nothing was changed; you are still on ${branch:-the commit you had checked out}." >&2
+    [ -z "$from" ] || info "Nothing was changed; you are still on ${branch:-the commit you had checked out}." >&2
     return 1
   fi
   if [ "$check" = 1 ]; then
-    [ "$move" = none ] || return 10
-    return 0
+    [ "$move" != none ] || return 0
+    # From the menu, the update that was just found can be taken without checking again.
+    if [ "$menu_mode" = 1 ] && [ -t 0 ] && confirm "Update and build now?" y; then
+      check=0
+    else
+      return 10
+    fi
   fi
 
   if [ "$move" != none ] || [ -n "$from" ]; then
@@ -226,39 +587,39 @@ main() {
     [ "$move" != none ] || goal="$old"
     if ! move_branch; then
       if [ -n "$from" ]; then
-        echo "error: could not switch to $target; move aside the files listed above and run it again." >&2
-        echo "Nothing was changed; you are still on ${branch:-the commit you had checked out}." >&2
+        err "could not switch to $target; move aside the files listed above and run it again."
+        info "Nothing was changed; you are still on ${branch:-the commit you had checked out}." >&2
       else
-        echo "error: update not applied; move aside the files listed above and run it again" >&2
+        err "update not applied; move aside the files listed above and run it again"
       fi
       return 1
     fi
     if [ "$(git rev-parse HEAD)" != "$goal" ]; then
-      echo "error: $target is not at ${goal:0:7} after the update" >&2
+      err "$target is not at ${goal:0:7} after the update"
       return 1
     fi
     mapfile -d '' changed < <(git diff -z --name-only "$before" "$goal")
     if [ "${#changed[@]}" -gt 0 ] && ! git --literal-pathspecs diff --quiet "$goal" -- "${changed[@]}"; then
-      echo "error: updated files on disk do not match ${goal:0:7}" >&2
+      err "updated files on disk do not match ${goal:0:7}"
       return 1
     fi
     [ "$move" = none ] || git update-ref "refs/larp-update/$target" "$new"
     case "$move" in
       create)
-        echo "Switched to $target at ${new:0:7} (checked on $from_source)."
+        ok "Switched to $target at ${new:0:7}" "(checked on $from_source)"
         if [ -n "$mirror_newer" ]; then
-          echo "warning: $mirror_newer; run ./update.sh again later for it." >&2
+          warn "$mirror_newer; run ./update.sh again later for it."
         fi
         ;;
-      none) echo "Switched to your $target (at ${old:0:7})." ;;
+      none) ok "Switched to your $target" "(at ${old:0:7})" ;;
       *)
         if [ -n "$from" ]; then
-          echo "Switched to $target and updated it to ${new:0:7}."
+          ok "Switched to $target and updated it to ${new:0:7}"
         else
-          echo "Updated $target to ${new:0:7}."
+          ok "Updated $target to ${new:0:7}"
         fi
         if [ "$move" = reset ]; then
-          echo "The commits $target had before stay reachable as ${old:0:7} (see git reflog)."
+          info "The commits $target had before stay reachable as ${old:0:7} (see git reflog)."
         fi
         ;;
     esac
@@ -270,39 +631,52 @@ main() {
     if ! git diff --quiet "$from" HEAD -- crates/larp-shader/src crates/larp-gpu/src/shader_cache.rs \
            ':(exclude)crates/larp-shader/src/emit/buffer_tests.rs' ||
        [ "$(workspace_version "$from")" != "$(workspace_version HEAD)" ]; then
-      echo "note: $target translates shaders differently from the branch you left, so its first launch translates them again: loading takes longer and there is some stutter until the caches fill. The other branch's translations are kept for at least a week, so switching back stays fast."
+      note "$target translates shaders differently from the branch you left, so its first launch translates them again: loading takes longer and there is some stutter until the caches fill. The other branch's translations are kept for at least a week, so switching back stays fast."
     fi
     if [ "$target" = main ]; then
       :
     elif grep -q -e '--switch' update.sh; then
-      echo "To go back: ./update.sh --switch main"
+      tip "To go back:" "./update.sh --switch main"
     else
-      echo "This branch's update.sh cannot switch branches yet. To go back: git checkout main && ./update.sh"
+      tip "This branch's update.sh cannot switch branches yet. To go back:" "git checkout main && ./update.sh"
     fi
   fi
   if [ "$build" = 0 ]; then
     return 0
   fi
 
-  local exe="${CARGO_TARGET_DIR:-target}/x86_64-pc-windows-msvc/${PROFILE:-release}/larp.exe" deploy=()
-  if [ -f bin/larp.exe ]; then
-    exe=bin/larp.exe
-    deploy=(--deploy bin)
-  fi
-  local head stamp
+  local exe deploy=() head stamp
+  find_exe
   head="$(git rev-parse HEAD)"
   stamp="larp-build-stamp:$head"
   if [ "$rebuild" = 0 ] && LC_ALL=C grep -aqF "$stamp" "$exe" 2>/dev/null; then
-    echo "$exe is already a build of ${head:0:7}."
+    info "$exe is already a build of ${head:0:7}."
+    next_step
     return 0
   fi
 
+  # The headings mark where build.sh's own output starts and ends.
+  step "Building larp.exe"
+  local began=$SECONDS took
   ./build.sh "${deploy[@]}"
   if ! LC_ALL=C grep -aqF "$stamp" "$exe"; then
-    echo "error: $exe is not a build of ${head:0:7}" >&2
+    err "$exe is not a build of ${head:0:7}"
     return 1
   fi
-  echo "Built ${head:0:7}: $exe"
+  took=$((SECONDS - began))
+  if [ "$took" -lt 60 ]; then
+    took="${took}s"
+  else
+    took="$((took / 60))m $((took % 60))s"
+  fi
+  echo
+  ok "Built ${head:0:7}: $exe" "($took)"
+  next_step
+}
+
+# Says how to start the game, where there is a launcher beside this script.
+next_step() {
+  [ ! -x start.sh ] || tip "Next: start the game with" "./start.sh"
 }
 
 # Fetches the published commit of branch $1 into main's published[$1], where it was checked into
@@ -313,19 +687,17 @@ fetch_published() {
   if command -v rad >/dev/null; then
     if [ "$synced" = 0 ]; then
       synced=1
-      echo "Checking Radicle seeds..."
+      busy "Checking Radicle seeds"
       # rad sync exits 0 even when no seed answered, and it has no overall deadline,
       # so bound it and count the seeds it says it fetched from.
-      local out
+      local out why
       out="$(limit 45 rad sync --fetch --replicas 3 "rad:$rid" 2>&1)" || true
+      busy_end
       seeds="$(LC_ALL=C grep -c '^🌱 Fetched from ' <<< "$out")" || true
-      if [ "$seeds" -gt 0 ]; then
-        :
-      elif [ -n "$out" ]; then
-        echo "No Radicle seed answered. rad sync said:"
-        tail -n 3 <<< "$out" | sed 's/^/  /'
-      else
-        echo "No Radicle seed answered."
+      if [ "$seeds" = 0 ]; then
+        # The reason is the last line rad printed, without its cross and "Error:".
+        why="$(grep -v '^[[:space:]]*$' <<< "$out" | tail -n 1 | sed 's/^[^[:alnum:]]*//; s/^Error: //')" || why=""
+        info "No Radicle seed answered${why:+: $why}"
       fi
     fi
     # Local Radicle storage is signed, but only as new as the seeds it last fetched from.
@@ -340,15 +712,15 @@ fetch_published() {
       from="Radicle, $seeds seed(s)"
       new="$stored"
     elif [ "$seeds" -gt 0 ]; then
-      echo "Radicle has no $name."
+      info "Radicle has no $name."
     fi
   elif [ "$synced" = 0 ]; then
     synced=1
-    echo "rad is not installed."
+    info "Radicle (rad) is not installed."
   fi
   if [ -z "$from" ]; then
     # Unlike Radicle refs, nothing checks the mirror's signatures.
-    echo "Checking $url for $name instead (not signature-checked)..."
+    busy "Checking $mirror for $name instead (not signature-checked)"
     local rc=0 tip
     limit 120 git fetch -q --no-tags "$url" "$ref" 2>/dev/null || rc=$?
     # 124 and 137 mean the time limit ran out.
@@ -356,14 +728,20 @@ fetch_published() {
       rc=0
       limit 120 git fetch -q --no-tags "$url" "refs/namespaces/$nid/$ref" 2>/dev/null || rc=$?
     fi
+    busy_end
+    # The spinner line is gone by now; what was used instead of Radicle stays on the screen.
+    if [ "$ui_live" = 1 ] && [ "$rc" = 0 ] && [ "$mirror_told" = 0 ]; then
+      mirror_told=1
+      info "Checked $mirror instead (not signature-checked)"
+    fi
     mirror_ref=""
     tip="$(git rev-parse -q --verify "refs/heads/$name^{commit}")" || tip=""
     # A sync cut short by the time limit can still have stored a newer signed copy.
     if [ "$rc" = 0 ]; then
-      from="$url"
+      from="$mirror"
       new="$(git rev-parse FETCH_HEAD)"
       if [ -n "$stored" ] && [ "$stored" != "$new" ] && git merge-base --is-ancestor "$new" "$stored"; then
-        from="Radicle storage, newer than $url"
+        from="Radicle storage, newer than $mirror"
         new="$stored"
       fi
     elif [ -n "$stored" ] && [ "$stored" != "$tip" ] &&
@@ -379,16 +757,18 @@ fetch_published() {
   # stops the script from claiming to be current; it is never updated from here.
   local late=""
   if [ -n "$mirror_ref" ]; then
-    local listing="" sha refname mirror=""
+    local listing="" sha refname tip_there=""
+    [ "$ui_live" = 0 ] || busy "Comparing with $mirror"
     listing="$(limit 10 git ls-remote "$url" "$mirror_ref" 2>/dev/null)" || listing=""
+    busy_end
     while read -r sha refname; do
       if [ "$refname" = "$mirror_ref" ]; then
-        mirror="$sha"
+        tip_there="$sha"
       fi
     done <<< "$listing"
-    if [ -n "$mirror" ] && [ "$mirror" != "$new" ] &&
-       ! { git cat-file -e "$mirror^{commit}" 2>/dev/null && git merge-base --is-ancestor "$mirror" "$new"; }; then
-      late="$url has ${mirror:0:7}, which the Radicle seeds did not have"
+    if [ -n "$tip_there" ] && [ "$tip_there" != "$new" ] &&
+       ! { git cat-file -e "$tip_there^{commit}" 2>/dev/null && git merge-base --is-ancestor "$tip_there" "$new"; }; then
+      late="$mirror has ${tip_there:0:7}, which the Radicle seeds did not have"
     fi
   fi
   published[$name]="$new"
@@ -420,24 +800,24 @@ plan_update() {
     fi
     if [ "$move" = none ]; then
       if [ -n "$mirror_newer" ] && [ -z "$from" ]; then
-        echo "error: could not confirm that $target is current: $mirror_newer." >&2
-        echo "The seeds may not have it yet; run ./update.sh again later." >&2
+        err "could not confirm that $target is current: $mirror_newer."
+        info "The seeds may not have it yet; run ./update.sh again later." >&2
         return 1
       elif [ "$new" = "$old" ]; then
-        echo "Up to date ($target at ${old:0:7}, checked on $from_source)."
+        ok "Up to date" "($target at ${old:0:7}, checked on $from_source)"
         git update-ref "refs/larp-update/$target" "$new"
       else
-        echo "Local $target is $(git rev-list --count "$new..$old") commit(s) ahead of the published ${new:0:7} (checked on $from_source); nothing to update."
+        ok "Nothing to update" "(local $target is $(git rev-list --count "$new..$old") commit(s) ahead of the published ${new:0:7}, checked on $from_source)"
       fi
       if [ -n "$mirror_newer" ]; then
-        echo "warning: $mirror_newer; run ./update.sh again later for it." >&2
+        warn "$mirror_newer; run ./update.sh again later for it."
       fi
       return 0
     fi
   elif git merge-base --is-ancestor "$old" "$new"; then
     move=ff
   elif [ "$target" = main ]; then
-    echo "error: local main has diverged from the published ${new:0:7}; rebase it by hand" >&2
+    err "local main has diverged from the published ${new:0:7}; rebase it by hand"
     return 1
   else
     # Test branches get rebased and force-pushed. Commits that update.sh put here, or that a
@@ -452,19 +832,33 @@ plan_update() {
   if [ "$move" = reset ] && [ -z "$from" ] && ! check_clean "they would be mixed into the rewritten $target"; then
     return 1
   fi
+  local count where="(${old:0:7} $sym_arrow ${new:0:7}, checked on $from_source)"
   if [ "$move" = ff ]; then
-    echo "Update on $from_source: ${old:0:7} -> ${new:0:7}"
-    git --no-pager log -n 20 --format='  %h %s' "$old..$new"
+    count="$(git rev-list --count "$old..$new")"
+    if [ "$count" = 1 ]; then
+      headline "1 new commit on $target" "$where"
+    else
+      headline "$count new commits on $target" "$where"
+    fi
+    commits "$old..$new"
   elif git merge-base --is-ancestor "$new" "$old"; then
-    echo "Update on $from_source: the maintainer moved $target back, ${old:0:7} -> ${new:0:7}, dropping:"
-    git --no-pager log -n 20 --format='  %h %s' "$new..$old"
+    headline "The maintainer moved $target back" "$where, dropping:"
+    commits "$new..$old"
   else
-    echo "Update on $from_source: the maintainer rewrote $target, ${old:0:7} -> ${new:0:7}"
-    git --no-pager log -n 20 --format='  %h %s' "$old..$new"
+    headline "The maintainer rewrote $target" "$where"
+    commits "$old..$new"
   fi
   if [ -n "$mirror_newer" ]; then
-    echo "warning: $mirror_newer; run ./update.sh again later for it." >&2
+    warn "$mirror_newer; run ./update.sh again later for it."
   fi
+}
+
+# Lists the commits of the range $1, the newest 20 of them.
+commits() {
+  local count
+  git --no-pager log -n 20 --format="    ${dim}%h${off} %s" "$1"
+  count="$(git rev-list --count "$1")"
+  [ "$count" -le 20 ] || printf '    %s\n' "${dim}$sym_dots and $((count - 20)) more${off}"
 }
 
 # Explains that local target has $1 commits of the tester's own that the published one lacks, given
@@ -474,13 +868,15 @@ own_commits() {
   if [ -n "$2" ] && git merge-base --is-ancestor "$2" "$new"; then
     what="moved on to ${new:0:7}"
   fi
-  echo "error: the published $target $what, and local $target has $1 commit(s) of its own, so it was left as it is." >&2
-  echo "To keep them on a branch of their own and take the published $target:" >&2
-  if [ -n "$from" ]; then
-    echo "  git branch $keep $target && git branch -f $target ${new:0:7} && ./update.sh --switch $target" >&2
-  else
-    echo "  git branch $keep && git reset --keep ${new:0:7}" >&2
-  fi
+  err "the published $target $what, and local $target has $1 commit(s) of its own, so it was left as it is."
+  {
+    info "To keep them on a branch of their own and take the published $target:"
+    if [ -n "$from" ]; then
+      printf '    %s\n' "${bold}git branch $keep $target && git branch -f $target ${new:0:7} && ./update.sh --switch $target${off}"
+    else
+      printf '    %s\n' "${bold}git branch $keep && git reset --keep ${new:0:7}${off}"
+    fi
+  } >&2
 }
 
 # Moves main's target branch as plan_update decided, and checks it out. git checkout rather than
@@ -505,16 +901,18 @@ workspace_version() {
   git show "$1:Cargo.toml" 2>/dev/null | sed -n '/^version *=/{s/^[^"]*"\([^"]*\)".*/\1/p;q;}' || true
 }
 
-# Reads the branch list in the update.sh of commit $1 into main's reg_name, reg_status, reg_issue
-# and reg_desc. Lines that do not fit the format are left out with a warning that names them.
+# Reads the branch list in the update.sh of commit $1 into main's reg_name, reg_status, reg_issue,
+# reg_desc and reg_tag (AMD, NVIDIA or Intel, from a tag that starts the description). Lines that do not fit the format are left out with a warning that names them.
 # Returns 1 when that update.sh has no list.
 read_registry() {
-  local text line n=0 inside=0 name status issue desc
+  local text line n=0 inside=0 name status issue desc tag
   text="$(git show "$1:update.sh" 2>/dev/null)" || return 1
   while IFS= read -r line; do
     n=$((n + 1))
-    # \r comes from an editor that saved the file with Windows line ends.
-    line="${line//$'\r'/}"
+    # Control characters go: \r comes from an editor that saved the file with Windows line ends,
+    # and a list from the mirror, which is not signature-checked, must not steer the terminal.
+    line="${line//$'\t'/ }"
+    line="${line//[[:cntrl:]]/}"
     if [ "$inside" = 0 ]; then
       [ "$line" != ": <<'BRANCH_LIST'" ] || inside=1
       continue
@@ -533,19 +931,30 @@ read_registry() {
     read -r issue <<< "$issue" || true
     read -r desc <<< "$desc" || true
     if [[ "$line" != *'|'* ]] || [ -z "$name" ] || ! git check-ref-format "refs/heads/$name"; then
-      echo "warning: the branch list leaves out update.sh line $n: it does not start with a branch name and a |: $line" >&2
+      warn "the branch list leaves out update.sh line $n: it does not start with a branch name and a |: $line"
       continue
     fi
     case "$status" in
       stable|active|retired|unpublished) ;;
       *)
-        echo "warning: the branch list leaves out update.sh line $n ($name): its status '$status' is not stable, active, retired or unpublished" >&2
+        warn "the branch list leaves out update.sh line $n ($name): its status '$status' is not stable, active, retired or unpublished"
         continue
         ;;
     esac
     reg_name+=("$name")
     reg_status+=("$status")
     reg_issue+=("$issue")
+    tag=""
+    # Only these three are tags; any other text in brackets is part of the description.
+    if [[ "$desc" =~ ^\[([A-Za-z]+)\][[:space:]]*(.*)$ ]]; then
+      case "${BASH_REMATCH[1],,}" in
+        amd) tag=AMD ;;
+        nvidia) tag=NVIDIA ;;
+        intel) tag=Intel ;;
+      esac
+      [ -z "$tag" ] || desc="${BASH_REMATCH[2]}"
+    fi
+    reg_tag+=("$tag")
     reg_desc+=("$desc")
   done <<< "$text"
   [ "$inside" = 2 ] && [ "${#reg_name[@]}" -gt 0 ]
@@ -566,65 +975,114 @@ find_branch() {
   for i in "${!reg_name[@]}"; do
     if [ "${reg_name[i]##*/}" = "$want" ]; then
       if [ "$found" -ge 0 ]; then
-        echo "error: '$want' could be ${reg_name[found]} or ${reg_name[i]}; give the full name" >&2
+        err "'$want' could be ${reg_name[found]} or ${reg_name[i]}; give the full name"
         return 1
       fi
       found=$i
     fi
   done
   if [ "$found" -lt 0 ]; then
-    echo "error: there is no branch '$want' in the list. These are the branches:" >&2
-    print_branches 0 >&2
+    err "there is no branch '$want' in the list. These are the branches:"
+    print_branches >&2
     return 1
   fi
 }
 
-# Prints the branch list; with $1 = 1 the branches that can be switched to are numbered.
+# Sets note_plain and note_styled (the same text, coloured) to what the list says beside branch
+# $1: what kind it is, whose cards it is for, its issue, and whether it is the one checked out here.
+# The cards are told apart by colour as well as by name: AMD red, NVIDIA green, Intel blue, and a
+# test branch for every card magenta. They are never bold, as the red and green of errors and
+# results are.
+branch_note() {
+  local i="$1" kind kind_colour="" cards="" cards_colour="" issue="" here=""
+  case "${reg_status[i]}" in
+    stable) kind=stable kind_colour="$cyan" ;;
+    active) kind=test ;;
+    retired) kind=retired kind_colour="$dim" ;;
+    *) kind="not out" kind_colour="$dim" ;;
+  esac
+  case "${reg_tag[i]}" in
+    AMD) cards=AMD cards_colour="$red" ;;
+    NVIDIA) cards=NVIDIA cards_colour="$green" ;;
+    Intel) cards=Intel cards_colour="$blue" ;;
+    *) [ "${reg_status[i]}" != active ] || cards="all cards" cards_colour="$magenta" ;;
+  esac
+  [ -z "${reg_issue[i]}" ] || issue="issue ${reg_issue[i]}"
+  [ "${reg_name[i]}" != "$branch" ] || here="you are here"
+  if [ -n "$issue$here" ]; then
+    printf -v note_plain '%-7s %-9s  %s' "$kind" "$cards" "$issue${issue:+${here:+ $sym_sep }}$here"
+    printf -v note_styled '%s%-7s%s %s%-9s%s  %s%s%s%s' "$kind_colour" "$kind" "$off" "$cards_colour" "$cards" "$off" \
+      "$dim" "$issue${issue:+${here:+ $sym_sep }}" "$off" "${bold}$here${off}"
+  elif [ -n "$cards" ]; then
+    printf -v note_plain '%-7s %s' "$kind" "$cards"
+    printf -v note_styled '%s%-7s%s %s%s%s' "$kind_colour" "$kind" "$off" "$cards_colour" "$cards" "$off"
+  else
+    note_plain="$kind"
+    note_styled="$kind_colour$kind$off"
+  fi
+}
+
+# Prints the branch list: the branches that can be switched to, then the ones that are not
+# published yet and the retired ones, each under a heading of its own.
 print_branches() {
-  local i n=0 mark label status
+  local i group first wide=26 note_plain note_styled
   for i in "${!reg_name[@]}"; do
-    mark=" "
-    [ "${reg_name[i]}" != "$branch" ] || mark="*"
-    case "${reg_status[i]}" in
-      unpublished) status="not published yet" ;;
-      *) status="${reg_status[i]}" ;;
-    esac
-    [ -z "${reg_issue[i]}" ] || status="$status, issue ${reg_issue[i]}"
-    label="   "
-    if [ "$1" = 1 ]; then
-      case "${reg_status[i]}" in
-        stable|active) n=$((n + 1)); label="$(printf '%2d)' "$n")" ;;
+    [ "${#reg_name[i]}" -le "$wide" ] || wide="${#reg_name[i]}"
+  done
+  for group in open unpublished retired; do
+    first=1
+    for i in "${!reg_name[@]}"; do
+      case "$group:${reg_status[i]}" in
+        open:stable|open:active|unpublished:unpublished|retired:retired) ;;
+        *) continue ;;
       esac
-    fi
-    printf '%s %s %-26s %s\n' "$mark" "$label" "${reg_name[i]}" "$status"
-    printf '       %s\n' "${reg_desc[i]}"
+      echo
+      if [ "$first" = 1 ]; then
+        first=0
+        case "$group" in
+          unpublished) headline "Not published yet" "(cannot be switched to)"; echo ;;
+          retired) headline "Retired" "(cannot be switched to; each says where its work went)"; echo ;;
+        esac
+      fi
+      branch_note "$i"
+      printf '  %s%-*s%s  %s\n' "$bold" "$wide" "${reg_name[i]}" "$off" "$note_styled"
+      [ -z "${reg_desc[i]}" ] || prose 6 "${reg_desc[i]}"
+    done
   done
 }
 
 # Asks which branch to switch to and sets main's want to it, or leaves it empty when cancelled.
 choose_branch() {
   if ! [ -t 0 ]; then
-    echo "error: name the branch: ./update.sh --switch BRANCH (./update.sh --list-branches lists them)" >&2
+    err "name the branch: ./update.sh --switch BRANCH (./update.sh --list-branches lists them)"
     return 1
   fi
-  echo "Branches on main at ${published[main]:0:7} (* = checked out here):"
-  print_branches 1
-  local choice i n=0
-  read -rp "Switch to which number? (Enter cancels) " choice || choice=""
-  [ -n "$choice" ] || return 0
+  local i rows=() start=0 hidden=0 note_plain note_styled picked=-1
+  pick_label=() pick_note=() pick_plain=() pick_desc=() pick_foot=""
+  pick_title="Which branch? (the list on main at ${published[main]:0:7})"
   for i in "${!reg_name[@]}"; do
     case "${reg_status[i]}" in
       stable|active)
-        n=$((n + 1))
-        if [ "$choice" = "$n" ]; then
-          want="${reg_name[i]}"
-          return 0
-        fi
+        [ "${reg_name[i]}" != "$branch" ] || start="${#rows[@]}"
+        rows+=("$i")
+        branch_note "$i"
+        pick_label+=("${reg_name[i]}")
+        pick_note+=("$note_styled")
+        pick_plain+=("$note_plain")
+        pick_desc+=("${reg_desc[i]}")
         ;;
+      *) hidden=$((hidden + 1)) ;;
     esac
   done
-  echo "error: there is no number $choice in the list" >&2
-  return 1
+  if [ "${#rows[@]}" = 0 ]; then
+    err "the branch list on main has no branch to switch to (./update.sh --list-branches shows it)"
+    return 1
+  fi
+  [ "$hidden" = 0 ] || pick_foot="$hidden more are retired or not published yet: ./update.sh --list-branches"
+  if ! pick "$start" switch back; then
+    pick_numbered || return 1
+  fi
+  [ "$picked" -lt 0 ] || want="${reg_name[rows[picked]]}"
 }
 
 # Stops (returns 1) when files git tracks have changes, with $1 saying why that matters.
@@ -632,20 +1090,25 @@ check_clean() {
   local changes line
   changes="$(git status --porcelain --untracked-files=no)"
   [ -n "$changes" ] || return 0
-  echo "error: these files have changes of yours, and $1:" >&2
-  while IFS= read -r line; do
-    echo "  $line" >&2
-  done <<< "$changes"
-  echo "Nothing was changed. Put your changes aside first with: git stash push -m 'my changes'" >&2
-  echo "(and bring them back later with: git stash pop), or undo them with: git checkout -- FILE" >&2
+  err "these files have changes of yours, and $1:"
+  {
+    while IFS= read -r line; do
+      printf '    %s\n' "$line"
+    done <<< "$changes"
+    info "Nothing was changed."
+    tip "To put your changes aside first:" "git stash push -m 'my changes'"
+    tip "To bring them back later:" "git stash pop"
+    tip "To undo them instead:" "git checkout -- FILE"
+  } >&2
   return 1
 }
 
-# Asks a yes/no question on the terminal.
+# Asks a yes/no question on the terminal. Enter alone answers no, or yes when $2 is y.
 confirm() {
-  local reply
-  read -rp "$1 [y/N] " reply || reply=""
-  case "$reply" in y|Y|yes|Yes) return 0 ;; *) return 1 ;; esac
+  local reply choices="[y/N]"
+  [ "${2:-n}" != y ] || choices="[Y/n]"
+  read -rp "${bold}$1${off} ${dim}$choices${off} " reply || reply=n
+  case "${reply:-${2:-n}}" in y|Y|yes|Yes) return 0 ;; *) return 1 ;; esac
 }
 
 # Runs a command with a time limit in seconds, or without one when timeout is missing.
@@ -670,7 +1133,7 @@ pack_logs() {
   local here="$PWD" sessions="$1" dir="$2" out="$3"
   case "$sessions" in ''|*[!0-9]*) sessions=0 ;; *) sessions=$((10#$sessions)) ;; esac
   if [ "$sessions" -lt 1 ]; then
-    echo "error: --sessions takes a number of 1 or more" >&2
+    err "--sessions takes a number of 1 or more"
     return 1
   fi
   dir="$(cd -- "$dir" && pwd)"
@@ -683,22 +1146,22 @@ pack_logs() {
   mapfile -t logs < <(find "$dir/logs" -maxdepth 1 -type f -name 'play-*.log' -printf '%T@ %p\n' 2>/dev/null |
                       sort -rn | head -n "$sessions" | cut -d' ' -f2-)
   if [ "${#logs[@]}" = 0 ]; then
-    echo "error: there are no play logs (play-*.log) in $dir/logs; start the game with ./start.sh first, or name its folder with --dir" >&2
+    err "there are no play logs (play-*.log) in $dir/logs; start the game with ./start.sh first, or name its folder with --dir"
     return 1
   fi
   local newest="${logs[0]}" oldest="${logs[-1]}"
+  [ "$ui_live" = 0 ] || busy "Packing the logs"
 
   local stamp name report
   stamp="$(date +%Y%m%d-%H%M%S)"
   name="larp-report-$stamp"
   report="$out/$name"
   if [ -e "$report" ]; then
-    echo "error: $report already exists" >&2
+    err "$report already exists"
     return 1
   fi
-  # Not local: the trap runs after the function has returned.
+  # cleanup removes it when the script ends.
   pack_work="$(mktemp -d)"
-  trap 'rm -rf -- "$pack_work"' EXIT
   mkdir -p "$pack_work/raw/logs" "$pack_work/raw/crashes"
 
   # Copies go to raw/ first; only what the redaction writes goes into the report.
@@ -764,16 +1227,16 @@ pack_logs() {
   ' "$report/summary.txt" > "$summary"
   tar -C "$out" -czf "$out/$name.tar.gz" "$name"
 
-  echo "Included (pseudonymised):"
-  (cd -- "$report" && find . -type f -printf '  %P (%s bytes)\n' | sort)
-  echo "Archive: $out/$name.tar.gz ($(du -h -- "$out/$name.tar.gz" | cut -f1))"
-  echo "Summary to paste: $summary ($(wc -c < "$summary") bytes)"
-  echo "The same files, unpacked: $report/"
+  ok "Report packed" "(identifiers replaced)"
+  printf '  %s %s %s\n' "${bold}Summary ${off}" "$summary" "${dim}($(wc -c < "$summary") bytes)${off}"
+  printf '  %s %s %s\n' "${bold}Archive ${off}" "$out/$name.tar.gz" "${dim}($(du -h -- "$out/$name.tar.gz" | cut -f1))${off}"
+  printf '  %s %s\n' "${bold}Unpacked${off}" "$report/"
+  (cd -- "$report" && find . -type f -printf '%P (%s bytes)\n' | sort) | while IFS= read -r file; do
+    printf '    %s\n' "${dim}$file${off}"
+  done
   echo
-  echo "Before sharing, look them over. Your user name, home folder, host name, machine id, IP and MAC"
-  echo "addresses, e-mail addresses, Steam and Radicle ids and serial numbers found in them are replaced by"
-  echo "placeholders such as <user> or <ip-1>, but no automatic check catches everything. Not included:"
-  echo "saves, memory dumps (.dmp), shader caches, binaries and game files."
+  headline "Before sharing, look them over"
+  prose 2 "Your user name, home folder, host name, machine id, IP and MAC addresses, e-mail addresses, Steam and Radicle ids and serial numbers found in them are replaced by placeholders such as <user> or <ip-1>, but no automatic check catches everything. Not included: saves, memory dumps (.dmp), shader caches, binaries and game files."
   echo
   share_help "$summary" "$out/$name.tar.gz"
 }
@@ -945,23 +1408,23 @@ named() {
 # Says how to get the report onto a Radicle issue, from what the installed rad can do.
 share_help() {
   local summary="$1" archive="$2"
-  echo "To share it on a Radicle issue:"
+  local can
+  headline "To share it on a Radicle issue"
   if command -v rad >/dev/null; then
     local help
     help="$(limit 10 rad issue comment --help 2>/dev/null)" || help=""
     if grep -q -i -E -e '--(attach|embed|file)' <<< "$help"; then
-      echo "  - Your rad ($(rad --version 2>/dev/null | head -n 1)) can attach files to a comment; see: rad issue comment --help"
+      can="Your rad ($(rad --version 2>/dev/null | head -n 1)) can attach files to a comment; see: rad issue comment --help"
     else
-      echo "  - Your rad ($(rad --version 2>/dev/null | head -n 1)) cannot attach files: rad issue comment takes text only."
+      can="Your rad ($(rad --version 2>/dev/null | head -n 1)) cannot attach files: rad issue comment takes text only."
     fi
   else
-    echo "  - The Radicle CLI is not installed here; comment from a Radicle client or the web."
+    can="The Radicle CLI is not installed here; comment from a Radicle client or the web."
   fi
-  echo "  - Paste the summary as a comment (it is short enough for one, and its logs are in code blocks):"
-  echo "      rad issue comment ISSUE_ID -m \"\$(cat '$summary')\""
-  echo "  - For the full logs: attach $archive if your Radicle client can attach files to a comment."
-  echo "    Otherwise put the unpacked log on https://pastebin.com (Paste Exposure: Unlisted), which takes up to"
-  echo "    512 KB a paste (split a longer one with: split -b 500k FILE part-), and link it in the comment."
+  hang "  1. " 5 "Paste the summary as a comment (it is short enough for one, and its logs are in code blocks):"
+  printf '       %s\n' "${bold}rad issue comment ISSUE_ID -m \"\$(cat '$summary')\"${off}"
+  hang "  2. " 5 "For the full logs, attach $archive if your Radicle client can attach files to a comment. $can"
+  prose 5 "Otherwise put the unpacked log on https://pastebin.com (Paste Exposure: Unlisted), which takes up to 512 KB a paste (split a longer one with: split -b 500k FILE part-), and link it in the comment."
 }
 
 # Replaces identifiers with placeholders, the same value always with the same one. Literal
@@ -1172,59 +1635,103 @@ FNR == 1 {
 }
 '
 
-menu() {
-  local options=("Update and build" "Check for updates" "Update without building" "Rebuild"
-                 "Switch to another branch" "Pack logs for a bug report" "Quit")
-  local selected=0 key i
-  echo "Choose with the arrow keys and Enter (q quits):" >&2
-  while true; do
-    for i in "${!options[@]}"; do
-      if [ "$i" = "$selected" ]; then
-        printf '\e[7m> %s\e[0m\n' "${options[i]}" >&2
-      else
-        printf '  %s\n' "${options[i]}" >&2
-      fi
-    done
-    IFS= read -rsn1 key || key=q
-    if [ "$key" = $'\e' ]; then
-      IFS= read -rsn2 -t 0.1 key || key=q
-    fi
-    case "$key" in
-      '[A'|OA) [ "$selected" = 0 ] || selected=$((selected - 1)) ;;
-      '[B'|OB) [ "$selected" = $((${#options[@]} - 1)) ] || selected=$((selected + 1)) ;;
-      '') break ;;
-      q) selected=$((${#options[@]} - 1)); break ;;
+# The line above the menu: the branch and commit checked out here, and whether larp.exe is a
+# build of that commit. Nothing here asks the network.
+header() {
+  local head branch where="" state exe deploy=()
+  head="$(git rev-parse -q --verify HEAD 2>/dev/null)" || head=""
+  if [ -n "$head" ]; then
+    branch="$(git symbolic-ref --quiet --short HEAD 2>/dev/null)" || branch=""
+    case "$branch" in
+      main) where="${cyan}main${off} ${dim}at ${head:0:7}${off}" ;;
+      '') where="${yellow}no branch${off} ${dim}at ${head:0:7}${off}" ;;
+      *) where="${magenta}$branch${off} ${dim}at ${head:0:7}, a test branch${off}" ;;
     esac
-    printf '\e[%dA' "${#options[@]}" >&2
-  done
-  echo "$selected"
+    find_exe
+    if [ ! -f "$exe" ]; then
+      state="${yellow}larp.exe is not built yet${off}"
+    elif LC_ALL=C grep -aqF "larp-build-stamp:$head" "$exe" 2>/dev/null; then
+      state="${green}larp.exe is up to date${off}"
+    else
+      state="${yellow}larp.exe is not a build of ${head:0:7}${off}"
+    fi
+    where="   $where ${dim}${sym_sep}${off} $state"
+  fi
+  printf '%s%s\n\n' "${bold}mythical - larp updater${off}" "$where" >&2
 }
 
-if [ $# -eq 0 ] && [ ! -t 0 ] && [ ! -t 1 ] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
-  for term in "xdg-terminal-exec" "konsole -e" "gnome-terminal --" "ptyxis --" "kgx -e" "xfce4-terminal -x" \
-              "ghostty -e" "kitty" "alacritty -e" "foot" "xterm -e"; do
-    read -ra cmd <<< "$term"
-    if command -v "${cmd[0]}" >/dev/null; then
-      exec "${cmd[@]}" "$(realpath "$0")"
-    fi
+# Shows the menu and sets picked to the row chosen, or to -1 for leaving.
+menu() {
+  local i
+  pick_label=("Update and build" "Check for updates" "Switch branch" "Pack logs" "Update only" "Rebuild" "Quit")
+  pick_plain=("Get the newest version and build it"
+              "Only look; nothing is changed"
+              "Try a test branch, or go back to main"
+              "Collect the last play session's logs for a bug report"
+              "Get the newest version without building it"
+              "Update, and build even if larp.exe is current"
+              "")
+  pick_note=() pick_desc=() pick_title="" pick_foot=""
+  for i in "${!pick_plain[@]}"; do
+    pick_note[i]="${dim}${pick_plain[i]}${off}"
   done
-  echo "error: no terminal program found; run ./update.sh from a terminal" >&2
-  exit 1
-fi
+  if ! pick 0 choose quit; then
+    # A number that is not in the list is asked for again.
+    until pick_numbered; do :; done
+  fi
+  [ "$picked" != $((${#pick_label[@]} - 1)) ] || picked=-1
+  # The list is gone from the screen; this heading says what was chosen.
+  [ "$picked" -lt 0 ] || printf '%s\n' "${bold}${cyan}${sym_head}${off}${bold}${pick_label[picked]}${off}" >&2
+}
 
-if [ $# -gt 0 ] || [ ! -t 0 ]; then
-  main "$@"
-else
-  case "$(menu)" in
-    0) (main) ;;
-    1) (main --check) ;;
-    2) (main --no-build) ;;
-    3) (main --rebuild) ;;
-    4) (main --switch) ;;
-    5) (main --pack-logs) ;;
-    *) exit 0 ;;
-  esac
-  status=$?
-  read -rp "Press Enter to close. "
+# Started without arguments from a file manager, the script opens a terminal for its menu.
+start() {
+  self_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)" || exit 1
+  if [ $# -eq 0 ] && [ ! -t 0 ] && [ ! -t 1 ] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+    local term cmd
+    for term in "xdg-terminal-exec" "konsole -e" "gnome-terminal --" "ptyxis --" "kgx -e" "xfce4-terminal -x" \
+                "ghostty -e" "kitty" "alacritty -e" "foot" "xterm -e"; do
+      read -ra cmd <<< "$term"
+      if command -v "${cmd[0]}" >/dev/null; then
+        exec "${cmd[@]}" "$(realpath "$0")"
+      fi
+    done
+    echo "error: no terminal program found; run ./update.sh from a terminal" >&2
+    exit 1
+  fi
+
+  ui_setup
+  if [ $# -gt 0 ] || [ ! -t 0 ]; then
+    main "$@"
+    return
+  fi
+
+  local picked status
+  menu_mode=1
+  trap cleanup EXIT
+  cd -- "$self_dir" || exit 1
+  header
+  while true; do
+    menu
+    # Each runs in a subshell, where main's set -e stays in force, and on its own line: after || or
+    # in an if, set -e would be off.
+    case "$picked" in
+      0) (main) ;;
+      1) (main --check) ;;
+      2) (main --switch) ;;
+      3) (main --pack-logs) ;;
+      4) (main --no-build) ;;
+      5) (main --rebuild) ;;
+      *) exit 0 ;;
+    esac
+    status=$?
+    [ "$picked" = 2 ] && [ "$status" = "$menu_again" ] || break
+    echo >&2
+  done
+  echo
+  # The window of a terminal that a file manager opened closes when the script ends.
+  read -rp "${dim}Press Enter to close.${off} " || true
   exit "$status"
-fi
+}
+
+start "$@"; exit

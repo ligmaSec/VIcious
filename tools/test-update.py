@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
-"""Tests for update.sh's freshness checks and branch switching (temp git repos, a fake rad, no network)."""
+"""Tests for update.sh's freshness checks, branch switching and terminal output (temp git repos, a fake rad,
+no network)."""
+import fcntl
 import os
+import pty
 import re
+import select
 import shutil
+import struct
 import subprocess
 import tempfile
+import termios
+import time
 import unittest
 from pathlib import Path
 
@@ -211,7 +218,8 @@ class UpdateTest(Harness):
         self.publish("mirror", "A")
         code, out = self.run_update("--check")
         self.assertEqual(code, 10, out)
-        self.assertIn("Update on Radicle storage, newer than", out)
+        self.assertIn("1 new commit on main", out)
+        self.assertIn("checked on Radicle storage, newer than", out)
 
     def test_shallow_clone_still_compares_with_the_mirror(self):
         self.publish("mirror", "A")
@@ -250,7 +258,7 @@ class UpdateTest(Harness):
         self.publish("canonical", "B")
         code, out = self.run_update("--check")
         self.assertEqual(code, 10, out)
-        self.assertIn("Update on Radicle, 1 seed(s)", out)
+        self.assertIn("checked on Radicle, 1 seed(s)", out)
 
     def test_nothing_reachable_is_an_error(self):
         self.set_rad(TARGET_ERROR)
@@ -322,8 +330,8 @@ printf 'larp-build-stamp:%s;' "$(git rev-parse HEAD)" > target/x86_64-pc-windows
 """
 
 
-class BranchTest(Harness):
-    """Switching between main and test branches, with the list read from the published main."""
+class BranchHarness(Harness):
+    """A published main that carries a branch list, and test branches beside it."""
 
     def setUp(self):
         super().setUp()
@@ -364,6 +372,10 @@ class BranchTest(Harness):
 
     def switch(self, name, *args):
         return self.run_update("--switch", name, "--no-build", *args)
+
+
+class BranchTest(BranchHarness):
+    """Switching between main and test branches, with the list read from the published main."""
 
     def test_switch_to_test_branch_and_back(self):
         code, out = self.switch("test-x")
@@ -409,8 +421,10 @@ class BranchTest(Harness):
         code, out = self.run_update("--list-branches")
         self.assertEqual(code, 0, out)
         self.assertIn("Now tests Y", out)
-        self.assertRegex(out, r"\* +fix/test-x +active, issue 1234567")
-        self.assertIn("not published yet", out)
+        self.assertRegex(out, r"fix/test-x +test +all cards +issue 1234567 - you are here\n")
+        self.assertIn("Not published yet", out)
+        self.assertLess(out.index("Not published yet"), out.index("Retired"))
+        self.assertLess(out.index("Retired"), out.index("old-branch"))
         self.assertEqual(self.head(), self.commits["T1"])
 
     def test_no_branch_list_on_main(self):
@@ -469,7 +483,7 @@ class BranchTest(Harness):
         self.assertEqual(self.head(), self.commits["T1"])
         code, out = self.run_update("--no-build")
         self.assertEqual(code, 0, out)
-        self.assertIn("the maintainer rewrote fix/test-x", out)
+        self.assertIn("The maintainer rewrote fix/test-x", out)
         self.assertEqual((self.current(), self.head()), ("fix/test-x", self.commits["T2"]))
 
     def test_rewritten_test_branch_keeps_local_commits(self):
@@ -552,7 +566,7 @@ class BranchTest(Harness):
         code, out = self.run_update("--list-branches")
         self.assertEqual(code, 0, out)
         self.assertNotIn("\r", out)
-        listed = re.findall(r"^[ *] {5}(\S+)", out, re.M)
+        listed = re.findall(r"^  (\S+) {2,}\S", out, re.M)
         self.assertEqual(listed, ["main", "fix/test-x", "fix/short"], out)
         self.assertIn("Tests X.\n", out)
         self.assertIn(f"leaves out update.sh line {line['a line with no bars']}: it does not start", out)
@@ -670,6 +684,267 @@ class BranchTest(Harness):
         code, out = self.run_update("--list-branches", "--switch", "test-x")
         self.assertEqual(code, 1, out)
         self.assertEqual(self.current(), "main")
+
+    def test_card_tags_become_labels(self):
+        registry = (
+            "main | stable | | The released version.\n"
+            "fix/a | active | | [AMD] For one maker.\n"
+            "fix/n | active | 1234567 | [nvidia]For another.\n"
+            "fix/w | active | | [WIP] Not a card tag.\n"
+            "old-n | retired | | [NVIDIA] Merged into main.\n"
+        )
+        self.commits["R2"] = self.commit("R", {"update.sh": script(registry)})
+        self.publish_all("main", "R2")
+        code, out = self.run_update("--list-branches")
+        self.assertEqual(code, 0, out)
+        self.assertRegex(out, r"fix/a +test +AMD\n +For one maker\.\n")
+        self.assertRegex(out, r"fix/n +test +NVIDIA +issue 1234567\n +For another\.\n")
+        self.assertRegex(out, r"fix/w +test +all cards\n +\[WIP\] Not a card tag\.\n")
+        self.assertRegex(out, r"old-n +retired +NVIDIA\n")
+        self.assertNotIn("[AMD]", out)
+        self.publish_all("fix/a", "T1")
+        code, out = self.switch("a")
+        self.assertEqual(code, 0, out)
+        code, out = self.run_update("--check")
+        self.assertIn("On the test branch fix/a (for AMD cards): For one maker.", out)
+
+    def test_control_characters_in_the_list_do_not_reach_the_terminal(self):
+        registry = "main | stable | | The released version.\nfix/a | active | | Clears \x1b[2J the\tscreen \x07here.\n"
+        self.commits["R2"] = self.commit("R", {"update.sh": script(registry)})
+        self.publish_all("main", "R2")
+        code, out = self.run_update("--list-branches")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Clears [2J the screen here.", out)
+        self.assertNotRegex(out, r"[\x00-\x08\x0b-\x1f\x7f]")
+
+    def test_a_mirror_address_without_a_host_is_named_in_full(self):
+        self.set_rad(TARGET_ERROR)
+        self.env["LARP_UPDATE_URL"] = f"file://{self.tmp}/mirror.git"
+        code, out = self.run_update("--check")
+        self.assertEqual(code, 10, out)
+        self.assertIn(f"checked on file://{self.tmp}/mirror.git", out)
+
+    def test_output_that_is_not_a_terminal_is_plain(self):
+        for want, *args in ((0, "--list-branches"), (10, "--check"), (0, "--switch", "test-x", "--no-build")):
+            code, out = self.run_update(*args)
+            self.assertEqual(code, want, out)
+            self.assertNotIn("\x1b", out, args)
+            self.assertNotRegex(out, "[✓▸⠋]", args)
+        (self.checkout / "file").write_text("mine")
+        code, out = self.switch("main")
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("\x1b", out)
+        self.assertRegex(out, r"(?m)^error: these files")
+
+
+UP, DOWN, ENTER = "\x1b[A", "\x1b[B", "\r"
+
+
+class TerminalTest(BranchHarness):
+    """The menu, the arrow-key lists and the colours, with update.sh on a pseudo-terminal."""
+
+    def setUp(self):
+        super().setUp()
+        # The checkout takes the main that has the branch list, so nothing waits to be updated.
+        self.git("fetch", "-q", str(self.dev), self.commits["R"], cwd=self.checkout)
+        self.git("reset", "-q", "--hard", self.commits["R"], cwd=self.checkout)
+
+    def run_terminal(self, args, steps, rows=30, cols=100, **env):
+        """Runs update.sh on a terminal of rows x cols. Each step waits for its text to appear in
+        the output after the step before, then types its keys. Returns the exit code and the output."""
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        proc = subprocess.Popen(
+            ["bash", "./update.sh", *args], cwd=self.checkout, stdin=slave, stdout=slave, stderr=slave,
+            env={**self.env, "TERM": "xterm-256color", **env}, start_new_session=True,
+        )
+        os.close(slave)
+        out, mark, deadline = "", 0, time.time() + 60
+
+        def read(wait):
+            nonlocal out
+            if not select.select([master], [], [], wait)[0]:
+                return True
+            try:
+                data = os.read(master, 65536)
+            except OSError:
+                return False
+            out += data.decode("utf-8", "replace")
+            return bool(data)
+
+        try:
+            for text, keys in steps:
+                while text not in out[mark:]:
+                    self.assertLess(time.time(), deadline, f"no {text!r} in: {out[mark:]!r}")
+                    self.assertTrue(read(0.05) or text in out[mark:], f"ended before {text!r}: {out!r}")
+                mark = len(out)
+                os.write(master, keys.encode())
+            while proc.poll() is None:
+                self.assertLess(time.time(), deadline, out)
+                read(0.05)
+            while read(0.05) and select.select([master], [], [], 0)[0]:
+                pass
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            os.close(master)
+        return proc.returncode, out
+
+    def assert_terminal_left_tidy(self, out):
+        """The cursor is shown again, and the list was taken off the screen."""
+        self.assertGreater(out.rfind("\x1b[?25h"), out.rfind("\x1b[?25l"), out)
+        self.assertGreater(out.rfind("\x1b[J"), max(out.rfind("Enter choose"), out.rfind("Enter switch")), out)
+
+    def test_menu_runs_the_chosen_action(self):
+        code, out = self.run_terminal((), [("Enter choose", DOWN + ENTER), ("Press Enter to close", ENTER)])
+        self.assertEqual(code, 0, out)
+        self.assertIn("mythical - larp updater", out)
+        self.assertIn("\x1b[36mmain\x1b[0m", out)
+        self.assertIn("▸ \x1b[0m\x1b[1mCheck for updates", out)
+        self.assertIn("✓ \x1b[0m\x1b[1mUp to date\x1b[0m", out)
+        self.assert_terminal_left_tidy(out)
+        self.assertEqual(self.head(), self.commits["R"])
+
+    def test_menu_keys(self):
+        # j and k move too, a key that means nothing and an unknown escape sequence are ignored,
+        # and the list stops at its ends: three ups from the top still leave Update and build.
+        keys = "jjkx\x1b[5~" + UP * 3 + DOWN
+        code, out = self.run_terminal((), [("Enter choose", keys + ENTER), ("Press Enter to close", ENTER)])
+        self.assertEqual(code, 0, out)
+        self.assertIn("\x1b[1mCheck for updates", out.split("\x1b[J")[-1])
+        code, out = self.run_terminal((), [("Enter choose", "q")])
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("Press Enter to close", out)
+        self.assert_terminal_left_tidy(out)
+
+    def test_check_from_the_menu_offers_the_update(self):
+        self.commits["R2"] = self.commit("R", {"build.sh": FAKE_BUILD})
+        self.publish_all("main", "R2")
+        steps = [("Enter choose", DOWN + ENTER), ("Update and build now?", "n" + ENTER), ("Press Enter to close", ENTER)]
+        code, out = self.run_terminal((), steps)
+        self.assertEqual(code, 10, out)
+        self.assertEqual(self.head(), self.commits["R"])
+        steps[1] = ("Update and build now?", ENTER)
+        code, out = self.run_terminal((), steps)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.head(), self.commits["R2"], out)
+        self.assertIn("Built", out)
+        # Taking the update did not ask Radicle a second time.
+        self.assertEqual((self.tmp / "calls").read_text().count(" rad sync"), 2)
+
+    def test_branch_list_with_arrow_keys(self):
+        code, out = self.run_terminal(("--switch", "--no-build"), [("Enter switch", DOWN + ENTER)])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.current(), "fix/test-x")
+        self.assertIn("Which branch?", out)
+        self.assertIn("Tests X | with a bar in it.", out)
+        self.assertIn("2 more are retired or not published yet", out)
+        self.assertIn("\x1b[35mall cards", out)
+        self.assert_terminal_left_tidy(out)
+        # q leaves the list with nothing changed.
+        code, out = self.run_terminal(("--switch",), [("Enter switch", "q")])
+        self.assertEqual(code, 0, out)
+        self.assertIn("Nothing was changed.", out)
+        self.assertEqual(self.current(), "fix/test-x")
+
+    def test_leaving_the_branch_list_returns_to_the_menu(self):
+        steps = [("Enter choose", DOWN * 2 + ENTER), ("Enter switch", "q"), ("Enter choose", "q")]
+        code, out = self.run_terminal((), steps)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.current(), "main")
+        self.assertNotIn("Press Enter to close", out)
+
+    def test_card_colours(self):
+        registry = "main | stable | | Released.\nfix/a | active | | [AMD] A.\nfix/n | active | | [NVIDIA] N.\nfix/i | active | | [Intel] I.\n"
+        self.commits["R2"] = self.commit("R", {"update.sh": script(registry)})
+        self.publish_all("main", "R2")
+        code, out = self.run_terminal(("--list-branches",), [])
+        self.assertEqual(code, 0, out)
+        for colour, cards in ((31, "AMD"), (32, "NVIDIA"), (34, "Intel")):
+            self.assertIn(f"\x1b[{colour}m{cards}", out)
+        # Bold red and bold green are kept for errors and results.
+        self.assertNotRegex(out, r"\x1b\[1m\x1b\[3[12]m(AMD|NVIDIA)")
+
+    def test_no_color(self):
+        steps = [("Enter choose", DOWN * 2 + ENTER), ("Enter switch", DOWN + ENTER), ("Press Enter to close", ENTER)]
+        code, out = self.run_terminal((), steps, NO_COLOR="1")
+        self.assertNotRegex(out, r"\x1b\[[0-9;]*m")
+        self.assertIn("▸ fix/test-x", out)
+        self.assertEqual(self.current(), "fix/test-x")
+
+    def test_long_text_is_wrapped_to_the_terminal(self):
+        words = " ".join(f"word{i}" for i in range(60))
+        self.commits["R2"] = self.commit("R", {"update.sh": script(f"main | stable | | {words}\n")})
+        self.publish_all("main", "R2")
+        code, out = self.run_terminal(("--list-branches",), [], cols=70)
+        self.assertEqual(code, 0, out)
+        lines = [re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", line) for line in out.replace("\r", "").split("\n")]
+        described = [line for line in lines if "word" in line]
+        self.assertGreater(len(described), 5, out)
+        self.assertTrue(all(len(line) < 70 and line.startswith("      word") for line in described), described)
+        self.assertEqual(" ".join(line.strip() for line in described), words)
+
+    def test_numbered_list_where_arrow_keys_cannot_work(self):
+        # A terminal that cannot move its cursor, and one too small for the list.
+        for env, size in (({"TERM": "dumb"}, (30, 100)), ({}, (6, 100)), ({}, (30, 40))):
+            self.git("checkout", "-q", "main", cwd=self.checkout)
+            steps = [("Which number?", "9" + ENTER), ("there is no number 9", "")]
+            code, out = self.run_terminal(("--switch", "--no-build"), steps, *size, **env)
+            self.assertEqual(code, 1, out)
+            code, out = self.run_terminal(("--switch", "--no-build"), [("Which number?", "2" + ENTER)], *size, **env)
+            self.assertEqual(code, 0, out)
+            self.assertEqual(self.current(), "fix/test-x", out)
+            self.assertNotIn("\x1b[?25l", out)
+        code, out = self.run_terminal((), [("Which number?", "9" + ENTER), ("Which number?", "7" + ENTER)], TERM="dumb")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("\x1b", out)
+
+    def test_numbered_list_when_a_line_of_the_list_would_wrap(self):
+        # The rows fit 40 columns; the heading above them does not.
+        registry = "main | stable | | Released.\nfix/a | active | | Short.\n"
+        self.commits["R2"] = self.commit("R", {"update.sh": script(registry)})
+        self.publish_all("main", "R2")
+        self.publish_all("fix/a", "T1")
+        code, out = self.run_terminal(("--switch", "--no-build"), [("Enter switch", "q")], cols=60)
+        self.assertEqual(code, 0, out)
+        self.assertIn("\x1b[?25l", out)
+        code, out = self.run_terminal(("--switch", "--no-build"), [("Which number?", ENTER)], cols=40)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("\x1b[?25l", out)
+        # A word longer than the window cannot be wrapped.
+        registry = f"main | stable | | Released.\nfix/a | active | | See {'x' * 70} for more.\n"
+        self.commits["R3"] = self.commit("R2", {"update.sh": script(registry)})
+        self.publish_all("main", "R3")
+        code, out = self.run_terminal(("--switch", "--no-build"), [("Which number?", ENTER)], cols=60)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("\x1b[?25l", out)
+
+    def test_no_list_when_no_branch_can_be_switched_to(self):
+        self.commits["R2"] = self.commit("R", {"update.sh": script("old | retired | | Merged into main.\n")})
+        self.publish_all("main", "R2")
+        code, out = self.run_terminal(("--switch", "--no-build"), [])
+        self.assertEqual(code, 1, out)
+        self.assertIn("no branch to switch to", out)
+
+    def test_spinner_shows_while_radicle_is_asked_and_goes_away(self):
+        self.write_exec(self.tmp / "bin" / "rad", '#!/bin/sh\nsleep 1\ncat "$FAKE_RAD_OUT"\n')
+        code, out = self.run_terminal(("--check",), [])
+        self.assertEqual(code, 0, out)
+        self.assertRegex(out, r"⠋\x1b\[0m Checking Radicle seeds")
+        self.assertGreater(out.rfind("\r\x1b[K"), out.rfind("Checking Radicle seeds"))
+        self.assertIn("Up to date", out.split("\r\x1b[K")[-1])
+        # A line longer than the terminal is cut, because a wrapped line could not be taken away.
+        # The mirror answers slowly here, so its line, which is the long one, is seen spinning.
+        self.set_rad(TARGET_ERROR)
+        self.write_exec(
+            self.tmp / "bin" / "git",
+            f'#!/bin/sh\ncase " $* " in *" fetch "*mirror.git*) sleep 0.5 ;; esac\nexec {shutil.which("git")} "$@"\n',
+        )
+        code, out = self.run_terminal(("--check",), [], cols=40, LARP_UPDATE_URL=str(self.tmp / "mirror.git"))
+        spun = re.findall(r"\r\x1b\[K\x1b\[36m.\x1b\[0m ([^\r\n]*)", out)
+        self.assertTrue(all(len(text) <= 30 for text in spun), spun)
+        self.assertTrue(any(len(text) == 30 and "mirror" not in text[:9] and "Radicle" not in text for text in spun), spun)
 
 
 if __name__ == "__main__":
