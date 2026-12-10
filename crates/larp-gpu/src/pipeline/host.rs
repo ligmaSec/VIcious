@@ -965,7 +965,12 @@ impl HostPipeline {
                 })
             };
             let unparted = compute.filter(|cs| !parted(cs));
-            let second = unparted.and_then(|cs| crate::shader_replace::second(&cs.hash)).and_then(|bytes| {
+            let second = unparted.and_then(|cs| crate::shader_replace::second(&cs.hash)).filter(|bytes| {
+                crate::shader_replace::second_fits(&code_bytes(&code(0)), bytes)
+                    .inspect_err(|why| tracing::warn!(?shaders, why, "second shader version: left out, it does not fit"))
+                    .is_ok()
+            });
+            let second = second.and_then(|bytes| {
                 let cs = D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
                 let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                     // SAFETY: a borrowed pointer the description never releases.

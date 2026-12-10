@@ -71,7 +71,7 @@ pub fn stage_name(stage: HwStage) -> Option<&'static str> {
 }
 
 /// A resource bound by register, as `PSV0` lists it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Binding {
     /// PSV resource type: 1 sampler, 2 CBV, 3 to 5 SRV (typed, raw,
     /// structured), 6 to 9 UAV (the same, and structured with a counter).
@@ -197,9 +197,9 @@ pub fn open() -> Result<(), String> {
 /// (`LARP_SHADER_AB=<folder>` of `<hash>.compute.dxil` files, read once): the host pipeline is
 /// made of both, `crate::draw` binds the second in about half the frames, and the card's time
 /// (`LARP_CARD_TIMES`) is summed apart under the program's name with " [B]".
-// ponytail: compute only, and the file's bindings are not checked against the translation's
-// (the files are edits of the translation's own code); graphics stages and the check when
-// a comparison needs them.
+/// Its pipeline is made only where it binds what the first binds and runs groups of the
+/// same size ([`second_fits`]).
+// ponytail: compute only; graphics stages when a comparison needs them.
 pub(crate) fn second(hash: &str) -> Option<&'static [u8]> {
     static FILES: OnceLock<HashMap<String, Vec<u8>>> = OnceLock::new();
     let files = FILES.get_or_init(|| {
@@ -561,6 +561,39 @@ fn bindings(c: &Container) -> Result<Vec<Binding>, String> {
             })
         })
         .collect()
+}
+
+/// Whether a second version (`second`, [`second`]) fits where the first
+/// (`first`, the translation's code) is bound: the same resources by register
+/// and the same thread-group size (`PSV0`), so the root signature and the
+/// bind plan made for the first serve it and a dispatch's groups cover the
+/// same threads. Why not, where not.
+pub(crate) fn second_fits(first: &[u8], second: &[u8]) -> Result<(), String> {
+    let read = |bytes: &[u8]| -> Result<(Vec<Binding>, [u32; 3]), String> {
+        let c = Container::parse(bytes).map_err(|e| format!("a container that does not parse ({e})"))?;
+        let mut bindings = bindings(&c)?;
+        bindings.sort_unstable();
+        // The runtime info's thread-group size (version 2 on: 48 bytes and
+        // more, the size at its byte 36).
+        let psv = c.part(FourCC::PSV0).ok_or("no PSV0 part")?.data;
+        let word = |at: usize| psv.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")));
+        let threads = match word(0) {
+            Some(info) if info >= 48 => [word(40), word(44), word(48)],
+            _ => return Err("a PSV0 runtime info without a thread-group size (before version 2)".to_owned()),
+        };
+        match threads {
+            [Some(x), Some(y), Some(z)] => Ok((bindings, [x, y, z])),
+            _ => Err("a PSV0 part cut short".to_owned()),
+        }
+    };
+    let (first, second) = (read(first).map_err(|e| format!("the first version: {e}"))?, read(second)?);
+    if first.1 != second.1 {
+        return Err(format!("groups of {:?} threads, the first's {:?}", second.1, first.1));
+    }
+    if first.0 != second.0 {
+        return Err(format!("binds {:?}, the first {:?}", second.0, first.0));
+    }
+    Ok(())
 }
 
 /// Whether the host's root signature declares register `register` of
