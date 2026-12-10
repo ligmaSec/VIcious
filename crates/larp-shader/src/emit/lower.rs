@@ -2767,10 +2767,21 @@ pub fn set_host_native16(on: bool) {
 /// interpolates the halves itself (`SV_Barycentrics` over the three vertices). Not as two rows
 /// of 32-bit floats: a mesh group's outputs take half the room (a group of 48 or more output
 /// components runs at half the rate of one of 44 on an NVIDIA RTX 3070). Both stages decide
-/// it from the console's metadata of the parameter alone, so they agree.
-pub(super) fn packed_halves() -> bool {
+/// it from the console's metadata of the parameter alone, so they agree. Only on a host with
+/// `SV_Barycentrics` ([`set_host_barycentrics`]).
+pub fn packed_halves() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_PACKED_HALVES").map_or(true, |v| v.trim() != "0"))
+    HOST_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed)
+        && *ON.get_or_init(|| std::env::var("LARP_PACKED_HALVES").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Taken as present until the host says (offline translations and tests).
+static HOST_BARYCENTRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Tells the translator whether the host device runs `SV_Barycentrics`
+/// (`D3D12_OPTIONS3.BarycentricsSupported`); without them [`packed_halves`] is off.
+pub fn set_host_barycentrics(on: bool) {
+    HOST_BARYCENTRICS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The semantic of [`pack_signature`]'s elements (index: the parameter's first row).

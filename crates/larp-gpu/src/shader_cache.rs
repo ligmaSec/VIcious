@@ -150,13 +150,15 @@ fn build() -> &'static [u8; 32] {
         // And whether the host runs waves of 32 (wave64 programs are made
         // for them then), whether RDNA 2 pixel heap-index scalarization is
         // active, whether rounded reciprocals are corrected (not on AMD) and
-        // whether halves are rounded natively (`LARP_NATIVE_F16` on a host with them):
-        // known once the host is made, as it is now.
+        // whether halves are rounded natively (`LARP_NATIVE_F16` on a host with them)
+        // and whether packed halves travel packed (`LARP_PACKED_HALVES` on a host with
+        // barycentrics): known once the host is made, as it is now.
         hash.update(&[
             u8::from(larp_shader::emit::host_uses_wave32()),
             u8::from(larp_shader::emit::heap_first_lane()),
             u8::from(larp_shader::emit::rcp_rounded()),
             u8::from(larp_shader::emit::native_f16()),
+            u8::from(larp_shader::emit::packed_halves()),
         ]);
         // And the programs whose heap indices are marked non-uniform: their
         // default list depends on the host (RDNA 2), not only on
