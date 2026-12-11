@@ -285,10 +285,13 @@ pub(crate) fn start() {
                     // (60 s by default) ever fires. A run on 2026-12-05
                     // stalled at frame 23380 and was killed by the
                     // watchdog ~11 s after this first report, before any
-                    // stack was ever dumped. `stacks` only dumps once
-                    // (`DONE`), so this costs nothing extra on a stall
-                    // that later resolves on its own.
-                    stacks(&format!("no frame begun for {s} s (report {said})"));
+                    // stack was ever dumped. Once for a stall, and at
+                    // `LARP_STALL_STACKS` stalls of a run at most (1 by
+                    // default), so this costs little on a stall that
+                    // later resolves on its own.
+                    if said == 1 {
+                        stacks(&format!("no frame begun for {s} s"));
+                    }
                 }
             }
         });
@@ -304,7 +307,7 @@ pub(crate) fn stacks_with(dump: fn()) {
     let _ = STACKS.set(dump);
 }
 
-/// Every thread's stack, once per run: where each thread waits during a
+/// Every thread's stack, once per run by default: where each thread waits during a
 /// stall (at a lock of ours, the title's, or in the system). Dumped at the
 /// *first* report of a stall (`LARP_STALL_S`, 20 s by default), because a
 /// title stopped for good says nothing else and no debugger attaches from
@@ -314,12 +317,18 @@ pub(crate) fn stacks_with(dump: fn()) {
 /// at `3 * LARP_STALL_S` (60 s) ever fires. `LARP_STACKS` (diagnostics
 /// builds) prints them at set times instead.
 fn stacks(why: &str) {
-    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    // `LARP_STALL_STACKS`: how many stalls of a run get the dump (1 by
+    // default, 0 for none). More than one finds what short stalls in play
+    // wait on when the first stall is at the start.
+    static DONE: AtomicU32 = AtomicU32::new(0);
+    static MOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| std::env::var("LARP_STALL_STACKS").ok().and_then(|v| v.parse().ok()).unwrap_or(1));
     let Some(dump) = STACKS.get() else { return };
-    if DONE.swap(true, Relaxed) {
+    let n = DONE.fetch_add(1, Relaxed);
+    if n >= most {
         return;
     }
-    tracing::warn!("stall: {why}; every thread's stack follows (said once)");
+    tracing::warn!("stall: {why}; every thread's stack follows (dump {} of {most} at most)", n + 1);
     dump();
 }
 
