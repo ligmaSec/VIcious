@@ -348,7 +348,9 @@ impl Pin {
         let text = text.trim();
         if let Some(id) = text.get(..3).filter(|p| p.eq_ignore_ascii_case("id:")).map(|_| text[3..].trim()) {
             let digits = id.strip_prefix("0x").or_else(|| id.strip_prefix("0X")).unwrap_or(id);
-            return u64::from_str_radix(digits, 16).ok().map(Pin::Id);
+            // (`from_str_radix` alone would take a sign.)
+            let hex = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit());
+            return hex.then(|| u64::from_str_radix(digits, 16).ok()).flatten().map(Pin::Id);
         }
         let numbers = !text.is_empty() && text.split('.').all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
         numbers.then(|| Pin::Version(text.to_owned()))
@@ -361,7 +363,7 @@ impl Pin {
         match self {
             Pin::Id(id) => offered.iter().find(|(offered, _)| offered == id),
             Pin::Version(numbers) => offered.iter().find(|(_, name)| {
-                name.strip_prefix(numbers.as_str()).is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()))
+                name.trim_start().strip_prefix(numbers.as_str()).is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()))
             }),
         }
     }
@@ -683,7 +685,7 @@ mod tests {
             assert!(why.contains(text) && why.contains("3.1.6 (id 0xc3)"), "{text}: {why}");
         }
         // Not understood.
-        for text in ["newest", "fsr3", "3.", ".1", "3..1", "id:", "id:xyz", "id:1ffffffffffffffff", "v4", "-4"] {
+        for text in ["newest", "fsr3", "3.", ".1", "3..1", "id:", "id:xyz", "id:1ffffffffffffffff", "v4", "-4", "id:+a1", "id:0x+a1"] {
             assert_eq!(Pin::parse(text), None, "{text}");
             assert!(pinned(Some(text), &offered).is_err(), "{text}");
         }
