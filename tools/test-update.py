@@ -475,6 +475,41 @@ class BranchTest(BranchHarness):
         self.assertEqual((self.current(), (self.checkout / "file").read_text()), ("main", "mine"))
         self.assertNotIn("stash@", self.git("stash", "list", cwd=self.checkout))
 
+    def test_deleted_files_do_not_stop_a_switch(self):
+        (self.checkout / "file").unlink()
+        code, out = self.switch("test-x")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("changes of yours", out)
+        self.assertIn("Missing from this folder: file", out)
+        self.assertIn("git checkout -- FILE", out)
+        self.assertEqual(self.current(), "fix/test-x")
+        # Deleted with git rm, the deletion is staged, which is a change the switch would carry over.
+        self.git("rm", "-q", "--cached", "-f", "file", cwd=self.checkout)
+        (self.checkout / "file").unlink(missing_ok=True)
+        code, out = self.switch("main")
+        self.assertEqual(code, 1, out)
+        self.assertIn("D  file", out)
+        self.assertEqual(self.current(), "fix/test-x")
+
+    def test_a_git_that_cannot_list_changes_stops_the_switch(self):
+        (self.checkout / "file").write_text("mine")
+        self.write_exec(
+            self.tmp / "bin" / "git",
+            f'#!/bin/sh\ncase "$1" in status) echo "fatal: cannot" >&2; exit 128 ;; esac\nexec {shutil.which("git")} "$@"\n',
+        )
+        code, out = self.switch("test-x")
+        self.assertEqual(code, 1, out)
+        self.assertIn("git status failed", out)
+        self.assertEqual((self.current(), (self.checkout / "file").read_text()), ("main", "mine"))
+
+    def test_rewritten_test_branch_is_reset_with_deleted_files(self):
+        self.switch("test-x")
+        (self.checkout / "file").unlink()
+        self.publish_all("fix/test-x", "T2")
+        code, out = self.run_update("--no-build")
+        self.assertEqual(code, 0, out)
+        self.assertEqual((self.current(), self.head()), ("fix/test-x", self.commits["T2"]))
+
     def test_rewritten_test_branch_is_reset(self):
         self.switch("test-x")
         self.publish_all("fix/test-x", "T2")

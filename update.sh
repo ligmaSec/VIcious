@@ -1085,16 +1085,39 @@ choose_branch() {
   [ "$picked" -lt 0 ] || want="${reg_name[rows[picked]]}"
 }
 
-# Stops (returns 1) when files git tracks have changes, with $1 saying why that matters.
+# Stops (returns 1) when files git tracks have changes, with $1 saying why that matters. A file
+# that was only deleted here holds no changes: git keeps it deleted, or writes the other branch's
+# version of it where that one differs. Such files are named, and do not stop anything.
 check_clean() {
-  local changes line
-  changes="$(git status --porcelain --untracked-files=no)"
-  [ -n "$changes" ] || return 0
+  local status line changes=() missing=() shown
+  # The callers test the result, so set -e does not stop the script here: a git that cannot say
+  # must not pass for a folder without changes.
+  if ! status="$(git status --porcelain --untracked-files=no)"; then
+    err "could not check this folder for changes of yours (git status failed), so nothing was changed"
+    return 1
+  fi
+  while IFS= read -r line; do
+    case "$line" in
+      '') ;;
+      ' D '*) missing+=("${line:3}") ;;
+      *) changes+=("$line") ;;
+    esac
+  done <<< "$status"
+  if [ "${#changes[@]}" = 0 ]; then
+    if [ "${#missing[@]}" -gt 0 ]; then
+      printf -v shown '%s, ' "${missing[@]:0:5}"
+      shown="${shown%, }"
+      [ "${#missing[@]}" -le 5 ] || shown+=" and $((${#missing[@]} - 5)) more"
+      info "Missing from this folder: $shown"
+      tip "That does not stop this. To bring one back:" "git checkout -- FILE"
+    fi
+    return 0
+  fi
   err "these files have changes of yours, and $1:"
   {
-    while IFS= read -r line; do
+    for line in "${changes[@]}"; do
       printf '    %s\n' "$line"
-    done <<< "$changes"
+    done
     info "Nothing was changed."
     tip "To put your changes aside first:" "git stash push -m 'my changes'"
     tip "To bring them back later:" "git stash pop"
