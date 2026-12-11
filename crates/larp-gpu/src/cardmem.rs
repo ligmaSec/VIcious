@@ -148,9 +148,10 @@ struct Look {
     figures: Option<Figures>,
     heaps: u64,
     stretch: Option<(Instant, u64, u64, u64)>,
+    epoch: u64,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, stretch: None });
+static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, stretch: None, epoch: 0 });
 
 /// The world has run settled ([`settled`]): from then on for the run.
 static SETTLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -186,14 +187,9 @@ fn settled(budget: u64, [frame0, drawn0, taken0]: [u64; 3], [frame, drawn, taken
         && taken.saturating_sub(taken0) <= budget / SETTLED_GROWTH
 }
 
-/// The figures of this frame and the streamed textures' heaps' bytes at the
-/// look that gave them; the system is asked at the first call of a frame
-/// (and after [`HELD`] where none begins). `None`: the system reports none.
-fn look() -> (Option<Figures>, u64) {
-    let frame = crate::frame::current();
-    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+fn refresh_look(l: &mut Look, frame: u64) {
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return (l.figures, l.heaps);
+        return;
     }
     let [heaps, taken] = crate::texheap::bytes().unwrap_or_default();
     let own_card = crate::hostmem::card_total(heaps);
@@ -204,6 +200,7 @@ fn look() -> (Option<Figures>, u64) {
         used: used.max(own_card),
     });
     l.heaps = heaps;
+    l.epoch = l.epoch.wrapping_add(1);
     PLACED_SINCE.store(0, Relaxed);
     let now = Instant::now();
     (l.frame, l.at) = (frame, Some(now));
@@ -236,6 +233,15 @@ fn look() -> (Option<Figures>, u64) {
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
+}
+
+/// The figures of this frame and the streamed textures' heaps' bytes at the
+/// look that gave them; the system is asked at the first call of a frame
+/// (and after [`HELD`] where none begins). `None`: the system reports none.
+fn look() -> (Option<Figures>, u64) {
+    let frame = crate::frame::current();
+    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    refresh_look(&mut l, frame);
     (l.figures, l.heaps)
 }
 
@@ -298,6 +304,65 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
     f.used + grown + bytes <= f.target()
 }
 
+/// A tentative reservation of card-memory placement budget from [`try_place`].
+/// Call [`Placement::commit`] once the allocation is confirmed to have landed on
+/// the card; dropping an uncommitted `Placement` refunds the reserved bytes if
+/// the same look window is still active.
+pub(crate) struct Placement {
+    bytes: u64,
+    epoch: u64,
+}
+
+impl Placement {
+    /// Confirms that the reserved allocation landed on the card, keeping the
+    /// budget debited.
+    pub(crate) fn commit(mut self) {
+        self.bytes = 0;
+    }
+}
+
+impl Drop for Placement {
+    fn drop(&mut self) {
+        if self.bytes == 0 {
+            return;
+        }
+        let l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if l.epoch == self.epoch {
+            release_placement(&PLACED_SINCE, self.bytes);
+        }
+    }
+}
+
+/// [`try_place`] under the `LOOK` lock: the limit is [`place_limit`]'s, and
+/// a refusal is said ([`refused`], which takes no lock) with `what`.
+fn try_place_locked(l: &Look, bytes: u64, what: &'static str) -> Option<Placement> {
+    let Some(f) = l.figures else {
+        return Some(Placement { bytes: 0, epoch: l.epoch });
+    };
+    let limit = place_limit(&f, SETTLED.load(Relaxed), [0, 1].map(|i| STREAMED[i].load(Relaxed)));
+    // Construct `Placement` only after `reserve_placement` succeeds: eager
+    // construction (e.g. `bool::then_some`) drops `Placement` on refusal while
+    // `LOOK` is held, self-deadlocking in `Placement::drop`.
+    if reserve_placement(&PLACED_SINCE, f.used, limit, bytes) {
+        Some(Placement { bytes, epoch: l.epoch })
+    } else {
+        refused(what, bytes, &f, PLACED_SINCE.load(Relaxed), limit);
+        None
+    }
+}
+
+/// Reserves `bytes` of card-memory placement budget and returns a [`Placement`]
+/// guard that refunds the reservation on drop unless [`Placement::commit`] is
+/// called after the allocation is confirmed to land on the card.
+///
+/// `what` names the copy for the line that says a refusal ([`refused`]).
+pub(crate) fn try_place(bytes: u64, what: &'static str) -> Option<Placement> {
+    let frame = crate::frame::current();
+    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    refresh_look(&mut l, frame);
+    try_place_locked(&l, bytes, what)
+}
+
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): with it the use stays
 /// under [`place_limit`]. With no figures, it may. What was allowed since
@@ -306,16 +371,20 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 ///
 /// `what` names the copy for the line that says a refusal ([`refused`]).
 pub(crate) fn may_place(bytes: u64, what: &'static str) -> bool {
-    let Some(f) = figures() else { return true };
-    let placed = PLACED_SINCE.load(Relaxed);
-    let limit = place_limit(&f, SETTLED.load(Relaxed), [0, 1].map(|i| STREAMED[i].load(Relaxed)));
-    let may = f.used + placed + bytes <= limit;
-    if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
-    } else {
-        refused(what, bytes, &f, placed, limit);
-    }
-    may
+    let Some(reservation) = try_place(bytes, what) else { return false };
+    reservation.commit();
+    true
+}
+
+fn reserve_placement(placed: &AtomicU64, used: u64, limit: u64, bytes: u64) -> bool {
+    placed.fetch_update(Relaxed, Relaxed, |current| {
+        let next = current.checked_add(bytes)?;
+        (next <= limit.checked_sub(used)?).then_some(next)
+    }).is_ok()
+}
+
+fn release_placement(placed: &AtomicU64, bytes: u64) {
+    let _ = placed.fetch_update(Relaxed, Relaxed, |current| Some(current.saturating_sub(bytes)));
 }
 
 /// The use a copy of title memory may bring the card's to ([`may_place`]).
@@ -520,5 +589,93 @@ mod tests {
         assert!(!settled(budget, [1000, 0, GB], [1300, 30_000, GB]));
         // No frame in the stretch.
         assert!(!settled(budget, [1000, 0, GB], [1000, 0, GB]));
+    }
+}
+
+#[cfg(test)]
+mod placement_budget_tests {
+    use super::*;
+
+    #[test]
+    fn only_one_racing_request_can_take_the_last_bytes() {
+        let placed = AtomicU64::new(0);
+        let barrier = std::sync::Barrier::new(8);
+        let winners = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..8).map(|_| s.spawn(|| {
+                barrier.wait();
+                reserve_placement(&placed, 16, 24, 8)
+            })).collect();
+            workers.into_iter().map(|w| usize::from(w.join().unwrap())).sum::<usize>()
+        });
+        assert_eq!(winners, 1);
+        assert_eq!(placed.load(Relaxed), 8);
+        assert!(!reserve_placement(&placed, 25, 24, 0));
+        assert!(!reserve_placement(&placed, 0, u64::MAX, u64::MAX));
+        assert_eq!(placed.load(Relaxed), 8);
+    }
+
+    #[test]
+    fn release_placement_refunds_uncommitted_bytes_and_saturates_at_zero() {
+        let placed = AtomicU64::new(0);
+        assert!(reserve_placement(&placed, 16, 24, 8));
+        assert!(!reserve_placement(&placed, 16, 24, 1));
+        release_placement(&placed, 8);
+        assert_eq!(placed.load(Relaxed), 0);
+        assert!(reserve_placement(&placed, 16, 24, 8));
+        release_placement(&placed, 100);
+        assert_eq!(placed.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn try_place_refusal_does_not_drop_placement_under_look_lock() {
+        struct Restore {
+            figures: Option<Figures>,
+            epoch: u64,
+            placed: u64,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                (l.figures, l.epoch) = (self.figures, self.epoch);
+                PLACED_SINCE.store(self.placed, Relaxed);
+            }
+        }
+
+        // Declared before any `LOOK` guard so panic unwinding always drops in
+        // order: `LOOK` guard -> `Placement` -> `Restore` (never locking `LOOK`
+        // while `LOOK` is already held).
+        let _restore = {
+            let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let restore = Restore { figures: l.figures, epoch: l.epoch, placed: PLACED_SINCE.load(Relaxed) };
+            l.figures = Some(Figures { budget: 100, system: 100, used: 70 });
+            l.epoch = restore.epoch.wrapping_add(1);
+            PLACED_SINCE.store(0, Relaxed);
+            restore
+        };
+        let p;
+        {
+            let l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Within 80% budget (70 + 10 <= 80): reserves 10 bytes.
+            p = try_place_locked(&l, 10, "a test copy").expect("first placement fits");
+            assert_eq!(PLACED_SINCE.load(Relaxed), 10);
+
+            // Over 80% budget (70 + 10 + 5 > 80): must return None without
+            // constructing/dropping a `Placement` while `LOOK` is held (which
+            // would self-deadlock on `LOOK` and wrongly refund `PLACED_SINCE`).
+            assert!(try_place_locked(&l, 5, "a test copy").is_none());
+            assert_eq!(PLACED_SINCE.load(Relaxed), 10);
+        }
+
+        // Dropping the uncommitted guard outside `LOOK` refunds it.
+        drop(p);
+        assert_eq!(PLACED_SINCE.load(Relaxed), 0);
+
+        let committed;
+        {
+            let l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            committed = try_place_locked(&l, 10, "a test copy").expect("placement after refund fits");
+        }
+        committed.commit();
+        assert_eq!(PLACED_SINCE.load(Relaxed), 10);
     }
 }

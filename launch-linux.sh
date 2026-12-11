@@ -49,7 +49,7 @@ Optional environment variables:
   RESOLUTION=auto|3440x1440|...        Override output resolution (LARP_RESOLUTION; auto or even WxH, 4:3..32:9)
   FOV_SCALE=1.0                        Override camera FOV multiplier 0.5-2.0 (LARP_FOV_SCALE)
   UPSCALER=off|dlss|fsr|xess           Override upscaler selection (LARP_UPSCALER)
-  FRAME_RATE=30|40|60                  Override options.ini frame_rate cap
+  FRAME_RATE=30|40|60|90|120           Override options.ini frame_rate cap
   STREAM_BUDGET=default|<MB>           Override options.ini stream_budget
   LICENSES=ultimate,vice_city         Named offline add-ons from options.ini licenses (also LARP_LICENSES)
   OWNED_DURABLES=none|ID1,ID2          Additional raw Xbox Store durable IDs (also LARP_OWNED)
@@ -1255,6 +1255,31 @@ export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-32G}"
 export __GL_SHADER_DISK_CACHE="${__GL_SHADER_DISK_CACHE:-1}"
 export __GL_SHADER_DISK_CACHE_PATH="${__GL_SHADER_DISK_CACHE_PATH:-$HERE/cache/nvidia}"
 export __GL_SHADER_DISK_CACHE_SIZE="${__GL_SHADER_DISK_CACHE_SIZE:-34359738368}"
+# A set cache path makes the driver write the older v3 file format, whose
+# index holds 32-bit offsets: once a cache file passes 4 GiB, new pipelines
+# are still appended to it but never indexed, so they are compiled again at
+# every launch and the file keeps growing. 0 keeps the current v4 format
+# (64-bit offsets), as for the driver's default path. Seen in the 620.85.02
+# driver code; a cache already written in the older format is emptied once,
+# so on such a cache the first start after this change compiles anew.
+export __GL_SHADER_DISK_CACHE_FORMAT_COMPATIBILITY="${__GL_SHADER_DISK_CACHE_FORMAT_COMPATIBILITY:-0}"
+# The driver takes its cache file with a lock that does not wait (lockf F_TLOCK, 620.85.02): a
+# run started while the last one is still ending and holds it gets no cache for its whole run
+# and compiles every pipeline anew. Wait (up to 60 s) for the files' locks to go. Only with
+# NVIDIA's driver in use. Locks are matched by inode alone: on btrfs /proc/locks names the
+# filesystem's device, not the subvolume's that stat reports, so a device match would miss.
+if [ "$NVIDIA_ON" = 1 ]; then
+  for (( waited = 0; waited < 60; waited++ )); do
+    held=0
+    while read -r ino; do
+      grep -q ":$ino " /proc/locks 2>/dev/null && held=1
+    done < <(find "$__GL_SHADER_DISK_CACHE_PATH" -type f \( -name '*.toc' -o -name '*.bin' \) -printf '%i\n' 2>/dev/null)
+    (( held )) || break
+    (( waited )) || echo "[launcher] waiting for the last run to let go of the NVIDIA shader cache" >&2
+    sleep 1
+  done
+  (( waited < 60 )) || echo "[launcher] warning: the NVIDIA shader cache is still locked after 60 s; this run may compile its pipelines anew" >&2
+fi
 export VKD3D_DEBUG="${VKD3D_DEBUG:-err}"
 # no_descriptor_heap avoids a black screen in-world on vkd3d-proton 3.2 + RADV by using
 # VK_EXT_descriptor_buffer instead of VK_EXT_descriptor_heap. On NVIDIA, the legacy

@@ -74,6 +74,8 @@ mkdir -p cache/build-work
 python3 tools/test-launcher-options.py
 python3 tools/test-radv-rdna2.py
 python3 tools/test-build-dxc.py
+python3 tools/test-update.py
+python3 tools/test-pack-logs.py
 
 # 4. Shell syntax & lint
 bash -n build.sh start.sh launch-linux.sh launcher-options.sh gamemode-session.sh gamescope-session.sh radv-rdna2.sh radv-build.sh update.sh

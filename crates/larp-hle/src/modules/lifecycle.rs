@@ -7,13 +7,16 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::too_many_arguments)]
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, LazyLock, Mutex};
 use std::thread::ThreadId;
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, SetLastError, WPARAM,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
@@ -141,8 +144,14 @@ pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: 
     CONSTRAINED.unregister(registration);
 }
 
-/// The window procedure a title window had before ours.
-const TITLE_PROC: PCWSTR = w!("larp.wndproc");
+/// The window procedure each title window had before ours, by `hwnd`.
+/// Kept here rather than in a window property: `SetPropW` takes a global
+/// atom and fails when the session's atom table is full, and a window whose
+/// procedure is lost never has a `WM_PAINT` validated, so the system posts it
+/// again whenever the queue is empty and a title thread that drains its
+/// messages never idles (#2155).
+static TITLE_PROCS: LazyLock<Mutex<HashMap<usize, isize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
@@ -242,12 +251,30 @@ fn hook(hwnd: HWND, top_level: bool) {
     if hwnd.is_null() {
         return;
     }
+    let ours = window_proc as *const () as isize;
     // SAFETY: a window this thread just created. The title's procedure is
     // stored before ours can run.
     unsafe {
         let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
-        wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
-        wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
+        if title == 0 || title == ours {
+            return;
+        }
+        let procs = || TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner());
+        procs().insert(hwnd as usize, title);
+        SetLastError(0);
+        let replaced = wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, ours);
+        if replaced == 0 && GetLastError() != 0 {
+            let error = std::io::Error::last_os_error();
+            procs().remove(&(hwnd as usize));
+            tracing::warn!(
+                %error,
+                "title window: our procedure could not be put in front of the title's"
+            );
+            return;
+        }
+        if replaced != 0 && replaced != title && replaced != ours {
+            procs().insert(hwnd as usize, replaced);
+        }
     }
     if top_level {
         set_window_icon(hwnd);
@@ -323,14 +350,27 @@ extern "system" fn window_proc(
     {
         return result;
     }
-    // SAFETY: the procedure `hook` stored, called the way the system would.
-    unsafe {
-        let title = wm::GetPropW(hwnd, TITLE_PROC);
+    let title = {
+        let mut procs = TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner());
         if message == wm::WM_NCDESTROY {
-            wm::RemovePropW(hwnd, TITLE_PROC);
+            procs.remove(&(hwnd as usize))
+        } else {
+            procs.get(&(hwnd as usize)).copied()
         }
-        let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
-        wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
+    };
+    // SAFETY: the procedure (or the system's A/W call handle for it) `hook`
+    // stored, called the way the system would. Without one the message goes
+    // to the system's default procedure, which is what the title's window
+    // class names as its procedure (`DefWindowProcA`), rather than being
+    // dropped by `CallWindowProcW(NULL, ...)`.
+    unsafe {
+        match title {
+            Some(title) => {
+                let title = std::mem::transmute::<isize, wm::WNDPROC>(title);
+                wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
+            }
+            None => wm::DefWindowProcW(hwnd, message, wparam, lparam),
+        }
     }
 }
 
@@ -609,6 +649,153 @@ pub(crate) fn module() -> HleModule {
             hle_export!(CreateWindowExW),
             hle_export!(CreateWindowExA),
         ],
+    }
+}
+
+#[cfg(test)]
+mod wndproc_tests {
+    use super::*;
+    use std::ffi::CString;
+    use windows_sys::Win32::Graphics::Gdi::{
+        BeginPaint, EndPaint, GetUpdateRect, InvalidateRect, PAINTSTRUCT,
+    };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
+
+    const CUSTOM_MSG: u32 = wm::WM_APP + 0x42;
+    static PAINT_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static CUSTOM_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    extern "system" fn ansi_title_proc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if message == wm::WM_PAINT {
+            PAINT_COUNT.fetch_add(1, Ordering::SeqCst);
+            let mut ps = PAINTSTRUCT::default();
+            // SAFETY: our test window, inside its WM_PAINT.
+            unsafe {
+                BeginPaint(hwnd, &mut ps);
+                EndPaint(hwnd, &ps);
+            }
+            return 0;
+        }
+        if message == CUSTOM_MSG {
+            CUSTOM_COUNT.fetch_add(1, Ordering::SeqCst);
+            return 0x1234;
+        }
+        // SAFETY: the system's default for everything else.
+        unsafe { wm::DefWindowProcA(hwnd, message, wparam, lparam) }
+    }
+
+    /// Whether `hwnd` has an update region.
+    fn pending(hwnd: HWND) -> bool {
+        let mut r = RECT::default();
+        // SAFETY: our window, on this thread.
+        unsafe { GetUpdateRect(hwnd, &mut r, 0) != 0 }
+    }
+
+    #[test]
+    fn an_ansi_title_window_gets_its_messages_without_a_window_property() {
+        PAINT_COUNT.store(0, Ordering::SeqCst);
+        CUSTOM_COUNT.store(0, Ordering::SeqCst);
+        let class = CString::new(format!("larp-wndproc-test-{}", std::process::id())).unwrap();
+        // SAFETY: a class and window of this test's thread, destroyed here.
+        unsafe {
+            let instance = GetModuleHandleA(std::ptr::null());
+            let wc = wm::WNDCLASSA {
+                lpfnWndProc: Some(ansi_title_proc),
+                hInstance: instance,
+                lpszClassName: class.as_ptr().cast(),
+                ..Default::default()
+            };
+            assert_ne!(wm::RegisterClassA(&wc), 0);
+            // Hooked by our CreateWindowExA; GetWindowLongPtrW then hands
+            // `hook` the system's A/W call handle for the ANSI procedure.
+            let hwnd = CreateWindowExA(
+                wm::WS_EX_TOOLWINDOW | wm::WS_EX_NOACTIVATE,
+                class.as_ptr().cast(),
+                c"".as_ptr().cast(),
+                wm::WS_POPUP,
+                -32000,
+                -32000,
+                64,
+                64,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                instance,
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            assert!(wm::GetPropW(hwnd, w!("larp.wndproc")).is_null());
+            // Shown (a hidden window has no update region) but off every
+            // monitor and never activated.
+            wm::ShowWindow(hwnd, wm::SW_SHOWNOACTIVATE);
+
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            assert!(pending(hwnd));
+            wm::SendMessageW(hwnd, wm::WM_PAINT, 0, 0);
+            assert_eq!(PAINT_COUNT.load(Ordering::SeqCst), 1);
+            assert!(!pending(hwnd));
+
+            assert_eq!(wm::SendMessageW(hwnd, CUSTOM_MSG, 0, 0), 0x1234);
+            assert_eq!(CUSTOM_COUNT.load(Ordering::SeqCst), 1);
+
+            // Hooking it again changes nothing (no loop through ours).
+            hook(hwnd, false);
+            assert_eq!(wm::SendMessageW(hwnd, CUSTOM_MSG, 0, 0), 0x1234);
+            assert_eq!(CUSTOM_COUNT.load(Ordering::SeqCst), 2);
+
+            assert_ne!(wm::DestroyWindow(hwnd), 0);
+            let procs = TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!procs.contains_key(&(hwnd as usize)));
+            drop(procs);
+            wm::UnregisterClassA(class.as_ptr().cast(), instance);
+        }
+    }
+
+    #[test]
+    fn a_window_whose_procedure_is_lost_still_has_its_paints_validated() {
+        // SAFETY: a class and window of this test's thread, destroyed here.
+        unsafe {
+            let class = w!("larp-wndproc-lost-test");
+            let wc = wm::WNDCLASSW {
+                lpfnWndProc: Some(wm::DefWindowProcW),
+                lpszClassName: class,
+                ..Default::default()
+            };
+            wm::RegisterClassW(&wc);
+            let hwnd = wm::CreateWindowExW(
+                wm::WS_EX_TOOLWINDOW | wm::WS_EX_NOACTIVATE,
+                class,
+                w!(""),
+                wm::WS_POPUP | wm::WS_VISIBLE,
+                -32000,
+                -32000,
+                64,
+                64,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            hook(hwnd, false);
+            // As if storing it had failed.
+            TITLE_PROCS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(hwnd as usize));
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            assert!(pending(hwnd));
+            // Dropped, it would stay pending and come back whenever the
+            // queue is empty.
+            wm::SendMessageW(hwnd, wm::WM_PAINT, 0, 0);
+            assert!(!pending(hwnd));
+            assert_ne!(wm::DestroyWindow(hwnd), 0);
+            wm::UnregisterClassW(class, std::ptr::null_mut());
+        }
     }
 }
 

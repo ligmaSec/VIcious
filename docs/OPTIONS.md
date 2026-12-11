@@ -73,6 +73,7 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 | `--check` | Only report whether an update is waiting (exit `0` up to date, `10` update waiting). |
 | `--no-build` | Update the source only. |
 | `--rebuild` | Build even when `larp.exe` already matches. |
+| `NO_COLOR` | Set to any non-empty value for output without colour. On a terminal the output is coloured, long text is wrapped to the window and lists are chosen from with the arrow keys; output that goes to a pipe or a file, or to a `TERM=dumb` terminal, is plain text with numbered lists. |
 | `LARP_UPDATE_RID` / `LARP_UPDATE_NID` / `LARP_UPDATE_URL` | Radicle repository id, delegate whose copy of a test branch is used, and the git fallback URL (default `https://iris.radicle.network/<RID>.git`). |
 
 ---
@@ -121,7 +122,7 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 | `LARP_EXE` (`ini: larp_exe`) | auto (`bin/`, `target/.../release/`) | Explicit `larp.exe` path (skips stale-build check). |
 | `LARP_SRC` *(env only)* | `.` or `./src` | Source checkout used for `--rebuild` and stale-build comparison. |
 | `LARP_NO_NETNS` (`ini: no_netns`, `LARP_NO_NETNS`) | `0` | `1` disables `unshare -rn` network namespace isolation (troubleshooting only). |
-| `__GL_SHADER_DISK_CACHE`, `__GL_SHADER_DISK_CACHE_PATH`, `__GL_SHADER_DISK_CACHE_SIZE` *(env only)* | `1`, `cache/nvidia`, `34359738368` (32 GiB) | The NVIDIA driver's shader cache, the counterpart of `cache/mesa`. When larp's own pipeline blobs are passed over but the shader code is unchanged (a new vkd3d-proton build), it spares an NVIDIA card a full recompile, which the driver's default ~1 GB cache cannot hold. Ignored by other drivers. |
+| `__GL_SHADER_DISK_CACHE`, `__GL_SHADER_DISK_CACHE_PATH`, `__GL_SHADER_DISK_CACHE_SIZE`, `__GL_SHADER_DISK_CACHE_FORMAT_COMPATIBILITY` *(env only)* | `1`, `cache/nvidia`, `34359738368` (32 GiB), `0` | The NVIDIA driver's shader cache, the counterpart of `cache/mesa`. When larp's own pipeline blobs are passed over but the shader code is unchanged (a new vkd3d-proton build), it spares an NVIDIA card a full recompile, which the driver's default ~1 GB cache cannot hold. `FORMAT_COMPATIBILITY=0` keeps the driver's current file format: with a cache path set it otherwise writes an older one that cannot index past 4 GiB. Ignored by other drivers. |
 | `LARP_KEEP_STEAM_MESA_CACHE` *(env only)* | `0` | When launched from Steam, `1` preserves Steam's `MESA_SHADER_CACHE_DIR` / `MESA_SHADER_CACHE_MAX_SIZE` instead of `cache/mesa` (`32G`). |
 | `SDL_JOYSTICK_DISABLE_UDEV` (`ini: SDL_JOYSTICK_DISABLE_UDEV`) | `1` (in netns) | Watches `/dev/input` so hotplugged/woken pads work inside `unshare -rn`. |
 | `WINEFSYNC` (`ini: WINEFSYNC`) | `1` | Enable/disable Wine fsync. |
@@ -143,7 +144,7 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 |---|---|---|---|---|
 | **Picture** | `resolution` | `auto`, `3840x2160`, `3840x1600`, `3440x1440`, `2560x1440`, `2560x1080`, `1920x1080`, `1664x936`, `1280x720`, or any even `WxH` in `4:3`–`32:9` up to `4096x2160` within 4K pixel budget | Next start | `LARP_RESOLUTION` (env: `RESOLUTION`) |
 | **Picture** | `fov_scale` | `0.8`–`2.0` (`0.5`–`2.0` via env/file; default `1`) | Live | `LARP_FOV_SCALE` (env: `FOV_SCALE`) |
-| **Picture** | `frame_rate` | `30`, `40` (reports 120 Hz pacing), `60` | Live | `LARP_FRAME_RATE` (env/ini: `FRAME_RATE` / `frame_rate`) |
+| **Picture** | `frame_rate` | `30`, `40`, `60`, `90`, `120` (paced on a reported 120 Hz mode) | Live | `LARP_FRAME_RATE` (env/ini: `FRAME_RATE` / `frame_rate`) |
 | **Picture** | `upscaler` | `off`, `dlss` (NVIDIA cards only), `fsr`, `xess` (Intel XeSS super resolution, any card, installed by hand: `libxess.dll` from Intel's XeSS SDK 3.0.2 in `bin/xess/`; where it is missing or refuses the card, FSR upscales in its place and the F10 status line says why); also `0`–`3` in the variable (default: DLSS if available, else FSR) | Frame reset | `LARP_UPSCALER` (env: `UPSCALER`) |
 | **Picture** | `upscaler_mode` | `native` (`1.0`), `quality` (`0.667`), `balanced` (`0.58`), `performance` (`0.5`), `ultra performance` (`0.333`) | Frame reset | `LARP_UPSCALER_SCALE` (mode name, any case, or `0.33`–`1.0`) |
 | **Picture** | `upscaler_sharpening` | `off`, `0.1`–`1` | Live | `LARP_SHARPENING` |
@@ -160,6 +161,7 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 | **Controls** | `input_method` | `auto` (default), `controller` (keyboard and mouse ignored, cursor left free), `mouse and keyboard` (controllers ignored; no rumble, DualSense trigger effects or haptics); the F10 menu, F9 and Alt+Enter work with any | Live | `LARP_INPUT_METHOD` (env: `INPUT_METHOD`; `auto`, `controller`, `keyboard`) |
 | **Controls** | `mouse_sensitivity` | `0.0005`–`0.008` rad/count (default `0.0015`) | Live | `LARP_MOUSE_SENS` (env: `MOUSE_SENS`) |
 | **Controls** | `mouse_invert_y` | `off`, `on` | Live | `LARP_MOUSE_INVERT_Y` (env: `MOUSE_INVERT_Y`) |
+| **Controls** | `mouse_aim_assist` | `off` (default: while the mouse aims, the game targets as in Free Aim with no aim assist; your own targeting setting stays as it is and holds again when a controller aims), `on` (the controller aim assist for the mouse too) | Live | `LARP_MOUSE_AIM_ASSIST` |
 | **Controls** | `wheel_sensitivity` | `0.004`–`0.024` step/count (default `0.008`) | Live | `LARP_WHEEL_SENS` (env: `WHEEL_SENS`) |
 | **Controls** | `vehicle_auto_centre` | `auto` (default), `off`, `on` | Live | `LARP_VEHICLE_AUTO_CENTRE` (env: `VEHICLE_AUTO_CENTRE`) |
 | **Controls** | `prompts` | `auto` (live swap), `xbox`, `playstation`, `keys` | Live | `LARP_PROMPTS` (env: `PROMPTS`) |
@@ -196,6 +198,7 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 |---|---|---|
 | `LARP_BOOT_SCREEN` | auto (on with `-skipToIIS`, off with `INTRO=1`) | Full-screen OLED Event Horizon boot/pipeline-progress screen (`1` forces on, `0` disables and shows the compact top progress bar). |
 | `LARP_PERF_OVERLAY` (ini: `perf_overlay`) | `0` | Set `1` to display the `F9` performance panel immediately at startup. |
+| `LARP_PERF_LOWS` (ini: `LARP_PERF_LOWS`) | `1` | Set `0` to hide the `F9` panel's 1% low, 0.1% low and longest rows. |
 | `LARP_HDR_UI_WHITE` (env: `HDR_UI_WHITE`) | paper white | Brightness of SDR UI planes and layer overlays in nits (`80`–`1000`, HDR10 only; no `F10` row). |
 | `LARP_DLSS_PATH` (env/ini: `DLSS_PATH` / `dlss_path`) | `bin/dlss` | Folder containing `nvngx_dlss.dll`. |
 | `LARP_DLSS_PRESET` | `M` | DLSS render preset letter or number. |
@@ -208,14 +211,17 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 | `LARP_FSR_SWAPCHAIN_VERSION` (env: `FSR_SWAPCHAIN_VERSION`) | newest | Substring selector for choosing a specific FSR swap-chain provider version. |
 | `LARP_PHONE_PHOTO_BACK` (env/ini: `PHONE_PHOTO_BACK` / `phone_photo_back`) | `1` | Set `0` to disable `960x536` linear RGBA8 phone-camera GPU→CPU readback. |
 | `LARP_SHOW_ALL_VENDOR_FEATURES` (env/ini: `SHOW_ALL_VENDOR_FEATURES` / `show_all_vendor_features`) | `0` | Set `1` to list and use every GPU maker's features in the F10 menu on any card (by default DLSS upscaling, DLSS frame generation and Reflex only on an NVIDIA card). |
+| `LARP_PHOTO_DIR` | `screenshots` beside the saves | Folder for photo mode's photos (the title's screenshots), saved whole as `photo_<date>_<time>_<ms>.png`; an HDR10 screen's are saved in SDR. A Windows path. The title's own photo gallery does not list them. |
 | `LARP_WATER_CLEAR` | on | Set `0` to stop zeroing the water simulation's first set of targets on the card when the title makes them (the old behaviour: they start from whatever their memory held, seen as a foam ring around the player). |
 | `LARP_RT_COPY_SRV` (env: `RT_COPY_SRV`) | `0` | Experimental AMD RDNA 2 (`RX 6000`) RADV workaround: read copied RT triangle positions via SRV instead of UAV (`0` also hides the RDNA 2 launcher note). |
 | `LARP_BARRIER_PFP_SYNC` (env: `BARRIER_PFP_SYNC`) | auto (`1` on RDNA 2 + unpatched Mesa 26.3+, else `0`) | AMD RDNA 2 (`RX 6000`) Mesa 26.3+ RADV workaround: inject `SYNC_INDEX_INPUT` on DIRECT `larp-gpu` enhanced barriers (plus a trailing `SYNC_INDEX_INPUT` global barrier after layout-changing/split enhanced barriers and non-deferred narrow legacy `ResourceBarrier` calls) so RADV's `radv_stage_flush` sets `PFP_SYNC_ME`. Auto-enabled by `launch-linux.sh` when an unpatched Mesa 26.3+ RADV is active; disabled automatically on Mesa `< 26.3` or a patched/managed RADV. Set `0` to force off (and skip the RDNA 2 Mesa prompt). |
 | `RDNA2_MESA_FIX` *(env only)* | unset (prompts once per unpatched driver SHA-256 on TTY) | Non-interactive action for RDNA 2 on unpatched Mesa 26.3+ RADV: `rollback` (build or reuse per-game RADV 26.2.6 via `radv-build.sh`), `patch` (build or reuse per-game patched RADV with `patches/mesa-radv-rdna2-pfp-sync.patch`), or `ignore` (record the active `libvulkan_radeon.so` SHA-256 in `deps/radv/state` and silence future prompts for that binary). Remove `deps/radv` to return to the system driver. |
 | `LARP_RT_POSITIONS_MB` | default | Ray-tracing vertex positions pool size in MiB (`1`–`4095`). |
+| `LARP_RT_EMPTY_TOP` | `1` | Set `0` to build the stand-in top level (traced where the title's structure is not built yet) with no instances, as before. By default it holds one instance no ray reaches: a top level of no instances hung an RDNA 2 card. |
 | `LARP_RT_WHOLE` | `0` | Set `1` to allocate whole (non-sparse) RT buffers (useful for captures/replays). |
 | `LARP_ALIAS_SHARE` | auto | Force `1` or `0` for host alias-pool resource sharing regardless of card VRAM. |
 | `LARP_ONE_QUEUE` | `0` | Set `1` to collapse async compute onto a single D3D12 queue (fault isolation). |
+| `LARP_OPT_SKIP_UNTOUCHED_LISTS` | on | Set `0` to send the host side of a title command list into which nothing that runs was recorded (no draw, dispatch, copy, clear, barrier, query or bottom-of-pipe write; the part after a list's last fence write) instead of leaving it out of its submission, for A/B comparison. |
 | `LARP_TRANSFER_STATS` (ini: `LARP_TRANSFER_STATS`) | `0` | Set `1` to log GPU upload/transfer statistics. |
 | `LARP_VRAM_LOG` (ini: `vram_log`) | `0` | Set `1` to log the card's memory over the run: every 10 s a `vram:` line of `key=value` figures in MB (`t` seconds, `frame`, `card_used` / `card_budget` as the system counts them, `shared_used` / `shared_budget`, `layer_card` the layer holds on the card with `layer_card_free` of it free in its heaps, `other_card` on the card and in no pool, `layer_pc`, `mip_kept`, `card.<pool>` per pool, `heaps=` heaps by kind), and every 30 s the layer's memory by pool in words. For following VRAM growth across a long session. |
 | `LARP_HEAP_FIRST_LANE` (env: `HEAP_FIRST_LANE`) | `1` on RDNA 2, else `0` | Scalarize non-`NonUniform` pixel-shader heap indices via `WaveReadLaneFirst`. *(Shader-cache key.)* |

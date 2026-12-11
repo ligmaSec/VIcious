@@ -456,7 +456,7 @@ pub(crate) struct State {
     host_roots: [usize; 2],
     /// The root arguments the host list has under those root signatures.
     sent: Sent,
-    host_heaps: [usize; 2],
+    host_heaps: Option<[usize; 2]>,
     /// The host list ([`HostList::id`]) and the view heap's table (its GPU
     /// address) that [`State::heap_buffers`] and [`State::view_shifts`] last
     /// asked the list about: a bind of the same takes no lock of the list's.
@@ -1723,6 +1723,48 @@ pub(crate) fn forget_heap(host_ptr: usize) {
     }
 }
 
+impl Picked {
+    /// Whether `self` and `other` say the same of a slot: the same copy
+    /// (the same `Shadow`, by address, as [`Picks`]' spans key it) and
+    /// range, the same watched memory and the same entry. Taking a slot
+    /// that says the same and putting it back leaves [`Picks`] as it was.
+    fn same(&self, other: &Picked) -> bool {
+        self.watch == other.watch
+            && self.entry == other.entry
+            && match (&self.copy, &other.copy) {
+                (None, None) => true,
+                (Some((a, a_from, a_to)), Some((b, b_from, b_to))) => {
+                    std::sync::Arc::ptr_eq(a, b) && (a_from, a_to) == (b_from, b_to)
+                }
+                _ => false,
+            }
+    }
+}
+
+#[cfg(test)]
+mod picked_same_tests {
+    use super::Picked;
+
+    fn picked(watch: (u64, u64), entry: Option<u32>) -> Picked {
+        Picked { copy: None, watch, entry }
+    }
+
+    #[test]
+    fn the_same_watch_and_entry_without_a_copy_say_the_same() {
+        assert!(picked((0x1000, 0x2000), Some(7)).same(&picked((0x1000, 0x2000), Some(7))));
+        assert!(picked((0x1000, 0x2000), None).same(&picked((0x1000, 0x2000), None)));
+    }
+
+    #[test]
+    fn another_watch_or_entry_is_not_the_same() {
+        let was = picked((0x1000, 0x2000), Some(7));
+        assert!(!was.same(&picked((0x1000, 0x2400), Some(7))));
+        assert!(!was.same(&picked((0x0800, 0x2000), Some(7))));
+        assert!(!was.same(&picked((0x1000, 0x2000), Some(8))));
+        assert!(!was.same(&picked((0x1000, 0x2000), None)));
+    }
+}
+
 /// The pass's slots of one host heap, with what names the ones to look at
 /// again: a release by the entry of the view it ends, a change of host
 /// copies by the memory it is told for.
@@ -2109,6 +2151,15 @@ macro_rules! once {
     }};
 }
 
+/// Whether the vertex range `[first, first + count)` fits a buffer of `size`
+/// bytes at `stride` bytes per vertex. The sum is taken in u64: added in u32,
+/// `first + count` wraps, and a wrapped range would hand the GPU a tiny
+/// vertex span for a huge draw.
+fn vertices_fit(first: u32, count: u32, stride: u64, size: u64) -> bool {
+    let last = u64::from(first) + u64::from(count);
+    last.checked_mul(stride).is_some_and(|len| len <= size)
+}
+
 fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     let slot = slot as usize;
     if roots.len() <= slot {
@@ -2224,7 +2275,7 @@ impl State {
         views.reuse();
         *host_pipeline = 0;
         *host_roots = [0; 2];
-        *host_heaps = [0; 2];
+        *host_heaps = None;
         *heap_tables = [(0, 0); 2];
         dynamic.reuse();
         held.reuse();
@@ -2684,7 +2735,7 @@ impl State {
     fn set_again(&mut self, list: &HostList) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
-        self.host_heaps = [0; 2];
+        self.host_heaps = None;
         self.input_vertex = None;
         self.input_index = None;
         if self.topology_set {
@@ -3070,18 +3121,31 @@ impl State {
         self.watch_picks(p, compute);
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
-        if self.host_heaps != self.heaps {
-            let heaps: Vec<Option<ID3D12DescriptorHeap>> = self
+        // Without the static sampler lists (no_descriptor_heap) the heaps are
+        // set as before them: the title's only, and none after a reset until it
+        // binds some. Nothing reads our lists heap there, and binding it was
+        // followed by an RDNA 3 page fault (SQC data, 0x30000) 20-30 min in.
+        let wanted = crate::descriptor::host::sampler_lists_wanted();
+        if self.host_heaps.or((!wanted).then_some([0; 2])) != Some(self.heaps) {
+            let mut hosts: Vec<&crate::descriptor::host::HostHeap> = self
                 .heaps
                 .iter()
                 .filter(|&&h| h != 0)
                 .filter_map(|&h| crate::descriptor::heap(h as This).host())
-                .map(|h| Some(h.heap.clone()))
                 .collect();
+            // Static samplers are read from the bound sampler heap's lists
+            // (`Stage::sampler_table`): ours where the title binds none.
+            if wanted
+                && !hosts.iter().any(|h| h.samplers())
+                && let Some(lists) = crate::descriptor::host::lists_heap()
+            {
+                hosts.push(lists);
+            }
+            let heaps: Vec<Option<ID3D12DescriptorHeap>> = hosts.iter().map(|h| Some(h.heap.clone())).collect();
             heaps.iter().flatten().for_each(|h| list.keep(h));
             // SAFETY: an open list and shader-visible heaps.
             unsafe { l.SetDescriptorHeaps(&heaps) };
-            self.host_heaps = self.heaps;
+            self.host_heaps = Some(self.heaps);
             self.host_roots = [0; 2];
         }
         let root = p.root.as_raw() as usize;
@@ -3310,6 +3374,22 @@ impl State {
                         return false;
                     }
                 }
+            }
+            // Its static samplers: their list in the bound sampler heap.
+            if let Some((param, at)) = stage.sampler_table {
+                let heap = self
+                    .heaps
+                    .iter()
+                    .filter(|&&h| h != 0)
+                    .filter_map(|&h| crate::descriptor::heap(h as This).host())
+                    .find(|h| h.samplers())
+                    .or_else(crate::descriptor::host::lists_heap);
+                let Some(gpu) = heap.and_then(|h| h.sampler_list_gpu(at)) else {
+                    once!(at, "draw: dropped, the bound sampler heap has no room for static sampler lists");
+                    return false;
+                };
+                // SAFETY: an open list; a handle in the bound sampler heap.
+                unsafe { self.sent.set(list, compute, param, Arg::Table, gpu) };
             }
             for &(slot, param) in &stage.root_uavs {
                 if crate::rt::is_positions_slot(slot) {
@@ -3674,7 +3754,6 @@ impl State {
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
         for (n, &index) in slots.iter().enumerate() {
-            let _before = picks.take(index);
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
             // look, which may make a copy itself.
@@ -3715,6 +3794,17 @@ impl State {
                 }
                 _ => None,
             };
+            // A slot whose look finds what is kept of it stays as it is:
+            // taking it and putting it back would remove and insert it in
+            // five maps for nothing. About a third of the slots a pass looks
+            // at in a city drive (1,640 a pass, 520 of them the same).
+            // Nothing the look reads is in `picks`, so it may come first.
+            if let Some(now) = &now
+                && picks.slots.get(&index).is_some_and(|was| was.same(now))
+            {
+                continue;
+            }
+            let _before = picks.take(index);
             #[cfg(feature = "diagnostics")]
             if let Some((written, seq_then, ended_then)) = swept
                 && let before = &_before
@@ -5367,11 +5457,7 @@ impl State {
             built.entries.clear();
             built.bytes.clear();
             let count = tablefill::entries(described, &mut built.entries)?;
-            const SHAPE: u32 = tablefill::INDEX | 3 << tablefill::CLASS_SHIFT;
-            let from_before = from_before
-                && count == built.count
-                && built.entries.len() == built.before.len()
-                && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0);
+            let from_before = from_before && built.can_reuse_previous(count);
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
@@ -6306,7 +6392,7 @@ impl State {
             let from = v.address + u64::from(first) * stride;
             if v.address == 0
                 || stride == 0
-                || u64::from(first + count) * stride > u64::from(v.size)
+                || !vertices_fit(first, count, stride, u64::from(v.size))
                 || crate::shadow::find(from, rects * 3 * stride).is_none()
             {
                 once!(slot, "rectangles: vertices outside their buffer, not drawn");
@@ -6876,6 +6962,30 @@ fn walked(entry: u32, found: &Entry) -> u32 {
 }
 
 impl Built {
+    /// A reuse needs the same table layout and every prior record, word and entry place.
+    fn can_reuse_previous(&self, count: u32) -> bool {
+        const SHAPE: u32 = crate::tablefill::INDEX | 3 << crate::tablefill::CLASS_SHIFT;
+        if count != self.count
+            || self.entries.len() != self.before.len()
+            || self.entries.iter().zip(&self.before).any(|(entry, old)| (entry ^ old) & SHAPE != 0)
+        {
+            return false;
+        }
+        let slots = count.max(1) as usize;
+        if self.records.len() == self.entries.len() && self.words.len() == slots && self.at.len() == slots {
+            return true;
+        }
+        once!(
+            entries = self.entries.len(),
+            records = self.records.len(),
+            words = self.words.len(),
+            at = self.at.len(),
+            count,
+            "descriptor tables: rebuilding after inconsistent previous list sizes"
+        );
+        false
+    }
+
     /// Sets `owed` and `owing` by the entries that are [`OWED`].
     fn owe(&mut self) {
         self.owing.clear();
@@ -6893,6 +7003,55 @@ impl Built {
     /// Whether the entry at slot `k` of the table is owed.
     fn owes(&self, k: u32) -> bool {
         self.owing.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0)
+    }
+}
+
+#[cfg(test)]
+mod descriptor_table_reuse_tests {
+    use super::{Built, OWED};
+    use crate::tablefill::{CLASS_SHIFT, UAV};
+
+    fn previous_table() -> Built {
+        Built {
+            count: 7,
+            entries: (0..7).collect(),
+            before: (0..7).map(|index| index | OWED).collect(),
+            records: vec![Some([0; 4]); 7],
+            words: vec![0; 7],
+            at: (1..=7).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn seven_entries_with_six_records_require_a_full_build() {
+        let mut built = previous_table();
+        built.records.pop();
+        assert!(!built.can_reuse_previous(7));
+    }
+
+    #[test]
+    fn words_and_places_must_each_match_the_slot_count() {
+        let mut built = previous_table();
+        built.words.pop();
+        assert!(!built.can_reuse_previous(7));
+        built.words.resize(7, 0);
+        built.at.pop();
+        assert!(!built.can_reuse_previous(7));
+        built.at.resize(8, 0);
+        assert!(!built.can_reuse_previous(7));
+    }
+
+    #[test]
+    fn a_complete_previous_list_with_the_same_layout_is_reused() {
+        let mut built = previous_table();
+        assert!(built.can_reuse_previous(7));
+        assert!(!built.can_reuse_previous(8));
+        built.before[3] |= UAV << CLASS_SHIFT;
+        assert!(!built.can_reuse_previous(7));
+
+        let empty = Built { words: vec![0], at: vec![0], ..Default::default() };
+        assert!(empty.can_reuse_previous(0));
     }
 }
 
@@ -7320,5 +7479,22 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     {
         // SAFETY: an open list on a device that supports depth bounds.
         unsafe { l1.OMSetDepthBounds(min, max) };
+    }
+}
+
+#[cfg(test)]
+mod vertex_range_tests {
+    use super::vertices_fit;
+
+    /// Added in u32, a near-max `first` plus a small `count` wraps to a small
+    /// range that passes the size check: the sum must be taken in u64.
+    #[test]
+    fn a_range_that_wraps_in_u32_does_not_fit() {
+        let (first, count, stride, size) = (0xFFFF_FFF0u32, 0x20u32, 4u64, 4096u64);
+        assert_eq!(u64::from(first.wrapping_add(count)) * stride, 64, "the u32 sum fits");
+        assert!(!vertices_fit(first, count, stride, size));
+        assert!(!vertices_fit(u32::MAX, u32::MAX, u64::MAX, u64::MAX), "a product that overflows does not fit");
+        assert!(vertices_fit(100, 300, 16, 6400), "a range that ends at the buffer's end fits");
+        assert!(!vertices_fit(100, 301, 16, 6400));
     }
 }

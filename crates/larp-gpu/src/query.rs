@@ -200,6 +200,13 @@ impl OnList {
     pub(crate) fn open(&self) -> bool {
         self.open.load(Ordering::Relaxed)
     }
+    /// Whether a query segment was begun on the list since its reset, or a
+    /// query is open on it: its counts are resolved at its close and read
+    /// once it has run (`crate::host::HostList` `idle`).
+    pub(crate) fn recorded(&self) -> bool {
+        let q = self.state();
+        q.used > 0 || !q.open.is_empty()
+    }
     /// The list's steps name `answers` (a resolve's): held until its reset.
     pub(crate) fn hold(&self, answers: Arc<Answers>) {
         self.state().hold(&answers);

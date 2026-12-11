@@ -229,6 +229,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -1586,6 +1587,14 @@ struct Stored {
     hashes: Option<Arc<Hashes>>,
 }
 
+/// How long [`Store::trim`] waits before re-checking when `frame` does not
+/// advance (e.g. during loading screens), matching `crate::cardmem::look`.
+const TRIM_HELD: Duration = Duration::from_millis(50);
+
+fn trim_throttled(looked: u64, looked_at: Option<Instant>, frame: u64, now: Instant) -> bool {
+    looked_at.is_some_and(|at| looked == frame && now.saturating_duration_since(at) < TRIM_HELD)
+}
+
 /// Every complete mip texture on the card by its name (module comment,
 /// "Kept textures"). Under the handles' lock.
 #[derive(Default)]
@@ -1598,8 +1607,9 @@ struct Store {
     /// Bytes dropped that the system may count still: submissions started
     /// and the frame at the drop, the bytes.
     going: VecDeque<(u64, u64, u64)>,
-    /// The frame of the last look at the card's memory ([`Store::trim`]).
+    /// The frame and instant of the last look at the card's memory ([`Store::trim`]).
     looked: u64,
+    looked_at: Option<Instant>,
 }
 
 impl Store {
@@ -1678,17 +1688,20 @@ impl Store {
     /// textures' heaps have the free space the card's budget asks for
     /// (module comment, "The limit"; the bytes dropped whose textures may
     /// not have gone yet count as free). With no budget reported, nothing
-    /// is kept. Looked at once a frame, at the first call of it: a frame
-    /// keeps tens of textures and sends tens of submissions.
+    /// is kept. Looked at once a frame (or every [`TRIM_HELD`] when `frame`
+    /// does not advance during loads): a frame keeps tens of textures and
+    /// sends tens of submissions.
     fn trim(&mut self) {
         if self.kept.is_empty() {
             return;
         }
         let frame = crate::frame::current();
-        if self.looked == frame {
+        let now = Instant::now();
+        if trim_throttled(self.looked, self.looked_at, frame, now) {
             return;
         }
         self.looked = frame;
+        self.looked_at = Some(now);
         let Some(f) = crate::cardmem::figures() else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             while self.drop_oldest(frame).is_some() {}
@@ -1831,13 +1844,15 @@ struct Loading {
 /// A loaded handle's upload memory, kept until its upload is on the queue.
 struct Unsent {
     /// Keeps the memory mapped.
-    _buffer: ID3D12Resource,
+    buffer: ID3D12Resource,
     /// The mapping's start: the footprints' offsets are from there.
     base: *const u8,
     copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
 }
-// SAFETY: the mapping of a live upload buffer the card only reads; it is
-// read under the handles' lock.
+// SAFETY: the mapping of a live upload buffer the card only reads, written
+// whole before the handle is handed out: a buffer of its own or a cut of an
+// arena that is only appended to, so its bytes do not change after that. It
+// is read after the handles' lock is let go ([`level_image`]).
 unsafe impl Send for Unsent {}
 
 thread_local! {
@@ -1915,7 +1930,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
                 && let Some(loading) = record.loaded.as_mut()
             {
-                loading.unsent = Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() });
+                loading.unsent = Some(Unsent { buffer: buffer.clone(), base: d.base, copies: copies.clone() });
             }
             ops.extend(d.upload);
             ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
@@ -2204,7 +2219,7 @@ pub(crate) fn sent(handle: u64) {
 pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     let _zone = larp_tracy::zone!("mips: a loaded level's image");
     enum Got {
-        Image(CpuImage),
+        Upload(ID3D12Resource, *const u8, Plan),
         Card(Arc<Hosted>, Plan),
     }
     let got = with_mips(|m| {
@@ -2230,28 +2245,19 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
             premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it has no texture"));
             return None;
         };
-        let Some(plan) = plan(&shape, &hosted, level) else {
+        let Some(mut plan) = plan(&shape, &hosted, level) else {
             premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it does not hold it"));
             return None;
         };
         match &l.unsent {
             Some(u) => {
-                // Each piece where the detiling put it.
-                let mut at = Vec::with_capacity(plan.parts.len());
-                for &(sub, _) in &plan.parts {
-                    let Some(&(_, f)) = u.copies.iter().find(|c| c.0 == sub) else {
-                        premise(NOT_READ, || {
-                            format!("level {level} of loaded handle {handle:#x} asked for: subresource {sub} was not detiled")
-                        });
-                        return None;
-                    };
-                    at.push((sub, f));
+                if let Err(sub) = upload_footprints(&mut plan.parts, &u.copies) {
+                    premise(NOT_READ, || {
+                        format!("level {level} of loaded handle {handle:#x} asked for: subresource {sub} was not detiled")
+                    });
+                    return None;
                 }
-                // SAFETY: the upload memory's mapping holds each footprint
-                // (the buffer is kept under the lock held here).
-                let bytes = unsafe { tight(u.base, &at, plan.rows, plan.row_bytes) };
-                add(IMAGES_UPLOAD, 1);
-                Some(Got::Image(plan.image(bytes)))
+                Some(Got::Upload(u.buffer.clone(), u.base, plan))
             }
             None if l.sent => Some(Got::Card(hosted, plan)),
             None => {
@@ -2261,7 +2267,18 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
         }
     })?;
     let (hosted, plan) = match got {
-        Got::Image(image) => return Some(image),
+        Got::Upload(buffer, base, plan) => {
+            // SAFETY: the buffer's clone keeps the mapping alive with no
+            // lock held, also if the drain sends the upload or the handle is
+            // released meanwhile; the footprints name bytes of the cut that
+            // do not change (`Unsent`). Read with the lock let go: the
+            // mapping is upload memory, slow to read, and every other
+            // handle's lookup would wait for it.
+            let bytes = unsafe { tight(base, &plan.parts, plan.rows, plan.row_bytes) };
+            drop(buffer);
+            add(IMAGES_UPLOAD, 1);
+            return Some(plan.image(bytes));
+        }
         Got::Card(hosted, plan) => (hosted, plan),
     };
     let began = std::time::Instant::now();
@@ -2401,6 +2418,18 @@ fn plan(shape: &Shape, hosted: &Hosted, level: u32) -> Option<Plan> {
     })
 }
 
+/// The detiling's footprints (`copies`) in place of the pieces' of `parts`,
+/// in the order of `parts`; `Err` with a subresource not detiled.
+fn upload_footprints(
+    parts: &mut [(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+    copies: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+) -> Result<(), u32> {
+    for (sub, footprint) in parts {
+        *footprint = copies.iter().find(|c| c.0 == *sub).ok_or(*sub)?.1;
+    }
+    Ok(())
+}
+
 /// The pieces `parts` (footprints from `base`) as one plain image: per
 /// piece, per depth slice, `rows` rows of `row_bytes`.
 ///
@@ -2418,6 +2447,28 @@ unsafe fn tight(base: *const u8, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRI
         }
     }
     out
+}
+
+#[cfg(test)]
+mod upload_image_tests {
+    use super::*;
+
+    #[test]
+    fn unsent_image_uses_upload_footprints_in_level_order() {
+        let footprint = |offset, pitch| D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: offset,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { RowPitch: pitch, Depth: 1, ..Default::default() },
+        };
+        let mut level = [(2, footprint(0, 2)), (6, footprint(4, 2))];
+        let copies = [(6, footprint(0, 3)), (2, footprint(8, 4))];
+        upload_footprints(&mut level, &copies).unwrap();
+
+        let mapped = [21, 22, 0, 23, 24, 0, 0, 0, 11, 12, 0, 0, 13, 14];
+        // SAFETY: both remapped footprints are within `mapped`.
+        let image = unsafe { tight(mapped.as_ptr(), &level, 2, 2) };
+        assert_eq!(image, [11, 12, 13, 14, 21, 22, 23, 24]);
+        assert_eq!(upload_footprints(&mut level, &copies[..1]), Err(2));
+    }
 }
 
 /// At the end of a place on this thread (`crate::streamed::placed`, with
@@ -2731,5 +2782,20 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trim_rechecks_after_50ms_on_same_frame() {
+        let t0 = Instant::now();
+        assert!(!trim_throttled(0, None, 0, t0));
+        assert!(trim_throttled(0, Some(t0), 0, t0));
+        assert!(trim_throttled(0, Some(t0), 0, t0 + TRIM_HELD - Duration::from_millis(1)));
+        assert!(!trim_throttled(0, Some(t0), 0, t0 + TRIM_HELD));
+        assert!(!trim_throttled(0, Some(t0), 1, t0 + Duration::from_millis(1)));
     }
 }

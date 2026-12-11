@@ -236,8 +236,128 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     }
 }
 
-/// Whether frame `n` is saved.
+/// Where the one photo there can be at a time stands ([`PhotoSlot`]).
+#[derive(Debug, PartialEq, Eq)]
+enum PhotoState {
+    /// None asked for: a request is taken.
+    Idle,
+    /// Asked for of frame `at`, to be saved at `path`.
+    Asked { at: u64, path: PathBuf },
+    /// Its picture was read back and is being written ([`PhotoWriting`]).
+    Writing,
+}
+
+/// The photo asked for ([`photo`]), one at a time, from the request to the
+/// end of its write. The frame and the file are one value under one lock,
+/// so the picture read back for a request is saved at that request's path
+/// and no other; and a request is refused until the one before it is on
+/// disk, so there is never more than one picture's raw and encoded bytes
+/// alive.
+struct PhotoSlot(std::sync::Mutex<PhotoState>);
+
+/// Held while a photo is written; the slot takes a request again when it
+/// is dropped, however the write ended.
+struct PhotoWriting<'a>(&'a PhotoSlot);
+
+impl Drop for PhotoWriting<'_> {
+    fn drop(&mut self) {
+        *self.0.state() = PhotoState::Idle;
+    }
+}
+
+impl PhotoSlot {
+    const fn new() -> Self {
+        Self(std::sync::Mutex::new(PhotoState::Idle))
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, PhotoState> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Asks for a photo of frame `at`, saved at `path`. `false`, and
+    /// nothing changes, while another is waited for or written.
+    fn request(&self, at: u64, path: PathBuf) -> bool {
+        let mut state = self.state();
+        if *state != PhotoState::Idle {
+            return false;
+        }
+        *state = PhotoState::Asked { at, path };
+        true
+    }
+
+    /// Whether frame `n` is in the time of the photo asked for: from its
+    /// frame to [`PHOTO_WAIT`] presents past it. A request older than
+    /// that is given up here.
+    ///
+    /// The wait is not for a copy to come back: the present that finds a
+    /// frame due records the read back, runs it and saves it before it
+    /// returns (`Host::present`, [`save_read_back`]). A request is only
+    /// given up after this many presents in a row made no read back (the
+    /// boot screen's), and that is said in the log.
+    fn due(&self, n: u64) -> bool {
+        let mut state = self.state();
+        let PhotoState::Asked { at, .. } = *state else { return false };
+        if n < at {
+            return false;
+        }
+        if n - at > PHOTO_WAIT {
+            *state = PhotoState::Idle;
+            tracing::warn!("photo: not taken, no picture was read back in {PHOTO_WAIT} presents");
+            return false;
+        }
+        true
+    }
+
+    /// Takes the photo frame `n` is due for ([`PhotoSlot::due`]): the path
+    /// of that request, and the hold on the slot for its write. `None` if
+    /// `n` is not its frame or it was taken already.
+    fn claim(&self, n: u64) -> Option<(PathBuf, PhotoWriting<'_>)> {
+        if !self.due(n) {
+            return None;
+        }
+        let mut state = self.state();
+        // (Asked for of a frame in time still: only `due` and this end a
+        // request, and a new one is not taken before this one is ended.)
+        let PhotoState::Asked { at, .. } = *state else { return None };
+        if n < at {
+            return None;
+        }
+        let PhotoState::Asked { path, .. } = std::mem::replace(&mut *state, PhotoState::Writing) else {
+            return None;
+        };
+        Some((path, PhotoWriting(self)))
+    }
+}
+
+static PHOTO: PhotoSlot = PhotoSlot::new();
+
+/// Presents a photo waits past its frame for a picture read back (none is
+/// while the boot screen shows), before it is given up.
+const PHOTO_WAIT: u64 = 30;
+
+/// Takes a photo (the title's screenshot, `XAppCaptureTakeScreenshot`):
+/// the picture shown two presents from now, what the screen shows with
+/// the layer's panel left out, is saved whole as a PNG file at `path`
+/// (its folder made if need be), whether or not frames are captured. An
+/// HDR10 picture is saved in SDR, rolled off as captured frames are
+/// ([`ten_to_eight`]).
+///
+/// `false`, and nothing changes, while an earlier photo is still to be
+/// saved or is being written: the caller must not tell the title this one
+/// was taken.
+#[must_use]
+pub fn photo(path: PathBuf) -> bool {
+    PHOTO.request(crate::queue::presented() + 2, path)
+}
+
+/// Whether frame `n` is read back and saved: the photo ([`photo`]), or a
+/// frame for the capture folder.
 pub(crate) fn wanted(n: u64) -> bool {
+    PHOTO.due(n) || folder_wants(n)
+}
+
+/// Whether frame `n` is saved in the capture folder.
+fn folder_wants(n: u64) -> bool {
     // Before the world, with `LARP_CAPTURE_WORLD`: every 16th frame too
     // (small pictures of menus, loading screens and title cards).
     let before_world = world_on() && n.is_multiple_of(16) && WORLD.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX;
@@ -283,25 +403,85 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
         }
     }
     let path = folder.join(format!("{name}.png"));
-    let write = move || {
-        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-        let mut header = Vec::new();
-        header.extend(w.to_be_bytes());
-        header.extend(h.to_be_bytes());
-        header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
-        chunk(&mut png, b"IHDR", &header);
-        let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
-        let (idat, rc) = zlib_rs::compress_slice(&mut compressed, &raw, zlib_rs::DeflateConfig::new(3));
-        debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
-        chunk(&mut png, b"IDAT", idat);
-        chunk(&mut png, b"IEND", &[]);
-        match std::fs::write(&path, png) {
-            Ok(()) => tracing::trace!(path = %path.display(), "capture: picture saved"),
-            Err(e) => tracing::warn!(error = %e, path = %path.display(), "capture: picture not saved"),
-        }
+    let write = move || match std::fs::write(&path, png(w, h, &raw)) {
+        Ok(()) => tracing::trace!(path = %path.display(), "capture: picture saved"),
+        Err(e) => tracing::warn!(error = %e, path = %path.display(), "capture: picture not saved"),
     };
     if let Err(e) = std::thread::Builder::new().name("capture".into()).spawn(write) {
         tracing::warn!(error = %e, "capture: picture not saved; no thread for it");
+    }
+}
+
+/// An 8-bit RGB picture of `w` by `h` as a PNG file; `raw` is its rows,
+/// each led by its filter byte (0).
+fn png(w: u32, h: u32, raw: &[u8]) -> Vec<u8> {
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut header = Vec::new();
+    header.extend(w.to_be_bytes());
+    header.extend(h.to_be_bytes());
+    header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
+    chunk(&mut png, b"IHDR", &header);
+    let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
+    let (idat, rc) = zlib_rs::compress_slice(&mut compressed, raw, zlib_rs::DeflateConfig::new(3));
+    debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+    chunk(&mut png, b"IDAT", idat);
+    chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+/// 8-bit RGBA or BGRA rows (`pitch` bytes apart) as PNG rows of 8-bit
+/// RGB, whole.
+fn photo_rows(width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) -> Vec<u8> {
+    let (w, h) = (width as usize, height as usize);
+    let mut raw = Vec::with_capacity((w * 3 + 1) * h);
+    for y in 0..h {
+        raw.push(0);
+        for p in rows[y * pitch..][..w * 4].chunks_exact(4) {
+            if bgra {
+                raw.extend([p[2], p[1], p[0]]);
+            } else {
+                raw.extend_from_slice(&p[..3]);
+            }
+        }
+    }
+    raw
+}
+
+/// Saves the photo [`photo`] asked for at `path`, the request's own, from
+/// the rows read back (`rows`, a copy, `pitch` bytes apart; `ten`: 10-bit
+/// texels of the HDR10 back buffer, else 8-bit ones, `bgra` in that order):
+/// whole, converted and written by a thread of its own, so the present that
+/// read it back only copies the rows. `writing` is held until the file is
+/// written or given up, and only then is another photo taken.
+fn save_photo(
+    path: PathBuf,
+    writing: PhotoWriting<'static>,
+    (width, height, pitch): (u32, u32, usize),
+    (ten, bgra): (bool, bool),
+    rows: Vec<u8>,
+) {
+    let write = move || {
+        // Dropped at the end of the write, or with the closure if no
+        // thread could be started.
+        let _writing = writing;
+        let raw = if ten {
+            let eight = ten_to_eight(width as usize, height as usize, pitch, &rows);
+            photo_rows(width, height, width as usize * 4, false, &eight)
+        } else {
+            photo_rows(width, height, pitch, bgra, &rows)
+        };
+        drop(rows);
+        let made = match path.parent() {
+            Some(folder) if !folder.as_os_str().is_empty() => std::fs::create_dir_all(folder),
+            _ => Ok(()),
+        };
+        match made.and_then(|()| std::fs::write(&path, png(width, height, &raw))) {
+            Ok(()) => tracing::info!(path = %path.display(), width, height, "photo: saved"),
+            Err(e) => tracing::warn!(error = %e, path = %path.display(), "photo: not saved"),
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("photo".into()).spawn(write) {
+        tracing::warn!(error = %e, "photo: not saved; no thread for it");
     }
 }
 
@@ -410,40 +590,66 @@ fn read_back_of(
     }
 }
 
-/// Saves a frame read back by [`read_back`]: 8-bit colour as it is, and a
-/// 10-bit picture as 8-bit, the HDR10 back buffer of HDR output
-/// (`crate::hdr`) rolled off to SDR as a whole (the interface with it: its
-/// white is saved below white, where the SDR the pass writes keeps it).
+/// Saves a frame read back by [`read_back`], as the photo asked for
+/// ([`photo`]: whole) and for the capture folder (at half size): 8-bit
+/// colour as it is, and a 10-bit picture as 8-bit, the HDR10 back buffer
+/// of HDR output (`crate::hdr`) rolled off to SDR as a whole (the
+/// interface with it: its white is saved below white, where the SDR the
+/// pass writes keeps it).
 pub(crate) fn save_read_back(
     frame: u64,
     buffer: &ID3D12Resource,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) {
     let f = footprint.Footprint;
+    // The request and its path are taken together, and the slot is held
+    // until the write ends (let go at once where nothing is written).
+    let photo = PHOTO.claim(frame);
+    let to_folder = folder_wants(frame);
     let (bgra, ten) = match f.Format {
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => (false, false),
         DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => (true, false),
         DXGI_FORMAT_R10G10B10A2_UNORM => (false, true),
         other => {
-            tracing::warn!(format = other.0, "capture: picture not saved; not 8-bit or 10-bit colour");
+            if photo.is_some() {
+                tracing::warn!(format = other.0, "photo: not saved; the picture is not 8-bit or 10-bit colour");
+            }
+            if to_folder {
+                tracing::warn!(format = other.0, "capture: picture not saved; not 8-bit or 10-bit colour");
+            }
             return;
         }
     };
+    if photo.is_some() && ten && crate::hdr::back_is_pq() {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!("photo: the screen is HDR10; photos are saved in SDR, rolled off as captured frames are (said once)");
+        }
+    }
     let mut data = std::ptr::null_mut();
     // SAFETY: the copy finished (every submission is waited for); the
     // mapping spans the footprint's rows.
     unsafe {
         if buffer.Map(0, None, Some(&mut data)).is_err() {
+            if photo.is_some() {
+                tracing::warn!("photo: not saved; the picture read back could not be mapped");
+            }
             return;
         }
         // The buffer ends with the last row's texels, not its padding.
         let len = f.RowPitch as usize * (f.Height as usize).saturating_sub(1) + f.Width as usize * 4;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
-        if ten {
-            let eight = ten_to_eight(f.Width as usize, f.Height as usize, f.RowPitch as usize, rows);
-            save(frame, f.Width, f.Height, f.Width as usize * 4, false, &eight);
-        } else {
-            save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+        if let Some((path, writing)) = photo {
+            let shape = (f.Width, f.Height, f.RowPitch as usize);
+            save_photo(path, writing, shape, (ten, bgra), rows.to_vec());
+        }
+        if to_folder {
+            if ten {
+                let eight = ten_to_eight(f.Width as usize, f.Height as usize, f.RowPitch as usize, rows);
+                save(frame, f.Width, f.Height, f.Width as usize * 4, false, &eight);
+            } else {
+                save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+            }
         }
         buffer.Unmap(0, None);
     }
@@ -1634,4 +1840,75 @@ static LEVELS: std::sync::Mutex<std::collections::VecDeque<u8>> =
 pub(crate) fn recent_levels() -> Vec<u8> {
     let levels = LEVELS.lock().unwrap_or_else(|e| e.into_inner());
     levels.iter().copied().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PHOTO_WAIT, PhotoSlot, PhotoState, photo_rows, png};
+    use std::path::PathBuf;
+
+    #[test]
+    fn a_second_photo_before_the_first_is_read_back_is_refused() {
+        let slot = PhotoSlot::new();
+        assert!(slot.request(12, PathBuf::from("a")));
+        // The first is still waited for: the second is not taken, and the
+        // first keeps its frame and its path.
+        assert!(!slot.request(13, PathBuf::from("b")));
+        assert_eq!(*slot.state(), PhotoState::Asked { at: 12, path: PathBuf::from("a") });
+        assert!(!slot.due(11));
+        assert!(slot.claim(11).is_none());
+        assert!(slot.due(12));
+    }
+
+    /// A is read back, and B is asked for before A's file is written: B is
+    /// refused until then, so A's picture goes to A's path and B's to B's,
+    /// and one picture's bytes are alive at a time.
+    #[test]
+    fn a_photo_asked_for_while_another_is_written_is_refused_and_each_keeps_its_path() {
+        let slot = PhotoSlot::new();
+        assert!(slot.request(12, PathBuf::from("a")));
+        let (path, writing) = slot.claim(12).expect("frame 12 is A's");
+        assert_eq!(path, PathBuf::from("a"));
+        // A is being written: nothing is due, B is not taken, and a second
+        // read back of the same frame saves nothing.
+        assert_eq!(*slot.state(), PhotoState::Writing);
+        assert!(!slot.request(13, PathBuf::from("b")));
+        assert!(!slot.due(12));
+        assert!(slot.claim(12).is_none());
+        // A's write ends (however it ended): B is taken, with its own path.
+        drop(writing);
+        assert_eq!(*slot.state(), PhotoState::Idle);
+        assert!(slot.request(40, PathBuf::from("b")));
+        assert!(slot.claim(39).is_none());
+        let (path, _writing) = slot.claim(40).expect("frame 40 is B's");
+        assert_eq!(path, PathBuf::from("b"));
+    }
+
+    #[test]
+    fn a_photo_never_read_back_is_given_up_and_frees_the_slot() {
+        let slot = PhotoSlot::new();
+        assert!(slot.request(12, PathBuf::from("a")));
+        assert!(slot.due(12 + PHOTO_WAIT));
+        assert!(!slot.due(12 + PHOTO_WAIT + 1));
+        assert_eq!(*slot.state(), PhotoState::Idle);
+        assert!(slot.claim(12 + PHOTO_WAIT + 1).is_none());
+        assert!(slot.request(60, PathBuf::from("b")));
+    }
+
+    #[test]
+    fn photo_rows_are_whole_rgb_and_skip_the_padding() {
+        // 2 by 2, rows 12 bytes apart (4 bytes of padding each).
+        let rows = [1, 2, 3, 0, 4, 5, 6, 0, 9, 9, 9, 9, 7, 8, 9, 0, 10, 11, 12, 0, 9, 9, 9, 9];
+        assert_eq!(photo_rows(2, 2, 12, false, &rows), [0, 1, 2, 3, 4, 5, 6, 0, 7, 8, 9, 10, 11, 12]);
+        assert_eq!(photo_rows(2, 2, 12, true, &rows), [0, 3, 2, 1, 6, 5, 4, 0, 9, 8, 7, 12, 11, 10]);
+    }
+
+    #[test]
+    fn png_has_its_header_and_size() {
+        let file = png(2, 1, &[0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(&file[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&file[12..16], b"IHDR");
+        assert_eq!(file[16..24], [0, 0, 0, 2, 0, 0, 0, 1]);
+        assert_eq!(&file[file.len() - 8..file.len() - 4], b"IEND");
+    }
 }

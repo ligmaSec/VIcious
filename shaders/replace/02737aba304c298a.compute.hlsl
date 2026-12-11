@@ -46,6 +46,8 @@
 // Not established: how often the console's cap of 0xfffe node tests is reached for this pass's rays (it would
 // show as rays counted there and not here).
 
+#include "traced_tmin.hlsli"
+
 static bool _3734;
 static uint _3772;
 static int _3866;
@@ -342,9 +344,9 @@ void comp_main()
             bool site1_hit = false;
             float site1_t = 0.0f;
             bool site1_front = false;
-            if ((_687 <= site1_tmax) && !any(isnan(site1_origin)) && !any(isnan(site1_direction)))
+            if (tmin_ordered(_687) && (traced_tmin(_687) <= site1_tmax) && !any(isnan(site1_origin)) && !any(isnan(site1_direction)))
             {
-                RayDesc site1_ray = {site1_origin, _687, site1_direction, site1_tmax};
+                RayDesc site1_ray = {site1_origin, traced_tmin(_687), site1_direction, site1_tmax};
                 RayQuery<RAY_FLAG_CULL_NON_OPAQUE> site1_q;
                 site1_q.TraceRayInline(scene0, 128u, 213u, site1_ray);
                 while (site1_q.Proceed())

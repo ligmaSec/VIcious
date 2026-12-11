@@ -11,6 +11,8 @@ use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, T
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
 pub(crate) mod host;
+#[cfg(test)]
+mod read_tests;
 pub(crate) mod stage;
 
 /// Offline translation as on a host whose view heap ends in the null slot
@@ -1562,16 +1564,43 @@ pub(crate) fn writing(handle: u64) -> Writing {
     Writing(stripe)
 }
 
+/// Times [`read_record`] reads again before it sleeps 1 ms between reads.
+///
+/// A write is a few stores, so a reader that finds one under way for longer
+/// than this (tens of microseconds) meets a writer that is not running: one
+/// preempted between its count and its stores. Spinning on then can keep
+/// the writer's core taken, and a yield gives it only to threads ready on
+/// the reader's own processor, so the reader sleeps and lets the writer
+/// finish. 32 was too few: ordinary writes to other slots of the stripe
+/// then put recording threads to sleep, frame-time spikes of 50 to 100 ms
+/// (as measured on Windows).
+const READ_SPINS: u32 = 2048;
+
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
-/// ([`Stripe`]).
+/// ([`Stripe`]). Reads again while a write of the stripe is under way, at
+/// most [`READ_SPINS`] times while the stripe's count stays the same, then
+/// 1 ms apart.
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
+    #[cfg(test)]
+    use read_tests::{read_words, sleep, spin_loop};
+    #[cfg(not(test))]
+    use std::{hint::spin_loop, thread::sleep};
     use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
+    let mut spins_left = READ_SPINS;
+    let mut seen = None;
     #[cfg(feature = "diagnostics")]
     let mut again = false;
     loop {
         let before = stripe.load(Ordering::Acquire);
+        // The stripe moved since the last look: a writer is running, so
+        // the next write it meets gets the spins anew. Only a count that
+        // stays put (a writer stopped mid-write) runs them out.
+        if seen != Some(before) {
+            seen = Some(before);
+            spins_left = READ_SPINS;
+        }
         if before.is_multiple_of(STRIPE_DONE) {
             let words = read_words::<N>(handle);
             // The words are read before the stripe is read again.
@@ -1588,7 +1617,12 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
         {
             again = true;
         }
-        std::hint::spin_loop();
+        if spins_left > 0 {
+            spins_left -= 1;
+            spin_loop();
+        } else {
+            sleep(std::time::Duration::from_millis(1));
+        }
     }
 }
 

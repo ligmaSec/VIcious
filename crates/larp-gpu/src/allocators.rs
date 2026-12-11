@@ -266,16 +266,24 @@ const RESET: usize = 1;
 const LISTS: usize = 2;
 const SKIPPED: usize = 3;
 const ALIVE: usize = 4;
+const IDLE: usize = 5;
 /// Since the last report: allocators a list was opened on in a frame
 /// (counted once a frame each), allocator resets, lists opened on them,
 /// host lists a submission did not send as they held nothing
-/// ([`skipped`]); and allocators alive.
-static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// ([`skipped`]); allocators alive; and title host lists a submission
+/// left out as nothing that runs was recorded into them ([`skipped_idle`]).
+static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// A submission did not send a host list: it was given back with nothing
 /// recorded since (a title list submitted again with no reset).
 pub(crate) fn skipped() {
     COUNTS[SKIPPED].fetch_add(1, Relaxed);
+}
+
+/// A submission left out a title host list into which nothing that runs
+/// was recorded (`crate::host::HostList` `idle`).
+pub(crate) fn skipped_idle() {
+    COUNTS[IDLE].fetch_add(1, Relaxed);
 }
 
 /// Since the last report (diagnostics): host lists sent that hold no work
@@ -294,7 +302,7 @@ pub(crate) fn sent_untouched() {
 /// The report's line, per frame (every build, beside the host objects
 /// made).
 pub(crate) fn log(frames: f64) {
-    let [used, reset, lists, skipped] = [USED, RESET, LISTS, SKIPPED].map(|i| COUNTS[i].swap(0, Relaxed));
+    let [used, reset, lists, skipped, idle] = [USED, RESET, LISTS, SKIPPED, IDLE].map(|i| COUNTS[i].swap(0, Relaxed));
     let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>();
     #[cfg(feature = "diagnostics")]
     let untouched = format!(
@@ -305,12 +313,14 @@ pub(crate) fn log(frames: f64) {
     let untouched = "";
     tracing::debug!(
         "command allocators a frame: {:.1} recorded into, {:.1} lists opened on them ({:.1} an allocator), {:.1} reset; \
-         {} alive, {free} of them reset and free; host lists not sent as they held nothing {:.1}{untouched}",
+         {} alive, {free} of them reset and free; host lists not sent as they held nothing {:.1}, title host lists \
+         not sent as nothing that runs was recorded into them {:.1}{untouched}",
         used as f64 / frames,
         lists as f64 / frames,
         lists as f64 / used.max(1) as f64,
         reset as f64 / frames,
         COUNTS[ALIVE].load(Relaxed),
         skipped as f64 / frames,
+        idle as f64 / frames,
     );
 }

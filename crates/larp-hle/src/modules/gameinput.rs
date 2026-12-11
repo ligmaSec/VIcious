@@ -26,6 +26,7 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+pub mod aim;
 pub mod arbiter;
 pub(crate) mod bindings;
 pub mod menuhook;
@@ -36,6 +37,7 @@ mod script;
 mod sdl;
 mod sony_hid;
 mod stats;
+mod taps;
 
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -144,6 +146,8 @@ pub fn set_input_method(method: InputMethod) {
         menumouse::reset();
         // A controller the title does not read gives no feedback either.
         larp_loader::sony_pad::set_feedback(method != InputMethod::KeyboardMouse);
+        // Nor does what aimed (`aim`).
+        aim::forget();
         // Prompts follow what the title now reads.
         match method {
             InputMethod::Auto => {}
@@ -800,6 +804,9 @@ struct State {
     pending: Vec<Event>,
     /// Device callbacks running now: token and thread.
     running: Vec<(u64, ThreadId)>,
+    /// Per pad slot and the stand-in pad: the keyboard's and mouse's
+    /// presses the title has not read yet.
+    taps: [taps::Taps; FALLBACK + 1],
 }
 
 pub struct Hub {
@@ -852,6 +859,7 @@ impl Hub {
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
+                taps: Default::default(),
             }),
             returned: Condvar::new(),
         }));
@@ -907,6 +915,7 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         stats::poll_begins();
+        mouse::begin_poll();
         let (pads, families, keys) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
@@ -1008,6 +1017,7 @@ impl State {
                 for (slot, pad) in pads.iter().enumerate() {
                     if let Some(pad) = pad {
                         arbiter::note_pad(families[slot], pad);
+                        aim::note_pad(pad);
                     }
                 }
             }
@@ -1018,12 +1028,15 @@ impl State {
                 PadState::default()
             }
         };
-        for (slot, pad) in pads.into_iter().enumerate() {
-            let pad = pad.map(|p| with_keys(p, &typed));
+        // Taps keep a press the title has not read yet (`taps`); they
+        // start over while the keys and mouse reach no pad.
+        let tapped = !suppressed && method != InputMethod::Controller;
+        let fallback = (!any_pad).then(PadState::default);
+        for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
+            let keys = self.taps[slot].poll(typed, tapped && pad.is_some(), now);
+            let pad = pad.map(|p| with_keys(p, &keys));
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then_some(Value::Pad(typed));
-        self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
     }
@@ -1154,7 +1167,7 @@ extern "system" fn current_reading(
 ) -> HRESULT {
     let hub = hub(this);
     stats::call(stats::Call::Current, hub.index(device));
-    let state = hub.state();
+    let mut state = hub.state();
     let newest = |i: usize| {
         state.slots[i]
             .history
@@ -1180,7 +1193,18 @@ extern "system" fn current_reading(
         "input: current reading"
     );
     counted(&state, hub.index(device), found, true);
-    hand(out, found)
+    // A pad's reading the title got: the presses it shows are read (`taps`).
+    let seen = found.and_then(|r| match r.value {
+        Value::Pad(p) => Some((hub.index(r.device)?, p)),
+        _ => None,
+    });
+    let result = hand(out, found);
+    if result == S_OK
+        && let Some((slot, pad)) = seen
+    {
+        state.taps[slot].read(pad);
+    }
+    result
 }
 
 /// Counts what a reading call on `device` answers (`stats`).
@@ -1703,6 +1727,7 @@ mod tests {
     #[test]
     fn controller_method_leaves_the_title_pads_alone() {
         let _arbiter = arbiter::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let _aim = aim::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let _mouse = mouse::tests::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         /// Puts the method back however the test ends.
         struct Auto;
@@ -1717,6 +1742,7 @@ mod tests {
             callbacks: Vec::new(),
             pending: Vec::new(),
             running: Vec::new(),
+            taps: Default::default(),
         };
         let families = [arbiter::PadFamily::Xbox; PADS];
 

@@ -502,13 +502,21 @@ fn decode(space: u32, format: DXGI_FORMAT) -> u32 {
     }
 }
 
+fn spaces_changed(last: &mut Vec<u32>, spaces: impl Iterator<Item = u32> + Clone) -> bool {
+    if last.iter().copied().eq(spaces.clone()) {
+        return false;
+    }
+    last.clear();
+    last.extend(spaces);
+    true
+}
+
 /// Logs the colour spaces of a present's planes where they are not the
 /// last ones logged.
 fn spaces_said(planes: &[Plane]) {
     static LAST: Mutex<Vec<u32>> = Mutex::new(Vec::new());
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if !last.iter().copied().eq(planes.iter().map(|p| p.2)) {
-        *last = planes.iter().map(|p| p.2).collect();
+    if spaces_changed(&mut last, planes.iter().map(|p| p.2)) {
         tracing::info!(spaces = ?*last, "HDR: the planes' colour spaces (DXGI_COLOR_SPACE_TYPE), the picture's first");
     }
 }
@@ -708,34 +716,32 @@ pub(crate) fn record(
     format: DXGI_FORMAT,
     planes: &[Plane],
 ) -> bool {
-    draw(host, list, back, size, format, planes, true)
+    record_inner(host, list, back, size, format, planes, true)
 }
 
-/// [`record`] of the picture alone (`picture`), for the scene without the
-/// title's interface (XeSS frame generation's HUD-less colour,
-/// `crate::xefg`) before the present's [`record`] of all planes: its colour
-/// space is not logged as the present's.
-pub(crate) fn record_scene(
+/// Like [`record`] for an auxiliary single-plane HUD-less render target (e.g.
+/// DLSS-G's `hudless` buffer, or XeSS frame generation's HUD-less colour in
+/// `crate::xefg`): skips [`spaces_said`] logging so alternating
+/// `[base]` and `[base, ui...]` presents do not log twice every frame.
+pub(crate) fn record_hudless(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
     back: &ID3D12Resource,
     size: [u32; 2],
     format: DXGI_FORMAT,
-    picture: Plane,
+    plane: Plane,
 ) -> bool {
-    draw(host, list, back, size, format, &[picture], false)
+    record_inner(host, list, back, size, format, &[plane], false)
 }
 
-/// [`record`]; `say_spaces`: the planes are the present's, whose colour
-/// spaces are logged when they change.
-fn draw(
+fn record_inner(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
     back: &ID3D12Resource,
     size: [u32; 2],
     format: DXGI_FORMAT,
     planes: &[Plane],
-    say_spaces: bool,
+    log_spaces: bool,
 ) -> bool {
     let Some((base, overs)) = planes.split_first() else { return false };
     let Some(pass) = pass(&host.device) else { return false };
@@ -746,7 +752,7 @@ fn draw(
             tracing::warn!(planes = planes.len(), "HDR: more than three planes; the later ones are not shown (said once)");
         }
     }
-    if say_spaces {
+    if log_spaces {
         spaces_said(planes);
     }
     let c = look();
@@ -1019,5 +1025,14 @@ mod tests {
         }
         assert!(roll_off([4.0, -0.2, 0.1], top).iter().all(|v| (-1e-5..=1.0 + 1e-5).contains(v)));
         assert_eq!(roll_off([0.0; 3], top), [0.0; 3]);
+    }
+
+    #[test]
+    fn spaces_changed_tracks_plane_space_changes() {
+        let mut last = Vec::new();
+        assert!(spaces_changed(&mut last, [12, 0].into_iter()));
+        assert!(!spaces_changed(&mut last, [12, 0].into_iter()));
+        assert!(spaces_changed(&mut last, [12].into_iter()));
+        assert_eq!(last, vec![12]);
     }
 }

@@ -11,7 +11,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
@@ -33,6 +33,24 @@ struct Clock {
 }
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
+
+/// The shortest interval the clock ticks at, in microseconds: the
+/// frame-rate cap's frame (0: none). The title picks its interval from a
+/// table of whole display refreshes at 60 or 120 Hz only, so a cap that is
+/// not a whole number of refreshes (90 fps: 1.33 at 120 Hz) gets a shorter
+/// one (8.333 ms) while its game clock steps at least the cap's frame
+/// (11.111 ms): the game would run fast.
+static FLOOR_US: AtomicU32 = AtomicU32::new(0);
+
+/// The frame-rate cap the title applies (0: none). Its frame becomes the
+/// clock's shortest interval, from the next interval the title sets.
+pub fn set_cap(fps: u32) {
+    // As the title makes its frame from the cap: 1 to 1000 fps, 0 is 1000.
+    let floor = if fps == 0 { 0 } else { 1_000_000 / fps.min(1000) };
+    if FLOOR_US.swap(floor, Ordering::Relaxed) != floor {
+        tracing::info!(fps, floor_us = floor, "frame interval: the frame-rate cap's frame is the shortest");
+    }
+}
 static FRAME: AtomicU64 = AtomicU64::new(0);
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
@@ -49,11 +67,12 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = match length {
+    let asked = match length {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    tracing::info!(?interval, "frame interval: asked by the title");
+    let interval = asked.max(Duration::from_micros(u64::from(FLOOR_US.load(Ordering::Relaxed))));
+    tracing::info!(?asked, ?interval, "frame interval: asked by the title");
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()
@@ -208,4 +227,26 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 90 fps cap stretches the 120 Hz interval the title asks for to its
+    /// own frame; longer intervals and no cap are left as asked.
+    #[test]
+    fn cap_is_the_shortest_interval() {
+        let asked = |us| {
+            set_interval(std::ptr::null(), std::ptr::null(), us, 3, 0);
+            clock_interval()
+        };
+        set_cap(90);
+        assert_eq!(asked(8_333), Duration::from_micros(11_111));
+        assert_eq!(asked(16_667), Duration::from_micros(16_667));
+        set_cap(120);
+        assert_eq!(asked(8_333), Duration::from_micros(8_333));
+        set_cap(0);
+        assert_eq!(asked(8_333), Duration::from_micros(8_333));
+    }
 }

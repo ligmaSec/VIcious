@@ -46,6 +46,8 @@
 // their sites only where another term decides the result (0x35B4-0x35DC, 0x598C-0x59B8) or after
 // they are rewritten (v24 = 0 at 0x48D8).
 
+#include "traced_tmin.hlsli"
+
 static bool _19651;
 static uint _19772;
 
@@ -781,11 +783,11 @@ void comp_main()
                         // the query (below); _7137 (v32, the t max) the committed t, else its value at E.
                         float3 rq2_origin = float3(_3971, _3968, _3965);
                         float3 rq2_direction = float3(_716, _625, _628);
-                        float rq2_tmin = _3933;
+                        float rq2_tmin = traced_tmin(_3933);
                         float rq2_tmax = 4096.0f - _3933;
                         bool rq2_hit = false;
                         float rq2_t = 0.0f;
-                        if ((rq2_tmin < rq2_tmax) && !any(isnan(rq2_origin)) && !any(isnan(rq2_direction)))
+                        if (tmin_ordered(_3933) && (rq2_tmin < rq2_tmax) && !any(isnan(rq2_origin)) && !any(isnan(rq2_direction)))
                         {
                             uint rq2_count = 0u;
                             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq2;
@@ -928,11 +930,11 @@ void comp_main()
                                 // value at E.
                                 float3 rq3_origin = float3(_3971, _3968, _3965);
                                 float3 rq3_direction = float3(_716, _625, _628);
-                                float rq3_tmin = _3972;
+                                float rq3_tmin = traced_tmin(_3972);
                                 float rq3_tmax = asfloat(_7388);
                                 bool rq3_hit = false;
                                 float rq3_t = 0.0f;
-                                if ((rq3_tmin < rq3_tmax) && !any(isnan(rq3_origin)) && !any(isnan(rq3_direction)))
+                                if (tmin_ordered(_3972) && (rq3_tmin < rq3_tmax) && !any(isnan(rq3_origin)) && !any(isnan(rq3_direction)))
                                 {
                                     uint rq3_count = 0u;
                                     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq3;
@@ -1390,11 +1392,11 @@ void comp_main()
                                         // else its value at E.
                                         float3 rq4_origin = float3(_11148, _11146, _11144);
                                         float3 rq4_direction = float3(_716, _625, _628);
-                                        float rq4_tmin = _11117;
+                                        float rq4_tmin = traced_tmin(_11117);
                                         float rq4_tmax = 4096.0f - _11117;
                                         bool rq4_hit = false;
                                         float rq4_t = 0.0f;
-                                        if ((rq4_tmin < rq4_tmax) && !any(isnan(rq4_origin)) && !any(isnan(rq4_direction)))
+                                        if (tmin_ordered(_11117) && (rq4_tmin < rq4_tmax) && !any(isnan(rq4_origin)) && !any(isnan(rq4_direction)))
                                         {
                                             uint rq4_count = 0u;
                                             RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq4;
@@ -1537,11 +1539,11 @@ void comp_main()
                                                 // position's t after X.
                                                 float3 rq5_origin = float3(_11148, _11146, _11144);
                                                 float3 rq5_direction = float3(_716, _625, _628);
-                                                float rq5_tmin = _11149;
+                                                float rq5_tmin = traced_tmin(_11149);
                                                 float rq5_tmax = asfloat(_14545);
                                                 bool rq5_hit = false;
                                                 float rq5_t = 0.0f;
-                                                if ((rq5_tmin < rq5_tmax) && !any(isnan(rq5_origin)) && !any(isnan(rq5_direction)))
+                                                if (tmin_ordered(_11149) && (rq5_tmin < rq5_tmax) && !any(isnan(rq5_origin)) && !any(isnan(rq5_direction)))
                                                 {
                                                     uint rq5_count = 0u;
                                                     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq5;

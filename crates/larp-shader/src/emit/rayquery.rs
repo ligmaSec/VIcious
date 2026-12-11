@@ -5,13 +5,16 @@
 //! The query of a site without a candidate body, under the instruction's lane guard:
 //!
 //! ```text
-//! ray valid (no NaN among t min, t max, origin, direction; t min <= t max):
-//!     q = AllocateRayQuery(flags); TraceRayInline(q, structure, flags, mask, ray)
+//! ray valid (no NaN among t min, t max, origin, direction; t min' <= t max):
+//!     q = AllocateRayQuery(flags); TraceRayInline(q, structure, flags, mask, ray from t min')
 //!     while Proceed(q) {}      (triangles only, all opaque: no candidate to look at)
 //!     hit = CommittedStatus(q) == triangle
 //!     t = CommittedRayT(q)    (when an output gives it)
 //! else: a miss
 //! ```
+//!
+//! t min' is the site's t min as the host traces from it ([`traced_tmin`]): the title's
+//! when it is a positive normal number or +infinity, else +0.
 //!
 //! A site with a candidate body is a loop the program's own control flow makes
 //! ([`sites`]' substitution); each synthetic instruction of it does one step, under its
@@ -29,7 +32,7 @@
 //! ```
 
 use super::super::sites::{self, Kind, Meaning, RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, SAMPLE_DWORDS, SAMPLE_SITES, SAMPLES_AT, SAMPLES_KEPT, SITE_SAMPLES, SPARES, Synthetic, Tmin, USER_RTAS};
-use super::{Attr, Bin, Cast, Inst, Lower, Reg, Term, V, Why, pred};
+use super::{Attr, Bin, Cast, Inst, Lower, Reg, Shader, Term, V, Why, pred};
 use crate::native::RootType;
 
 /// What [`Lower::ray_query`] gives.
@@ -46,8 +49,12 @@ struct Ray {
     tmax: V,
     origin: [V; 3],
     direction: [V; 3],
+    /// The t min the host traces from ([`traced_tmin`]).
     tmin: V,
-    /// As dwords: origin, direction, t min, t max.
+    /// Whether the title's t min is a number, where it comes from a register (a
+    /// constant NaN stays in `tmin`, where the order test rejects it).
+    tmin_ordered: Option<V>,
+    /// As dwords: origin, direction, t min (as traced), t max.
     ray: [V; 8],
 }
 
@@ -111,13 +118,13 @@ impl<'a> Lower<'a> {
     /// The query of site `s` in the lanes `guard` lets through ([`Traced`]). Ends in a block
     /// of its own (`self.cur`).
     fn ray_query(&mut self, inst: &Inst, s: Synthetic, site: &sites::Site, guard: Option<V>) -> Result<Traced, Why> {
-        let Ray { handle, tmax, origin, direction, tmin, ray: _ } = self.site_ray(inst, s, site)?;
+        let Ray { handle, tmax, origin, direction, tmin, tmin_ordered, ray: _ } = self.site_ray(inst, s, site)?;
         let (i1, i32t, f32t, void) = (self.s.t.i1, self.s.t.i32, self.s.t.f32, self.s.t.void);
         let fls = self.s.m.bool(false);
         let no_t = self.s.m.f32(0);
         let gate = self.begin_guarded(guard);
         let c = self.cur;
-        let valid = self.ray_valid(tmin, tmax, origin, direction);
+        let valid = ray_valid(&mut self.s, c, tmin_ordered, tmin, tmax, origin, direction);
         let (trace, walk, done, join) =
             (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(valid, trace, join));
@@ -170,11 +177,13 @@ impl<'a> Lower<'a> {
             let v = inst.read(Reg::V(r)).ok_or("an unread ray register")?;
             bits.push(self.i32_of(v)?);
         }
-        let tmin_bits = match site.tmin {
-            Tmin::Const(f) => self.s.m.i32(f.to_bits()),
+        let (tmin_bits, tmin_ordered) = match site.tmin {
+            Tmin::Const(f) => (self.s.m.i32(traced_tmin_const(f).to_bits()), None),
             Tmin::Reg { reg, .. } => {
                 let v = inst.read(Reg::V(reg)).ok_or("an unread t min register")?;
-                self.i32_of(v)?
+                let bits = self.i32_of(v)?;
+                let (ordered, traced) = traced_tmin(&mut self.s, self.cur, bits);
+                (traced, Some(ordered))
             }
         };
         bits.push(tmin_bits);
@@ -185,20 +194,10 @@ impl<'a> Lower<'a> {
             origin: [x[1], x[2], x[3]],
             direction: [x[4], x[5], x[6]],
             tmin: x[7],
+            tmin_ordered,
             // (as samples keep it: origin, direction, t min, t max)
             ray: [bits[1], bits[2], bits[3], bits[4], bits[5], bits[6], bits[7], bits[0]],
         })
-    }
-
-    /// Whether the ray is valid: every input ordered, t min <= t max (in `self.cur`).
-    fn ray_valid(&mut self, tmin: V, tmax: V, origin: [V; 3], direction: [V; 3]) -> V {
-        let c = self.cur;
-        let mut valid = self.s.m.cmp(c, pred::OLE, tmin, tmax);
-        for &v in origin.iter().chain(&direction) {
-            let ordered = self.s.m.cmp(c, pred::ORD, v, v);
-            valid = self.s.m.bin(c, Bin::And, valid, ordered);
-        }
-        valid
     }
 
     /// The root parameter slot and table dword of the structure view the scalar load at
@@ -224,12 +223,12 @@ impl<'a> Lower<'a> {
     /// lanes of the guard whose ray is valid; diagnostics builds count them.
     fn ray_trace(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
         let guard = self.guard(b, i)?;
-        let Ray { handle, tmax, origin, direction, tmin, ray } = self.site_ray(inst, s, site)?;
+        let Ray { handle, tmax, origin, direction, tmin, tmin_ordered, ray } = self.site_ray(inst, s, site)?;
         let (i32t, void) = (self.s.t.i32, self.s.t.void);
         let c = self.cur;
         let flags = self.s.m.i32(site.flags);
         let rq = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
-        let valid = self.ray_valid(tmin, tmax, origin, direction);
+        let valid = ray_valid(&mut self.s, c, tmin_ordered, tmin, tmax, origin, direction);
         let traced = match guard {
             Some(g) => self.s.m.bin(c, Bin::And, g, valid),
             None => valid,
@@ -527,5 +526,224 @@ impl<'a> Lower<'a> {
         }
         self.s.m.terminate(store, Term::Br(join));
         self.cur = join;
+    }
+}
+
+/// The t min a query traces from, of a t min the title gives: the title's when it is a
+/// positive normal number or +infinity, +0 for any other number, a NaN kept (the ray is
+/// invalid, [`ray_valid`]). [`traced_tmin`] computes the same on the GPU.
+///
+/// The console's walk takes a triangle at `t min <= t` (`sites`' [`Tmin`]) and runs with
+/// the program's float mode, which flushes 32-bit denormals (FLOAT_MODE 0xC0, see
+/// `lower.rs` `round16`): a denormal t min compares as 0 there, and is +0 here, which a host
+/// that keeps denormals would otherwise trace from (and find past a t max of 0, an invalid
+/// ray). DXR and Vulkan allow no negative TMin: the result of tracing from one is the
+/// driver's. The console's node test reports a triangle behind the origin in a box the ray
+/// is inside, so a negative t min there can take a hit up to its distance behind the
+/// origin; the host traces from 0 and takes none behind it (departure).
+fn traced_tmin_const(f: f32) -> f32 {
+    if f.is_nan() || (f > 0.0 && !f.is_subnormal()) { f } else { 0.0 }
+}
+
+/// [`traced_tmin_const`] of the t min whose bits are `bits` (an i32), in block `c`: whether
+/// it is a number, and the bits of the t min traced from. On the bits: a compare of floats
+/// may flush a denormal on the host or not.
+fn traced_tmin(s: &mut Shader, c: usize, bits: V) -> (V, V) {
+    // Positive normal numbers and +infinity are the bits 0x0080_0000..=0x7F80_0000.
+    let (least, span) = (s.m.i32(0x0080_0000), s.m.i32(0x7F80_0000 - 0x0080_0000));
+    let above = s.m.bin(c, Bin::Sub, bits, least);
+    let kept = s.m.cmp(c, pred::IULE, above, span);
+    let zero = s.m.i32(0);
+    let traced = s.m.select(c, kept, bits, zero);
+    let (magnitude, infinity) = (s.m.i32(0x7FFF_FFFF), s.m.i32(0x7F80_0000));
+    let size = s.m.bin(c, Bin::And, bits, magnitude);
+    let ordered = s.m.cmp(c, pred::IULE, size, infinity);
+    (ordered, traced)
+}
+
+/// Whether the ray is valid (in block `c`): every input ordered (t min's by `tmin_ordered`
+/// where it is given), and the t min traced from ([`traced_tmin`]) <= t max.
+fn ray_valid(s: &mut Shader, c: usize, tmin_ordered: Option<V>, tmin: V, tmax: V, origin: [V; 3], direction: [V; 3]) -> V {
+    let mut valid = s.m.cmp(c, pred::OLE, tmin, tmax);
+    if let Some(ordered) = tmin_ordered {
+        valid = s.m.bin(c, Bin::And, valid, ordered);
+    }
+    for &v in origin.iter().chain(&direction) {
+        let ordered = s.m.cmp(c, pred::ORD, v, v);
+        valid = s.m.bin(c, Bin::And, valid, ordered);
+    }
+    valid
+}
+
+#[cfg(test)]
+mod tests {
+    use super::traced_tmin_const;
+
+    /// The t min a query traces from: the title's when it is a positive normal number or
+    /// +infinity, else +0 (negative numbers, zeros, denormals); a NaN stays (invalid).
+    #[test]
+    fn traced_tmin_is_the_titles_or_zero() {
+        let kept = [f32::MIN_POSITIVE, 1e-3, 0.5, 2.0, f32::MAX, f32::INFINITY];
+        for f in kept {
+            assert_eq!(traced_tmin_const(f).to_bits(), f.to_bits(), "{f:e}");
+        }
+        let zeroed = [-1.0, -f32::MIN_POSITIVE, f32::NEG_INFINITY, -0.0, 0.0, f32::from_bits(1), f32::from_bits(0x8000_0001), f32::from_bits(0x007F_FFFF)];
+        for f in zeroed {
+            assert_eq!(traced_tmin_const(f).to_bits(), 0, "{:#010x}", f.to_bits());
+        }
+        assert!(traced_tmin_const(f32::NAN).is_nan());
+    }
+
+    /// `traced_tmin` and `ray_valid` as emitted, run on the hardware adapter and WARP (those
+    /// there are): per t min and t max, whether the ray is valid and the t min traced from.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a D3D12 device with Shader Model 6.6"]
+    fn traced_tmin_and_validity_on_the_gpu() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::Interface;
+
+        use super::super::super::buffer_tests::gpu::{ONE_AT_A_TIME, buffer, device, transition};
+        use super::super::super::{HostShader, UserData, validator};
+        use super::{Attr, Cast, Shader, Term, ray_valid, traced_tmin};
+        use crate::native::{HwStage, RootType};
+
+        // Root constants: t min's bits, t max's bits; stores valid (0 or 1) and the t min
+        // traced from to the root view u0.
+        let mut s = Shader::new(false);
+        s.threads = Some([1, 1, 1]);
+        s.user_data = 4;
+        let b = s.entry;
+        let (zero, one) = (s.m.i32(0), s.m.i32(1));
+        let (i32t, f32t) = (s.t.i32, s.t.f32);
+        let ud = s.user_data_handle();
+        let out = s.root_uav_handle(0);
+        let row = s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[ud, zero]);
+        let tmin_bits = s.m.extract(b, row, 0);
+        let tmax_bits = s.m.extract(b, row, 1);
+        let tmax = s.m.cast(b, Cast::Bitcast, tmax_bits, f32t);
+        let (ordered, traced) = traced_tmin(&mut s, b, tmin_bits);
+        let tmin = s.m.cast(b, Cast::Bitcast, traced, f32t);
+        let fzero = s.m.f32(0);
+        let (origin, direction) = ([fzero; 3], [fzero, fzero, s.m.f32(1f32.to_bits())]);
+        let valid = ray_valid(&mut s, b, Some(ordered), tmin, tmax, origin, direction);
+        let valid = s.m.select(b, valid, one, zero);
+        let (undef, mask, align) = (s.m.undef(i32t), s.m.i8(3), s.m.i32(4));
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[out, zero, undef, valid, traced, zero, zero, mask, align]);
+        s.m.terminate(b, Term::Ret);
+        let shader = HostShader {
+            stage: HwStage::Cs,
+            dxil: s.finish(),
+            user_data: (0..4).map(|i| UserData { index: i, slot: 0, root: RootType::Constants, dword: i }).collect(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: vec![0],
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        };
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+
+        // (t min, t max); t max is never a denormal (a host compare may flush one).
+        let bits = f32::from_bits;
+        let cases: Vec<(f32, f32)> = vec![
+            (-1.0, 10.0),
+            (-1.0, -0.5),
+            (-1.0, 0.0),
+            (-1.0, -0.0),
+            (f32::NEG_INFINITY, 1.0),
+            (-0.0, 0.0),
+            (0.0, 0.0),
+            (bits(1), 0.0),
+            (bits(1), 1.0),
+            (bits(0x8000_0001), 1.0),
+            (bits(0x007F_FFFF), 1.0),
+            (f32::MIN_POSITIVE, 1.0),
+            (0.5, 1.0),
+            (1.0, 1.0),
+            (2.0, 1.0),
+            (0.5, f32::INFINITY),
+            (f32::INFINITY, f32::INFINITY),
+            (f32::NAN, 10.0),
+            (bits(0xFFC0_0000), 1.0),
+            (bits(0x7F80_0001), 1.0),
+            (0.5, f32::NAN),
+            (-1.0, f32::NAN),
+        ];
+        let want = |(tmin, tmax): (f32, f32)| {
+            let traced = traced_tmin_const(tmin);
+            let valid = !tmin.is_nan() && traced <= tmax;
+            (u32::from(valid), if tmin.is_nan() { 0 } else { traced.to_bits() })
+        };
+
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ran = 0;
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let host = match device(warp) {
+                Ok(host) => host,
+                Err(e) => {
+                    eprintln!("no SM 6.6 {label} device ({e}); skipped");
+                    continue;
+                }
+            };
+            let (root, pso) = host.compute_pipeline(&shader).unwrap_or_else(|e| panic!("{label}: {e}"));
+            let device = &host.device;
+            // SAFETY: D3D12 calls on live objects with valid descriptions; the list's
+            // resources outlive its execution (waited for below).
+            let got: Vec<[u32; 2]> = unsafe {
+                let queue: ID3D12CommandQueue = device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                    .expect("a queue");
+                let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("an allocator");
+                let list: ID3D12GraphicsCommandList =
+                    device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).expect("a list");
+                let target = buffer(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                let back = buffer(device, 8 * cases.len() as u64, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+                list.SetComputeRootSignature(&root);
+                list.SetPipelineState(&pso);
+                list.SetComputeRootUnorderedAccessView(1, target.GetGPUVirtualAddress());
+                for (i, &(tmin, tmax)) in cases.iter().enumerate() {
+                    let ud = [tmin.to_bits(), tmax.to_bits(), 0, 0];
+                    list.SetComputeRoot32BitConstants(0, 4, ud.as_ptr().cast(), 0);
+                    list.Dispatch(1, 1, 1);
+                    list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    list.CopyBufferRegion(&back, 8 * i as u64, &target, 0, 8);
+                    list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                }
+                list.Close().expect("the list closes");
+                queue.ExecuteCommandLists(&[Some(list.cast().expect("a command list"))]);
+                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("a fence");
+                queue.Signal(&fence, 1).expect("a signal");
+                let start = std::time::Instant::now();
+                while fence.GetCompletedValue() < 1 {
+                    if let Err(e) = device.GetDeviceRemovedReason() {
+                        panic!("{label}: device removed: {e}");
+                    }
+                    assert!(start.elapsed().as_secs() <= 60, "{label}: the dispatches did not complete");
+                    std::thread::yield_now();
+                }
+                let mut p = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut p)).expect("the readback maps");
+                let got = std::slice::from_raw_parts(p.cast::<[u32; 2]>(), cases.len()).to_vec();
+                back.Unmap(0, None);
+                got
+            };
+            for (&case, got) in cases.iter().zip(got) {
+                let (valid, traced) = want(case);
+                let (tmin, tmax) = (case.0.to_bits(), case.1.to_bits());
+                assert_eq!(got[0], valid, "{label}: t min {tmin:#010x}, t max {tmax:#010x}: valid");
+                assert_eq!(got[1], traced, "{label}: t min {tmin:#010x}, t max {tmax:#010x}: traced from {:#010x}", got[1]);
+            }
+            ran += 1;
+        }
+        assert!(ran > 0, "no SM 6.6 device");
     }
 }

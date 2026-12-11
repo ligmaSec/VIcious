@@ -600,7 +600,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "mouse and keyboard" | "keyboard and mouse" | "keyboard" | "kbm" | "mkb" => Some(2.0),
             _ => None,
         },
-        Target::MouseInvertY => match text.trim().to_ascii_lowercase().as_str() {
+        Target::MouseInvertY | Target::MouseAimAssist => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" => Some(0.0),
             "1" | "on" | "true" => Some(1.0),
             _ => None,
@@ -680,6 +680,9 @@ fn ours(target: Target, value: Option<f64>) {
         }
         Target::MouseInvertY => {
             crate::modules::gameinput::mouse::set_invert_y(value.unwrap_or(0.0) != 0.0);
+        }
+        Target::MouseAimAssist => {
+            crate::modules::gameinput::aim::set_mouse_assist(value.unwrap_or(0.0) != 0.0);
         }
         Target::WheelSensitivity => {
             crate::modules::gameinput::radial::set_sensitivity(value.unwrap_or(0.008) as f32);
@@ -793,6 +796,7 @@ fn ours_status(target: Target) -> String {
         Target::InputMethod
         | Target::MouseSensitivity
         | Target::MouseInvertY
+        | Target::MouseAimAssist
         | Target::WheelSensitivity
         | Target::VehicleAutoCentre
         | Target::FovScale
@@ -963,12 +967,6 @@ pub fn load(path: PathBuf) {
                     }
                 }
             }
-        }
-        // A 40 fps cap paces only on a 120 Hz mode (three 8.333 ms intervals);
-        // the mode is reported once, so a cap changed to 40 later in the run
-        // paces right from the next start.
-        if o.def.key == "frame_rate" && o.written().is_some_and(|v| (v - 40.0).abs() < 0.5) {
-            larp_gpu::dxgi::set_report_120hz(true);
         }
         ours(o.def.target, o.written());
     }
@@ -1206,6 +1204,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::InputMethod
             | Target::MouseSensitivity
             | Target::MouseInvertY
+            | Target::MouseAimAssist
             | Target::WheelSensitivity
             | Target::VehicleAutoCentre
             | Target::Prompts
@@ -1246,6 +1245,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::InputMethod
             | Target::MouseSensitivity
             | Target::MouseInvertY
+            | Target::MouseAimAssist
             | Target::WheelSensitivity
             | Target::VehicleAutoCentre
             | Target::Prompts
@@ -1388,6 +1388,14 @@ pub unsafe fn applying(block: *mut u8) {
                 }
             }
         }
+    }
+    // The cap the title is about to apply, ours or its own: its frame is
+    // the frame clock's shortest interval.
+    if let Some(cap) = SETTINGS.iter().find(|d| d.key == "frame_rate")
+        // SAFETY: the caller's block.
+        && let Some(fps) = unsafe { get(block, cap.target) }
+    {
+        larp_gpu::frame::set_cap(fps as u32);
     }
     // SAFETY: the caller's block, writable.
     unsafe { ui_layout(block, first) };

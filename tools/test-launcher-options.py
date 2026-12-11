@@ -28,6 +28,11 @@ class OptionsTests(unittest.TestCase):
     def test_environment_has_priority(self):
         r,_=self.run_options('console=series-s\nframe_rate=30\n',{'CONSOLE':'series-x','FRAME_RATE':'40'})
         self.assertEqual(r.returncode,0,r.stderr);self.assertIn('CONSOLE=series-x',r.stdout);self.assertIn('FRAME_RATE=40',r.stdout)
+    def test_frame_rate_caps_accepted(self):
+        for rate in ['30','40','60','90','120']:
+            with self.subTest(rate=rate):
+                r,_=self.run_options(f'frame_rate={rate}\n')
+                self.assertEqual(r.returncode,0,r.stderr);self.assertIn(f'FRAME_RATE={rate}',r.stdout)
     def test_owned_durables_environment_aliases_override_ini(self):
         for env,expected in [({'OWNED_DURABLES':'none'},'none'),({'LARP_OWNED_DURABLES':'none'},'none'),({'LARP_OWNED':'none'},'none'),
                              ({'LARP_OWNED_DURABLES':'def456'},'DEF456'),({'LARP_OWNED':'def456'},'DEF456'),
@@ -90,6 +95,11 @@ class OptionsTests(unittest.TestCase):
                 self.assertEqual(r.returncode,0,r.stderr);self.assertIn(f'\nSONY_PAD={expected}\n',r.stdout)
         r,_=self.run_options('sony_pad = 0\n',{'LARP_SONY_PAD':'maybe'})
         self.assertNotEqual(r.returncode,0)
+    def test_perf_lows_option_accepts_boolean(self):
+        script = 'source "$1/launcher-options.sh"; larp_option_target LARP_PERF_LOWS; test "$REPLY" = LARP_PERF_LOWS; LARP_PERF_LOWS=false; larp_validate_options; test "$LARP_PERF_LOWS" = 0'
+        result = subprocess.run(['bash', '-c', script, 'test', str(ROOT)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_larp_environment_over_ini_reaches_the_title(self):
         source=(ROOT/'launch-linux.sh').read_text()
         start=source.index('# Save supported user overrides before cleaning inherited LARP_* variables')
@@ -198,7 +208,7 @@ class OptionsTests(unittest.TestCase):
                     r=subprocess.run(['bash','-euo','pipefail','-c',script,'test',str(ROOT),str(cfg),ifs],env={'PATH':os.environ['PATH']},capture_output=True,text=True)
                     self.assertEqual(r.returncode,0,r.stderr);self.assertEqual(r.stdout,'1|/icons')
     def test_invalid_values_are_rejected(self):
-        for text in ['console=ps5','frame_rate=45','gamemode=perhaps','unknown_option=1','[unexpected]\nconsole=series-x','stream_budget=-1','FSR4_MODEL=bad','FSR4_FG_FP8_EMULATION=maybe']:
+        for text in ['console=ps5','frame_rate=45','frame_rate=144','gamemode=perhaps','unknown_option=1','[unexpected]\nconsole=series-x','stream_budget=-1','FSR4_MODEL=bad','FSR4_FG_FP8_EMULATION=maybe']:
             with self.subTest(text=text):
                 r,_=self.run_options(text+'\n');self.assertNotEqual(r.returncode,0)
     def test_sections_comments_quotes_and_equals(self):

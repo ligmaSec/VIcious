@@ -69,6 +69,10 @@ pub enum Target {
     MouseSensitivity,
     /// Native mouse camera look, vertical axis inverted.
     MouseInvertY,
+    /// The title's controller aim assist while the mouse aims: 0 off (the
+    /// title's targeting is Free Aim while the mouse aims,
+    /// `larp_hle` `gameinput::aim`), 1 on (the player's own targeting).
+    MouseAimAssist,
     /// The quick-select wheel's mouse cursor sensitivity.
     WheelSensitivity,
     /// Vehicle camera auto-centre: auto (off while using mouse), off, or on.
@@ -110,6 +114,7 @@ impl Target {
             Target::InputMethod => Some("auto"),
             Target::MouseSensitivity => Some("0.0015"),
             Target::MouseInvertY => Some("off"),
+            Target::MouseAimAssist => Some("off"),
             Target::WheelSensitivity => Some("0.008"),
             Target::VehicleAutoCentre => Some("auto"),
             Target::Prompts => Some("auto"),
@@ -170,6 +175,7 @@ impl Target {
             | Target::InputMethod
             | Target::MouseSensitivity
             | Target::MouseInvertY
+            | Target::MouseAimAssist
             | Target::WheelSensitivity
             | Target::VehicleAutoCentre
             | Target::Prompts
@@ -495,7 +501,7 @@ pub const SETTINGS: &[Setting] = &[
         // target interval and the game timer's least step from it at
         // every apply.
         target: field(0x660, Kind::U32),
-        choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0)],
+        choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0), c("90", 90.0), c("120", 120.0)],
         when: When::Now,
         env: Some("LARP_FRAME_RATE"),
     },
@@ -794,6 +800,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: Some("LARP_MOUSE_INVERT_Y"),
+    },
+    Setting {
+        key: "mouse_aim_assist",
+        page: Page::Controls,
+        label: "Mouse aim assist",
+        about: "off: while the mouse aims, the game targets as in Free Aim with no aim assist (no lock-on or reticle pull, also when shooting from a vehicle); your own targeting setting is left as it is and works again as soon as a controller aims. on: the mouse gets the controller aim assist too.",
+        target: Target::MouseAimAssist,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_MOUSE_AIM_ASSIST"),
     },
     Setting {
         key: "wheel_sensitivity",

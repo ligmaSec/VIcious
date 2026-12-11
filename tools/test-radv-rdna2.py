@@ -320,6 +320,305 @@ class TestRadvRdna2(unittest.TestCase):
             r = self.run_bash('larp_rdna2_active_gpu "" && echo YES || echo NO', {"LARP_TEST_SYSFS": str(s5)})
             self.assertEqual(r.stdout.strip(), "NO")
 
+    def test_non_amd_dgpu_and_explicit_driver_filters(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / "cache/build-work", prefix="radv-gpu-") as tmp:
+            t = Path(tmp)
+
+            # Ryzen RDNA2 iGPU (1002:164e) + Intel Arc Alchemist (8086:56a0) on xe -> NO.
+            arc_xe = t / "arc-xe/devices"
+            make_fake_sysfs(arc_xe, [
+                ("0000:0c:00.0", "0x1002", "0x164e", "0x030000", "amdgpu", False),
+                ("0000:03:00.0", "0x8086", "0x56a0", "0x030000", "xe", False),
+            ])
+            r = self.run_bash('larp_rdna2_active_gpu "" && echo YES || echo NO', {"LARP_TEST_SYSFS": str(arc_xe)})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.strip(), "NO")
+
+            # Ryzen RDNA2 iGPU + Intel Arc Battlemage (8086:e20b, 0x038000 display class) on xe -> NO.
+            arc_bmg = t / "arc-bmg/devices"
+            make_fake_sysfs(arc_bmg, [
+                ("0000:0c:00.0", "0x1002", "0x164e", "0x030000", "amdgpu", False),
+                ("0000:03:00.0", "0x8086", "0xe20b", "0x038000", "xe", False),
+            ])
+            r = self.run_bash('larp_rdna2_active_gpu "" && echo YES || echo NO', {"LARP_TEST_SYSFS": str(arc_bmg)})
+            self.assertEqual(r.stdout.strip(), "NO")
+
+            # Ryzen RDNA2 iGPU + Intel Arc (8086:56a0) on i915 -> NO.
+            arc_i915 = t / "arc-i915/devices"
+            make_fake_sysfs(arc_i915, [
+                ("0000:0c:00.0", "0x1002", "0x164e", "0x030000", "amdgpu", False),
+                ("0000:03:00.0", "0x8086", "0x56a0", "0x030000", "i915", False),
+            ])
+            r = self.run_bash('larp_rdna2_active_gpu "" && echo YES || echo NO', {"LARP_TEST_SYSFS": str(arc_i915)})
+            self.assertEqual(r.stdout.strip(), "NO")
+
+            # Ryzen RDNA2 iGPU + NVIDIA dGPU on nouveau or nvidia -> NO.
+            for nv_drv, pci_cls in (("nouveau", "0x030000"), ("nvidia", "0x030200")):
+                nv_sysfs = t / f"nv-{nv_drv}/devices"
+                make_fake_sysfs(nv_sysfs, [
+                    ("0000:0c:00.0", "0x1002", "0x164e", "0x030000", "amdgpu", False),
+                    ("0000:01:00.0", "0x10de", "0x2684", pci_cls, nv_drv, False),
+                ])
+                r = self.run_bash('larp_rdna2_active_gpu "" && echo YES || echo NO', {"LARP_TEST_SYSFS": str(nv_sysfs)})
+                self.assertEqual(r.stdout.strip(), "NO", f"driver={nv_drv}")
+
+            # Ryzen RDNA2 iGPU + Intel Arc passed through to vfio-pci (plus a BMC ast VGA) -> YES.
+            vfio_sysfs = t / "vfio/devices"
+            make_fake_sysfs(vfio_sysfs, [
+                ("0000:0c:00.0", "0x1002", "0x164e", "0x030000", "amdgpu", False),
+                ("0000:03:00.0", "0x8086", "0x56a0", "0x030000", "vfio-pci", False),
+                ("0000:05:00.0", "0x1a03", "0x2000", "0x030000", "ast", False),
+            ])
+            r = self.run_bash('larp_rdna2_active_gpu "" && echo YES || echo NO', {"LARP_TEST_SYSFS": str(vfio_sysfs)})
+            self.assertEqual(r.stdout.strip(), "YES")
+
+            # Explicit MESA_VK_DEVICE_SELECT selecting the RDNA2 iGPU on Ryzen + Intel Arc:
+            # strict "!" form hides Intel Arc -> YES (arg, env var, and uppercase hex).
+            r = self.run_bash('larp_rdna2_active_gpu "1002:164e!" && echo YES || echo NO', {"LARP_TEST_SYSFS": str(arc_xe)})
+            self.assertEqual(r.stdout.strip(), "YES")
+            r = self.run_bash(
+                'larp_rdna2_active_gpu "" && echo YES || echo NO',
+                {"LARP_TEST_SYSFS": str(arc_xe), "MESA_VK_DEVICE_SELECT": "1002:164E!"},
+            )
+            self.assertEqual(r.stdout.strip(), "YES")
+            # Non-strict form without "!" leaves Intel Arc visible -> NO.
+            r = self.run_bash('larp_rdna2_active_gpu "1002:164e" && echo YES || echo NO', {"LARP_TEST_SYSFS": str(arc_xe)})
+            self.assertEqual(r.stdout.strip(), "NO")
+            # NODEVICE_SELECT disables MESA_VK_DEVICE_SELECT -> NO.
+            r = self.run_bash(
+                'larp_rdna2_active_gpu "1002:164e!" && echo YES || echo NO',
+                {"LARP_TEST_SYSFS": str(arc_xe), "NODEVICE_SELECT": "1"},
+            )
+            self.assertEqual(r.stdout.strip(), "NO")
+            # Explicitly selecting Intel Arc -> NO.
+            r = self.run_bash('larp_rdna2_active_gpu "8086:56a0!" && echo YES || echo NO', {"LARP_TEST_SYSFS": str(arc_xe)})
+            self.assertEqual(r.stdout.strip(), "NO")
+
+            # Standalone RDNA2 APUs (Raphael 0x164e, Rembrandt 0x1681) without any dGPU -> YES.
+            for name, dev_id in (("raphael", "0x164e"), ("rembrandt", "0x1681")):
+                apu = t / f"apu-{name}/devices"
+                make_fake_sysfs(apu, [("0000:0c:00.0", "0x1002", dev_id, "0x030000", "amdgpu", False)])
+                r = self.run_bash('larp_rdna2_active_gpu "" && echo YES || echo NO', {"LARP_TEST_SYSFS": str(apu)})
+                self.assertEqual(r.stdout.strip(), "YES", name)
+
+            # RX 6000 dGPU standalone and paired with Intel CPU iGPU (i915/xe, with and without board_info) -> YES.
+            rx6800 = t / "rx6800/devices"
+            make_fake_sysfs(rx6800, [("0000:03:00.0", "0x1002", "0x73bf", "0x030000", "amdgpu", True)])
+            r = self.run_bash('larp_rdna2_active_gpu "" && echo YES || echo NO', {"LARP_TEST_SYSFS": str(rx6800)})
+            self.assertEqual(r.stdout.strip(), "YES")
+
+            for name, intel_drv, has_board in (
+                ("intel-i915-board", "i915", True),
+                ("intel-xe-board", "xe", True),
+                ("intel-i915-noboard", "i915", False),
+            ):
+                rx_intel = t / f"{name}/devices"
+                make_fake_sysfs(rx_intel, [
+                    ("0000:00:02.0", "0x8086", "0xa780", "0x030000", intel_drv, False),
+                    ("0000:01:00.0", "0x1002", "0x73bf", "0x030000", "amdgpu", has_board),
+                ])
+                r = self.run_bash('larp_rdna2_active_gpu "" && echo YES || echo NO', {"LARP_TEST_SYSFS": str(rx_intel)})
+                self.assertEqual(r.stdout.strip(), "YES", name)
+
+            # Explicit VKD3D_FILTER_DEVICE_NAME selecting non-AMD overrides RX 6800 and standalone RDNA2 APU -> NO.
+            apu_solo = t / "apu-raphael/devices"
+            for filt in ("Arc", "Intel(R) Arc(tm) B580 Graphics", "NVIDIA GeForce RTX 4070", "llvmpipe"):
+                for target_sysfs in (rx6800, apu_solo):
+                    r = self.run_bash(
+                        'larp_rdna2_active_gpu "" && echo YES || echo NO',
+                        {"LARP_TEST_SYSFS": str(target_sysfs), "VKD3D_FILTER_DEVICE_NAME": filt},
+                    )
+                    self.assertEqual(r.stdout.strip(), "NO", f"filter={filt}")
+            # Explicit AMD VKD3D_FILTER_DEVICE_NAME keeps RX 6800 active -> YES.
+            r = self.run_bash(
+                'larp_rdna2_active_gpu "" && echo YES || echo NO',
+                {"LARP_TEST_SYSFS": str(rx6800), "VKD3D_FILTER_DEVICE_NAME": "AMD Radeon RX 6800"},
+            )
+            self.assertEqual(r.stdout.strip(), "YES")
+
+            # Multi-GPU RX 6800 + NVIDIA dGPU: bare non-RDNA2 VKD3D_FILTER_DEVICE_NAME
+            # values (e.g. "5090") must NOT falsely select the RDNA2 path, while RDNA2 /
+            # AMD names (e.g. "6800") keep it active.
+            rx6800_nv = t / "rx6800-nv/devices"
+            make_fake_sysfs(rx6800_nv, [
+                ("0000:01:00.0", "0x10de", "0x2b85", "0x030000", "nvidia", False),
+                ("0000:03:00.0", "0x1002", "0x73bf", "0x030000", "amdgpu", True),
+            ])
+            for filt in ("5090", "4090", "4080", "3080", "B580", "A770", "7900", "9070", "AMD Radeon RX 7900 XTX"):
+                r = self.run_bash(
+                    'larp_rdna2_active_gpu "" && echo YES || echo NO',
+                    {"LARP_TEST_SYSFS": str(rx6800_nv), "VKD3D_FILTER_DEVICE_NAME": filt},
+                )
+                self.assertEqual(r.stdout.strip(), "NO", f"multi-gpu non-rdna2 filter={filt}")
+            for filt in (
+                "6800",
+                "RX 6800",
+                "6700 XT",
+                "6900",
+                "RDNA2",
+                "Radeon",
+                "AMD",
+                "RADV",
+                "Van Gogh",
+                "Mendocino",
+                "Rembrandt",
+                "Steam Deck",
+            ):
+                r = self.run_bash(
+                    'larp_rdna2_active_gpu "" && echo YES || echo NO',
+                    {"LARP_TEST_SYSFS": str(rx6800_nv), "VKD3D_FILTER_DEVICE_NAME": filt},
+                )
+                self.assertEqual(r.stdout.strip(), "YES", f"multi-gpu rdna2 filter={filt}")
+
+            # Explicit non-AMD VK_DRIVER_FILES / VK_ICD_FILENAMES / VK_LOADER_DRIVERS_SELECT -> NO,
+            # even when parent directory path contains "radv" (like our temp dir prefix "radv-gpu-").
+            intel_icd = t / "intel_icd.x86_64.json"
+            make_icd_json(intel_icd, "libvulkan_intel.so")
+            custom_anv = t / "custom.json"
+            make_icd_json(custom_anv, "/usr/lib/libvulkan_intel.so")
+            radv_icd = t / "radeon_icd.x86_64.json"
+            make_icd_json(radv_icd, "/usr/lib/libvulkan_radeon.so")
+
+            for env_extra in (
+                {"VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/intel_icd.x86_64.json"},
+                {"VK_DRIVER_FILES": str(intel_icd)},
+                {"VK_DRIVER_FILES": str(custom_anv)},
+                {"VK_DRIVER_FILES": ""},
+                {"VK_ICD_FILENAMES": "/usr/share/vulkan/icd.d/intel_icd.x86_64.json"},
+                {"VK_LOADER_DRIVERS_SELECT": "intel*"},
+                {"VK_LOADER_DRIVERS_SELECT": "*nvidia*"},
+            ):
+                env = {"LARP_TEST_SYSFS": str(rx6800)}
+                env.update(env_extra)
+                r = self.run_bash('larp_rdna2_active_gpu "" && echo YES || echo NO', env)
+                self.assertEqual(r.stdout.strip(), "NO", f"env={env_extra}")
+
+            # VK_DRIVER_FILES takes precedence over VK_ICD_FILENAMES per Vulkan Loader spec.
+            r = self.run_bash(
+                'larp_rdna2_active_gpu "" && echo YES || echo NO',
+                {
+                    "LARP_TEST_SYSFS": str(rx6800),
+                    "VK_DRIVER_FILES": str(radv_icd),
+                    "VK_ICD_FILENAMES": str(intel_icd),
+                },
+            )
+            self.assertEqual(r.stdout.strip(), "YES")
+
+            # Explicit RADV-only VK_DRIVER_FILES hides Intel ANV on Ryzen iGPU + Intel Arc -> YES;
+            # including both Intel and RADV keeps Intel Arc visible -> NO.
+            r = self.run_bash(
+                'larp_rdna2_active_gpu "" && echo YES || echo NO',
+                {"LARP_TEST_SYSFS": str(arc_xe), "VK_DRIVER_FILES": str(radv_icd)},
+            )
+            self.assertEqual(r.stdout.strip(), "YES")
+            r = self.run_bash(
+                'larp_rdna2_active_gpu "" && echo YES || echo NO',
+                {"LARP_TEST_SYSFS": str(arc_xe), "VK_DRIVER_FILES": f"{intel_icd}:{radv_icd}"},
+            )
+            self.assertEqual(r.stdout.strip(), "NO")
+            r = self.run_bash(
+                'larp_rdna2_active_gpu "" && echo YES || echo NO',
+                {"LARP_TEST_SYSFS": str(rx6800), "VK_LOADER_DRIVERS_SELECT": "radeon_icd*"},
+            )
+            self.assertEqual(r.stdout.strip(), "YES")
+
+    def test_ryzen_igpu_plus_intel_arc_skips_mesa_check_and_preserves_anv(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / "cache/build-work", prefix="radv-arc-") as tmp:
+            t = Path(tmp)
+            arc_sysfs = t / "arc/devices"
+            make_fake_sysfs(arc_sysfs, [
+                ("0000:0c:00.0", "0x1002", "0x164e", "0x030000", "amdgpu", False),
+                ("0000:03:00.0", "0x8086", "0x56a0", "0x030000", "xe", False),
+            ])
+            rx6800_sysfs = t / "rx6800/devices"
+            make_fake_sysfs(rx6800_sysfs, [
+                ("0000:03:00.0", "0x1002", "0x73bf", "0x030000", "amdgpu", True),
+            ])
+            sys_lib = t / "lib/libvulkan_radeon.so"
+            make_fake_elf(sys_lib, "Mesa 26.3.1-arch3.5")
+            make_icd_json(t / "xdg/vulkan/icd.d/radeon_icd.json", str(sys_lib))
+
+            # Pre-populate a valid managed RADV build in state to ensure it NEVER hijacks
+            # VK_DRIVER_FILES on an Intel Arc desktop (which would hide Intel ANV).
+            state_dir = t / "state"
+            managed_lib = state_dir / "mesa-26.3.1-larp-pfpsync1/libvulkan_radeon.so"
+            managed_sha = make_fake_elf(managed_lib, "Mesa 26.3.1-larp-pfpsync1")
+            managed_icd = state_dir / "mesa-26.3.1-larp-pfpsync1/radeon_icd.json"
+            make_icd_json(managed_icd, str(managed_lib))
+            state_dir.mkdir(parents=True, exist_ok=True)
+            (state_dir / "state").write_text(
+                f"managed_icd={managed_icd}\n"
+                f"managed_lib={managed_lib}\n"
+                "managed_mode=patch\n"
+                f"managed_sha256={managed_sha}\n"
+                "managed_version=Mesa 26.3.1-larp-pfpsync1\n"
+            )
+
+            base_env = {
+                "LARP_TEST_SYSFS": str(arc_sysfs),
+                "LARP_RADV_STATE_DIR": str(state_dir),
+                "XDG_CONFIG_HOME": str(t / "empty"),
+                "XDG_CONFIG_DIRS": str(t / "empty"),
+                "XDG_DATA_HOME": str(t / "empty"),
+                "XDG_DATA_DIRS": str(t / "xdg"),
+            }
+            check_cmd = (
+                'NVIDIA_ON=0; SAFE_MODE=0; PROBE_MODE=0; USER_BARRIER_PFP_SYNC=""; LOG=/dev/null; '
+                'larp_rdna2_mesa_check; '
+                'printf "PFP=%s|AUTO=%s|MANAGED=%s|SUMMARY=%s\\n" '
+                '"${LARP_BARRIER_PFP_SYNC-unset}" "$RDNA2_BARRIER_PFP_AUTO" "$MANAGED_RADV_ICD" "$RDNA2_RADV_SUMMARY"'
+            )
+
+            # Default launch on Ryzen RDNA2 iGPU + Intel Arc: skipped completely.
+            r = self.run_bash('MESA_SELECT=""; ' + check_cmd, base_env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.strip(), "PFP=unset|AUTO=0|MANAGED=|SUMMARY=skipped")
+            self.assertEqual(r.stderr.strip(), "")
+
+            # Explicitly selecting the RDNA2 iGPU via MESA_VK_DEVICE_SELECT=1002:164e! re-enables protection.
+            r_sel = self.run_bash('MESA_SELECT="1002:164e!"; ' + check_cmd, base_env)
+            self.assertEqual(r_sel.returncode, 0, r_sel.stderr)
+            self.assertIn(f"PFP=unset|AUTO=0|MANAGED={managed_icd}|SUMMARY=managed", r_sel.stdout.strip())
+
+            # Explicit VKD3D_FILTER_DEVICE_NAME=Arc on an RX 6800 host also skips cleanly.
+            r_flt = self.run_bash(
+                'MESA_SELECT=""; ' + check_cmd,
+                dict(base_env, LARP_TEST_SYSFS=str(rx6800_sysfs), VKD3D_FILTER_DEVICE_NAME="Arc"),
+            )
+            self.assertEqual(r_flt.returncode, 0, r_flt.stderr)
+            self.assertEqual(r_flt.stdout.strip(), "PFP=unset|AUTO=0|MANAGED=|SUMMARY=skipped")
+
+            # RX 6800 + NVIDIA dGPU with bare VKD3D_FILTER_DEVICE_NAME=5090 skips RDNA2 path,
+            # while VKD3D_FILTER_DEVICE_NAME=6800 keeps the RDNA2 path active.
+            rx6800_nv_sysfs = t / "rx6800-nv/devices"
+            make_fake_sysfs(rx6800_nv_sysfs, [
+                ("0000:01:00.0", "0x10de", "0x2b85", "0x030000", "nvidia", False),
+                ("0000:03:00.0", "0x1002", "0x73bf", "0x030000", "amdgpu", True),
+            ])
+            r_5090 = self.run_bash(
+                'MESA_SELECT=""; ' + check_cmd,
+                dict(base_env, LARP_TEST_SYSFS=str(rx6800_nv_sysfs), VKD3D_FILTER_DEVICE_NAME="5090"),
+            )
+            self.assertEqual(r_5090.returncode, 0, r_5090.stderr)
+            self.assertEqual(r_5090.stdout.strip(), "PFP=unset|AUTO=0|MANAGED=|SUMMARY=skipped")
+
+            r_6800 = self.run_bash(
+                'MESA_SELECT=""; ' + check_cmd,
+                dict(base_env, LARP_TEST_SYSFS=str(rx6800_nv_sysfs), VKD3D_FILTER_DEVICE_NAME="6800"),
+            )
+            self.assertEqual(r_6800.returncode, 0, r_6800.stderr)
+            self.assertIn(f"PFP=unset|AUTO=0|MANAGED={managed_icd}|SUMMARY=managed", r_6800.stdout.strip())
+
+            # Explicit Intel VK_DRIVER_FILES on an RX 6800 host also skips cleanly.
+            intel_icd = t / "intel_icd.x86_64.json"
+            make_icd_json(intel_icd, "libvulkan_intel.so")
+            r_icd = self.run_bash(
+                'MESA_SELECT=""; ' + check_cmd,
+                dict(base_env, LARP_TEST_SYSFS=str(rx6800_sysfs), VK_DRIVER_FILES=str(intel_icd)),
+            )
+            self.assertEqual(r_icd.returncode, 0, r_icd.stderr)
+            self.assertEqual(r_icd.stdout.strip(), "PFP=unset|AUTO=0|MANAGED=|SUMMARY=skipped")
+
     def test_auto_barrier_pfp_sync_non_tty_note_once_and_sha_retrigger(self):
         with tempfile.TemporaryDirectory(dir=ROOT / "cache/build-work", prefix="radv-nontty-") as tmp:
             t = Path(tmp)
