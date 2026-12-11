@@ -476,6 +476,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     let version = title_version(desc);
     // The title's flags and sizes, its version, the host device's backend
     // and, where given, the provider to make it on.
+    let flags = create_flags(title.flags, ffx::debug_marks().upscaler);
     let make = |pin: Option<u64>| -> (u32, ffx::Context) {
         let mut backend = backend;
         let mut version_desc =
@@ -491,7 +492,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         };
         let mut create = CreateUpscale {
             header: Header { kind: ffx::CREATE_UPSCALE, next: &raw mut backend.header },
-            flags: create_flags(title.flags, ffx::debug_marks().upscaler),
+            flags,
             max_render: title.max_render,
             max_upscale: title.max_upscale,
             message: Some(message as Message),
@@ -548,7 +549,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         );
     }
     tracing::info!(
-        flags = format_args!("{:#x}", title.flags),
+        flags = format_args!("{flags:#x}"),
         max_render = format_args!("{}x{}", title.max_render[0], title.max_render[1]),
         max_upscale = format_args!("{}x{}", title.max_upscale[0], title.max_upscale[1]),
         headers = version.map_or("none".to_owned(), |v| format!("{}.{}.{}", v >> 22, (v >> 12) & 0x3FF, v & 0xFFF)),
