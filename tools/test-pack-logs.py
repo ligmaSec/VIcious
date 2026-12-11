@@ -210,8 +210,17 @@ class PackLogsTest(unittest.TestCase):
         self.assertIn("second crash", files["crashes/larp-crashes-7952987A.log"])
         self.assertIn("upscaler=fsr", files["settings-7952987A.ini"])
         self.assertIn("### Latest entry of larp-crashes-7952987A.log\n````text\nunix time 2, process 2\nsecond crash\n````", summary)
-        self.assertIn("cannot attach files", out)
+        self.assertIn("Your rad (rad 1.10.3) cannot attach files", out)
+        self.assertIn("rad issue comment ISSUE_ID", out)
         self.assertIn("look them over", out)
+        # Another program named rad is not asked who the tester is, and its command is not suggested.
+        rad = self.tmp / "bin" / "rad"
+        rad.write_text('#!/bin/sh\necho "usage: rad [-dfhv]"\necho did:key:z6MkNotARadicleNode\n')
+        shutil.rmtree(self.tmp / "out")
+        out, files, summary = self.pack()
+        self.assertIn("The Radicle CLI is not installed here", out)
+        self.assertNotIn("rad issue comment", out)
+        self.assertNotIn("Your rad", out)
         shutil.rmtree(self.tmp / "out")
         out, files, summary = self.pack("--sessions", "2")
         self.assertEqual(

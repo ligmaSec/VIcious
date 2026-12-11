@@ -18,6 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 RID = "zTestRepo"
 NID = "z6MkTestDelegate"
+RAD_VERSION = "rad 1.10.3 (0000000)"
 
 FETCHED = "Fetching rad:{rid} from the network, found 5 potential seed(s).\n✓ Target met: {n} seed(s)\n" + "".join(
     f"🌱 Fetched from z6MkSeed{i}\n" for i in range(3)
@@ -67,7 +68,10 @@ class Harness(unittest.TestCase):
         bin_dir = self.tmp / "bin"
         bin_dir.mkdir()
         self.write_exec(
-            bin_dir / "rad", '#!/bin/sh\necho "rad $*" >> "$FAKE_LOG"\ncat "$FAKE_RAD_OUT"\nexit "${FAKE_RAD_EXIT:-0}"\n'
+            bin_dir / "rad",
+            "#!/bin/sh\n"
+            f'[ "$1" != --version ] || {{ echo "{RAD_VERSION}"; exit 0; }}\n'
+            'echo "rad $*" >> "$FAKE_LOG"\ncat "$FAKE_RAD_OUT"\nexit "${FAKE_RAD_EXIT:-0}"\n',
         )
         # Records the limit and runs the command; a real time-out is simulated by the fake rad's exit code.
         self.write_exec(bin_dir / "timeout", '#!/bin/sh\necho "timeout $*" >> "$FAKE_LOG"\nshift 3\nexec "$@"\n')
@@ -202,6 +206,23 @@ class UpdateTest(Harness):
         self.assertIn("No Radicle seed answered", out)
         self.assertIn("not signature-checked", out)
         self.assertEqual(self.head(), self.commits["B"])
+
+    def test_another_program_named_rad_is_not_run_as_radicle(self):
+        # It prints its usage whatever it is asked, as a router advertisement daemon of that name does.
+        self.write_exec(
+            self.tmp / "bin" / "rad",
+            '#!/bin/sh\necho "rad $*" >> "$FAKE_LOG"\necho "usage: rad [-dfhv]"\necho "Written by someone else"\nexit 1\n',
+        )
+        self.publish("canonical", "A")
+        self.publish("mirror", "B")
+        code, out = self.run_update("--no-build")
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"{self.tmp / 'bin' / 'rad'} does not answer as the Radicle CLI", out)
+        self.assertNotIn("Written by", out)
+        self.assertNotIn("No Radicle seed answered", out)
+        self.assertIn("not signature-checked", out)
+        self.assertEqual(self.head(), self.commits["B"])
+        self.assertNotIn("rad sync", (self.tmp / "calls").read_text())
 
     def test_timed_out_sync_falls_back_to_mirror(self):
         self.set_rad(CANCELED, 124)
@@ -928,7 +949,10 @@ class TerminalTest(BranchHarness):
         self.assertIn("no branch to switch to", out)
 
     def test_spinner_shows_while_radicle_is_asked_and_goes_away(self):
-        self.write_exec(self.tmp / "bin" / "rad", '#!/bin/sh\nsleep 1\ncat "$FAKE_RAD_OUT"\n')
+        self.write_exec(
+            self.tmp / "bin" / "rad",
+            f'#!/bin/sh\n[ "$1" != --version ] || {{ echo "{RAD_VERSION}"; exit 0; }}\nsleep 1\ncat "$FAKE_RAD_OUT"\n',
+        )
         code, out = self.run_terminal(("--check",), [])
         self.assertEqual(code, 0, out)
         self.assertRegex(out, r"⠋\x1b\[0m Checking Radicle seeds")
