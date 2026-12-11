@@ -43,12 +43,23 @@ larp_version_lt() {
   [ "$a3" -lt "$b3" ]
 }
 
+# Whether PCI device ID $1 is a discrete AMD GFX10.3 (RDNA2) card (Navi 21-24,
+# RX 6000 / Radeon PRO W6000 series).
+larp_is_gfx103_dgpu_device() {
+  case "$1" in
+    0x73a?|0x73bf|0x73c?|0x73d?|0x73e?|0x73ff|0x742[0-4]|0x743f) return 0 ;;
+  esac
+  return 1
+}
+
 # Whether PCI device ID $1 is any AMD GFX10.3 (RDNA2) GPU, matching
 # crates/larp-gpu/src/host.rs::is_rdna2_device_id (Navi 21-24 discrete cards
 # plus Van Gogh / Steam Deck, Rembrandt, Mendocino, Raphael RDNA2 APUs).
 larp_is_gfx103_device() {
+  if larp_is_gfx103_dgpu_device "$1"; then
+    return 0
+  fi
   case "$1" in
-    0x73a?|0x73bf|0x73c?|0x73d?|0x73e?|0x73ff|0x742[0-4]|0x743f) return 0 ;;
     0x1435|0x1506|0x163f|0x164d|0x164e|0x1681) return 0 ;;
   esac
   return 1
@@ -61,13 +72,151 @@ larp_rdna2_amdgpu_bound() {
   [ "${driver##*/}" = amdgpu ]
 }
 
+# Classify a single Vulkan ICD manifest path ($1) as "radv", "non_radv", or "unknown"
+# via its library_path when readable, else its filename (never parent directory names).
+larp_rdna2_classify_icd_entry() {
+  local path="$1" lib_path="" lib_base="" base=""
+  REPLY="unknown"
+  if [ -f "$path" ]; then
+    lib_path="$(larp_icd_json_library_path "$path" || true)"
+    if [ -n "$lib_path" ]; then
+      lib_base="${lib_path##*/}"
+      lib_base="${lib_base,,}"
+      if [[ "$lib_base" == libvulkan_radeon* ]]; then
+        REPLY="radv"
+      else
+        REPLY="non_radv"
+      fi
+      return 0
+    fi
+  fi
+  base="${path##*/}"
+  base="${base,,}"
+  if [[ "$base" =~ radeon|radv ]]; then
+    REPLY="radv"
+  elif [[ "$base" =~ amdvlk|intel|anv|nvidia|nouveau|nvk|lvp|lavapipe|swiftshader|broadcom|freedreno|turnip|panfrost|virtio|venus|gfxstream|dzn ]]; then
+    REPLY="non_radv"
+  fi
+}
+
+# Whether VKD3D_FILTER_DEVICE_NAME ($1) positively identifies an AMD RDNA2 /
+# RADV GPU rather than a bare non-RDNA2 model (e.g. "5090", "B580", "7900", "9070").
+larp_rdna2_filter_names_rdna2() {
+  local f="${1,,}"
+  local non_rdna2_re='(^|[^0-9])(5[3-7][0-9]{2}|7[6-9][0-9]{2}|90[6-7]0)([^0-9]|$)|(^|[^a-z0-9])(rdna[[:space:]_-]?[134]|navi[[:space:]_-]?(1[0-4]|3[1-3]|4[48])|gfx(101|11|12)[0-9]?|vega|polaris)([^a-z0-9]|$)'
+  local rdna2_re='(^|[^a-z0-9])(amd|radeon|radv|rdna[[:space:]_-]?2|gfx10\.?3[0-9]?|navi[[:space:]_-]?2[1-4]|van[[:space:]_-]?gogh|vangogh|steam[[:space:]_-]?deck|rembrandt|mendocino|raphael|v620|0405)([^a-z0-9]|$)|(^|[^a-z0-9])rx[[:space:]_-]?6[0-9]{3}([ms]|xt|xtx)?([^a-z0-9]|$)|(^|[^a-z0-9])w?6[3-9][0-9]{2}([ms]|xt|xtx)?([^a-z0-9]|$)|(^|[^a-z0-9])6(10|60|80)m([^a-z0-9]|$)'
+  if [[ "$f" =~ $non_rdna2_re ]]; then
+    return 1
+  fi
+  [[ "$f" =~ $rdna2_re ]]
+}
+
 # Strict GFX10.3 / RDNA2 active-GPU check for Mesa 26.3+ actions:
-# respects NODEVICE_SELECT, DRI_PRIME, MESA_VK_DEVICE_SELECT (vendor:device and
-# strict "!" form), amdgpu driver binding, and refuses to guess when DRI_PRIME
-# is active or multiple discrete AMD GPUs exist without an explicit selector.
+# respects explicit Vulkan ICD/driver filters (VK_DRIVER_FILES, VK_ICD_FILENAMES,
+# VK_LOADER_DRIVERS_SELECT), VKD3D_FILTER_DEVICE_NAME, NODEVICE_SELECT, DRI_PRIME,
+# MESA_VK_DEVICE_SELECT (vendor:device and strict "!" form), amdgpu driver binding,
+# and non-AMD Vulkan GPUs (xe/i915/nouveau/nvidia) alongside an RDNA2 iGPU.
+# Refuses to guess when DRI_PRIME is active or multiple GPUs are ambiguous without
+# an explicit selector.
 larp_rdna2_active_gpu() {
-  local select="${1:-}" sysfs="${LARP_TEST_SYSFS:-/sys/bus/pci/devices}"
-  local dev id only="" gfx103_dgpu=0 gfx103_igpu=0 other_dgpu=0
+  local select="${1:-${MESA_VK_DEVICE_SELECT:-}}" sysfs="${LARP_TEST_SYSFS:-/sys/bus/pci/devices}"
+  local dev vendor pci_class driver id only="" REPLY=""
+  local gfx103_dgpu=0 gfx103_igpu=0 other_dgpu=0 non_amd_gpu=0 radv_only_icd=0
+  local base_dir="${HERE:-$PWD}"
+
+  # 1. Explicit Vulkan loader ICD / driver restrictions (highest precedence).
+  local vk_icd_set=0 vk_icd_list=""
+  if [ -n "${VK_DRIVER_FILES+x}" ]; then
+    vk_icd_set=1
+    vk_icd_list="$VK_DRIVER_FILES"
+  elif [ -n "${VK_ICD_FILENAMES+x}" ]; then
+    vk_icd_set=1
+    vk_icd_list="$VK_ICD_FILENAMES"
+  fi
+  if [ "$vk_icd_set" -eq 1 ]; then
+    [ -n "$vk_icd_list" ] || return 1
+    local -a icd_entries=()
+    local entry cand f icd_has_radv=0 icd_has_non_radv=0 icd_has_unknown=0
+    local nullglob_was_set=0
+    IFS=: read -r -a icd_entries <<< "$vk_icd_list"
+    shopt -q nullglob && nullglob_was_set=1
+    shopt -s nullglob
+    for entry in "${icd_entries[@]}"; do
+      [ -n "$entry" ] || continue
+      if [[ "$entry" = /* ]]; then
+        cand="$entry"
+      else
+        cand="$base_dir/$entry"
+      fi
+      if [ -d "$cand" ]; then
+        for f in "$cand"/*.json; do
+          [ -f "$f" ] || continue
+          larp_rdna2_classify_icd_entry "$f"
+          case "$REPLY" in
+            radv) icd_has_radv=1 ;;
+            non_radv) icd_has_non_radv=1 ;;
+            *) icd_has_unknown=1 ;;
+          esac
+        done
+      else
+        larp_rdna2_classify_icd_entry "$cand"
+        case "$REPLY" in
+          radv) icd_has_radv=1 ;;
+          non_radv) icd_has_non_radv=1 ;;
+          *) icd_has_unknown=1 ;;
+        esac
+      fi
+    done
+    [ "$nullglob_was_set" = 1 ] || shopt -u nullglob
+    if [ "$icd_has_radv" -eq 0 ] && [ "$icd_has_unknown" -eq 0 ]; then
+      return 1
+    fi
+    if [ "$icd_has_radv" -eq 1 ] && [ "$icd_has_non_radv" -eq 0 ] && [ "$icd_has_unknown" -eq 0 ]; then
+      radv_only_icd=1
+    fi
+  fi
+
+  if [ -n "${VK_LOADER_DRIVERS_SELECT:-}" ]; then
+    local -a drv_tokens=()
+    local tok sel_has_radv=0 sel_has_amd=0 sel_has_non_radv=0 sel_has_unknown=0
+    IFS=, read -r -a drv_tokens <<< "${VK_LOADER_DRIVERS_SELECT,,}"
+    for tok in "${drv_tokens[@]}"; do
+      tok="${tok#"${tok%%[![:space:]]*}"}"
+      tok="${tok%"${tok##*[![:space:]]}"}"
+      [ -n "$tok" ] || continue
+      if [ "$tok" = "*" ] || [ "$tok" = "*.json" ]; then
+        sel_has_radv=1
+        sel_has_non_radv=1
+      elif [[ "$tok" =~ radv|radeon ]]; then
+        sel_has_radv=1
+      elif [[ "$tok" =~ amdvlk|intel|anv|nvidia|nouveau|nvk|lvp|lavapipe|swiftshader|broadcom|freedreno|turnip|panfrost|virtio|venus|gfxstream|dzn ]]; then
+        sel_has_non_radv=1
+      elif [[ "$tok" =~ amd ]]; then
+        sel_has_amd=1
+      else
+        sel_has_unknown=1
+      fi
+    done
+    if [ "$sel_has_radv" -eq 0 ] && [ "$sel_has_amd" -eq 0 ] && [ "$sel_has_non_radv" -eq 1 ] && [ "$sel_has_unknown" -eq 0 ]; then
+      return 1
+    fi
+    if [ "$sel_has_radv" -eq 1 ] && [ "$sel_has_amd" -eq 0 ] && [ "$sel_has_non_radv" -eq 0 ] && [ "$sel_has_unknown" -eq 0 ]; then
+      radv_only_icd=1
+    fi
+  fi
+
+  # 2. Explicit non-AMD VKD3D_FILTER_DEVICE_NAME (mirroring launch-linux.sh).
+  local vkd3d_filter="${VKD3D_FILTER_DEVICE_NAME:-}"
+  if [ -n "$vkd3d_filter" ]; then
+    local vkd3d_filter_lc="${vkd3d_filter,,}"
+    if [[ "$vkd3d_filter_lc" =~ nvidia|geforce|rtx|gtx|quadro|tesla|titan|intel|arc|uhd|iris|xe|anv|alchemist|battlemage|llvmpipe|lavapipe|nvk|nouveau|apple|mali|adreno|turnip|zink|swiftshader ]] \
+      && [[ ! "$vkd3d_filter_lc" =~ amd|radeon|radv|rx[[:space:]_-]?[0-9] ]]; then
+      return 1
+    fi
+  fi
+
+  # 3. Mesa device-select layer (NODEVICE_SELECT, DRI_PRIME, MESA_VK_DEVICE_SELECT).
+  select="${select,,}"
   if [ -n "${NODEVICE_SELECT:-}" ]; then
     select=""
   elif [ -n "${DRI_PRIME:-}" ] && [ "$DRI_PRIME" != 0 ]; then
@@ -84,15 +233,32 @@ larp_rdna2_active_gpu() {
     # Unrecognized selector (PCI bus id, "integrated!", etc.): do not guess.
     return 1
   fi
+
+  # 4. Scan PCI display devices bound to active Vulkan kernel drivers.
   for dev in "$sysfs"/*; do
-    [ -e "$dev/vendor" ] || continue
-    [ "$(cat "$dev/vendor" 2>/dev/null)" = "0x1002" ] || continue
-    case "$(cat "$dev/class" 2>/dev/null)" in
+    [ -r "$dev/vendor" ] || continue
+    [ -r "$dev/class" ] || continue
+    pci_class="$(cat "$dev/class" 2>/dev/null || true)"
+    case "${pci_class,,}" in
       0x03*) ;;
       *) continue ;;
     esac
-    larp_rdna2_amdgpu_bound "$dev" || continue
-    id="$(cat "$dev/device" 2>/dev/null)"
+    driver="$(readlink "$dev/driver" 2>/dev/null)" || continue
+    driver="${driver##*/}"
+    vendor="$(cat "$dev/vendor" 2>/dev/null || true)"
+    vendor="${vendor,,}"
+    if [ "$vendor" != "0x1002" ]; then
+      if [ "$radv_only_icd" -eq 0 ]; then
+        case "$driver" in
+          xe|i915|nouveau|nvidia)
+            non_amd_gpu=$((non_amd_gpu + 1))
+            ;;
+        esac
+      fi
+      continue
+    fi
+    [ "$driver" = "amdgpu" ] || continue
+    id="$(cat "$dev/device" 2>/dev/null || true)"
     id="${id,,}"
     if [ -n "$only" ]; then
       if [ "$id" = "$only" ]; then
@@ -101,7 +267,7 @@ larp_rdna2_active_gpu() {
       continue
     fi
     if larp_is_gfx103_device "$id"; then
-      if [ -e "$dev/board_info" ]; then
+      if [ -e "$dev/board_info" ] || larp_is_gfx103_dgpu_device "$id"; then
         gfx103_dgpu=$((gfx103_dgpu + 1))
       else
         gfx103_igpu=$((gfx103_igpu + 1))
@@ -114,8 +280,18 @@ larp_rdna2_active_gpu() {
   if [ -n "$only" ]; then
     return 1
   fi
-  # Unambiguous GFX10.3: at least one RDNA2 dGPU or APU, and no other discrete AMD GPU.
-  [ "$other_dgpu" -eq 0 ] && [ $((gfx103_dgpu + gfx103_igpu)) -ge 1 ]
+  # When VKD3D_FILTER_DEVICE_NAME is set on a multi-GPU host, require it to
+  # positively match an AMD RDNA2 / RADV name so bare non-RDNA2 model filters
+  # (e.g. "5090", "4090", "B580", "A770", "7900", "9070") do not falsely select
+  # the RDNA2 path.
+  if [ -n "$vkd3d_filter" ] && { [ "$non_amd_gpu" -gt 0 ] || [ "$other_dgpu" -gt 0 ]; }; then
+    larp_rdna2_filter_names_rdna2 "$vkd3d_filter" || return 1
+  fi
+  # Unambiguous GFX10.3: no other discrete AMD GPU, and either an RDNA2 dGPU
+  # (RX 6000) or a standalone RDNA2 APU with no non-AMD Vulkan GPU alongside it.
+  [ "$other_dgpu" -eq 0 ] && {
+    [ "$gfx103_dgpu" -ge 1 ] || { [ "$gfx103_igpu" -ge 1 ] && [ "$non_amd_gpu" -eq 0 ]; }
+  }
 }
 
 # Whether file $1 is a 64-bit ELF binary (\x7fELF + ELFCLASS64=0x02).

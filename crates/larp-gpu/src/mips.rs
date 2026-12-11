@@ -229,6 +229,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -1586,6 +1587,14 @@ struct Stored {
     hashes: Option<Arc<Hashes>>,
 }
 
+/// How long [`Store::trim`] waits before re-checking when `frame` does not
+/// advance (e.g. during loading screens), matching `crate::cardmem::look`.
+const TRIM_HELD: Duration = Duration::from_millis(50);
+
+fn trim_throttled(looked: u64, looked_at: Option<Instant>, frame: u64, now: Instant) -> bool {
+    looked_at.is_some_and(|at| looked == frame && now.saturating_duration_since(at) < TRIM_HELD)
+}
+
 /// Every complete mip texture on the card by its name (module comment,
 /// "Kept textures"). Under the handles' lock.
 #[derive(Default)]
@@ -1598,8 +1607,9 @@ struct Store {
     /// Bytes dropped that the system may count still: submissions started
     /// and the frame at the drop, the bytes.
     going: VecDeque<(u64, u64, u64)>,
-    /// The frame of the last look at the card's memory ([`Store::trim`]).
+    /// The frame and instant of the last look at the card's memory ([`Store::trim`]).
     looked: u64,
+    looked_at: Option<Instant>,
 }
 
 impl Store {
@@ -1678,17 +1688,20 @@ impl Store {
     /// textures' heaps have the free space the card's budget asks for
     /// (module comment, "The limit"; the bytes dropped whose textures may
     /// not have gone yet count as free). With no budget reported, nothing
-    /// is kept. Looked at once a frame, at the first call of it: a frame
-    /// keeps tens of textures and sends tens of submissions.
+    /// is kept. Looked at once a frame (or every [`TRIM_HELD`] when `frame`
+    /// does not advance during loads): a frame keeps tens of textures and
+    /// sends tens of submissions.
     fn trim(&mut self) {
         if self.kept.is_empty() {
             return;
         }
         let frame = crate::frame::current();
-        if self.looked == frame {
+        let now = Instant::now();
+        if trim_throttled(self.looked, self.looked_at, frame, now) {
             return;
         }
         self.looked = frame;
+        self.looked_at = Some(now);
         let Some(f) = crate::cardmem::figures() else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             while self.drop_oldest(frame).is_some() {}
@@ -2769,5 +2782,20 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trim_rechecks_after_50ms_on_same_frame() {
+        let t0 = Instant::now();
+        assert!(!trim_throttled(0, None, 0, t0));
+        assert!(trim_throttled(0, Some(t0), 0, t0));
+        assert!(trim_throttled(0, Some(t0), 0, t0 + TRIM_HELD - Duration::from_millis(1)));
+        assert!(!trim_throttled(0, Some(t0), 0, t0 + TRIM_HELD));
+        assert!(!trim_throttled(0, Some(t0), 1, t0 + Duration::from_millis(1)));
     }
 }
