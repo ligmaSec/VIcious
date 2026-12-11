@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
-use crate::ir::{EXEC, Inst, Program, Reg, Value};
+use crate::ir::{EXEC, Inst, M0, Program, Reg, Value};
 
 /// An associative operation and its identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -822,4 +822,478 @@ fn per_lane(lanes: &[Sym], all: u64) -> Option<Shape> {
         _ => return None,
     }
     Some(Shape::Prefix(op, src, mask, ident, inclusive))
+}
+
+/// An unwrapped same-block active-EXEC butterfly reduction result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ActiveRed {
+    pub op: Op,
+    pub src: Value,
+    /// `true` for a full 64-lane reduction in a wave64 shader; `false` for a
+    /// 32-lane reduction (either a wave32 shader or each 32-lane half
+    /// independently in a wave64 shader).
+    pub full64: bool,
+}
+
+/// Action for a lifted unwrapped active-EXEC butterfly instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActiveAction {
+    /// Emit a DXIL wave reduction (plus optional half exchange on split Wave64).
+    Reduce(ActiveRed),
+    /// Forward a proven wave-uniform source value directly (e.g. `v_readlane_b32`
+    /// of an already-completed whole-wave reduction) without an LDS lane read.
+    Copy(Value),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveSym {
+    Unknown,
+    K(u32),
+    /// `op` over `lanes` of VGPR `src` (`op` is `None` for a single lane).
+    Red {
+        op: Option<Op>,
+        src: Value,
+        lanes: u64,
+    },
+}
+
+/// Exact associative integer/bitwise vector ALU operations eligible for
+/// unwrapped active-EXEC butterfly lifting (floating-point ops are excluded
+/// because of non-associativity, NaN propagation, and signed-zero semantics).
+pub(crate) fn active_valu_op(name: &str) -> Option<Op> {
+    Some(match name {
+        "v_add_nc_u32" | "v_add_co_u32" => Op::AddU,
+        "v_min_u32" => Op::MinU,
+        "v_max_u32" => Op::MaxU,
+        "v_min_i32" => Op::MinI,
+        "v_max_i32" => Op::MaxI,
+        "v_or_b32" => Op::Or,
+        "v_and_b32" => Op::And,
+        "v_xor_b32" => Op::Xor,
+        _ => return None,
+    })
+}
+
+/// Exact associative scalar ALU operations used to fold two 32-lane half
+/// reductions into a 64-lane wave reduction.
+pub(crate) fn active_salu_op(name: &str) -> Option<Op> {
+    Some(match name {
+        "s_add_u32" | "s_add_i32" => Op::AddU,
+        "s_min_u32" => Op::MinU,
+        "s_max_u32" => Op::MaxU,
+        "s_min_i32" => Op::MinI,
+        "s_max_i32" => Op::MaxI,
+        "s_or_b32" => Op::Or,
+        "s_and_b32" => Op::And,
+        "s_xor_b32" => Op::Xor,
+        _ => return None,
+    })
+}
+
+/// Whether `inst` is a pure butterfly-step instruction that may be skipped when
+/// all of its written values become dead after lifting a downstream reduction.
+pub(crate) fn is_prunable_active_step(inst: &Inst) -> bool {
+    if inst
+        .writes
+        .iter()
+        .any(|&(r, _)| matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1 || c == M0))
+    {
+        return false;
+    }
+    let name = inst.name();
+    match &inst.fields {
+        Fields::Ds {
+            offset0,
+            offset1,
+            gds,
+            ..
+        } => {
+            name == "ds_swizzle_b32"
+                && !*gds
+                && ds_swizzle_lane(u32::from(*offset0) | (u32::from(*offset1) << 8), 0).is_some()
+        }
+        Fields::Sop { .. } => name == "s_mov_b32" || active_salu_op(name).is_some(),
+        Fields::Valu(v) => {
+            let modifiers = v.abs != 0 || v.neg != 0 || v.clamp || v.omod != 0 || v.sdwa.is_some();
+            !modifiers
+                && (matches!(
+                    name,
+                    "v_mov_b32" | "v_permlane16_b32" | "v_permlanex16_b32" | "v_readlane_b32"
+                ) || active_valu_op(name).is_some())
+        }
+        _ => false,
+    }
+}
+
+fn active_combine(op: Op, a: ActiveSym, b: ActiveSym) -> ActiveSym {
+    match (a, b) {
+        (ActiveSym::K(k), x) | (x, ActiveSym::K(k)) if op.identity(k) => x,
+        (
+            ActiveSym::Red {
+                op: oa,
+                src: sa,
+                lanes: la,
+            },
+            ActiveSym::Red {
+                op: ob,
+                src: sb,
+                lanes: lb,
+            },
+        ) if sa == sb
+            && oa.is_none_or(|o| o == op)
+            && ob.is_none_or(|o| o == op)
+            && (!op.counts() || la & lb == 0) =>
+        {
+            ActiveSym::Red {
+                op: Some(op),
+                src: sa,
+                lanes: la | lb,
+            }
+        }
+        _ => ActiveSym::Unknown,
+    }
+}
+
+/// Source lane read by `ds_swizzle_b32` for lane `l`: bitmask mode (`bit 15 == 0`)
+/// or RDNA2 quad-permute mode (`offset & 0xC000 == 0x8000`, `0x8000..=0xBFFF`).
+/// Returns `None` for rotate/FFT encodings (`offset & 0xC000 == 0xC000`).
+pub(crate) fn ds_swizzle_lane(offset: u32, l: u32) -> Option<u32> {
+    if offset & 0x8000 == 0 {
+        let and = (offset & 0x1F) | !0x1F;
+        let or = (offset >> 5) & 0x1F;
+        let xor = (offset >> 10) & 0x1F;
+        Some(((l & and) | or) ^ xor)
+    } else if offset & 0xC000 == 0x8000 {
+        let pick = (offset >> (2 * (l & 3))) & 3;
+        Some((l & !3) | pick)
+    } else {
+        None
+    }
+}
+
+fn active_scalar_shape(sym: ActiveSym, wave: u32) -> Option<ActiveRed> {
+    let all = if wave == 64 {
+        u64::MAX
+    } else {
+        u64::from(u32::MAX)
+    };
+    match sym {
+        ActiveSym::Red {
+            op: Some(op),
+            src,
+            lanes,
+        } if lanes == all => Some(ActiveRed {
+            op,
+            src,
+            full64: wave == 64,
+        }),
+        _ => None,
+    }
+}
+
+fn active_vec_shape(lanes: &[ActiveSym], wave: u32) -> Option<ActiveRed> {
+    let all = if wave == 64 {
+        u64::MAX
+    } else {
+        u64::from(u32::MAX)
+    };
+    let first = lanes[0];
+    if let ActiveSym::Red {
+        op: Some(op),
+        src,
+        lanes: mask,
+    } = first
+    {
+        if mask == all && lanes.iter().all(|&s| s == first) {
+            return Some(ActiveRed {
+                op,
+                src,
+                full64: wave == 64,
+            });
+        }
+        if wave == 64 && mask == u64::from(u32::MAX) {
+            let hi = ActiveSym::Red {
+                op: Some(op),
+                src,
+                lanes: u64::from(u32::MAX) << 32,
+            };
+            if lanes[..32].iter().all(|&s| s == first) && lanes[32..64].iter().all(|&s| s == hi) {
+                return Some(ActiveRed {
+                    op,
+                    src,
+                    full64: false,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Unwrapped same-block active-EXEC butterfly reductions in `block`, keyed by
+/// instruction index. Skips whole-wave `sections` and stops at any other EXEC
+/// write or guarded instruction so every matched span runs under proven full
+/// EXEC.
+pub(crate) fn active_reductions(
+    p: &Program,
+    block: usize,
+    guards: &[Option<crate::structure::Bool>],
+    sections: Option<&HashMap<usize, Section>>,
+) -> HashMap<usize, (Value, ActiveAction)> {
+    let insts = &p.blocks[block].insts;
+    let wave: u32 = if p.wave64 { 64 } else { 32 };
+    let all = if wave == 64 {
+        u64::MAX
+    } else {
+        u64::from(u32::MAX)
+    };
+    let mut vec: HashMap<Value, Vec<ActiveSym>> = HashMap::new();
+    let mut uni: HashMap<Value, ActiveSym> = HashMap::new();
+    let mut out: HashMap<usize, (Value, ActiveAction)> = HashMap::new();
+
+    let scalar_sym =
+        |inst: &Inst, op: &Operand, uni: &HashMap<Value, ActiveSym>| -> ActiveSym {
+            match *op {
+                Operand::Scalar { code, .. } if code != NULL => inst
+                    .read(Reg::S(code))
+                    .and_then(|x| uni.get(&x).copied())
+                    .unwrap_or(ActiveSym::Unknown),
+                Operand::Const(c) => crate::resource::inline(c).map_or(ActiveSym::Unknown, ActiveSym::K),
+                Operand::Literal(x) => ActiveSym::K(x),
+                _ => ActiveSym::Unknown,
+            }
+        };
+    let vgpr_lanes = |inst: &Inst, reg: u8, vec: &HashMap<Value, Vec<ActiveSym>>| -> Vec<ActiveSym> {
+        match inst.read(Reg::V(reg)) {
+            Some(x) => vec.get(&x).cloned().unwrap_or_else(|| {
+                (0..wave)
+                    .map(|l| ActiveSym::Red {
+                        op: None,
+                        src: x,
+                        lanes: 1u64 << l,
+                    })
+                    .collect()
+            }),
+            None => vec![ActiveSym::Unknown; wave as usize],
+        }
+    };
+    let operand_lanes = |inst: &Inst,
+                         op: &Operand,
+                         vec: &HashMap<Value, Vec<ActiveSym>>,
+                         uni: &HashMap<Value, ActiveSym>|
+     -> Vec<ActiveSym> {
+        match *op {
+            Operand::Vector { reg, .. } => vgpr_lanes(inst, reg, vec),
+            _ => vec![scalar_sym(inst, op, uni); wave as usize],
+        }
+    };
+    let const_u32 = |inst: &Inst, op: &Operand, uni: &HashMap<Value, ActiveSym>| -> Option<u32> {
+        match scalar_sym(inst, op, uni) {
+            ActiveSym::K(k) => Some(k),
+            _ => None,
+        }
+    };
+
+    let mut i = 0;
+    while i < insts.len() {
+        if let Some(sec) = sections.and_then(|s| s.get(&i)) {
+            i = sec.end + 1;
+            continue;
+        }
+        let inst = &insts[i];
+        if inst.write(Reg::S(EXEC)).is_some()
+            || inst.write(Reg::S(EXEC + 1)).is_some()
+            || guards.get(i).copied().flatten().is_some()
+        {
+            break;
+        }
+        let name = inst.name();
+        match &inst.fields {
+            Fields::Sop { dst, src, .. } => {
+                if name == "s_mov_b32"
+                    && let (Some(Operand::Scalar { code: dc, .. }), Some(s0)) = (dst, src.first())
+                    && *dc != NULL
+                    && let Some(w) = inst.write(Reg::S(*dc))
+                {
+                    let sym = scalar_sym(inst, s0, &uni);
+                    uni.insert(w, sym);
+                } else if let Some(op) = active_salu_op(name)
+                    && let (Some(Operand::Scalar { code: dc, .. }), Some(s0), Some(s1)) =
+                        (dst, src.first(), src.get(1))
+                    && *dc != NULL
+                    && let Some(w) = inst.write(Reg::S(*dc))
+                {
+                    let a = scalar_sym(inst, s0, &uni);
+                    let b = scalar_sym(inst, s1, &uni);
+                    let sym = active_combine(op, a, b);
+                    uni.insert(w, sym);
+                    if let Some(red) = active_scalar_shape(sym, wave)
+                        && active_scalar_shape(a, wave) != Some(red)
+                        && active_scalar_shape(b, wave) != Some(red)
+                    {
+                        out.insert(i, (w, ActiveAction::Reduce(red)));
+                    }
+                }
+            }
+            Fields::Ds {
+                offset0,
+                offset1,
+                addr,
+                dst,
+                gds,
+                ..
+            } if name == "ds_swizzle_b32" && !*gds => {
+                let offset = u32::from(*offset0) | (u32::from(*offset1) << 8);
+                if ds_swizzle_lane(offset, 0).is_some()
+                    && let (
+                        Some(Operand::Vector { reg: sreg, .. }),
+                        Some(Operand::Vector { reg: dreg, .. }),
+                    ) = (addr, dst)
+                    && let Some(dval) = inst.write(Reg::V(*dreg))
+                {
+                    let src = vgpr_lanes(inst, *sreg, &vec);
+                    let res: Vec<ActiveSym> = (0..wave)
+                        .map(|l| src[ds_swizzle_lane(offset, l).expect("checked mode") as usize])
+                        .collect();
+                    if let Some(red) = active_vec_shape(&res, wave)
+                        && active_vec_shape(&src, wave) != Some(red)
+                    {
+                        out.insert(i, (dval, ActiveAction::Reduce(red)));
+                    }
+                    if !res.iter().all(|s| matches!(s, ActiveSym::Unknown)) {
+                        vec.insert(dval, res);
+                    }
+                }
+            }
+            Fields::Valu(v) => {
+                let modifiers =
+                    v.abs != 0 || v.neg != 0 || v.clamp || v.omod != 0 || v.sdwa.is_some();
+                if name == "v_readlane_b32" && !modifiers && v.dpp.is_none() {
+                    if let (Some(Operand::Scalar { code, .. }), Some(src0), Some(lane_op)) =
+                        (v.dst, v.src.first(), v.src.get(1))
+                        && code != NULL
+                        && let Some(w) = inst.write(Reg::S(code))
+                    {
+                        let x = operand_lanes(inst, src0, &vec, &uni);
+                        if let Some(red) = active_vec_shape(&x, wave)
+                            && red.full64 == (wave == 64)
+                        {
+                            uni.insert(w, x[0]);
+                            if let Operand::Vector { reg, .. } = *src0
+                                && let Some(vsrc) = inst.read(Reg::V(reg))
+                            {
+                                out.insert(i, (w, ActiveAction::Copy(vsrc)));
+                            }
+                        } else {
+                            let sym = const_u32(inst, lane_op, &uni)
+                                .and_then(|l| x.get(l as usize).copied())
+                                .unwrap_or(ActiveSym::Unknown);
+                            uni.insert(w, sym);
+                            if let Some(red) = active_scalar_shape(sym, wave) {
+                                out.insert(i, (w, ActiveAction::Reduce(red)));
+                            }
+                        }
+                    }
+                } else if let Some(Operand::Vector { reg: dreg, .. }) = v.dst
+                    && let Some(dst) = inst.write(Reg::V(dreg))
+                {
+                    let old = vgpr_lanes(inst, dreg, &vec);
+                    let src0 = v.src.first().map(|o| operand_lanes(inst, o, &vec, &uni));
+                    let mut src1: Option<Vec<ActiveSym>> = None;
+                    let mut writes = all;
+                    let fetched: Option<Vec<ActiveSym>> = match (v.dpp, &src0) {
+                        (Some(d), Some(s)) => {
+                            let mut f = Vec::with_capacity(wave as usize);
+                            let mut ok = true;
+                            for l in 0..wave {
+                                match dpp_lane(d, l) {
+                                    Some((src, zero, on)) if src < wave => {
+                                        f.push(if zero {
+                                            ActiveSym::K(0)
+                                        } else {
+                                            s[src as usize]
+                                        });
+                                        if !on {
+                                            writes &= !(1u64 << l);
+                                        }
+                                    }
+                                    _ => ok = false,
+                                }
+                            }
+                            ok.then_some(f)
+                        }
+                        (None, Some(s)) => Some(s.clone()),
+                        _ => None,
+                    };
+                    let result: Vec<ActiveSym> = match (name, fetched) {
+                        _ if modifiers => vec![ActiveSym::Unknown; wave as usize],
+                        ("v_mov_b32", Some(a)) => a,
+                        ("v_permlanex16_b32" | "v_permlane16_b32", Some(a)) if v.dpp.is_none() => {
+                            let s1 = v.src.get(1).and_then(|o| const_u32(inst, o, &uni));
+                            let s2 = v.src.get(2).and_then(|o| const_u32(inst, o, &uni));
+                            match (s1, s2) {
+                                (Some(lo), Some(hi)) => {
+                                    let sel = u64::from(lo) | (u64::from(hi) << 32);
+                                    let cross = name == "v_permlanex16_b32";
+                                    (0..wave)
+                                        .map(|l| {
+                                            let row = if cross {
+                                                (l & !31) | ((l & 16) ^ 16)
+                                            } else {
+                                                l & !15
+                                            };
+                                            let pick = ((sel >> (4 * (l & 15))) & 15) as u32;
+                                            a[(row | pick) as usize]
+                                        })
+                                        .collect()
+                                }
+                                _ => vec![ActiveSym::Unknown; wave as usize],
+                            }
+                        }
+                        (n, Some(a)) => match (active_valu_op(n), v.src.get(1)) {
+                            (Some(op), Some(s1)) => {
+                                let b = operand_lanes(inst, s1, &vec, &uni);
+                                let res = (0..wave as usize)
+                                    .map(|l| active_combine(op, a[l], b[l]))
+                                    .collect();
+                                src1 = Some(b);
+                                res
+                            }
+                            _ => vec![ActiveSym::Unknown; wave as usize],
+                        },
+                        _ => vec![ActiveSym::Unknown; wave as usize],
+                    };
+                    let merged: Vec<ActiveSym> = (0..wave as usize)
+                        .map(|l| {
+                            if writes >> l & 1 != 0 {
+                                result[l]
+                            } else {
+                                old[l]
+                            }
+                        })
+                        .collect();
+                    let plain_copy = name == "v_mov_b32" && v.dpp.is_none();
+                    if !plain_copy
+                        && let Some(red) = active_vec_shape(&merged, wave)
+                    {
+                        let repeated = active_vec_shape(&old, wave) == Some(red)
+                            || src0
+                                .as_deref()
+                                .is_some_and(|s| active_vec_shape(s, wave) == Some(red))
+                            || src1
+                                .as_deref()
+                                .is_some_and(|s| active_vec_shape(s, wave) == Some(red));
+                        if !repeated {
+                            out.insert(i, (dst, ActiveAction::Reduce(red)));
+                        }
+                    }
+                    if !merged.iter().all(|s| matches!(s, ActiveSym::Unknown)) {
+                        vec.insert(dst, merged);
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
 }

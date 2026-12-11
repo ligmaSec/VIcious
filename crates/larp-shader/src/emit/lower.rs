@@ -537,6 +537,10 @@ struct Lower<'a> {
     sections: HashMap<usize, HashMap<usize, super::wave::Section>>,
     /// Values written in a section that code outside it reads.
     section_out: HashSet<Value>,
+    /// Unwrapped same-block active-EXEC butterfly reductions by `(block, inst)`.
+    active_reds: HashMap<(usize, usize), (Value, super::wave::ActiveAction)>,
+    /// Butterfly steps made dead by `active_reds`, skipped during lowering.
+    active_skip: HashSet<(usize, usize)>,
     /// The program's constant table (the code from the first byte read
     /// through `s_getpc_b64` on): global, first byte, dwords.
     code_table: Option<(V, u32, u32)>,
@@ -3115,10 +3119,12 @@ fn implicit_derivatives(name: &str) -> bool {
     matches!(name, "image_sample" | "image_sample_o" | "image_sample_cl" | "image_sample_b" | "image_sample_b_cl")
 }
 
-/// Whether a `ds_swizzle_b32` of this offset reads within each quad: its 2-bit selectors, or
-/// and/or/xor masks that keep a lane's quad bits (2..4) and change only the two below.
+/// Whether a `ds_swizzle_b32` of this offset reads within each quad: its 2-bit selectors
+/// (`offset & 0xC000 == 0x8000`, `0x8000..=0xBFFF`), or and/or/xor masks (`bit 15 == 0`)
+/// that keep a lane's quad bits (2..4) and change only the two below.
 fn quad_swizzle(offset: u32) -> bool {
-    offset & 0x8000 != 0 || offset & 0x1C == 0x1C && offset & 0x380 == 0 && offset >> 10 & 0x1F < 4
+    offset & 0xC000 == 0x8000
+        || (offset & 0x8000 == 0 && offset & 0x1C == 0x1C && offset & 0x380 == 0 && offset >> 10 & 0x1F < 4)
 }
 
 /// The instructions of `p` (a program of `stage`) that read other lanes as the console's
@@ -4171,6 +4177,8 @@ impl<'a> Lower<'a> {
             free_bits: HashSet::new(),
             sections: HashMap::new(),
             section_out: HashSet::new(),
+            active_reds: HashMap::new(),
+            active_skip: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
             abort: None,
@@ -4413,6 +4421,241 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+    }
+
+    /// Whether an unwrapped active-EXEC butterfly reduction can be lifted to
+    /// DXIL wave intrinsics for the current stage, block, and wave configuration.
+    fn can_lift_active_red(
+        &self,
+        b: usize,
+        red: super::wave::ActiveRed,
+        every_thread: &mut Option<Option<Vec<bool>>>,
+        once: &mut Option<Option<Vec<bool>>>,
+    ) -> bool {
+        if self.s.pixel || self.s.mesh.is_some() || self.x.native.stage != HwStage::Cs {
+            return false;
+        }
+        let group = self.s.threads.map_or(0, |t| t.iter().product::<u32>());
+        // Every console lane simulated by `wave::active_reductions` must be active at entry:
+        // a partial Wave64 (e.g. 32 threads) has inactive lanes 32..63 that `v_readlane_b32`
+        // / `v_writelane_b32` can still observe despite EXEC.
+        let console_wave = if self.x.p.wave64 { 64 } else { 32 };
+        if group == 0 || !group.is_multiple_of(console_wave) {
+            return false;
+        }
+        if red.full64 {
+            if self.local {
+                return false;
+            }
+            if self.exchange.is_some() {
+                // `exchange_halves` emits group barriers, so every thread in the group
+                // must reach block `b` together on the same iteration. Compute the
+                // whole-group CFG proofs lazily only when a split Wave64 candidate needs them.
+                if !self.exchange.as_ref().is_some_and(|e| !e.1) || !self.all_lanes(b) {
+                    return false;
+                }
+                let et = every_thread.get_or_insert_with(|| every_thread_blocks(self.x.st));
+                if !et.as_ref().is_some_and(|e| e.get(b).copied().unwrap_or(false)) {
+                    return false;
+                }
+                let op = once.get_or_insert_with(|| once_per_thread(self.x.st));
+                op.as_ref().is_some_and(|o| o.get(b).copied().unwrap_or(false))
+            } else {
+                self.s.wave_size == Some(64)
+            }
+        } else {
+            self.s.wave_size == Some(32)
+        }
+    }
+
+    /// Finds unwrapped same-block active-EXEC butterfly reductions in all-lane
+    /// compute blocks and marks butterfly steps made dead by lifting so
+    /// lowering skips them without emitting dead shuffles or barriers.
+    fn find_active_reds(&mut self) {
+        if self.s.pixel || self.s.mesh.is_some() || self.x.native.stage != HwStage::Cs {
+            return;
+        }
+        let group = self.s.threads.map_or(0, |t| t.iter().product::<u32>());
+        let console_wave = if self.x.p.wave64 { 64 } else { 32 };
+        if group == 0
+            || !group.is_multiple_of(console_wave)
+            || !matches!(self.s.wave_size, Some(32 | 64))
+        {
+            return;
+        }
+        let Some(all) = all_lane_blocks(self.x.st) else {
+            return;
+        };
+        let tests = own_loop_tests(self.x.st).unwrap_or_default();
+        let mut every_thread: Option<Option<Vec<bool>>> = None;
+        let mut once: Option<Option<Vec<bool>>> = None;
+        let p = self.x.p;
+        let mut candidates: Vec<(usize, HashMap<usize, (Value, super::wave::ActiveAction)>)> =
+            Vec::new();
+        for b in 0..p.blocks.len() {
+            if !all.get(b).copied().unwrap_or(false) || tests.get(b).copied().unwrap_or(false) {
+                continue;
+            }
+            let found = super::wave::active_reductions(
+                p,
+                b,
+                &self.x.st.guards[b],
+                self.sections.get(&b),
+            );
+            let eligible: HashMap<usize, (Value, super::wave::ActiveAction)> = found
+                .into_iter()
+                .filter(|&(_, (_, action))| match action {
+                    super::wave::ActiveAction::Reduce(red) => {
+                        self.can_lift_active_red(b, red, &mut every_thread, &mut once)
+                    }
+                    super::wave::ActiveAction::Copy(_) => true,
+                })
+                .collect();
+            if !eligible.is_empty() {
+                candidates.push((b, eligible));
+            }
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        let mut uses: HashMap<Value, usize> = HashMap::new();
+        for block in &p.blocks {
+            for phi in &block.phis {
+                for &a in &phi.args {
+                    *uses.entry(a).or_insert(0) += 1;
+                }
+            }
+            for inst in &block.insts {
+                for &(_, r) in &inst.reads {
+                    *uses.entry(r).or_insert(0) += 1;
+                }
+            }
+        }
+        let protected = |w: Value| {
+            self.scalars.needed.contains(&w)
+                || self.x.st.masks.contains_key(&w)
+                || self.x.st.highs.contains_key(&w)
+                || self.x.st.scc_some.contains_key(&w)
+                || self.own_bits.totals.contains(&w)
+        };
+        for (b, eligible) in candidates {
+            let insts = &p.blocks[b].insts;
+            let mut changed: HashSet<Value> = HashSet::new();
+            let mut j = insts.len();
+            while j > 0 {
+                j -= 1;
+                if self
+                    .sections
+                    .get(&b)
+                    .is_some_and(|m| m.iter().any(|(&s, sec)| j >= s && j <= sec.end))
+                {
+                    continue;
+                }
+                let inst = &insts[j];
+                if self.made_of.evals.contains(&(b, j)) {
+                    continue;
+                }
+                let all_dead = !inst.writes.is_empty()
+                    && inst
+                        .writes
+                        .iter()
+                        .all(|&(_, w)| uses.get(&w).copied().unwrap_or(0) == 0 && !protected(w));
+                if all_dead
+                    && inst.writes.iter().any(|&(_, w)| changed.contains(&w))
+                    && super::wave::is_prunable_active_step(inst)
+                {
+                    self.active_skip.insert((b, j));
+                    for &(_, r) in &inst.reads {
+                        if let Some(c) = uses.get_mut(&r) {
+                            *c = c.saturating_sub(1);
+                            changed.insert(r);
+                        }
+                    }
+                    continue;
+                }
+                if let Some(&(dst, action)) = eligible.get(&j) {
+                    let live_dst = uses.get(&dst).copied().unwrap_or(0) > 0;
+                    let ok_writes = !inst.writes.iter().any(|&(_, w)| protected(w))
+                        && inst
+                            .writes
+                            .iter()
+                            .all(|&(_, w)| w == dst || uses.get(&w).copied().unwrap_or(0) == 0);
+                    if live_dst && ok_writes {
+                        self.active_reds.insert((b, j), (dst, action));
+                        let needed_src = match action {
+                            super::wave::ActiveAction::Reduce(red) => red.src,
+                            super::wave::ActiveAction::Copy(src) => src,
+                        };
+                        *uses.entry(needed_src).or_insert(0) += 1;
+                        for &(_, r) in &inst.reads {
+                            if let Some(c) = uses.get_mut(&r) {
+                                *c = c.saturating_sub(1);
+                                changed.insert(r);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Lowers a lifted unwrapped active-EXEC integer/bitwise butterfly
+    /// reduction to DXIL `waveActiveOp` / `waveActiveBit`, adding one
+    /// `exchange_halves` only when folding across 32-lane halves in
+    /// wave64-as-2×32.
+    fn emit_active_red(&mut self, red: super::wave::ActiveRed) -> Result<V, Why> {
+        use super::wave::Op;
+        let c = self.cur;
+        let x = self.i32_of(red.src)?;
+        self.s.flags |= flags::WAVE_OPS;
+        let i32t = self.s.t.i32;
+        let r = match red.op {
+            Op::Or | Op::And | Op::Xor => {
+                let k = self.s.m.i8(match red.op {
+                    Op::And => 0,
+                    Op::Or => 1,
+                    _ => 2,
+                });
+                self.s
+                    .op(c, "waveActiveBit.i32", Attr::NoUnwind, i32t, 120, &[x, k])
+            }
+            _ => {
+                let (code, unsigned) = match red.op {
+                    Op::AddU => (0, 1),
+                    Op::MinU => (2, 1),
+                    Op::MaxU => (3, 1),
+                    Op::MinI => (2, 0),
+                    _ => (3, 0),
+                };
+                let (k, u) = (self.s.m.i8(code), self.s.m.i8(unsigned));
+                self.s
+                    .op(c, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[x, k, u])
+            }
+        };
+        let r = if red.full64 && self.exchange.is_some() {
+            let (lo, hi) = self.exchange_halves(c, r);
+            let c = self.cur;
+            match red.op {
+                Op::AddU => self.s.m.bin(c, Bin::Add, lo, hi),
+                Op::Or => self.s.m.bin(c, Bin::Or, lo, hi),
+                Op::And => self.s.m.bin(c, Bin::And, lo, hi),
+                Op::Xor => self.s.m.bin(c, Bin::Xor, lo, hi),
+                _ => {
+                    // IMax 37, IMin 38, UMax 39, UMin 40
+                    let code = match red.op {
+                        Op::MinU => 40,
+                        Op::MaxU => 39,
+                        Op::MinI => 38,
+                        _ => 37,
+                    };
+                    self.s
+                        .op(c, "binary.i32", Attr::ReadNone, i32t, code, &[lo, hi])
+                }
+            }
+        } else {
+            r
+        };
+        Ok(r)
     }
 
     /// An instruction inside a whole-wave section: the values that leave
@@ -4874,6 +5117,7 @@ impl<'a> Lower<'a> {
         }
         self.cur = self.s.entry;
         self.find_sections();
+        self.find_active_reds();
         self.inputs()?;
         if self.s.pixel && QUAD_MASK.get() {
             let position = self.s.inputs.iter().position(|e| e.kind == 3).expect("declared in `Lower::new`");
@@ -4934,6 +5178,38 @@ impl<'a> Lower<'a> {
             let mut i = 0;
             self.mode16 = self.round16[b];
             while i < p.blocks[b].insts.len() {
+                if self.active_skip.contains(&(b, i)) {
+                    for &(_, w) in &p.blocks[b].insts[i].writes {
+                        self.vals.insert(w, Val::Missing("a dead butterfly reduction step"));
+                    }
+                    i += 1;
+                    continue;
+                }
+                if let Some(&(dst, action)) = self.active_reds.get(&(b, i)) {
+                    self.close_span();
+                    self.cur_inst = i;
+                    self.cur_site = (b, i);
+                    let res = match action {
+                        super::wave::ActiveAction::Reduce(red) => self.emit_active_red(red),
+                        super::wave::ActiveAction::Copy(src) => self.i32_of(src),
+                    };
+                    let val = match res {
+                        Ok(x) => Val::I32(x),
+                        Err(why) => Val::Missing(why),
+                    };
+                    for &(_, w) in &p.blocks[b].insts[i].writes {
+                        if w == dst {
+                            self.vals.insert(w, val);
+                        } else {
+                            self.vals.insert(
+                                w,
+                                Val::Missing("an unused secondary result of a lifted wave reduction"),
+                            );
+                        }
+                    }
+                    i += 1;
+                    continue;
+                }
                 self.inst(b, i)?;
                 self.mode16 = round16_after(&p.blocks[b].insts[i], self.mode16);
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
@@ -8216,7 +8492,11 @@ impl<'a> Lower<'a> {
                 break;
             }
             let in_section = self.sections.get(&b).is_some_and(|m| m.iter().any(|(&s, sec)| j >= s && j <= sec.end));
-            if q.name() != "v_readlane_b32" || in_section {
+            if q.name() != "v_readlane_b32"
+                || in_section
+                || self.active_skip.contains(&(b, j))
+                || self.active_reds.contains_key(&(b, j))
+            {
                 continue;
             }
             // (a value written between here and the read does not stand yet)
@@ -8312,8 +8592,9 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         if name == "ds_swizzle_b32" {
-            // Bit 15 set: each lane of a quad picks a lane of it; else lanes
-            // of each group of 32 combine their index with and/or/xor masks.
+            // Bit 15 clear: bitmask (and/or/xor) mode; 0x8000..=0xBFFF: quad-permute mode;
+            // rotate/FFT encodings (0xC000..=0xFFFF) are not modelled.
+            super::wave::ds_swizzle_lane(offset, 0).ok_or("an unsupported ds_swizzle_b32 mode")?;
             let quad = quad_swizzle(offset);
             // Mesh: host quads are threads 4n..4n+3 of a 1D group, as the
             // console's, so quad-local swizzles read through quad operations.
@@ -19243,6 +19524,646 @@ mod shader_correctness_pr893_tests {
                 .count(),
             2,
             "expected clamped + unclamped dx.op.calculateLOD.f32 calls: {calls:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod active_butterfly_tests {
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, Usage,
+        UsedResource, VsOutput,
+    };
+    use crate::{io, ir, resource, structure};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    fn vop2_dpp(op: u32, vdst: u8, vsrc1: u8, vsrc0: u8, ctrl: u16, extra: u32) -> [u32; 2] {
+        [
+            (op << 25) | (u32::from(vdst) << 17) | (u32::from(vsrc1) << 9) | 0xFA,
+            (0xF << 28)
+                | (0xF << 24)
+                | (1 << 19)
+                | extra
+                | (u32::from(ctrl) << 8)
+                | u32::from(vsrc0),
+        ]
+    }
+
+    fn vop2(op: u32, vdst: u8, vsrc1: u8, src0: u32) -> u32 {
+        (op << 25) | (u32::from(vdst) << 17) | (u32::from(vsrc1) << 9) | (src0 & 0x1FF)
+    }
+
+    fn vop3_permlanex16(vdst: u8, vsrc0: u8, s1: u32, s2: u32) -> [u32; 2] {
+        [
+            (0x35 << 26) | (0x378 << 16) | u32::from(vdst),
+            ((s2 & 0x1FF) << 18) | ((s1 & 0x1FF) << 9) | (256 + u32::from(vsrc0)),
+        ]
+    }
+
+    fn vop3_readlane(sdst: u8, vsrc0: u8, lane: u8) -> [u32; 2] {
+        [
+            (0x35 << 26) | (0x360 << 16) | u32::from(sdst),
+            ((128 + u32::from(lane)) << 9) | (256 + u32::from(vsrc0)),
+        ]
+    }
+
+    fn ds_swizzle(vdst: u8, vaddr: u8, offset: u16) -> [u32; 2] {
+        [
+            (0x36 << 26) | (0x035 << 18) | u32::from(offset),
+            (u32::from(vdst) << 24) | u32::from(vaddr),
+        ]
+    }
+
+    fn s_mov_lit(sdst: u8, lit: u32) -> [u32; 2] {
+        [0xBE80_03FF | (u32::from(sdst) << 16), lit]
+    }
+
+    fn sop2(op: u32, sdst: u8, ssrc0: u8, ssrc1: u8) -> u32 {
+        (0x2 << 30)
+            | (op << 23)
+            | (u32::from(sdst) << 16)
+            | (u32::from(ssrc1) << 8)
+            | u32::from(ssrc0)
+    }
+
+    fn uav_load(vdata: u8, offset: u16) -> [u32; 2] {
+        // buffer_load_dword v<vdata>, off, s[8:11], 0 offset:<offset>
+        [
+            0xE030_0000 | u32::from(offset & 0xFFF),
+            0x8002_0000 | (u32::from(vdata) << 8),
+        ]
+    }
+
+    fn uav_store(vdata: u8, offset: u16) -> [u32; 2] {
+        // buffer_store_dword v<vdata>, off, s[8:11], 0 offset:<offset>
+        [
+            0xE070_0000 | u32::from(offset & 0xFFF),
+            0x8002_0000 | (u32::from(vdata) << 8),
+        ]
+    }
+
+    fn dpp_permlane_32(op: u32, extra_dpp: u32) -> Vec<u32> {
+        let mut w = Vec::new();
+        // row_xmask:1, 2, 4, 8 across v0 -> v1 -> v2 -> v3 -> v4
+        w.extend_from_slice(&vop2_dpp(op, 1, 0, 0, 0x161, extra_dpp));
+        w.extend_from_slice(&vop2_dpp(op, 2, 1, 1, 0x162, 0));
+        w.extend_from_slice(&vop2_dpp(op, 3, 2, 2, 0x164, 0));
+        w.extend_from_slice(&vop2_dpp(op, 4, 3, 3, 0x168, 0));
+        // Load identity row-exchange selectors into s12/s13, then v_permlanex16_b32
+        w.extend_from_slice(&s_mov_lit(12, 0x7654_3210));
+        w.extend_from_slice(&s_mov_lit(13, 0xFEDC_BA98));
+        w.extend_from_slice(&vop3_permlanex16(5, 4, 12, 13));
+        w.push(vop2(op, 6, 4, 256 + 5));
+        w
+    }
+
+    fn swizzle_or_32(start: u8) -> Vec<u32> {
+        let mut w = Vec::new();
+        // xor 1, 2, 4, 8, 16 via ds_swizzle_b32 + v_or_b32 (op 0x1c)
+        let mut cur = start;
+        for (step, xor) in [1u16, 2, 4, 8, 16].into_iter().enumerate() {
+            let tmp = start + 1 + (step as u8) * 2;
+            let nxt = tmp + 1;
+            let off = (xor << 10) | 0x1F;
+            w.extend_from_slice(&ds_swizzle(tmp, cur, off));
+            w.push(vop2(0x1c, nxt, cur, 256 + u32::from(tmp)));
+            cur = nxt;
+        }
+        w // result in v<start + 10>
+    }
+
+    fn try_lower_cs_uav(
+        body: &[u32],
+        threads: [u32; 3],
+        wave64: bool,
+    ) -> Result<super::Lowered, crate::ShaderError> {
+        let mut words = vec![
+            0xBE85_0380u32, // s_mov_b32 s5, 0
+            0xBE84_0300,    // s_mov_b32 s4, s0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+        ];
+        words.extend_from_slice(body);
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64,
+            vgprs: 16,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo { rsrc2: 2, threads }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+    }
+
+    fn lower_cs_uav(body: &[u32], threads: [u32; 3], wave64: bool) -> super::Lowered {
+        try_lower_cs_uav(body, threads, wave64).expect("lower")
+    }
+
+    fn call_count(dxil: &[u8], target: &str) -> usize {
+        let mut globals = 0u64;
+        let mut funcs = 0u64;
+        let mut types: Vec<(u64, Vec<u64>)> = Vec::new();
+        let mut void_ty = None;
+        let mut consts = 0u64;
+        let mut target_fn = None;
+        let mut in_func = false;
+        let mut inst_id = 0u64;
+        let mut count = 0usize;
+        super::dxil_records(dxil, |blk, rc, ops| match (blk, rc) {
+            (Some(8), 7) => globals += 1,
+            (Some(8), 8) => funcs += 1,
+            (Some(17), 1 | 19) => {}
+            (Some(17), c) => {
+                if c == 2 {
+                    void_ty = Some(types.len() as u64);
+                }
+                types.push((c, ops.to_vec()));
+            }
+            (Some(11), 2 | 3 | 4 | 6 | 7) => consts += 1,
+            (Some(14), 1) => {
+                let name: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
+                if name == target {
+                    target_fn = Some(ops[0]);
+                }
+            }
+            (Some(12), 1) => {
+                in_func = true;
+                inst_id = globals + funcs + consts;
+            }
+            (Some(12), c) if in_func => {
+                let produces = match c {
+                    10 | 11 | 12 | 44 => false,
+                    34 => {
+                        if Some(inst_id - ops[3]) == target_fn {
+                            count += 1;
+                        }
+                        let fty = ops[2] as usize;
+                        types.get(fty).and_then(|(_, fops)| fops.get(1)).copied() != void_ty
+                    }
+                    2 | 3 | 16 | 20 | 26 | 28 | 29 | 38 | 43 | 46 => true,
+                    _ => false,
+                };
+                if produces {
+                    inst_id += 1;
+                }
+            }
+            _ => {}
+        });
+        count
+    }
+
+    #[test]
+    fn lifts_unwrapped_dpp_permlanex16_and_ds_swizzle_butterflies() {
+        // 1. 32-lane v_add_nc_u32 DPP + v_permlanex16_b32 -> 1 waveActiveOp.i32, 0 waveReadLaneAt
+        let mut add = dpp_permlane_32(0x25, 0);
+        add.extend_from_slice(&uav_store(6, 0));
+        let r = lower_cs_uav(&add, [32, 1, 1], false);
+        assert_eq!(call_count(&r.dxil, "dx.op.waveActiveOp.i32"), 1);
+        assert_eq!(call_count(&r.dxil, "dx.op.waveReadLaneAt.i32"), 0);
+        assert_eq!(call_count(&r.dxil, "dx.op.barrier"), 0);
+
+        // 2. 32-lane v_or_b32 + ds_swizzle_b32 -> 1 waveActiveBit.i32, 0 waveReadLaneAt
+        let mut or = swizzle_or_32(0);
+        or.extend_from_slice(&uav_store(10, 0));
+        let r = lower_cs_uav(&or, [32, 1, 1], false);
+        assert_eq!(call_count(&r.dxil, "dx.op.waveActiveBit.i32"), 1);
+        assert_eq!(call_count(&r.dxil, "dx.op.waveReadLaneAt.i32"), 0);
+        assert_eq!(call_count(&r.dxil, "dx.op.barrier"), 0);
+
+        // 3. 32-lane v_min_u32 (op 0x13) DPP + v_permlanex16_b32 -> 1 waveActiveOp.i32, 0 waveReadLaneAt
+        let mut minu = dpp_permlane_32(0x13, 0);
+        minu.extend_from_slice(&uav_store(6, 0));
+        let r = lower_cs_uav(&minu, [32, 1, 1], false);
+        assert_eq!(call_count(&r.dxil, "dx.op.waveActiveOp.i32"), 1);
+        assert_eq!(call_count(&r.dxil, "dx.op.waveReadLaneAt.i32"), 0);
+    }
+
+    #[test]
+    fn skips_float_and_modified_butterflies() {
+        // Floating-point butterflies (v_add_f32, v_min_f32, v_max_f32) must NOT lift
+        for op in [0x03u32, 0x0f, 0x10] {
+            let mut fp = dpp_permlane_32(op, 0);
+            fp.extend_from_slice(&uav_store(6, 0));
+            let r = lower_cs_uav(&fp, [32, 1, 1], false);
+            assert_eq!(
+                call_count(&r.dxil, "dx.op.waveActiveOp.f32"),
+                0,
+                "float op 0x{op:x} must not lift"
+            );
+            assert!(call_count(&r.dxil, "dx.op.waveReadLaneAt.i32") > 0);
+        }
+
+        // Integer butterfly with VOP3 clamp modifier on final v_add_nc_u32 must NOT lift
+        // (ordinary lowering rejects integer output modifiers instead of silently dropping clamp).
+        let mut clamped = dpp_permlane_32(0x25, 0);
+        clamped.pop();
+        // VOP3 v_add_nc_u32 v6, v5, v4 clamp (op 0x125, clamp bit 15)
+        clamped.push((0x35 << 26) | (0x125 << 16) | (1 << 15) | 6);
+        clamped.push(((256 + 4) << 9) | (256 + 5));
+        clamped.extend_from_slice(&uav_store(6, 0));
+        assert!(
+            try_lower_cs_uav(&clamped, [32, 1, 1], false).is_err(),
+            "clamped v_add_nc_u32 must not lift and drop its clamp modifier"
+        );
+    }
+
+    #[test]
+    fn skips_wave_divergent_exchange_in_128_thread_group() {
+        // 128-thread Wave64 CS under 2x32: a wave-dependent scalar branch around a full
+        // 64-lane butterfly must NOT schedule a `full64` `exchange_halves` lift (only the
+        // barrier-free intra-wave 32-lane per-half reduction is eligible).
+        let mut inner = dpp_permlane_32(0x25, 0);
+        inner.extend_from_slice(&vop3_readlane(14, 6, 0));
+        inner.extend_from_slice(&vop3_readlane(15, 6, 32));
+        inner.push(sop2(0x00, 16, 14, 15)); // s_add_u32 s16, s14, s15
+        inner.push(0x7E0E_0210); // v_mov_b32 v7, s16
+        inner.extend_from_slice(&uav_store(7, 0));
+        let skip_words = inner.len() as u16;
+
+        let mut words = vec![
+            0xBE85_0380u32, // s_mov_b32 s5, 0
+            0xBE84_0300,    // s_mov_b32 s4, s0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+            // v_readfirstlane_b32 s17, v0
+            0x7E00_0000 | (17 << 17) | (2 << 9) | 256,
+            // s_cmp_eq_u32 s17, 0
+            0xBF06_8011,
+            // s_cbranch_scc0 +skip_words
+            0xBF84_0000 | u32::from(skip_words),
+        ];
+        words.extend_from_slice(&inner);
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 16,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 2,
+                threads: [128, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let parts = super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+        super::with_forced_wave32(|| {
+            let bad = std::collections::HashMap::new();
+            let ask = std::collections::HashSet::new();
+            let together = std::collections::HashSet::new();
+            let wavewise = std::collections::HashSet::new();
+            let mut l = super::Lower::new(&parts, &bad, &ask, &together, &wavewise);
+            l.find_sections();
+            l.find_active_reds();
+            assert!(
+                !l.active_reds.values().any(|&(_, a)| matches!(
+                    a,
+                    crate::emit::wave::ActiveAction::Reduce(red) if red.full64
+                )),
+                "full 64-lane fold inside wave-dependent scalar branch must NOT lift to exchange_halves"
+            );
+            assert!(
+                l.active_reds.values().any(|&(_, a)| matches!(
+                    a,
+                    crate::emit::wave::ActiveAction::Reduce(red) if !red.full64
+                )),
+                "barrier-free intra-wave 32-lane per-half reduction remains eligible"
+            );
+        });
+    }
+
+    #[test]
+    fn ds_swizzle_accepts_rdna2_quad_range_and_rejects_rotate_and_gds() {
+        // RDNA2 quad-permute mode covers 0x8000..=0xBFFF (bits 13:8 ignored): 0x81E4 is
+        // identity just like 0x80E4, and 0x81B1 is quad_perm:[1,0,3,2] just like 0x80B1.
+        let mut id_quad = Vec::new();
+        id_quad.extend_from_slice(&ds_swizzle(1, 0, 0x81E4));
+        id_quad.extend_from_slice(&uav_store(1, 0));
+        let r_id = lower_cs_uav(&id_quad, [32, 1, 1], false);
+        assert_eq!(call_count(&r_id.dxil, "dx.op.waveReadLaneAt.i32"), 1);
+
+        // Butterfly using 0x81B1 (quad_perm:[1,0,3,2] with bit 8 set) + XOR 2, 4, 8, 16 lifts!
+        let mut quad_bf = Vec::new();
+        let mut cur = 0u8;
+        for (step, off) in [
+            0x81B1u16,
+            (2u16 << 10) | 0x1F,
+            (4u16 << 10) | 0x1F,
+            (8u16 << 10) | 0x1F,
+            (16u16 << 10) | 0x1F,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let tmp = 1 + (step as u8) * 2;
+            let nxt = tmp + 1;
+            quad_bf.extend_from_slice(&ds_swizzle(tmp, cur, off));
+            quad_bf.push(vop2(0x1c, nxt, cur, 256 + u32::from(tmp)));
+            cur = nxt;
+        }
+        quad_bf.extend_from_slice(&uav_store(10, 0));
+        let r_q = lower_cs_uav(&quad_bf, [32, 1, 1], false);
+        assert_eq!(call_count(&r_q.dxil, "dx.op.waveActiveBit.i32"), 1);
+        assert_eq!(call_count(&r_q.dxil, "dx.op.waveReadLaneAt.i32"), 0);
+
+        // XOR 2, 4, 8, 16 followed by rotate-by-zero (0xC000) must NOT be treated as
+        // quad_perm:[0,0,0,0] or lifted to waveActiveBit, and ordinary lowering rejects 0xC000.
+        let mut rot = Vec::new();
+        let mut cur = 0u8;
+        for (step, off) in [
+            (2u16 << 10) | 0x1F,
+            (4u16 << 10) | 0x1F,
+            (8u16 << 10) | 0x1F,
+            (16u16 << 10) | 0x1F,
+            0xC000, // rotate-by-0 (NOT quad_perm!)
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let tmp = 1 + (step as u8) * 2;
+            let nxt = tmp + 1;
+            rot.extend_from_slice(&ds_swizzle(tmp, cur, off));
+            rot.push(vop2(0x1c, nxt, cur, 256 + u32::from(tmp)));
+            cur = nxt;
+        }
+        rot.extend_from_slice(&uav_store(10, 0));
+        assert!(
+            try_lower_cs_uav(&rot, [32, 1, 1], false).is_err(),
+            "rotate-mode ds_swizzle_b32 (0xC000) must not lift or mislower as quad_perm"
+        );
+
+        // GDS ds_swizzle_b32 (bit 17 set in word 0) must still be rejected as GDS.
+        let mut gds = swizzle_or_32(0);
+        gds[0] |= 1 << 17; // set gds bit on first ds_swizzle_b32
+        gds.extend_from_slice(&uav_store(10, 0));
+        assert!(
+            try_lower_cs_uav(&gds, [32, 1, 1], false).is_err(),
+            "ds_swizzle_b32 with GDS flag must not lift or bypass GDS rejection"
+        );
+    }
+
+    #[test]
+    fn defers_missing_src_when_lifted_dst_is_overwritten() {
+        // Unsupported pure instruction `v_sad_u8 v0, v0, v0, v0` (VOP3 op 0x15a) feeds a
+        // 32-lane butterfly whose destination `v6` is immediately overwritten before use.
+        // Deferred `Val::Missing` must let the shader translate instead of aborting.
+        let mut body = vec![
+            (0x35 << 26) | (0x15a << 16), // v_sad_u8 v0, ...
+            (256 << 18) | (256 << 9) | 256,
+        ];
+        body.extend_from_slice(&dpp_permlane_32(0x25, 0));
+        // Overwrite v6 unconditionally with constant 42 (v_mov_b32 v6, 42 -> inline 170)
+        body.push(0x7E0C_02AA);
+        body.extend_from_slice(&uav_store(6, 0));
+        let r = lower_cs_uav(&body, [32, 1, 1], false);
+        assert_eq!(call_count(&r.dxil, "dx.op.waveActiveOp.i32"), 0);
+        assert_eq!(call_count(&r.dxil, "dx.op.waveReadLaneAt.i32"), 0);
+    }
+
+    #[test]
+    fn skips_divergent_block() {
+        let butterfly = dpp_permlane_32(0x25, 0);
+        let store = uav_store(6, 0);
+        let inner_words = (butterfly.len() + store.len()) as u16;
+        let mut body = vec![
+            // v_cmp_lt_u32 vcc_lo, v0, 16 (VOPC op 0xC1: 0x7C00_0000 | (0xC1<<17) | (vsrc1<<9) | src0)
+            // Encode: v_cmp_gt_u32 vcc_lo, 16 (inline 144), v0 -> VOPC op 0xC4
+            0x7C00_0000 | (0xC4 << 17) | 144,
+            // s_and_saveexec_b32 s14, vcc_lo (SOP1 op 0x3C: 0xBE80_0000 | (14<<16) | (0x3C<<8) | 0x6A)
+            0xBE80_0000 | (14 << 16) | (0x3C << 8) | 0x6A,
+            // s_cbranch_execz +inner_words (SOPP op 8: 0xBF88_0000 | rel)
+            0xBF88_0000 | u32::from(inner_words),
+        ];
+        body.extend_from_slice(&butterfly);
+        body.extend_from_slice(&store);
+        // s_mov_b32 exec_lo, s14 (SOP1 op 3: 0xBE80_0300 | (0x7E<<16) | 14)
+        body.push(0xBE80_0300 | (0x7E << 16) | 14);
+        let r = lower_cs_uav(&body, [32, 1, 1], false);
+        assert_eq!(call_count(&r.dxil, "dx.op.waveActiveOp.i32"), 0);
+        assert!(call_count(&r.dxil, "dx.op.waveReadLaneAt.i32") > 0);
+    }
+
+    #[test]
+    fn preserves_live_intermediate_while_lifting_terminal() {
+        // Store BOTH intermediate v2 (after row_xmask:1,2) and final v6 (32-lane sum).
+        let mut body = dpp_permlane_32(0x25, 0);
+        body.extend_from_slice(&uav_store(2, 0));
+        body.extend_from_slice(&uav_store(6, 4));
+        let r = lower_cs_uav(&body, [32, 1, 1], false);
+        assert_eq!(call_count(&r.dxil, "dx.op.waveActiveOp.i32"), 1);
+        assert_eq!(
+            call_count(&r.dxil, "dx.op.waveReadLaneAt.i32"),
+            2,
+            "only the 2 DPP steps feeding live intermediate v2 should remain"
+        );
+    }
+
+    #[test]
+    fn wave64_per_half_and_full_64_lane_reductions() {
+        // 1. Per-half 32-lane reduction in Wave64 CS (threads=[64,1,1]) from a buffer
+        //    load into v1 (never touching thread ID `v0`, so `wave_base` is not emitted):
+        let mut per_half = Vec::new();
+        per_half.extend_from_slice(&uav_load(1, 0));
+        per_half.extend_from_slice(&swizzle_or_32(1));
+        per_half.extend_from_slice(&uav_store(11, 4));
+
+        // Under wave64-as-2x32: lifts to 1 waveActiveBit.i32 with ZERO barriers and ZERO shuffles!
+        let r32 = super::with_forced_wave32(|| lower_cs_uav(&per_half, [64, 1, 1], true));
+        assert_eq!(call_count(&r32.dxil, "dx.op.waveActiveBit.i32"), 1);
+        assert_eq!(call_count(&r32.dxil, "dx.op.waveReadLaneAt.i32"), 0);
+        assert_eq!(call_count(&r32.dxil, "dx.op.barrier"), 0);
+
+        // Under native Wave64: must NOT lift a per-half 32-lane reduction (would fold all 64 lanes)!
+        let r64 = lower_cs_uav(&per_half, [64, 1, 1], true);
+        assert_eq!(call_count(&r64.dxil, "dx.op.waveActiveBit.i32"), 0);
+        assert!(call_count(&r64.dxil, "dx.op.waveReadLaneAt.i32") > 0);
+
+        // 2. Full 64-lane reduction (per-half 32-lane + v_readlane_b32 0 & 32 + s_add_u32),
+        //    followed by a live identity op `v_or_b32 v8, 0, v7` and a live `v_readlane_b32 s17, v7, 0`
+        //    that must both reuse `v7` without adding a second `exchange_halves` or LDS lane-read barriers.
+        let mut full64 = dpp_permlane_32(0x25, 0);
+        full64.extend_from_slice(&vop3_readlane(14, 6, 0));
+        full64.extend_from_slice(&vop3_readlane(15, 6, 32));
+        full64.push(sop2(0x00, 16, 14, 15)); // s_add_u32 s16, s14, s15
+        full64.push(0x7E0E_0210); // v_mov_b32 v7, s16
+        full64.extend_from_slice(&uav_store(7, 0));
+        full64.push(vop2(0x1c, 8, 7, 128)); // v_or_b32 v8, 0 (inline 128), v7
+        full64.extend_from_slice(&uav_store(8, 4));
+        full64.extend_from_slice(&vop3_readlane(17, 7, 0)); // v_readlane_b32 s17, v7, 0
+        full64.push(0x7E12_0211); // v_mov_b32 v9, s17
+        full64.extend_from_slice(&uav_store(9, 8));
+        // Runtime lane selector `s4` on proven whole-wave uniform `v7` must also forward directly:
+        full64.push((0x35 << 26) | (0x360 << 16) | 18); // v_readlane_b32 s18, v7, s4
+        full64.push((4 << 9) | (256 + 7));
+        full64.push(0x7E14_0212); // v_mov_b32 v10, s18
+        full64.extend_from_slice(&uav_store(10, 12));
+
+        // Under wave64-as-2x32: 1 waveActiveOp.i32, 0 waveReadLaneAt, and 3 barriers total
+        // (1 entry `wave_base` barrier + 2 from one `exchange_halves`, vs 5+ if `v8`/`s17`/`s18` re-exchanged)
+        let f32 = super::with_forced_wave32(|| lower_cs_uav(&full64, [64, 1, 1], true));
+        assert_eq!(call_count(&f32.dxil, "dx.op.waveActiveOp.i32"), 1);
+        assert_eq!(call_count(&f32.dxil, "dx.op.waveReadLaneAt.i32"), 0);
+        assert_eq!(
+            call_count(&f32.dxil, "dx.op.barrier"),
+            3,
+            "full 64-lane fold + identity v_or_b32 + const/runtime v_readlane_b32 on 2x32 must keep 3 barriers"
+        );
+
+        // Under native Wave64: 1 waveActiveOp.i32, 0 waveReadLaneAt, 0 barriers!
+        let f64 = lower_cs_uav(&full64, [64, 1, 1], true);
+        assert_eq!(call_count(&f64.dxil, "dx.op.waveActiveOp.i32"), 1);
+        assert_eq!(call_count(&f64.dxil, "dx.op.waveReadLaneAt.i32"), 0);
+        assert_eq!(call_count(&f64.dxil, "dx.op.barrier"), 0);
+    }
+
+    #[test]
+    fn skips_partial_wave64_32_thread_group() {
+        // Wave64 shader with only 32 threads: lanes 32..63 are inactive at entry, so
+        // `v_mov_b32 v12, -1` does NOT overwrite lane 32 (which `v_writelane_b32` set to 0).
+        // `v_readlane_b32 s14, v12, 32` reads 0 (making `v0 & s14 == 0`), whereas simulating
+        // all 64 lanes as active would read -1 and wrongly lift the OR butterfly over `v0`.
+        let mut body = vec![
+            // v_writelane_b32 v12, 0 (inline 128), 32 (inline 160) (VOP3 op 0x361)
+            (0x35 << 26) | (0x361 << 16) | 12,
+            (160 << 9) | 128,
+            // v_mov_b32 v12, -1 (inline 193)
+            0x7E18_02C1,
+        ];
+        body.extend_from_slice(&vop3_readlane(14, 12, 32));
+        // v_and_b32 v1, s14, v0 (VOP2 op 0x1b: src0=s14, vsrc1=v0, vdst=v1)
+        body.push(vop2(0x1b, 1, 0, 14));
+        body.extend_from_slice(&swizzle_or_32(1));
+        body.extend_from_slice(&uav_store(11, 0));
+
+        let r = super::with_forced_wave32(|| lower_cs_uav(&body, [32, 1, 1], true));
+        assert_eq!(
+            call_count(&r.dxil, "dx.op.waveActiveBit.i32"),
+            0,
+            "partial Wave64 (32-thread group) must not lift because lanes 32..63 are inactive"
+        );
+    }
+
+    #[test]
+    fn vertex_shader_does_not_lift_unwrapped_butterfly() {
+        // Vertex shaders have neither proven full-wave entry EXEC (partial draws like 3
+        // vertices leave inactive lanes) nor a declared host wave width, so unwrapped
+        // butterflies must not be lifted to `WaveActiveSum`.
+        let mut words = dpp_permlane_32(0x25, 0);
+        // exp pos0 v6, v6, v6, v6 done (target=12, en=0xF, done=1)
+        words.push(0xF800_08CF);
+        words.push(0x0606_0606);
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Vs,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Vs {
+                inputs: Vec::new(),
+                outputs: vec![VsOutput {
+                    usage: Usage::Other(0),
+                    row: 0,
+                    param: 0,
+                    fp16: false,
+                    pack2: false,
+                }],
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let out_sig = super::SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        };
+        assert!(
+            super::lower(&super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: vec![out_sig],
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .is_err(),
+            "VS unwrapped butterfly must not lift without full-wave and width proof"
         );
     }
 }
