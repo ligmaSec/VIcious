@@ -288,6 +288,7 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 | `LARP_AFTERMATH`, `LARP_AFTERMATH_PATH` | Enable NVIDIA Aftermath crash dumps into `<folder>` and optionally specify the Aftermath DLL path (Windows). |
 | `LARP_PIX`, `LARP_NAME_OBJECTS` | Load PIX capture libraries / attach debug names to host D3D12 objects. |
 | `LARP_GPU_TIMING`, `LARP_CARD_TIMES`, `LARP_SHADER_NAMES` | Collect GPU pass timing (`diag`), sum GPU time by shader/zone, and map shader hashes to names from a file. |
+| `LARP_HEAP_SPARES` | Empty system-memory heaps (upload, read-back, shared; 128 MiB each) kept for the next buffers instead of released (default `1`). A higher count removes stops of about 1 s at scene changes, where streaming makes several upload heaps and releases them a second later; it costs up to that many heaps of system memory for each of the three kinds, held to the end of the run (kept heaps are not trimmed, also not when a heap of another kind cannot be made). The card's heaps always keep 1. |
 | `LARP_STALL_S` | Seconds without a new frame before logging a stall report (default `20`; `0` disables). |
 | `LARP_STACKS` | Comma-separated timestamps (seconds from launch) at which to dump all thread stacks. |
 | `LARP_CAPTURE`, `LARP_CAPTURE_FRAMES`, `LARP_CAPTURE_WORLD`, `LARP_CAPTURE_WORLD_EVERY`, `LARP_DUMP_TARGETS`, `LARP_DUMP_DRAW_BYTES` | **`diag`:** Frame/target capture (`F7`) into `LARP_CAPTURE` folder, count of frames, automatic world captures, and draw/target dumps. |
