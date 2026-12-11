@@ -90,6 +90,10 @@ pub enum Target {
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s (`size(0, 0)` stands for `auto`, resolved at startup).
     OutputSize { width_at: usize, height_at: usize },
+    /// The title's vignettes, removed in the final composite replacement
+    /// (`larp_gpu::vignette`): a mask of those removed, 0 none, 1 the scene
+    /// vignette, 2 the final one, 3 both.
+    Vignette,
 }
 
 impl Target {
@@ -121,6 +125,7 @@ impl Target {
             // `default` follows the launcher's `licenses`/`owned_durables`.
             Target::DlcUltimateEdition | Target::DlcViceCityPack => Some("launcher"),
             Target::FovScale => Some("1"),
+            Target::Vignette => Some("on"),
         }
     }
 
@@ -158,7 +163,8 @@ impl Target {
             | Target::Prompts
             | Target::DlcUltimateEdition
             | Target::DlcViceCityPack
-            | Target::FovScale => false,
+            | Target::FovScale
+            | Target::Vignette => false,
         }
     }
 }
@@ -621,6 +627,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0)],
         when: When::Now,
         env: None,
+    },
+    Setting {
+        key: "vignette",
+        page: Page::Picture,
+        label: "Vignette",
+        about: "The title's two vignettes: the scene one (edges darkened in the scene's light, also widening the blend toward a softened picture) and the final one (edges faded to a colour after grading). Off removes both.",
+        target: Target::Vignette,
+        choices: &[c("on", 0.0), c("off", 3.0), c("scene off", 1.0), c("final off", 2.0)],
+        when: When::Now,
+        env: Some("LARP_VIGNETTE"),
     },
     Setting {
         key: "gamma",

@@ -63,7 +63,9 @@ pub(crate) const USER_SCENE_HDR: u32 = 0x10a;
 pub(crate) fn scene_word(word: u32) -> u32 {
     let c = look();
     match word {
-        0 => u32::from(active() && c.tonemapper == Tonemapper::PsychoV),
+        // Bit 0: scene PsychoV; bits 1 and 2: the vignettes removed
+        // (`crate::vignette`), which do not depend on HDR.
+        0 => u32::from(active() && c.tonemapper == Tonemapper::PsychoV) | crate::vignette::off() << 1,
         // Title-encoding peak in units of 203 nits, matching `title_peak()`
         // so PsychoV stays inside the 10,000-nit PQ ceiling before the title's
         // HDR blit encodes it.

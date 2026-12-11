@@ -75,6 +75,7 @@ mod fillclose;
 mod formatviews;
 mod halves;
 pub mod hdr;
+pub mod vignette;
 mod host;
 mod indirect;
 pub mod list;

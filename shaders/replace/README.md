@@ -47,7 +47,8 @@ reads each binding.
 ## Bindings
 
 The final composite `7c649c422f6208e4.pixel.hlsl` also receives live HDR
-controls in unused user-data dwords 0 and 1: scene PsychoV enabled (u32),
+controls in unused user-data dwords 0 and 1: scene PsychoV enabled (bit 0) and the
+vignettes removed (bit 1 the scene one, bit 2 the final one: `larp-gpu` `vignette.rs`),
 and the title-encoding peak in units of 203 nits (f32 bits, `hdr::title_peak() / 203`,
 capped at 10,000 nits for PQ). `shader_replace::apply` declares these as
 host words (`hdr::USER_SCENE_HDR`) and refuses the replacement (incrementing
