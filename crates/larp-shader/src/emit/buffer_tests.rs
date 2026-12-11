@@ -280,6 +280,7 @@ pub(in crate::emit) mod gpu {
             half_accesses: l.half_accesses,
             lds_meetings: l.lds_meetings,
             constant_reads: l.constant_reads,
+            table_cbvs: l.table_cbvs,
             slot_views: l.slot_views,
         };
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {

@@ -147,18 +147,6 @@ impl Pending {
         if self.made.get().is_some() {
             return;
         }
-        let host = || match &self.base {
-            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
-            Some(base) => {
-                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
-                if let Some(p) = &made {
-                    tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
-                    #[cfg(feature = "diagnostics")]
-                    crate::draw::quad_variant_made(p.quad_stage);
-                }
-                made
-            }
-        };
         // A graphics pipeline nothing has asked for is made only for its
         // blob (released below), so not at all when its blob is there
         // already (`super::blobs::unless_on_disk`): at a start after the
@@ -170,6 +158,48 @@ impl Pending {
         // asked for already ([`drawn_before`]).
         let drawn = !self.computes() && drawn_before(&self.key);
         let warming = !self.computes() && !drawn && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        let host = || match &self.base {
+            None => {
+                // A pipeline with a stage that reads constant buffers
+                // (`super::constant_buffers_for`): it is made so, or, compared, made
+                // a second time so (`HostPipeline::compared`).
+                // (Nothing to make or compare where no stage has such a translation;
+                // and not where a program has a second version of its code to compare
+                // (`LARP_SHADER_AB`), which is made for the plain translation's bindings;
+                // nor for a graphics pipeline made only for its blob: the menu's warming
+                // would compile every listed pipeline anew; asked since, it is. One asked
+                // while its warming compile runs stays without for the run.)
+                let constant = !(warming && self.asked.load(Ordering::Relaxed) == u64::MAX)
+                    && self.shaders.iter().all(|s| crate::shader_replace::second(&s.hash).is_none())
+                    && self
+                        .shaders
+                        .iter()
+                        .any(|s| super::constant_buffers_for(s) && s.constant_translated().is_some());
+                let compared = super::constant_buffers_compared().filter(|_| constant);
+                let with = constant && compared.is_none();
+                let mut made = HostPipeline::new(&self.shaders, self.graphics.as_deref(), false, with);
+                if made.is_none() && with {
+                    tracing::debug!(shaders = ?self.shaders, "constant buffers: no host pipeline with them, made without");
+                    made = HostPipeline::new(&self.shaders, self.graphics.as_deref(), false, false);
+                }
+                if let (Some(p), Some(with)) = (&mut made, compared) {
+                    p.alt = HostPipeline::new(&self.shaders, self.graphics.as_deref(), false, with).map(Box::new);
+                    if let Some(alt) = &mut p.alt {
+                        alt.is_alt = true;
+                    }
+                }
+                made
+            }
+            Some(base) => {
+                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true, false);
+                if let Some(p) = &made {
+                    tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
+                    #[cfg(feature = "diagnostics")]
+                    crate::draw::quad_variant_made(p.quad_stage);
+                }
+                made
+            }
+        };
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             let released = {
@@ -1561,6 +1591,7 @@ mod tests {
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            constant: OnceLock::new(),
         })
     }
 

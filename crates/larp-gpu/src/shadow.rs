@@ -4014,7 +4014,7 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
 /// end (`crate::draw`'s `root_view`), so that is a root view at address 0.
 /// The asks the diagnostics named were at 0 (lengths 0, 1, 32, 80, 96 and
 /// 480), at 2 (480) and at 7 (48).
-const NULL_PAGE: u64 = 0x1_0000;
+pub(crate) const NULL_PAGE: u64 = 0x1_0000;
 
 /// Asks for a copy of memory in the first 64 KiB outside any buffer since
 /// the start.
@@ -4029,6 +4029,16 @@ pub(crate) fn in_null_page(address: u64) -> bool {
 /// root view at a null address reads ([`NULL_PAGE`]). Its GPU address,
 /// or `None` if it could not be made.
 pub(crate) fn zeros() -> Option<u64> {
+    zeros_made().map(|z| z.1)
+}
+
+/// [`zeros`]'s buffer: what copies of zeros on the card read
+/// (`HostList::constants_copy`).
+pub(crate) fn zeros_buffer() -> Option<ID3D12Resource> {
+    zeros_made().map(|z| z.0.clone())
+}
+
+fn zeros_made() -> Option<&'static (ID3D12Resource, u64)> {
     static ZEROS: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
     ZEROS
         .get_or_init(|| {
@@ -4040,7 +4050,6 @@ pub(crate) fn zeros() -> Option<u64> {
             Some((buffer, gpu))
         })
         .as_ref()
-        .map(|z| z.1)
 }
 
 /// Diagnostics: asks in the first 64 KiB outside any buffer, by where in
