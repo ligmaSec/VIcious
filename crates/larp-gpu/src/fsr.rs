@@ -7,6 +7,7 @@
 //!
 //! The runtime picks the newest upscaler the card has (FSR 4 on the AMD
 //! cards that have it, else FSR 3.1); [`version`] says which.
+//! `LARP_FSR_VERSION` names another of those it offers ([`pinned_provider`]).
 //!
 //! AMD's documents ask that every input be readable by a compute shader
 //! when the dispatch is recorded, and the output writable
@@ -131,6 +132,49 @@ pub fn version() -> Option<String> {
     running.or_else(|| if ready() { ffx::versions(ffx::CREATE_UPSCALE).into_iter().next().map(|v| v.1) } else { None })
 }
 
+/// `LARP_FSR_VERSION`: the upscaler the title's context is made on in
+/// place of the newest, a version (`3.1`, `3.1.6`, `4`: the first offered
+/// of it) or a provider's id (`id:<hex>`, as the start-up line gives them:
+/// two are named 4.1.2). Read once. `None`: unset or empty.
+fn version_asked() -> Option<&'static str> {
+    static ASKED: OnceLock<Option<String>> = OnceLock::new();
+    ASKED.get_or_init(|| std::env::var("LARP_FSR_VERSION").ok().filter(|v| !v.trim().is_empty())).as_deref()
+}
+
+/// The provider [`create`] names to the runtime (`ffxOverrideVersion`) in
+/// place of its own pick: what `LARP_FSR_VERSION` names among the
+/// upscalers offered ([`ffx::pinned`]). `None`: no pin, or one that names
+/// none offered (said once), and the runtime picks the newest.
+///
+/// It asks the runtime for its list: call it where the context is made,
+/// under the same [`ffx::WithoutFp8Emulation`] (the list is asked as the
+/// context is made, and that guard is not one to nest).
+fn pinned_provider() -> Option<(u64, String)> {
+    let asked = version_asked()?;
+    static SAID: AtomicBool = AtomicBool::new(false);
+    match ffx::pinned(Some(asked), &ffx::versions(ffx::CREATE_UPSCALE)) {
+        Ok(pick) => {
+            if let Some((id, name)) = &pick
+                && !SAID.swap(true, Relaxed)
+            {
+                tracing::info!(
+                    asked,
+                    version = %name,
+                    id = format_args!("{id:#x}"),
+                    "FSR: LARP_FSR_VERSION names the upscaler the title's context is made on (said once)"
+                );
+            }
+            pick
+        }
+        Err(why) => {
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!("FSR: LARP_FSR_VERSION {why}; the runtime picks the newest (said once)");
+            }
+            None
+        }
+    }
+}
+
 /// The runtime's context. Destroyed when the last share goes: the title's
 /// context's, and each host list's that recorded a dispatch of it
 /// ([`crate::host::HostList::hold`]), let go once it has run: the runtime
@@ -214,7 +258,9 @@ fn title_version(desc: *const u8) -> Option<u32> {
 /// The title's `ffxCreateContextDescUpscale` made on the PC runtime: its
 /// flags and sizes, its version description, the host device's backend in
 /// place of its console's, and a message callback of ours (the title gives
-/// none). Returns the context and the runtime's result; a refused context
+/// none); on the provider `LARP_FSR_VERSION` names, if it names one
+/// ([`pinned_provider`]), and on the runtime's own pick if that one is
+/// refused. Returns the context and the runtime's result; a refused context
 /// has no runtime, and its dispatches record nothing.
 pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     let _zone = larp_tracy::zone!("upscaler: FSR context");
@@ -230,20 +276,36 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         (Context { runtime: None }, if result == ffx::OK { ffx::ERROR } else { result })
     };
     let Some(api) = ffx::api() else { return refused("no FidelityFX runtime", ffx::ERROR) };
-    let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
+    let Some(backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
-    let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
-    if version.is_some() {
-        backend.header.next = &mut version_desc.header;
-    }
-    let mut create = CreateUpscale {
-        header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
-        flags: title.flags,
-        max_render: title.max_render,
-        max_upscale: title.max_upscale,
-        message: Some(message as Message),
+    // The title's flags and sizes, its version, the host device's backend
+    // and, where given, the provider to make it on.
+    let make = |pin: Option<u64>| -> (u32, ffx::Context) {
+        let mut backend = backend;
+        let mut version_desc =
+            UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
+        let mut pinned = ffx::OverrideVersion { header: Header::new(ffx::OVERRIDE_VERSION), id: pin.unwrap_or(0) };
+        if pin.is_some() {
+            version_desc.header.next = &raw mut pinned.header;
+        }
+        backend.header.next = match (version.is_some(), pin.is_some()) {
+            (true, _) => &raw mut version_desc.header,
+            (false, true) => &raw mut pinned.header,
+            (false, false) => std::ptr::null_mut(),
+        };
+        let mut create = CreateUpscale {
+            header: Header { kind: ffx::CREATE_UPSCALE, next: &raw mut backend.header },
+            flags: title.flags,
+            max_render: title.max_render,
+            max_upscale: title.max_upscale,
+            message: Some(message as Message),
+        };
+        let mut context: ffx::Context = std::ptr::null_mut();
+        // SAFETY: the runtime's call with a chain of our descriptions,
+        // alive for the call.
+        let result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
+        (result, context)
     };
-    let mut context: ffx::Context = std::ptr::null_mut();
     // (What the context takes of the card is in no pool of the account:
     // the system's figures around its making say it.)
     let memory = |when| {
@@ -252,13 +314,28 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         }
     };
     memory("right before the FSR context is made");
-    // The runtime may make its pipelines here: the watchdog is fed.
-    let result = {
+    // The runtime may make its pipelines here: the watchdog is fed. The
+    // list the pin is picked from is asked under the guard the context is
+    // made under, taken once (it does not count overlapping uses).
+    let (result, mut context, pin) = {
         let _fed = crate::pipeline::Feeding::new();
         let _int8 = ffx::WithoutFp8Emulation::new();
-        // SAFETY: the runtime's call with a chain of our descriptions,
-        // alive for the call.
-        unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) }
+        let mut pin = pinned_provider();
+        let (mut result, mut context) = make(pin.as_ref().map(|p| p.0));
+        if let Some((id, name)) = pin.take_if(|_| result != ffx::OK || context.is_null()) {
+            tracing::warn!(
+                result,
+                version = %name,
+                id = format_args!("{id:#x}"),
+                "FSR: the runtime refused the upscaler LARP_FSR_VERSION names; the context is made on its own pick"
+            );
+            if !context.is_null() {
+                // SAFETY: what the runtime handed back from a failed creation.
+                unsafe { (api.destroy)(&mut context, std::ptr::null()) };
+            }
+            (result, context) = make(None);
+        }
+        (result, context, pin)
     };
     memory("right after the FSR context is made");
     if result != ffx::OK || context.is_null() {
@@ -266,6 +343,14 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     }
     CREATED.fetch_add(1, Relaxed);
     let running = ffx::provider_id(&mut context);
+    if let (Some((asked, name)), Some((runs, _))) = (&pin, &running)
+        && asked != runs
+    {
+        tracing::warn!(
+            asked = format_args!("{name} (id {asked:#x})"),
+            "FSR: the context does not run the upscaler LARP_FSR_VERSION names (see the next line)"
+        );
+    }
     tracing::info!(
         flags = format_args!("{:#x}", title.flags),
         max_render = format_args!("{}x{}", title.max_render[0], title.max_render[1]),

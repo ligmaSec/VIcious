@@ -320,6 +320,57 @@ pub fn versions(create_desc_type: u64) -> Vec<(u64, String)> {
         .collect()
 }
 
+/// What a version pin names (`LARP_FSR_VERSION`): one of the providers
+/// [`versions`] lists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Pin {
+    /// The start of a version's name, in whole numbers: `4`, `3.1`, `3.1.6`.
+    Version(String),
+    /// A provider's id, written `id:<hex>`: two providers can share a name.
+    Id(u64),
+}
+
+impl Pin {
+    /// A pin's text: numbers with dots between them, or `id:` and a hex
+    /// number (with or without `0x`). `None`: neither.
+    pub(crate) fn parse(text: &str) -> Option<Pin> {
+        let text = text.trim();
+        if let Some(id) = text.get(..3).filter(|p| p.eq_ignore_ascii_case("id:")).map(|_| text[3..].trim()) {
+            let digits = id.strip_prefix("0x").or_else(|| id.strip_prefix("0X")).unwrap_or(id);
+            return u64::from_str_radix(digits, 16).ok().map(Pin::Id);
+        }
+        let numbers = !text.is_empty() && text.split('.').all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        numbers.then(|| Pin::Version(text.to_owned()))
+    }
+
+    /// The first provider of `offered` (in the runtime's order, newest
+    /// first) the pin names: the one of its id, or the first whose name
+    /// starts with its numbers, whole (`3.1` names 3.1.6, not 3.10.0).
+    pub(crate) fn pick<'a>(&self, offered: &'a [(u64, String)]) -> Option<&'a (u64, String)> {
+        match self {
+            Pin::Id(id) => offered.iter().find(|(offered, _)| offered == id),
+            Pin::Version(numbers) => offered.iter().find(|(_, name)| {
+                name.strip_prefix(numbers.as_str()).is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()))
+            }),
+        }
+    }
+}
+
+/// The provider a version pin's text names among those `offered`.
+/// `Ok(None)`: no pin (unset or empty), the runtime picks the newest;
+/// `Err`: the pin is not understood or names none offered, in words for
+/// the log, and the runtime picks the newest as well.
+pub(crate) fn pinned(text: Option<&str>, offered: &[(u64, String)]) -> Result<Option<(u64, String)>, String> {
+    let Some(text) = text.map(str::trim).filter(|t| !t.is_empty()) else { return Ok(None) };
+    let pin = Pin::parse(text).ok_or_else(|| {
+        format!("\"{text}\" is not a version (as 3.1 or 4) nor a provider's id (as id:<hex>); offered: {}", listed(offered))
+    })?;
+    match pin.pick(offered) {
+        Some(provider) => Ok(Some(provider.clone())),
+        None => Err(format!("\"{text}\" names none of the versions offered here: {}", listed(offered))),
+    }
+}
+
 /// The setting that has Proton's AMD driver shim (`amdxc64.dll`) report
 /// FP8 matrix work on RDNA3, emulated: `DXIL_SPIRV_CONFIG=wmma_rdna3_workaround`.
 const FP8_EMULATION: (&std::ffi::CStr, &std::ffi::CStr) = (c"DXIL_SPIRV_CONFIG", c"wmma_rdna3_workaround");
@@ -481,5 +532,63 @@ mod tests {
             "4.1.2 (id 0x123456789abcdef0), 4.1.2 (id 0xfedcba987654321), 3.1.6 (id 0x2a)"
         );
         assert_eq!(listed(&[]), "none");
+    }
+
+    /// The upscalers of an FSR 4 card, as the runtime lists them: two of
+    /// one name.
+    fn upscalers() -> Vec<(u64, String)> {
+        vec![(0xa1, "4.1.2".to_owned()), (0xb2, "4.1.2".to_owned()), (0xc3, "3.1.6".to_owned()), (0xd4, "2.3.4".to_owned())]
+    }
+
+    #[test]
+    fn a_pin_by_version_takes_the_first_offered_of_that_version() {
+        let offered = upscalers();
+        let id = |text: &str| pinned(Some(text), &offered).map(|p| p.map(|(id, _)| id));
+        // Of two with one name, the first as the runtime lists them.
+        assert_eq!(id("4"), Ok(Some(0xa1)));
+        assert_eq!(id("4.1"), Ok(Some(0xa1)));
+        assert_eq!(id("4.1.2"), Ok(Some(0xa1)));
+        assert_eq!(id("3.1"), Ok(Some(0xc3)));
+        assert_eq!(id(" 3.1.6 "), Ok(Some(0xc3)));
+        assert_eq!(id("2"), Ok(Some(0xd4)));
+        assert_eq!(pinned(Some("3"), &offered), Ok(Some((0xc3, "3.1.6".to_owned()))));
+        // Whole numbers: 3.1 is not 3.10 or 3.16, 4 is not 41.
+        let odd = [(1, "41.0.0".to_owned()), (2, "3.10.0".to_owned()), (3, "3.16".to_owned()), (4, "3.1.6 *".to_owned())];
+        assert_eq!(Pin::parse("4").unwrap().pick(&odd), None);
+        assert_eq!(Pin::parse("3.1").unwrap().pick(&odd), Some(&odd[3]));
+        assert_eq!(Pin::parse("3.1.6").unwrap().pick(&odd), Some(&odd[3]));
+    }
+
+    #[test]
+    fn a_pin_by_id_tells_two_of_one_name_apart() {
+        let offered = upscalers();
+        assert_eq!(pinned(Some("id:b2"), &offered), Ok(Some((0xb2, "4.1.2".to_owned()))));
+        assert_eq!(pinned(Some("id:0xB2"), &offered), Ok(Some((0xb2, "4.1.2".to_owned()))));
+        assert_eq!(pinned(Some("ID: a1"), &offered), Ok(Some((0xa1, "4.1.2".to_owned()))));
+        assert_eq!(Pin::parse("id:ffffffffffffffff"), Some(Pin::Id(u64::MAX)));
+        // An id is not read as a version, nor a version as an id.
+        assert_eq!(Pin::parse("id:4"), Some(Pin::Id(4)));
+        assert_eq!(Pin::parse("4"), Some(Pin::Version("4".to_owned())));
+    }
+
+    #[test]
+    fn a_pin_that_names_nothing_falls_to_the_newest_and_says_why() {
+        let offered = upscalers();
+        // No pin: nothing to say.
+        assert_eq!(pinned(None, &offered), Ok(None));
+        assert_eq!(pinned(Some(""), &offered), Ok(None));
+        assert_eq!(pinned(Some("  "), &offered), Ok(None));
+        // Not offered: the list is named.
+        for text in ["5", "3.2", "4.1.3", "id:99", "3.1.6.1"] {
+            let why = pinned(Some(text), &offered).unwrap_err();
+            assert!(why.contains(text) && why.contains("3.1.6 (id 0xc3)"), "{text}: {why}");
+        }
+        // Not understood.
+        for text in ["newest", "fsr3", "3.", ".1", "3..1", "id:", "id:xyz", "id:1ffffffffffffffff", "v4", "-4"] {
+            assert_eq!(Pin::parse(text), None, "{text}");
+            assert!(pinned(Some(text), &offered).is_err(), "{text}");
+        }
+        // Nothing offered at all.
+        assert!(pinned(Some("4"), &[]).unwrap_err().contains("none"));
     }
 }
