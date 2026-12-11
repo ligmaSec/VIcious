@@ -161,6 +161,7 @@ float3 Picture(float3 c) {
 // taken as full range (`crate::hdr` says so once): how its range's offset
 // goes with its alpha is not known.
 float3 Over(float3 nits, float4 plane, uint decode) {
+  if (plane.a == 0.f && all(plane.rgb == 0.f)) return nits;
   uint kind = decode & DECODE_KIND;
   if (kind == DECODE_G2084_P2020) {
     // Held to what PQ can say in BT.2020, not in BT.709: the picture's
