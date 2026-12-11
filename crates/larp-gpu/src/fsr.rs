@@ -9,6 +9,9 @@
 //! cards that have it, else FSR 3.1); [`version`] says which.
 //! `LARP_FSR_VERSION` names another of those it offers ([`pinned_provider`]).
 //!
+//! `LARP_FSR_DEBUG=upscaler` has the upscaler draw its debug view over
+//! the picture ([`create_flags`], [`dispatch_flags`], [`sharpening`]).
+//!
 //! FSR 3.1 has five tuning values a program may set on a context
 //! (`ffx_upscale.h`, `FfxApiConfigureUpscaleKey`); the title sets none (it
 //! does not import `ffxConfigure`). The layer's settings pick a set of them
@@ -251,6 +254,42 @@ const REQUIRED: [usize; 3] = [0, 1, 2];
 const DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
 const MV_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
+/// `FFX_UPSCALE_ENABLE_DEBUG_VISUALIZATION`: a context that may draw its
+/// debug view (it takes more of the card).
+const DEBUG_VISUALIZATION: u32 = 1 << 9;
+/// `FFX_UPSCALE_FLAG_DRAW_DEBUG_VIEW`: a dispatch that draws it into the
+/// output.
+const DRAW_DEBUG_VIEW: u32 = 1 << 0;
+
+/// The flags a context is made with: the title's, and the debug view
+/// allowed where `LARP_FSR_DEBUG` asks for the upscaler's
+/// ([`ffx::debug_marks`]).
+fn create_flags(title: u32, debug_view: bool) -> u32 {
+    if debug_view { title | DEBUG_VISUALIZATION } else { title }
+}
+
+/// The flags of a dispatch: the title's, and the debug view drawn where
+/// it was asked for (the context was made for it: [`create_flags`]).
+fn dispatch_flags(title: u32, debug_view: bool) -> u32 {
+    if debug_view { title | DRAW_DEBUG_VIEW } else { title }
+}
+
+/// The sharpening a dispatch asks for (whether, and its strength): the
+/// layer's (`asked`, [`crate::sharpen`]; 0 is none). With the debug view
+/// drawn, FSR 4.0.2 and newer crash where no sharpening is asked (the view
+/// reads the sharpening pass's output), so a strength of 0.01 is asked
+/// there, as OptiScaler does; also where the version is not known, since
+/// the cost of asking is next to nothing and the cost of not asking is a
+/// crash.
+fn sharpening(asked: f32, debug_view: bool, version: Option<(u32, u32, u32)>) -> (bool, f32) {
+    if asked > 0.0 {
+        (true, asked)
+    } else if debug_view && version.is_none_or(|v| v >= (4, 0, 2)) {
+        (true, 0.01)
+    } else {
+        (false, asked)
+    }
+}
 
 /// The runtime's answer, at the first ask.
 static PREPARED: OnceLock<Result<String, String>> = OnceLock::new();
@@ -452,7 +491,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         };
         let mut create = CreateUpscale {
             header: Header { kind: ffx::CREATE_UPSCALE, next: &raw mut backend.header },
-            flags: title.flags,
+            flags: create_flags(title.flags, ffx::debug_marks().upscaler),
             max_render: title.max_render,
             max_upscale: title.max_upscale,
             message: Some(message as Message),
@@ -626,8 +665,10 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     None => ffx::Resource::NONE,
                 };
             }
-            let sharpness = crate::sharpen::strength();
-            d.sharpen = u8::from(sharpness > 0.0);
+            let debug_view = ffx::debug_marks().upscaler;
+            d.flags = dispatch_flags(title.flags, debug_view);
+            let (sharpen, sharpness) = sharpening(crate::sharpen::strength(), debug_view, runtime.version);
+            d.sharpen = u8::from(sharpen);
             d.sharpness = sharpness;
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             // The tuning asked for, where this context does not have it
@@ -722,6 +763,46 @@ mod tests {
     use super::*;
 
     const FSR316: Option<(u32, u32, u32)> = Some((3, 1, 6));
+
+    #[test]
+    fn the_debug_view_is_a_create_flag_and_a_dispatch_flag() {
+        // Not asked: the title's flags as they are (0x29 at creation).
+        assert_eq!(create_flags(0x29, false), 0x29);
+        assert_eq!(dispatch_flags(0, false), 0);
+        assert_eq!(dispatch_flags(0x6, false), 0x6);
+        // Asked: `FFX_UPSCALE_ENABLE_DEBUG_VISUALIZATION` (1 << 9) on the
+        // context and `FFX_UPSCALE_FLAG_DRAW_DEBUG_VIEW` (1 << 0) on each
+        // dispatch, the title's kept.
+        assert_eq!(create_flags(0x29, true), 0x229);
+        assert_eq!(create_flags(0, true), 0x200);
+        assert_eq!(dispatch_flags(0, true), 0x1);
+        assert_eq!(dispatch_flags(0x6, true), 0x7);
+        // Only the word for the upscaler asks for it.
+        assert!(ffx::DebugMarks::parse("upscaler").0.upscaler);
+        assert!(!ffx::DebugMarks::parse("tear,reset,view,pacing").0.upscaler);
+    }
+
+    #[test]
+    fn the_debug_view_forces_a_little_sharpening_on_fsr_4_0_2_and_newer() {
+        // No debug view: the layer's sharpening as it is, on any version.
+        for version in [Some((4, 1, 2)), Some((4, 0, 2)), FSR316, None] {
+            assert_eq!(sharpening(0.0, false, version), (false, 0.0), "{version:?}");
+            assert_eq!(sharpening(0.4, false, version), (true, 0.4), "{version:?}");
+        }
+        // The view on, no sharpening asked: 0.01 from FSR 4.0.2 on.
+        for version in [(4, 0, 2), (4, 0, 3), (4, 1, 0), (4, 1, 2), (5, 0, 0)] {
+            assert_eq!(sharpening(0.0, true, Some(version)), (true, 0.01), "{version:?}");
+        }
+        // Older ones draw it without: nothing is forced.
+        for version in [(4, 0, 1), (4, 0, 0), (3, 1, 6), (3, 1, 0), (2, 3, 4)] {
+            assert_eq!(sharpening(0.0, true, Some(version)), (false, 0.0), "{version:?}");
+        }
+        // A version the runtime did not say is treated as one that needs it.
+        assert_eq!(sharpening(0.0, true, None), (true, 0.01));
+        // Sharpening already asked is left as asked.
+        assert_eq!(sharpening(0.4, true, Some((4, 1, 2))), (true, 0.4));
+        assert_eq!(sharpening(1.0, true, FSR316), (true, 1.0));
+    }
 
     #[test]
     fn a_tuning_value_is_a_float_the_description_points_at() {

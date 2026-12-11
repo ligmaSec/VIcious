@@ -386,13 +386,15 @@ pub(crate) fn pinned(text: Option<&str>, offered: &[(u64, String)]) -> Result<Op
 /// with commas between them. Of FSR frame generation (`crate::fsrfg`):
 /// `tear` its tear lines, `reset` its reset indicators, `view` its debug
 /// view, `pacing` its pacing lines (drawn by AMD's swap chain, so only
-/// under `LARP_FSR_FG_PROXY=1`).
+/// under `LARP_FSR_FG_PROXY=1`). Of the FSR upscaler (`crate::fsr`):
+/// `upscaler`, its debug view.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct DebugMarks {
     pub tear: bool,
     pub reset: bool,
     pub view: bool,
     pub pacing: bool,
+    pub upscaler: bool,
 }
 
 impl DebugMarks {
@@ -407,6 +409,7 @@ impl DebugMarks {
                 "reset" => marks.reset = true,
                 "view" => marks.view = true,
                 "pacing" => marks.pacing = true,
+                "upscaler" => marks.upscaler = true,
                 _ => unknown.push(word.to_owned()),
             }
         }
@@ -424,7 +427,7 @@ pub(crate) fn debug_marks() -> DebugMarks {
         let (marks, unknown) = DebugMarks::parse(&list);
         if !unknown.is_empty() {
             tracing::warn!(
-                "FSR: LARP_FSR_DEBUG names no debug mark by {}; left out (the marks: tear, reset, view, pacing)",
+                "FSR: LARP_FSR_DEBUG names no debug mark by {}; left out (the marks: tear, reset, view, pacing, upscaler)",
                 unknown.join(", ")
             );
         }
@@ -607,9 +610,12 @@ mod tests {
         assert_eq!(only("reset"), DebugMarks { reset: true, ..Default::default() });
         assert_eq!(only("view"), DebugMarks { view: true, ..Default::default() });
         assert_eq!(only("pacing"), DebugMarks { pacing: true, ..Default::default() });
-        let all = DebugMarks { tear: true, reset: true, view: true, pacing: true };
-        assert_eq!(DebugMarks::parse("tear,reset,view,pacing"), (all, vec![]));
-        assert_eq!(DebugMarks::parse(" Tear , RESET,view ,pacing,tear"), (all, vec![]));
+        assert_eq!(only("upscaler"), DebugMarks { upscaler: true, ..Default::default() });
+        let all = DebugMarks { tear: true, reset: true, view: true, pacing: true, upscaler: true };
+        assert_eq!(DebugMarks::parse("tear,reset,view,pacing,upscaler"), (all, vec![]));
+        assert_eq!(DebugMarks::parse(" Tear , RESET,view ,pacing,tear, Upscaler"), (all, vec![]));
+        // Frame generation's view and the upscaler's are two words.
+        assert!(!only("view").upscaler && !only("upscaler").view);
         // Words that name no mark are given back, as written, and the rest
         // of the list still counts.
         let (marks, unknown) = DebugMarks::parse("tear, lines ,1,view,Everything");
