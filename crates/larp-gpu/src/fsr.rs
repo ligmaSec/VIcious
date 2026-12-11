@@ -9,6 +9,11 @@
 //! cards that have it, else FSR 3.1); [`version`] says which.
 //! `LARP_FSR_VERSION` names another of those it offers ([`pinned_provider`]).
 //!
+//! FSR 3.1 has five tuning values a program may set on a context
+//! (`ffx_upscale.h`, `FfxApiConfigureUpscaleKey`); the title sets none (it
+//! does not import `ffxConfigure`). The layer's settings pick a set of them
+//! ([`Tuning`]), sent to the context before its next dispatch.
+//!
 //! AMD's documents ask that every input be readable by a compute shader
 //! when the dispatch is recorded, and the output writable
 //! (`super-resolution-upscaler.md`, "Input resources"). A title texture's
@@ -25,7 +30,7 @@
 //! it is handed.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::Interface;
@@ -88,6 +93,154 @@ const _: () = {
     assert!(std::mem::offset_of!(DispatchUpscale, reset) == 0x198);
     assert!(std::mem::size_of::<DispatchUpscale>() == 0x1B0);
 };
+
+/// `ffxConfigureDescUpscaleKeyValue`: one tuning value of a context, by
+/// its key. For the keys here the value is a float the runtime reads
+/// through `ptr` during the call (`ffxFsr3UpscalerSetConstant`,
+/// `ffx_fsr3upscaler.cpp`: `*(static_cast<float*>(valuePtr))`), not a
+/// number put in the pointer's place: it borrows the float.
+#[repr(C)]
+struct KeyValue<'a> {
+    header: Header,
+    key: u64,
+    number: u64,
+    ptr: *const f32,
+    value: std::marker::PhantomData<&'a f32>,
+}
+
+const _: () = {
+    assert!(std::mem::offset_of!(KeyValue, key) == 0x10);
+    assert!(std::mem::offset_of!(KeyValue, number) == 0x18);
+    assert!(std::mem::offset_of!(KeyValue, ptr) == 0x20);
+    assert!(std::mem::size_of::<KeyValue>() == 0x28);
+};
+
+/// The description that sets the tuning value of `key` to `value`, which
+/// it points at.
+fn key_value(key: u64, value: &f32) -> KeyValue<'_> {
+    KeyValue {
+        header: Header::new(ffx::CONFIGURE_UPSCALE_KEYVALUE),
+        key,
+        number: 0,
+        ptr: value,
+        value: std::marker::PhantomData,
+    }
+}
+
+/// FSR 3.1's tuning, as the layer's settings name it (`fsr3_tuning`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Tuning {
+    /// AMD's own values.
+    Off = 0,
+    /// Steadier fine detail, at some more ghosting.
+    Stability = 1,
+    /// Fewer trails behind what moves, at some more flicker.
+    Motion = 2,
+}
+
+impl Tuning {
+    fn of(n: u8) -> Tuning {
+        match n {
+            1 => Tuning::Stability,
+            2 => Tuning::Motion,
+            _ => Tuning::Off,
+        }
+    }
+
+    /// Its values, by key (`FfxApiConfigureUpscaleKey`): 0 the velocity
+    /// factor (0 to 1), 1 the reactiveness scale and 2 the shading change
+    /// scale (0 and up), 3 the accumulation added per frame (0 to 1), 4 the
+    /// least disocclusion accumulation (-1 to 1). Off: the defaults the
+    /// header states. The other two: OptiScaler's "Stability" and "Motion"
+    /// presets. The reactiveness scale scales the reactive mask, so it
+    /// changes nothing while the title passes none (it does not by
+    /// default).
+    const fn values(self) -> [f32; 5] {
+        match self {
+            Tuning::Off => [1.0, 1.0, 1.0, 0.333, -0.333],
+            Tuning::Stability => [0.5, 0.333, 0.5, 0.333, 0.0],
+            Tuning::Motion => [1.0, 0.666, 1.0, 0.166, 0.0],
+        }
+    }
+}
+
+/// The tuning asked for ([`Tuning`] as a number).
+static TUNING: AtomicU8 = AtomicU8::new(Tuning::Off as u8);
+
+/// Asks for a tuning: 0 off, 1 stability, 2 motion; sent to the title's
+/// context before its next dispatch.
+pub fn ask_tuning(tuning: u32) {
+    TUNING.store(Tuning::of(tuning.min(255) as u8) as u8, Relaxed);
+}
+
+/// The tuning asked for.
+pub fn tuning() -> Tuning {
+    Tuning::of(TUNING.load(Relaxed))
+}
+
+/// The tuning keys an upscaler of this version takes, by the header: none
+/// but on FSR 3.1, the velocity factor (key 0) from 3.1.1, the other four
+/// from 3.1.4. FSR 4 and FSR 2 are sent nothing.
+fn tuning_keys(version: Option<(u32, u32, u32)>) -> std::ops::Range<usize> {
+    match version {
+        Some((3, 1, patch)) if patch >= 4 => 0..5,
+        Some((3, 1, patch)) if patch >= 1 => 0..1,
+        _ => 0..0,
+    }
+}
+
+/// The tuning one context was last sent. A context has AMD's values when
+/// it is made, and the title makes a new one at every frame reset: this is
+/// kept with the context, not for the run, so a new context is sent what
+/// is asked again.
+struct Tuned(AtomicU8);
+
+impl Tuned {
+    /// A new context's: AMD's values.
+    fn new() -> Tuned {
+        Tuned(AtomicU8::new(Tuning::Off as u8))
+    }
+
+    /// What to send the context, of the version it runs, for it to have
+    /// the tuning `asked`: each key it takes with its value, or nothing
+    /// where it has that tuning already. So off sends AMD's values, and
+    /// only to a context sent others before. What is asked is remembered
+    /// as sent.
+    fn to_send(&self, version: Option<(u32, u32, u32)>, asked: Tuning) -> Vec<(u64, f32)> {
+        if Tuning::of(self.0.swap(asked as u8, Relaxed)) == asked {
+            return Vec::new();
+        }
+        let values = asked.values();
+        tuning_keys(version).map(|key| (key as u64, values[key])).collect()
+    }
+}
+
+/// For the settings menu: whether the tuning asked for is in effect, and
+/// on which FSR.
+pub fn tuning_status() -> String {
+    if tuning() == Tuning::Off {
+        return "Off.".to_owned();
+    }
+    if crate::dlss::upscaler() != crate::dlss::FSR {
+        return "Not in effect: FSR is not the upscaler.".to_owned();
+    }
+    let running = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    tuning_status_on(running.as_deref())
+}
+
+/// [`tuning_status`] while FSR upscales with a tuning asked for: by the
+/// version the last context made runs (`None`: none made yet).
+fn tuning_status_on(running: Option<&str>) -> String {
+    let Some(running) = running else {
+        return "Sent when FSR 3.1 makes the title's context.".to_owned();
+    };
+    match tuning_keys(ffx::version_numbers(running)).len() {
+        0 => format!("Not in effect: FSR {running} runs, and only FSR 3.1 takes it."),
+        5 => format!("In effect on FSR {running}."),
+        _ => format!("FSR {running} takes the velocity factor of it only."),
+    }
+}
 
 const OUTPUT: usize = 6;
 /// The inputs the dispatch cannot do without: colour, depth, motion
@@ -182,6 +335,10 @@ fn pinned_provider() -> Option<(u64, String)> {
 struct Runtime {
     /// One caller at a time (`crate::ffx::Api`).
     context: Mutex<ffx::Context>,
+    /// The version it runs, in numbers (`None`: not said).
+    version: Option<(u32, u32, u32)>,
+    /// The tuning it was last sent.
+    tuned: Tuned,
 }
 
 // SAFETY: the runtime's handle, used under its lock.
@@ -360,8 +517,10 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         id = running.as_ref().map_or("?".to_owned(), |(id, _)| format!("{id:#x}")),
         "FSR: the title's upscaler context made"
     );
-    *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = running.map(|(_, name)| name);
-    (Context { runtime: Some(Arc::new(Runtime { context: Mutex::new(context) })) }, ffx::OK)
+    let running = running.map(|(_, name)| name);
+    let version = running.as_deref().and_then(ffx::version_numbers);
+    *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = running;
+    (Context { runtime: Some(Arc::new(Runtime { context: Mutex::new(context), version, tuned: Tuned::new() })) }, ffx::OK)
 }
 
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and
@@ -471,6 +630,19 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
+            // The tuning asked for, where this context does not have it
+            // yet (FSR 3.1 alone takes any).
+            for (key, value) in runtime.tuned.to_send(runtime.version, tuning()) {
+                let set = key_value(key, &value);
+                // SAFETY: the runtime's context, and a description that
+                // lives, with the float it points at, until the call
+                // returns.
+                let result = unsafe { (api.configure)(&mut *context, &set.header) };
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if result != ffx::OK && !SAID.swap(true, Relaxed) {
+                    tracing::warn!(key, value, result, "FSR: the runtime refused a tuning value (said once)");
+                }
+            }
             // The runtime makes its pipelines at the first dispatch: the
             // watchdog is fed.
             let _fed = crate::pipeline::Feeding::new();
@@ -543,4 +715,104 @@ pub(crate) fn report(frames: f64) -> String {
         DESTROYED.load(Relaxed),
         REFUSED.load(Relaxed),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FSR316: Option<(u32, u32, u32)> = Some((3, 1, 6));
+
+    #[test]
+    fn a_tuning_value_is_a_float_the_description_points_at() {
+        let value = 0.5f32;
+        let set = key_value(3, &value);
+        assert_eq!(set.header.kind, 0x0001_0007);
+        assert!(set.header.next.is_null());
+        assert_eq!(set.key, 3);
+        assert_eq!(set.number, 0);
+        // The runtime reads the float through the pointer
+        // (`*(static_cast<float*>(valuePtr))`): the pointer is the float's
+        // address, not its bits.
+        assert_eq!(set.ptr, std::ptr::from_ref(&value));
+        assert_ne!(set.ptr as usize, value.to_bits() as usize);
+        // SAFETY: the pointer the description holds, to a live float.
+        assert_eq!(unsafe { set.ptr.read() }, 0.5);
+        // As the runtime sees it: a pointer at +0x20 of the description.
+        let raw = std::ptr::from_ref(&set).cast::<u8>();
+        // SAFETY: the description's own bytes, and the float it points at.
+        let through = unsafe { raw.add(0x20).cast::<*const f32>().read().read() };
+        assert_eq!(through.to_bits(), 0.5f32.to_bits());
+        // Every value of every preset comes back through its description.
+        for tuning in [Tuning::Off, Tuning::Stability, Tuning::Motion] {
+            for (key, value) in Tuned(AtomicU8::new(u8::MAX)).to_send(FSR316, tuning) {
+                let set = key_value(key, &value);
+                // SAFETY: as above.
+                assert_eq!(unsafe { set.ptr.read() }, tuning.values()[key as usize], "{tuning:?} key {key}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_presets_are_optiscalers_and_off_is_amds_defaults() {
+        assert_eq!(Tuning::Off.values(), [1.0, 1.0, 1.0, 0.333, -0.333]);
+        assert_eq!(Tuning::Stability.values(), [0.5, 0.333, 0.5, 0.333, 0.0]);
+        assert_eq!(Tuning::Motion.values(), [1.0, 0.666, 1.0, 0.166, 0.0]);
+        // Inside the ranges the header states, so the runtime clamps none.
+        for tuning in [Tuning::Off, Tuning::Stability, Tuning::Motion] {
+            let v = tuning.values();
+            assert!((0.0..=1.0).contains(&v[0]) && v[1] >= 0.0 && v[2] >= 0.0, "{tuning:?}");
+            assert!((0.0..=1.0).contains(&v[3]) && (-1.0..=1.0).contains(&v[4]), "{tuning:?}");
+        }
+        assert_eq!(Tuning::of(0), Tuning::Off);
+        assert_eq!(Tuning::of(1), Tuning::Stability);
+        assert_eq!(Tuning::of(2), Tuning::Motion);
+        assert_eq!(Tuning::of(3), Tuning::Off);
+    }
+
+    #[test]
+    fn each_context_is_sent_the_tuning_asked_once() {
+        let keyed = |values: [f32; 5]| -> Vec<(u64, f32)> { (0..5).map(|k| (k as u64, values[k])).collect() };
+        // A new context has AMD's values: off sends it nothing.
+        let first = Tuned::new();
+        assert_eq!(first.to_send(FSR316, Tuning::Off), []);
+        // A preset is sent once, then not again while it stays.
+        assert_eq!(first.to_send(FSR316, Tuning::Stability), keyed(Tuning::Stability.values()));
+        assert_eq!(first.to_send(FSR316, Tuning::Stability), []);
+        assert_eq!(first.to_send(FSR316, Tuning::Motion), keyed(Tuning::Motion.values()));
+        // Off sends AMD's values to a context sent others before.
+        assert_eq!(first.to_send(FSR316, Tuning::Off), keyed(Tuning::Off.values()));
+        assert_eq!(first.to_send(FSR316, Tuning::Off), []);
+        // The title's frame reset makes a new context: it is sent the
+        // preset again, though the last one had it.
+        assert_eq!(first.to_send(FSR316, Tuning::Stability).len(), 5);
+        let second = Tuned::new();
+        assert_eq!(second.to_send(FSR316, Tuning::Stability), keyed(Tuning::Stability.values()));
+        assert_eq!(second.to_send(FSR316, Tuning::Stability), []);
+        assert_eq!(first.to_send(FSR316, Tuning::Stability), []);
+    }
+
+    #[test]
+    fn only_fsr_3_1_is_sent_tuning_and_only_the_keys_it_has() {
+        let sent = |version| Tuned::new().to_send(version, Tuning::Stability);
+        assert_eq!(sent(Some((3, 1, 6))).len(), 5);
+        assert_eq!(sent(Some((3, 1, 4))).len(), 5);
+        // The velocity factor alone, from 3.1.1.
+        for patch in 1..4 {
+            assert_eq!(sent(Some((3, 1, patch))), [(0, 0.5)], "3.1.{patch}");
+        }
+        // Nothing on 3.1.0, FSR 4, FSR 2, or a version not said.
+        for version in [Some((3, 1, 0)), Some((4, 1, 2)), Some((4, 0, 2)), Some((2, 3, 4)), Some((3, 0, 6)), Some((3, 2, 0)), None] {
+            assert_eq!(sent(version), [], "{version:?}");
+        }
+    }
+
+    #[test]
+    fn the_status_says_whether_the_tuning_is_in_effect_and_which_fsr_runs() {
+        assert_eq!(tuning_status_on(Some("3.1.6")), "In effect on FSR 3.1.6.");
+        assert_eq!(tuning_status_on(Some("4.1.2")), "Not in effect: FSR 4.1.2 runs, and only FSR 3.1 takes it.");
+        assert_eq!(tuning_status_on(Some("2.3.4")), "Not in effect: FSR 2.3.4 runs, and only FSR 3.1 takes it.");
+        assert_eq!(tuning_status_on(Some("3.1.2")), "FSR 3.1.2 takes the velocity factor of it only.");
+        assert_eq!(tuning_status_on(None), "Sent when FSR 3.1 makes the title's context.");
+    }
 }

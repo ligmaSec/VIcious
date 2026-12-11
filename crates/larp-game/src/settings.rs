@@ -39,6 +39,9 @@ pub enum Target {
     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
+    /// FSR 3.1's tuning (`larp_gpu::fsr` `ask_tuning`): 0 off, 1
+    /// stability, 2 motion.
+    Fsr3Tuning,
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
     FrameGeneration,
@@ -102,6 +105,7 @@ impl Target {
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
+            Target::Fsr3Tuning => Some("off"),
             Target::Reflex => Some("on"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
@@ -164,6 +168,7 @@ impl Target {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::Fsr3Tuning
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -553,6 +558,17 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LARP_SHARPENING"),
+    },
+    Setting {
+        key: "fsr3_tuning",
+        page: Page::Picture,
+        label: "FSR 3.1 tuning",
+        about: "FSR 3.1's balance between a steady picture and ghosting: stability holds fine detail steadier, motion leaves fewer trails behind what moves. Only FSR 3.1 takes it: FSR 4 and FSR 2 run as they are.",
+        target: Target::Fsr3Tuning,
+        // The five values of each: `larp_gpu::fsr` `Tuning`.
+        choices: &[c("off", 0.0), c("stability", 1.0), c("motion", 2.0)],
+        when: When::Now,
+        env: Some("LARP_FSR3_TUNING"),
     },
     Setting {
         key: "frame_generation",
@@ -1021,6 +1037,28 @@ mod tests {
         assert_eq!(Target::Upscaler.layer_default_on(false), Some("FSR"));
         assert_eq!(Target::FrameGenerator.layer_default_on(true), Target::FrameGenerator.layer_default());
         assert_eq!(Target::Reflex.layer_default_on(false), Some("on"));
+    }
+
+    #[test]
+    fn fsr3_tuning_is_a_live_option_of_the_layers_off_by_default() {
+        let tuning = setting("fsr3_tuning");
+        let values: Vec<_> = tuning.choices.iter().map(|c| (c.text, c.value)).collect();
+        assert_eq!(values, [("off", 0.0), ("stability", 1.0), ("motion", 2.0)]);
+        assert_eq!(tuning.target, Target::Fsr3Tuning);
+        assert_eq!(tuning.when, When::Now);
+        assert_eq!(tuning.page, Page::Picture);
+        assert_eq!(tuning.env, Some("LARP_FSR3_TUNING"));
+        assert_eq!(Target::Fsr3Tuning.layer_default(), Some("off"));
+        assert!(!Target::Fsr3Tuning.in_block());
+        // Any card's: FSR 3.1 runs on all of them.
+        for host in [NVIDIA, AMD, INTEL, None] {
+            assert!(tuning.offered(host, false).is_ok(), "{host:x?}");
+        }
+        // Beside the upscaler's other options, after its sharpening.
+        let keys: Vec<_> = SETTINGS.iter().map(|s| s.key).collect();
+        let at = keys.iter().position(|k| *k == "fsr3_tuning").unwrap();
+        assert_eq!(keys[at - 1], "upscaler_sharpening");
+        assert_eq!(keys[at + 1], "frame_generation");
     }
 
     #[test]

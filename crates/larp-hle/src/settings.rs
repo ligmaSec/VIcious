@@ -537,6 +537,13 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
         },
+        // One of the option's own values, by its text or its number.
+        Target::Fsr3Tuning => match text.trim() {
+            "0" => Some(0.0),
+            "1" => Some(1.0),
+            "2" => Some(2.0),
+            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
         // One of the option's own values, by its text.
         Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
@@ -653,6 +660,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
+        Target::Fsr3Tuning => larp_gpu::fsr::ask_tuning(value.unwrap_or(0.0) as u32),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::SpeakerGain => larp_loader::haptics::ask_speaker_gain(value.map(|v| v as f32)),
@@ -786,6 +794,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
+        Target::Fsr3Tuning => larp_gpu::fsr::tuning_status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::SpeakerGain => larp_loader::haptics::speaker_status(),
@@ -1193,6 +1202,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::Fsr3Tuning
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -1234,6 +1244,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::Fsr3Tuning
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -1665,5 +1676,9 @@ mod tests {
             assert_eq!(from_env(Target::FrameGenerator, text).map(|(_, v)| v), value, "{text:?}");
         }
         assert_eq!(from_env(Target::Upscaler, "4"), None, "4 names no upscaler");
+        // FSR 3.1's tuning, in the same test for the same reason.
+        for (text, value) in [("off", Some(0.0)), ("stability", Some(1.0)), (" Motion ", Some(2.0)), ("0", Some(0.0)), ("2", Some(2.0)), ("3", None), ("custom", None)] {
+            assert_eq!(from_env(Target::Fsr3Tuning, text).map(|(_, v)| v), value, "tuning {text:?}");
+        }
     }
 }

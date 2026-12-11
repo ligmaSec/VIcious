@@ -1744,6 +1744,44 @@ mod tests {
     }
 
     #[test]
+    fn fsr3_tuning_is_on_the_picture_page_and_fits_its_rows() {
+        let def = larp_game::settings::SETTINGS.iter().find(|d| d.key == "fsr3_tuning").expect("fsr3_tuning setting");
+        let lines = wrap(def.about, usize::from(COLUMNS - 2));
+        assert!(lines.len() <= ABOUT_ROWS, "fsr3_tuning about takes {} lines", lines.len());
+        // On every card's Picture page, after the upscaler's sharpening.
+        let s = fresh("fsr3-tuning");
+        for host in [NVIDIA, AMD, INTEL] {
+            on_card(host, false);
+            let keys = picture_keys(&s);
+            let at = keys.iter().position(|k| *k == "fsr3_tuning").expect("in the menu");
+            assert_eq!(keys[at - 1], "upscaler_sharpening", "{host:#x}");
+        }
+        assert_eq!(texts(&s, "fsr3_tuning"), ["default (off)", "off", "stability", "motion"]);
+        for text in texts(&s, "fsr3_tuning") {
+            let editing = format!("< {text} >");
+            assert!(VALUE_AT as usize + editing.len() < WHEN_AT as usize, "{editing:?} runs into the timing");
+        }
+        // Live: no frame reset and no restart.
+        let o = &s.opts[option(&s, "fsr3_tuning")];
+        assert_eq!(o.def.when, When::Now);
+        assert!(!o.def.target.in_block());
+        // `settings.ini` takes each by its name.
+        assert_eq!(super::super::parse(def, "default"), Some(None));
+        assert_eq!(super::super::parse(def, "Stability"), Some(Some(1)));
+        assert_eq!(super::super::parse(def, "motion"), Some(Some(2)));
+        assert_eq!(super::super::parse(def, "custom"), None);
+        // Its status lines fit the rows under the option.
+        let width = usize::from(COLUMNS - 2);
+        for status in [
+            "Not in effect: FSR 4.1.2 runs, and only FSR 3.1 takes it.",
+            "Sent when FSR 3.1 makes the title's context.",
+            "FSR 3.1.2 takes the velocity factor of it only.",
+        ] {
+            assert!(status.len() <= width, "{status:?}");
+        }
+    }
+
+    #[test]
     fn a_long_status_wraps_into_the_rows_the_effect_leaves_free() {
         let width = (COLUMNS - 2) as usize;
         // Short: the effect on top, the status on the last row.

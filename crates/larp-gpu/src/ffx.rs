@@ -32,6 +32,9 @@ pub const CREATE_UPSCALE: u64 = 0x0001_0000;
 pub const DISPATCH_UPSCALE: u64 = 0x0001_0001;
 pub const QUERY_UPSCALE_JITTER_PHASE_COUNT: u64 = 0x0001_0004;
 pub const QUERY_UPSCALE_JITTER_OFFSET: u64 = 0x0001_0005;
+/// `FFX_API_CONFIGURE_DESC_TYPE_UPSCALE_KEYVALUE`: one of the upscaler's
+/// tuning values, by its key.
+pub const CONFIGURE_UPSCALE_KEYVALUE: u64 = 0x0001_0007;
 pub const QUERY_UPSCALE_GPU_MEMORY: u64 = 0x0001_0008;
 pub const CREATE_UPSCALE_VERSION: u64 = 0x0001_000B;
 pub const CREATE_FRAMEGENERATION: u64 = 0x0002_0001;
@@ -320,6 +323,14 @@ pub fn versions(create_desc_type: u64) -> Vec<(u64, String)> {
         .collect()
 }
 
+/// The three numbers of a version as the runtime names it ("3.1.6", or
+/// with more after a space: "4.0.1 *"). `None`: not three numbers.
+pub(crate) fn version_numbers(name: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = name.split_whitespace().next()?.split('.').map(|p| p.parse::<u32>().ok());
+    let numbers = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(numbers)
+}
+
 /// What a version pin names (`LARP_FSR_VERSION`): one of the providers
 /// [`versions`] lists.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -532,6 +543,16 @@ mod tests {
             "4.1.2 (id 0x123456789abcdef0), 4.1.2 (id 0xfedcba987654321), 3.1.6 (id 0x2a)"
         );
         assert_eq!(listed(&[]), "none");
+    }
+
+    #[test]
+    fn a_versions_numbers_are_read_from_its_name() {
+        assert_eq!(version_numbers("3.1.6"), Some((3, 1, 6)));
+        assert_eq!(version_numbers("4.0.1 *"), Some((4, 0, 1)));
+        assert_eq!(version_numbers(" 2.3.4"), Some((2, 3, 4)));
+        for name in ["", "?", "3.1", "3.1.x", "3.1.6.1", "v3.1.6"] {
+            assert_eq!(version_numbers(name), None, "{name:?}");
+        }
     }
 
     /// The upscalers of an FSR 4 card, as the runtime lists them: two of
