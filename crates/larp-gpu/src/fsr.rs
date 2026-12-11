@@ -826,8 +826,13 @@ mod tests {
         let through = unsafe { raw.add(0x20).cast::<*const f32>().read().read() };
         assert_eq!(through.to_bits(), 0.5f32.to_bits());
         // Every value of every preset comes back through its description.
+        // (A context sent another set before: one sent the same gets
+        // nothing, and no value would be read.)
         for tuning in [Tuning::Off, Tuning::Stability, Tuning::Motion] {
-            for (key, value) in Tuned(AtomicU8::new(u8::MAX)).to_send(FSR316, tuning) {
+            let before = if tuning == Tuning::Off { Tuning::Stability } else { Tuning::Off };
+            let sent = Tuned(AtomicU8::new(before as u8)).to_send(FSR316, tuning);
+            assert_eq!(sent.len(), 5, "{tuning:?}");
+            for (key, value) in sent {
                 let set = key_value(key, &value);
                 // SAFETY: as above.
                 assert_eq!(unsafe { set.ptr.read() }, tuning.values()[key as usize], "{tuning:?} key {key}");
