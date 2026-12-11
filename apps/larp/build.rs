@@ -87,8 +87,14 @@ fn checkout(repo: &Path) -> Option<String> {
     Some(if dirty { format!("{commit}-dirty") } else { commit })
 }
 
+/// The folder of this package, read when the script runs. `env!` would keep the folder the script
+/// was compiled in, and cargo does not compile it again when the checkout is moved or renamed.
+fn manifest_dir() -> PathBuf {
+    PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"))
+}
+
 fn stamp() {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let repo = manifest_dir().join("..").join("..");
     for path in SOURCE {
         println!("cargo:rerun-if-changed={}", repo.join(path).display());
     }
@@ -179,7 +185,7 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), Stri
 }
 
 fn replacements() {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let repo = manifest_dir().join("..").join("..");
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
     let out = repo.join("target").join("shader-replace");
@@ -238,7 +244,7 @@ fn replacements() {
 /// ordinal `1` plus `RT_ICON` ordinals `1..=N`) and passes it to the linker so
 /// `larp.exe` carries the application icon with no external resource compiler.
 fn icon() {
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let manifest = manifest_dir();
     let src = manifest.join("icon.ico");
     println!("cargo:rerun-if-changed={}", src.display());
     let ico = std::fs::read(&src).unwrap_or_else(|e| panic!("{}: {e}", src.display()));
