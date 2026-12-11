@@ -1341,10 +1341,10 @@ pub(crate) fn present(
             // The layer's own generation (FSR's) goes off first.
             let mut presenting = held(&PRESENTING);
             if presenting.is_some() {
-                switch(&mut presenting, host, swap_chain, (window, format), (Generator::Fsr, 0));
+                switch(&mut presenting, host, swap_chain, (window, back), (Generator::Fsr, 0));
             }
         }
-        return streamline_frame(host, swap_chain, shown, over, size, window, format, plain, target.1);
+        return streamline_frame(host, swap_chain, shown, over, spaces, size, window, format, back, plain, target.1);
     }
     // FSR, shown by the layer; Streamline's goes off first.
     if SL_EACH.load(Relaxed) != 0 {
@@ -1685,6 +1685,53 @@ fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) ->
     Some(t)
 }
 
+/// How `streamline_frame` produces the HUD-less scene buffer tagged for DLSS-G.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HudlessMode {
+    /// Non-HDR, picture already at window dimensions: raw `CopyResource` in `format`.
+    Copy,
+    /// Non-HDR, picture needs scaling to window: `planes::record` in `format`.
+    Stretch,
+    /// HDR output active (`crate::hdr::active()`): render the base scene alone
+    /// through `hdr::record_hudless` into the swap chain's `back` format so
+    /// format, transfer, gamut and paper-white match the back buffer Streamline
+    /// sees at `Present`. If HDR conversion fails, the HUD-less tag is omitted
+    /// rather than falling back to a non-HDR blit.
+    Hdr,
+}
+
+fn sl_hudless_plan(
+    size: [u32; 2],
+    window: [u32; 2],
+    format: DXGI_FORMAT,
+    back: DXGI_FORMAT,
+    hdr: bool,
+) -> (HudlessMode, DXGI_FORMAT) {
+    if hdr {
+        (HudlessMode::Hdr, back)
+    } else if size == window {
+        (HudlessMode::Copy, format)
+    } else {
+        (HudlessMode::Stretch, format)
+    }
+}
+
+/// Records the render-target HUD-less pass (`Hdr` or `Stretch`).
+/// Under [`HudlessMode::Hdr`], a failed HDR conversion does not fall back to
+/// `planes::record` and returns `false` so callers omit the HUD-less tag rather
+/// than tagging a non-HDR picture as the HDR HUD-less buffer.
+fn sl_hudless_render_rt(
+    mode: HudlessMode,
+    render_hdr: impl FnOnce() -> bool,
+    render_planes: impl FnOnce() -> bool,
+) -> bool {
+    match mode {
+        HudlessMode::Hdr => render_hdr(),
+        HudlessMode::Stretch => render_planes(),
+        HudlessMode::Copy => false,
+    }
+}
+
 /// The title presents a frame with DLSS chosen, `count` frames to be
 /// generated to each (0: off): its camera and inputs are given to Streamline
 /// for the present the caller then makes as it always does (false: the
@@ -1697,9 +1744,11 @@ fn streamline_frame(
     swap_chain: &IDXGISwapChain3,
     shown: &crate::resource::HostTexture,
     _over: &[Over],
+    spaces: &[u32],
     size: [u32; 2],
     window: [u32; 2],
     format: DXGI_FORMAT,
+    back: DXGI_FORMAT,
     plain: bool,
     count: u32,
 ) -> bool {
@@ -1783,52 +1832,82 @@ fn streamline_frame(
     }
     let mut side = held(&SL_SIDE);
     if side.is_none() {
-        *side = Presenting::new(host, swap_chain, (window, format));
+        *side = Presenting::new(host, swap_chain, (window, back));
     }
     let Some(p) = side.as_mut() else { return off(&mut earlier, &FAILED[Generator::Dlss.index()]) };
-    // The HUD-less colour, at the back buffer's size: the title's picture
-    // before its interface planes and our panel go over it (a copy where it
-    // has the window's size, drawn stretched where not). With it DLSS-G
-    // leaves the interface and the panel out of what it moves.
-    let hudless: Option<ID3D12Resource> = if size == window {
-        p.pictures_for(size, format, 0, &[]).map(|pictures| pictures.kept.clone())
-    } else {
-        sl_stretched(p, window, format)
+    // The HUD-less colour, at the back buffer's size and format: the title's
+    // picture before its interface planes and our panel go over it (rendered
+    // through `hdr::record_hudless` under HDR output so format, transfer, gamut
+    // and paper-white match the swap chain back buffer — or omitted if HDR
+    // conversion fails; else copied at native size or stretched via
+    // `planes::record`). With it DLSS-G leaves the interface and the panel out
+    // of what it moves.
+    let (hudless_mode, hudless_format) = sl_hudless_plan(size, window, format, back, crate::hdr::active());
+    let hudless: Option<ID3D12Resource> = match hudless_mode {
+        HudlessMode::Copy => p.pictures_for(size, hudless_format, 0, &[]).map(|pictures| pictures.kept.clone()),
+        HudlessMode::Stretch | HudlessMode::Hdr => sl_stretched(p, window, hudless_format),
     };
-    let stretch = size != window;
     let mut tagged = false;
+    let mut hudless_ready = false;
     let ran = p.run(host, |list| {
         // SAFETY: an open list of ours; the title's picture read where its
         // layout holds a copy's read or bracketed to where one does; our
         // picture and input copies in their states of rest, left in them.
         unsafe {
             if let Some(kept) = &hudless {
-                if stretch {
-                    let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
-                    crate::barriers::record_textures(list, &read);
-                    crate::barriers::resource_barrier(
-                        list,
-                        &[transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)],
-                    );
-                    crate::planes::record(host, list, kept, window, format, &shown.texture, format, false);
-                    crate::barriers::resource_barrier(
-                        list,
-                        &[transition(kept, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)],
-                    );
-                    crate::barriers::record_textures(list, &unread);
-                } else {
-                    let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
-                    crate::barriers::record_textures(list, &read);
-                    crate::barriers::resource_barrier(
-                        list,
-                        &[transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)],
-                    );
-                    list.CopyResource(kept, &shown.texture);
-                    crate::barriers::resource_barrier(
-                        list,
-                        &[transition(kept, D3D12_RESOURCE_STATE_COPY_DEST, PICTURE_REST)],
-                    );
-                    crate::barriers::record_textures(list, &unread);
+                match hudless_mode {
+                    HudlessMode::Hdr | HudlessMode::Stretch => {
+                        let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
+                        crate::barriers::record_textures(list, &read);
+                        crate::barriers::resource_barrier(
+                            list,
+                            &[transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)],
+                        );
+                        hudless_ready = sl_hudless_render_rt(
+                            hudless_mode,
+                            || {
+                                let base_space = spaces.first().copied().unwrap_or(0);
+                                let ok = crate::hdr::record_hudless(
+                                    host,
+                                    list,
+                                    kept,
+                                    window,
+                                    hudless_format,
+                                    (&shown.texture, format, base_space),
+                                );
+                                if !ok {
+                                    static SAID: AtomicBool = AtomicBool::new(false);
+                                    if !SAID.swap(true, Relaxed) {
+                                        tracing::warn!(
+                                            "DLSS frame generation: HDR HUD-less conversion unavailable; omitting HUD-less tag rather than tagging a non-HDR picture (said once)"
+                                        );
+                                    }
+                                }
+                                ok
+                            },
+                            || crate::planes::record(host, list, kept, window, hudless_format, &shown.texture, format, false),
+                        );
+                        crate::barriers::resource_barrier(
+                            list,
+                            &[transition(kept, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)],
+                        );
+                        crate::barriers::record_textures(list, &unread);
+                    }
+                    HudlessMode::Copy => {
+                        let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+                        crate::barriers::record_textures(list, &read);
+                        crate::barriers::resource_barrier(
+                            list,
+                            &[transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)],
+                        );
+                        list.CopyResource(kept, &shown.texture);
+                        hudless_ready = true;
+                        crate::barriers::resource_barrier(
+                            list,
+                            &[transition(kept, D3D12_RESOURCE_STATE_COPY_DEST, PICTURE_REST)],
+                        );
+                        crate::barriers::record_textures(list, &unread);
+                    }
                 }
             }
         }
@@ -1846,7 +1925,7 @@ fn streamline_frame(
                 state: INPUT_REST.0 as u32,
                 extent: extent(inputs.vectors_size[0], inputs.vectors_size[1]),
             },
-            hudless.as_ref().map(|kept| crate::streamline::Tag {
+            hudless.as_ref().filter(|_| hudless_ready).map(|kept| crate::streamline::Tag {
                 texture: kept,
                 state: PICTURE_REST.0 as u32,
                 extent: extent(window[0], window[1]),
@@ -1909,7 +1988,7 @@ fn streamline_frame(
                 status = format_args!("{status:#x}"),
                 presented_each = presented,
                 most_generated = most,
-                hudless = hudless.is_some(),
+                hudless = hudless_ready,
                 "DLSS frame generation: running"
             );
         }
@@ -2073,4 +2152,73 @@ pub(crate) fn report(frames: f64) {
         FEATURES.load(Relaxed),
         COPIES_MADE.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
+    };
+
+    #[test]
+    fn sl_hudless_plan_selects_hdr_back_format_and_preserves_sdr_paths() {
+        // HDR active: always renders into swap chain `back` format even when size == window.
+        assert_eq!(
+            sl_hudless_plan([2560, 1440], [2560, 1440], DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R10G10B10A2_UNORM, true),
+            (HudlessMode::Hdr, DXGI_FORMAT_R10G10B10A2_UNORM)
+        );
+        assert_eq!(
+            sl_hudless_plan([1920, 1080], [3840, 2160], DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R10G10B10A2_UNORM, true),
+            (HudlessMode::Hdr, DXGI_FORMAT_R10G10B10A2_UNORM)
+        );
+        // Non-HDR paths unchanged.
+        assert_eq!(
+            sl_hudless_plan([2560, 1440], [2560, 1440], DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, false),
+            (HudlessMode::Copy, DXGI_FORMAT_R8G8B8A8_UNORM)
+        );
+        assert_eq!(
+            sl_hudless_plan([1920, 1080], [2560, 1440], DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, false),
+            (HudlessMode::Stretch, DXGI_FORMAT_R8G8B8A8_UNORM)
+        );
+    }
+
+    #[test]
+    fn sl_hudless_render_rt_never_falls_back_to_sdr_planes_on_hdr_failure() {
+        let mut planes_called = false;
+        let ready = sl_hudless_render_rt(
+            HudlessMode::Hdr,
+            || false,
+            || {
+                planes_called = true;
+                true
+            },
+        );
+        assert!(!ready, "failed HDR hudless conversion must not tag buffer");
+        assert!(!planes_called, "failed HDR hudless conversion must not fall back to non-HDR planes::record");
+
+        let mut planes_called = false;
+        let ready = sl_hudless_render_rt(
+            HudlessMode::Hdr,
+            || true,
+            || {
+                planes_called = true;
+                false
+            },
+        );
+        assert!(ready);
+        assert!(!planes_called);
+
+        let mut hdr_called = false;
+        assert!(sl_hudless_render_rt(
+            HudlessMode::Stretch,
+            || {
+                hdr_called = true;
+                true
+            },
+            || true,
+        ));
+        assert!(!hdr_called);
+        assert!(!sl_hudless_render_rt(HudlessMode::Stretch, || true, || false));
+    }
 }

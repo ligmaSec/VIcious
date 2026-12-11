@@ -316,6 +316,59 @@ impl Module {
         }
     }
 
+    /// The IEEE-754 bit pattern of `v` if it is a compile-time `f32` constant
+    /// (including `bitcast` from an `i32` constant and `abs`/`neg` modifiers).
+    pub fn f32_bits(&self, v: V) -> Option<u32> {
+        self.f32_bits_inner(v, 4)
+    }
+
+    fn f32_bits_inner(&self, v: V, depth: u32) -> Option<u32> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(bits) => Some(bits),
+                _ => None,
+            },
+            V::Inst(i) if depth > 0 => {
+                let inst = &self.insts[i as usize];
+                if !matches!(self.types[inst.ty.0 as usize], TypeDef::Float) {
+                    return None;
+                }
+                match &inst.op {
+                    Op::Cast(Cast::Bitcast, x) => match *x {
+                        V::Const(c) => {
+                            let (cty, ref cval) = self.consts[c as usize];
+                            if !matches!(self.types[cty.0 as usize], TypeDef::Int(32)) {
+                                return None;
+                            }
+                            match *cval {
+                                Const::Int(bits) => Some(bits as u32),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    },
+                    Op::Bin(Bin::Sub, z, x) => {
+                        if self.f32_bits_inner(*z, depth - 1) == Some(0x8000_0000) {
+                            let b = self.f32_bits_inner(*x, depth - 1)?;
+                            Some((-0.0f32 - f32::from_bits(b)).to_bits())
+                        } else {
+                            None
+                        }
+                    }
+                    Op::Call(f, args)
+                        if args.len() == 2
+                            && self.funcs[*f as usize].name == "dx.op.unary.f32"
+                            && self.int_value(args[0]) == Some(6) =>
+                    {
+                        Some(self.f32_bits_inner(args[1], depth - 1)? & 0x7FFF_FFFF)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// Gives constant `old` the content of `new` (both stay valid).
     pub fn replace_const(&mut self, old: V, new: V) {
         if let (V::Const(o), V::Const(n)) = (old, new) {

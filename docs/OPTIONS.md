@@ -144,7 +144,7 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 |---|---|---|---|---|
 | **Picture** | `resolution` | `auto`, `3840x2160`, `3840x1600`, `3440x1440`, `2560x1440`, `2560x1080`, `1920x1080`, `1664x936`, `1280x720`, or any even `WxH` in `4:3`–`32:9` up to `4096x2160` within 4K pixel budget | Next start | `LARP_RESOLUTION` (env: `RESOLUTION`) |
 | **Picture** | `fov_scale` | `0.8`–`2.0` (`0.5`–`2.0` via env/file; default `1`) | Live | `LARP_FOV_SCALE` (env: `FOV_SCALE`) |
-| **Picture** | `frame_rate` | `30`, `40` (reports 120 Hz pacing), `60` | Live | `LARP_FRAME_RATE` (env/ini: `FRAME_RATE` / `frame_rate`) |
+| **Picture** | `frame_rate` | `30`, `40`, `60`, `90`, `120` (paced on a reported 120 Hz mode) | Live | `LARP_FRAME_RATE` (env/ini: `FRAME_RATE` / `frame_rate`) |
 | **Picture** | `upscaler` | `off`, `dlss`, `fsr` (default: DLSS if available, else FSR) | Frame reset | `LARP_UPSCALER` (env: `UPSCALER`) |
 | **Picture** | `upscaler_mode` | `native` (`1.0`), `quality` (`0.667`), `balanced` (`0.58`), `performance` (`0.5`), `ultra performance` (`0.333`) | Frame reset | `LARP_UPSCALER_SCALE` (mode name, any case, or `0.33`–`1.0`) |
 | **Picture** | `upscaler_sharpening` | `off`, `0.1`–`1` | Live | `LARP_SHARPENING` |

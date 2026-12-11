@@ -44,7 +44,7 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -149,6 +149,77 @@ struct Lines {
     made: Mutex<Vec<(u64, ID3D12Resource)>>,
 }
 
+/// Tracks dirty CPU-side offset ranges and recently sent ranges for a [`Card`],
+/// with lock-free atomic fast-path guards (`has_dirty` and `sent_oldest`) so
+/// clean carded shadows skip locking `dirty` + `sent` on submission.
+struct DirtyState {
+    /// Offsets of the copy whose bytes changed on the CPU's side and have
+    /// not gone to the card's side yet.
+    dirty: Mutex<Vec<(usize, usize)>>,
+    /// The offsets that went from `dirty` to the card's side, each with the
+    /// number of the send that took it ([`card_dirty`]), kept until a fetch
+    /// sent after it has been merged. Locked inside `dirty`'s lock.
+    sent: Mutex<Vec<(usize, usize, u64)>>,
+    /// `true` whenever `dirty` is non-empty. Written only while holding the
+    /// `dirty` mutex (`Release` on store, `Acquire` on fast-path load) so a
+    /// consumer draining `dirty` can never clobber a concurrent producer's flag.
+    has_dirty: AtomicBool,
+    /// Minimum `sent_as` currently in `sent`, or `u64::MAX` when `sent` is empty.
+    /// Clean shadows only take the locks once when `sent_oldest <= fetched` to
+    /// prune retired entries.
+    sent_oldest: AtomicU64,
+}
+
+impl Default for DirtyState {
+    fn default() -> Self {
+        Self {
+            dirty: Mutex::default(),
+            sent: Mutex::default(),
+            has_dirty: AtomicBool::new(false),
+            sent_oldest: AtomicU64::new(u64::MAX),
+        }
+    }
+}
+
+impl DirtyState {
+    fn mark(&self, from: usize, to: usize) {
+        let mut dirty = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        match dirty.last_mut() {
+            Some(last) if from <= last.1 && to >= last.0 => *last = (last.0.min(from), last.1.max(to)),
+            _ => dirty.push((from, to)),
+        }
+        self.has_dirty.store(true, Ordering::Release);
+    }
+
+    fn take_for_send(&self, sent_as: u64, fetched: u64) -> Vec<(usize, usize)> {
+        let dirty_flag = self.has_dirty.load(Ordering::Acquire);
+        let can_prune_sent = self.sent_oldest.load(Ordering::Acquire) <= fetched;
+        if !dirty_flag && !can_prune_sent {
+            return Vec::new();
+        }
+        let mut dirty = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        let ranges = std::mem::take(&mut *dirty);
+        self.has_dirty.store(false, Ordering::Release);
+        let mut sent = self.sent.lock().unwrap_or_else(|e| e.into_inner());
+        sent.retain(|s| s.2 > fetched);
+        sent.extend(ranges.iter().map(|&(a, b)| (a, b, sent_as)));
+        let oldest = sent.iter().map(|s| s.2).min().unwrap_or(u64::MAX);
+        self.sent_oldest.store(oldest, Ordering::Release);
+        ranges
+    }
+
+    fn overlapping_skip(&self, at: usize, n: usize, fetched_after: u64) -> Vec<(usize, usize)> {
+        let dirty = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        let sent = self.sent.lock().unwrap_or_else(|e| e.into_inner());
+        dirty
+            .iter()
+            .copied()
+            .chain(sent.iter().filter(|s| s.2 > fetched_after).map(|s| (s.0, s.1)))
+            .filter(|&(a, b)| a < at + n && b > at)
+            .collect()
+    }
+}
+
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
 /// shaders see.
 struct Card {
@@ -161,13 +232,8 @@ struct Card {
     /// first declared for the copy, and compared with the card's side, on
     /// the card, after each submission that declares some.
     before: Mutex<Option<ID3D12Resource>>,
-    /// Offsets of the copy whose bytes changed on the CPU's side and have
-    /// not gone to the card's side yet.
-    dirty: Mutex<Vec<(usize, usize)>>,
-    /// The offsets that went from `dirty` to the card's side, each with the number of the send that took it
-    /// ([`card_dirty`]), kept until a fetch sent after it has been merged.
-    /// Locked inside `dirty`'s lock.
-    sent: Mutex<Vec<(usize, usize, u64)>>,
+    /// Dirty and recently sent CPU-side ranges with atomic fast-path flags.
+    ranges: DirtyState,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
 }
@@ -409,14 +475,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
         let ranges = shadow
             .card
             .as_ref()
-            .map(|c| {
-                let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = std::mem::take(&mut *dirty);
-                let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
-                sent.retain(|s| s.2 > fetched);
-                sent.extend(ranges.iter().map(|&(a, b)| (a, b, sent_as)));
-                ranges
-            })
+            .map(|c| c.ranges.take_for_send(sent_as, fetched))
             .unwrap_or_default();
         if !ranges.is_empty() {
             out.push((shadow, joined(ranges)));
@@ -3022,11 +3081,7 @@ impl Shadow {
         if from >= to {
             return;
         }
-        let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
-        match dirty.last_mut() {
-            Some(last) if from <= last.1 && to >= last.0 => *last = (last.0.min(from), last.1.max(to)),
-            _ => dirty.push((from, to)),
-        }
+        card.ranges.mark(from, to);
     }
 
     /// Of a copy in the card's memory: the CPU's side (PC memory), the
@@ -3167,16 +3222,7 @@ impl Shadow {
         let last = last_difference(gpu, held).unwrap_or(first);
         let (at, n) = (at + first, last + 1 - first);
         let (gpu, held) = (&gpu[first..=last], &mut held[first..=last]);
-        let skip: Vec<(usize, usize)> = {
-            let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
-            let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
-            dirty
-                .iter()
-                .copied()
-                .chain(sent.iter().filter(|s| s.2 > fetched_after).map(|s| (s.0, s.1)))
-                .filter(|&(a, b)| a < at + n && b > at)
-                .collect()
-        };
+        let skip = card.ranges.overlapping_skip(at, n, fetched_after);
         title.clear();
         title.resize(n, 0);
         let mapped = crate::host::read_into((start + at) as *const u8, title);
@@ -4570,8 +4616,7 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
             let card = Card {
                 staging: buffer,
                 before: Mutex::default(),
-                dirty: Mutex::default(),
-                sent: Mutex::default(),
+                ranges: DirtyState::default(),
                 size,
             };
             (on_card, Some(card))
@@ -4876,6 +4921,86 @@ mod changed_runs_tests {
                 }
             }
             assert_eq!(changed_runs(&a, &b), changed_runs_scalar(&a, &b));
+        }
+    }
+
+    #[test]
+    fn dirty_state_fast_path_pruning_and_concurrent_producers() {
+        use super::{Arc, AtomicBool, DirtyState, Ordering, joined};
+        let state = DirtyState::default();
+        assert!(!state.has_dirty.load(Ordering::Acquire));
+        assert_eq!(state.sent_oldest.load(Ordering::Acquire), u64::MAX);
+        assert!(state.take_for_send(1, 0).is_empty());
+
+        // Mark overlapping ranges -> coalesced and drained once, tracking `sent_oldest`.
+        state.mark(100, 200);
+        state.mark(150, 300);
+        assert!(state.has_dirty.load(Ordering::Acquire));
+        assert_eq!(state.take_for_send(5, 0), vec![(100, 300)]);
+        assert!(!state.has_dirty.load(Ordering::Acquire));
+        assert_eq!(state.sent_oldest.load(Ordering::Acquire), 5);
+        assert_eq!(state.overlapping_skip(120, 50, 4), vec![(100, 300)]);
+        assert!(state.overlapping_skip(120, 50, 5).is_empty());
+
+        // While fetched < 5 and clean, fast path returns empty without losing `sent`.
+        assert!(state.take_for_send(6, 4).is_empty());
+        assert_eq!(state.sent_oldest.load(Ordering::Acquire), 5);
+
+        // Once fetched >= 5, one pass prunes `sent` and resets `sent_oldest` to `u64::MAX`.
+        assert!(state.take_for_send(7, 5).is_empty());
+        assert_eq!(state.sent_oldest.load(Ordering::Acquire), u64::MAX);
+
+        // Non-relay mode (`sent_as == 0`, `fetched == 0`): prunes cleanly on next call.
+        state.mark(0, 64);
+        assert_eq!(state.take_for_send(0, 0), vec![(0, 64)]);
+        assert_eq!(state.sent_oldest.load(Ordering::Acquire), 0);
+        assert!(state.take_for_send(0, 0).is_empty());
+        assert_eq!(state.sent_oldest.load(Ordering::Acquire), u64::MAX);
+
+        // Concurrent producers + consumer: no marked byte may ever be lost.
+        let shared = Arc::new(DirtyState::default());
+        let done = Arc::new(AtomicBool::new(false));
+        let mut producers = Vec::new();
+        for t in 0..4usize {
+            let shared = shared.clone();
+            producers.push(std::thread::spawn(move || {
+                for i in 0..256usize {
+                    let base = (t * 256 + i) * 4;
+                    shared.mark(base, base + 2);
+                }
+            }));
+        }
+        let consumer_shared = shared.clone();
+        let consumer_done = done.clone();
+        let consumer = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let mut send = 1u64;
+            while !consumer_done.load(Ordering::Acquire) {
+                let got = consumer_shared.take_for_send(send, send.saturating_sub(1));
+                if !got.is_empty() {
+                    seen.extend(got);
+                    send += 1;
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+            seen.extend(consumer_shared.take_for_send(send, send));
+            seen
+        });
+        for p in producers {
+            p.join().unwrap();
+        }
+        done.store(true, Ordering::Release);
+        let collected = joined(consumer.join().unwrap());
+        for t in 0..4usize {
+            for i in 0..256usize {
+                let base = (t * 256 + i) * 4;
+                assert!(
+                    collected.iter().any(|&(a, b)| a <= base && b >= base + 2),
+                    "missing range [{base}, {})",
+                    base + 2
+                );
+            }
         }
     }
 }

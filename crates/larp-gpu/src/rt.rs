@@ -3481,6 +3481,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         })
         .sum();
     let mut passes = false;
+    let mut pre_synced = false;
     let mut written: Vec<ID3D12Resource> = Vec::new();
     if decoded > 0
         && let Some(out) = scratch_buffer(decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing decoded inputs")
@@ -3491,6 +3492,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // SAFETY: an open list; ensure any prior UAV writes to vertex/index
         // inputs are visible before DECODE / POSITIONS compute dispatches.
         unsafe { crate::barriers::resource_barrier_host(l, &[uav_barrier()]) };
+        pre_synced = true;
         if jobs.iter().any(|j| !j.decodes.is_empty()) {
             ready.decode.bind(l);
         }
@@ -3544,6 +3546,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // Top levels: the instances with host addresses, and each instance's copy in the top
     // level's instance array.
     let mut tables: Vec<(usize, ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>)> = Vec::new();
+    let mut instances_bound = false;
+    let mut seen_arrays: Vec<u64> = Vec::new();
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -3570,11 +3574,26 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
         // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
         unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
-        ready.copies.instances.bind(l);
+        if !instances_bound {
+            ready.copies.instances.bind(l);
+            instances_bound = true;
+        }
         l.hold(Box::new(array.clone()));
         #[cfg(feature = "diagnostics")]
         count_instances(&job.described, table, offsets);
         let array_gpu = ready.copies.gpu + array.at;
+        // Hoist the pre-INSTANCES barrier out of the loop: each TLAS writes its
+        // own fresh `out` scratch buffer and atomic `ready.counts`, and DECODE /
+        // POSITIONS write only their own fresh `decoded` buffer. Emit once before
+        // the first dispatch (unless already synced before DECODE), or again if a
+        // batch builds two TLASes targeting the same `array.at`.
+        if !pre_synced || seen_arrays.contains(&array.at) {
+            // SAFETY: an open list; the array may be written again in place after
+            // any prior dispatch on this list that read it.
+            unsafe { crate::barriers::resource_barrier_host(l, &[uav_barrier()]) };
+            pre_synced = true;
+        }
+        seen_arrays.push(array.at);
         // SAFETY: an open list, live buffers.
         unsafe {
             let constants = [job.count, (table.len() / 2) as u32, bias, 0];
@@ -3588,9 +3607,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 ready.counts.GetGPUVirtualAddress() + u64::from(larp_shader::emit::sites::RT_COUNTS) * 4,
             );
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
-            // The array may be written again in place: after any dispatch on this list that
-            // read it.
-            crate::barriers::resource_barrier_host(l, &[uav_barrier()]);
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
         l.keep(&ready.counts);
@@ -3599,6 +3615,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         tables.push((k, out.clone(), holds, ranges));
         written.push(out);
     }
+    let mut synced_for_builds = false;
     if !written.is_empty() {
         let mut barriers = vec![uav_barrier()];
         barriers.extend(written.iter().map(|w| {
@@ -3609,6 +3626,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         for w in &written {
             l.keep(w);
         }
+        synced_for_builds = true;
     }
     // The builds.
     let mut descs = Vec::new();
@@ -3873,13 +3891,19 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
     // One barrier for the builds and the copies of the positions: both read what shaders
     // wrote earlier on this list (skinned vertices), and a copy written again in place may
-    // have been read by a dispatch before it.
-    let mut before = vec![uav_barrier()];
+    // have been read by a dispatch before it. Skipped when the post-DECODE/INSTANCES
+    // `uav_barrier()` already ran on this list with zero intervening GPU commands.
+    let mut before = Vec::with_capacity(usize::from(!synced_for_builds) + usize::from(post.is_some()));
+    if !synced_for_builds {
+        before.push(uav_barrier());
+    }
     if let Some(p) = &post {
         before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
     }
-    // SAFETY: an open list; the post-build buffer is new, in the common state.
-    unsafe { crate::barriers::resource_barrier_host(l, &before) };
+    if !before.is_empty() {
+        // SAFETY: an open list; the post-build buffer is new, in the common state.
+        unsafe { crate::barriers::resource_barrier_host(l, &before) };
+    }
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
@@ -3947,18 +3971,17 @@ fn give_sizes(
     descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)],
 ) {
     if let Some(post) = post {
-        // SAFETY: an open list; the buffer was written by this list's builds.
+        // SAFETY: an open list; the buffer was written by this list's builds,
+        // and the post-build `uav_barrier()` already ran immediately before this.
         unsafe {
             crate::barriers::resource_barrier_host(
                 l,
-                &[
-                    transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                    uav_barrier(),
-                ],
+                &[transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)],
             );
         }
         l.keep(&post.resource);
     }
+    let mut copied = false;
     for (_, k, slot) in descs {
         let job = &jobs[*k];
         if job.posts.is_empty() {
@@ -4001,11 +4024,16 @@ fn give_sizes(
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
             // kept by its refresh).
             unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
+            copied = true;
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         }
     }
-    // SAFETY: an open list.
-    unsafe { crate::barriers::resource_barrier_host(l, &[uav_barrier()]) };
+    if copied {
+        // SAFETY: an open list; orders the post-build `CopyBufferRegion` writes above.
+        // Skipped when no copy ran because the post-build `uav_barrier()` already ran
+        // immediately before `give_sizes` with zero intervening GPU commands.
+        unsafe { crate::barriers::resource_barrier_host(l, &[uav_barrier()]) };
+    }
 }
 
 /// Thread groups a pass of ours dispatches at most in x; its threads step by the threads

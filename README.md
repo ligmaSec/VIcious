@@ -22,7 +22,7 @@ VIctory (Marvisak)  ──►  larp (cnf)  ──►  mythical - larp (this repo
 |---|---|
 | **Linux Launcher & Tooling** | [`start.sh`](start.sh) / [`launch-linux.sh`](launch-linux.sh) with [`options.ini.example`](options.ini.example), `--check-config`, `--rebuild`, Steam Game Mode support, optional GameMode/MangoHud, and a `probe` diagnostic runner. |
 | **AMD & NVIDIA on Linux** | Patched `vkd3d-proton` for Mesa RADV (Wave32 + typed-UAV coherence), RDNA 2 fixes, RDNA 3 `--fsr4-fg`, opt-in Strix Halo UMA, automatic NVIDIA NGX/`dxvk-nvapi` setup, and optional `build.sh` fetching for FSR, DLSS, Streamline, and `d3dcompiler_47.dll`. |
-| **Display & HDR10** | Native HDR10 (`WAYLAND=1` / DXGI) with live brightness controls and experimental RenoDX PsychoV; arbitrary/ultrawide resolutions, live FOV scaling, and 120 Hz pacing for the 40 FPS cap. |
+| **Display & HDR10** | Native HDR10 (`WAYLAND=1` / DXGI) with live brightness controls and experimental RenoDX PsychoV; arbitrary/ultrawide resolutions, live FOV scaling, and 120 Hz pacing for 30/40/60/90/120 FPS caps. |
 | **Input & Controllers** | Raw 1:1 mouse, live-editable KBM bindings, menu/map mouse, live button prompts (`auto` across Xbox, PlayStation, and keyboard/mouse, or pinned), and Linux/Wine direct-HID DualSense/DS4 support (adaptive triggers, PS5 R2 notch & rumble curve, light bar, USB haptics & speaker). |
 | **Audio, Camera & Stability** | Telephone band-pass DSP fix, phone-camera readback fix, automatic stale shader/pipeline cache pruning, and VRAM/memory stability fixes. |
 

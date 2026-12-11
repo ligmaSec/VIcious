@@ -51,6 +51,7 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -121,6 +122,10 @@ impl Kind {
         }
     }
 
+    fn is_card(self) -> bool {
+        matches!(self, Kind::Card | Kind::CardMedium | Kind::CardScratch | Kind::CardSmall)
+    }
+
     fn heap_size(self) -> u64 {
         match self {
             Kind::CardMedium => MEDIUM_HEAP,
@@ -153,17 +158,78 @@ impl Heap {
     }
 }
 
-#[derive(Default)]
+/// How long a pool skips new `CreateHeap` attempts after an allocation
+/// failure unless a heap of the same place is released sooner.
+const REFUSE_COOLDOWN: Duration = Duration::from_secs(5);
+
+/// Token identifying a `CreateHeap` attempt that passed [`Refusal::begin`].
+#[derive(Clone, Copy)]
+struct RefusalAttempt {
+    epoch: u64,
+    probe: bool,
+}
+
+struct Refusal {
+    until: Option<Instant>,
+    epoch: u64,
+    warned: bool,
+}
+
+impl Refusal {
+    const fn new() -> Self {
+        Self { until: None, epoch: 0, warned: false }
+    }
+
+    /// Atomically checks whether a `CreateHeap` attempt may proceed at `now`.
+    /// Returns `None` while backoff is active. When a prior cooldown has
+    /// elapsed, atomically claims the next [`REFUSE_COOLDOWN`] window so only
+    /// one caller probes `CreateHeap` at a time instead of letting concurrent
+    /// callers stampede `CreateHeap`, trim, or backoff.
+    fn begin(&mut self, now: Instant) -> Option<RefusalAttempt> {
+        match self.until {
+            None => Some(RefusalAttempt { epoch: self.epoch, probe: false }),
+            Some(until) if now < until => None,
+            Some(_) => {
+                self.until = Some(now + REFUSE_COOLDOWN);
+                Some(RefusalAttempt { epoch: self.epoch, probe: true })
+            }
+        }
+    }
+
+    /// Marks a `CreateHeap` failure for `attempt` at `now`; returns `true` the
+    /// first time so the caller logs once per pool kind.
+    ///
+    /// Failures from before a concurrent [`Refusal::clear`] are ignored, and
+    /// concurrent failures at the same epoch do not push an already-active
+    /// cooldown forward.
+    fn record(&mut self, attempt: RefusalAttempt, now: Instant) -> bool {
+        if attempt.epoch != self.epoch {
+            return false;
+        }
+        if attempt.probe || self.until.is_none_or(|until| now >= until) {
+            self.until = Some(now + REFUSE_COOLDOWN);
+        }
+        !std::mem::replace(&mut self.warned, true)
+    }
+
+    fn clear(&mut self) {
+        self.until = None;
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+}
+
 struct Pool {
     /// By number; `None`: released, the number free for the next heap made.
     heaps: Vec<Option<Heap>>,
-    /// Said once: no more heaps of this kind can be made.
-    refused: bool,
+    /// Backoff after a failed `CreateHeap`, cleared when a heap is released
+    /// or once [`REFUSE_COOLDOWN`] elapses.
+    refusal: Refusal,
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; KINDS]> = Mutex::new([const { Pool { heaps: Vec::new(), refused: false } }; KINDS]);
+static POOLS: Mutex<[Pool; KINDS]> =
+    Mutex::new([const { Pool { heaps: Vec::new(), refusal: Refusal::new() } }; KINDS]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
@@ -198,7 +264,7 @@ pub(crate) fn census() -> String {
 /// that empties goes by the rule for empty heaps, as any other.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
-    {
+    let mut attempt = {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
         let fullest = pool
@@ -221,10 +287,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             h.free_bytes -= len;
             return Some((h.heap.clone(), i, at));
         }
-        if pool.refused {
-            return None;
-        }
-    }
+        pool.refusal.begin(Instant::now())?
+    };
     let heap_size = kind.heap_size();
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: heap_size,
@@ -244,15 +308,26 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
-    let mut heap: Option<ID3D12Heap> = None;
-    // SAFETY: plain creation.
-    let made = unsafe { device.CreateHeap(&desc, &mut heap) };
-    let Some(heap) = made.ok().and(heap) else {
+    let create = || {
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        unsafe { device.CreateHeap(&desc, &mut heap) }.ok().and(heap)
+    };
+    let heap = create().or_else(|| {
+        if !kind.is_card() || trim_empty_card() == 0 {
+            return None;
+        }
+        attempt = pools()[kind as usize].refusal.begin(Instant::now())?;
+        create()
+    });
+    let Some(heap) = heap else {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
-        if !pool.refused {
-            pool.refused = true;
-            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+        if pool.refusal.record(attempt, Instant::now()) {
+            tracing::warn!(
+                kind = kind as usize,
+                "no heap for placed buffers: backing off new heaps until memory is freed or cooldown elapses (said once)"
+            );
         }
         return None;
     };
@@ -266,6 +341,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let made = Heap { heap: heap.clone(), size: heap_size, free, free_bytes: heap_size - len };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
+    pool.refusal.clear();
     let number = match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
             pool.heaps[i] = Some(made);
@@ -283,6 +359,51 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
 fn give(kind: Kind, heap: usize, at: u64, len: u64) {
     put_back(kind, heap, at, len);
     COUNT[1].fetch_add(1, Ordering::Relaxed);
+}
+
+fn clear_refusal(place: crate::hostmem::Place) {
+    let mut pools = pools();
+    for k in ALL {
+        if k.place() == place {
+            pools[k as usize].refusal.clear();
+        }
+    }
+}
+
+/// Releases every completely empty card-memory spare heap across all card
+/// pools (dropping the host `ID3D12Heap`s outside the `POOLS` lock) and clears
+/// any active refusal backoff on card pools once those heaps are dropped.
+/// Safe because `Heap::empty()` holds only once every placed buffer and mapped
+/// tile piece has been returned after its GPU work finished.
+pub(crate) fn trim_empty_card() -> usize {
+    let released = {
+        let mut pools = pools();
+        let mut out = Vec::new();
+        for kind in ALL {
+            if !kind.is_card() {
+                continue;
+            }
+            let pool = &mut pools[kind as usize];
+            for slot in &mut pool.heaps {
+                if slot.as_ref().is_some_and(Heap::empty)
+                    && let Some(h) = slot.take()
+                {
+                    out.push((kind, h));
+                }
+            }
+        }
+        out
+    };
+    let count = released.len();
+    for (kind, h) in released {
+        crate::hostmem::heap_of_pieces_gone(kind.place(), h.size);
+        COUNT[3].fetch_add(1, Ordering::Relaxed);
+        drop(h);
+    }
+    if count > 0 {
+        clear_refusal(crate::hostmem::Place::Card);
+    }
+    count
 }
 
 /// A piece free again: joined with the free pieces beside it. A heap it
@@ -306,7 +427,8 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
-        let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
+        let other_empty =
+            || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
         if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
             pool.heaps[heap].take()
         } else {
@@ -318,6 +440,7 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
         crate::hostmem::heap_of_pieces_gone(kind.place(), h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
+        clear_refusal(kind.place());
     }
 }
 
@@ -519,4 +642,69 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refusal_backoff_expires_and_clears_while_warning_once() {
+        let mut r = Refusal::new();
+        let t0 = Instant::now();
+        let a0 = r.begin(t0).expect("initial attempt allowed");
+        assert!(r.record(a0, t0));
+        assert!(r.begin(t0).is_none());
+        assert!(r.begin(t0 + REFUSE_COOLDOWN - Duration::from_millis(1)).is_none());
+
+        // Cooldown expiry grants exactly one probe and immediately re-arms
+        // the window for concurrent callers.
+        let t1 = t0 + REFUSE_COOLDOWN;
+        let a1 = r.begin(t1).expect("probe after cooldown");
+        assert!(a1.probe);
+        assert!(r.begin(t1).is_none(), "second caller must not double-probe");
+
+        // Second refusal does not re-warn, and `clear()` lifts backoff early.
+        let t2 = t1 + Duration::from_secs(1);
+        assert!(!r.record(a1, t2));
+        assert!(r.begin(t2).is_none());
+        r.clear();
+        assert!(r.begin(t2).is_some());
+
+        // Stale failure from before `clear()` must not re-arm backoff.
+        assert!(!r.record(a1, t2));
+        assert!(r.begin(t2).is_some());
+    }
+
+    #[test]
+    fn only_one_racing_caller_claims_expired_cooldown_window() {
+        let refusal = Mutex::new(Refusal::new());
+        let t0 = Instant::now();
+        {
+            let mut r = refusal.lock().unwrap();
+            let a = r.begin(t0).unwrap();
+            assert!(r.record(a, t0));
+        }
+        let t_retry = t0 + REFUSE_COOLDOWN;
+        let barrier = std::sync::Barrier::new(8);
+        let winners: usize = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        refusal.lock().unwrap().begin(t_retry).is_some()
+                    })
+                })
+                .collect();
+            workers.into_iter().map(|w| usize::from(w.join().unwrap())).sum()
+        });
+        assert_eq!(winners, 1);
+    }
+
+    #[test]
+    fn card_kinds_match_card_place() {
+        for kind in ALL {
+            assert_eq!(kind.is_card(), kind.place() == crate::hostmem::Place::Card);
+        }
+    }
 }
