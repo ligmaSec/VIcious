@@ -51,8 +51,34 @@ const MOTION_VECTORS_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
 const HIGH_DYNAMIC_RANGE: u32 = 1 << 5;
 
+/// `FfxApiDispatchFrameGenerationFlags`: the debug marks
+/// (`FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_*`) and
 /// `FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY`.
+const DRAW_DEBUG_TEAR_LINES: u32 = 1 << 0;
+const DRAW_DEBUG_RESET_INDICATORS: u32 = 1 << 1;
+const DRAW_DEBUG_VIEW: u32 = 1 << 2;
 const NO_SWAP_CHAIN: u32 = 1 << 3;
+const DRAW_DEBUG_PACING_LINES: u32 = 1 << 4;
+
+/// The flags of a frame's configuration and of its preparation: off the
+/// swap chain unless AMD's presents (`proxy`), and the debug marks
+/// `LARP_FSR_DEBUG` asks for ([`ffx::debug_marks`]). The pacing lines are
+/// drawn by AMD's swap chain as it presents, so they are asked for only
+/// under it.
+fn frame_flags(proxy: bool, marks: ffx::DebugMarks) -> u32 {
+    let mut flags = if proxy { 0 } else { NO_SWAP_CHAIN };
+    for (on, flag) in [
+        (marks.tear, DRAW_DEBUG_TEAR_LINES),
+        (marks.reset, DRAW_DEBUG_RESET_INDICATORS),
+        (marks.view, DRAW_DEBUG_VIEW),
+        (marks.pacing && proxy, DRAW_DEBUG_PACING_LINES),
+    ] {
+        if on {
+            flags |= flag;
+        }
+    }
+    flags
+}
 
 /// The frame-generation API level used by these descriptions (4.0.1).
 /// PrepareV2 and the direct-generation descriptions used here are available
@@ -788,7 +814,7 @@ impl Context {
         // the context goes onto it, with the callback that records the
         // generation, and only the configuration and preparation are ours.
         let onto = proxy();
-        let own_flags = if onto { 0 } else { NO_SWAP_CHAIN };
+        let own_flags = frame_flags(onto, ffx::debug_marks());
         let configure = Configure {
             header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
             swap_chain: f.swap_chain,
@@ -946,6 +972,28 @@ mod tests {
             assert_eq!(order(6, 3, last), [0, 1, 2, 3, 4, 5], "{last}");
         }
         assert_eq!(order(6, 3, usize::MAX), [0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn a_frames_flags_are_the_swap_chains_and_the_debug_marks_asked() {
+        let none = ffx::DebugMarks::default();
+        // No mark asked: as before, off the swap chain unless AMD's presents.
+        assert_eq!(frame_flags(false, none), NO_SWAP_CHAIN);
+        assert_eq!(frame_flags(true, none), 0);
+        // Each mark is its bit of the header's.
+        let one = |list: &str, proxy: bool| frame_flags(proxy, ffx::DebugMarks::parse(list).0);
+        assert_eq!(one("tear", false), NO_SWAP_CHAIN | 1);
+        assert_eq!(one("reset", false), NO_SWAP_CHAIN | 2);
+        assert_eq!(one("view", false), NO_SWAP_CHAIN | 4);
+        assert_eq!(one("tear,reset,view", false), 0xf);
+        assert_eq!(one("tear,reset,view", true), 0x7);
+        // The pacing lines are AMD's swap chain's: only under it.
+        assert_eq!(one("pacing", false), NO_SWAP_CHAIN);
+        assert_eq!(one("pacing", true), 0x10);
+        assert_eq!(one("tear,reset,view,pacing", false), 0xf);
+        assert_eq!(one("tear,reset,view,pacing", true), 0x17);
+        // A word that names no mark sets nothing.
+        assert_eq!(one("lines,tear", false), NO_SWAP_CHAIN | 1);
     }
 
     #[test]

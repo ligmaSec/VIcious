@@ -382,6 +382,59 @@ pub(crate) fn pinned(text: Option<&str>, offered: &[(u64, String)]) -> Result<Op
     }
 }
 
+/// `LARP_FSR_DEBUG`: the debug marks FSR is asked to draw, a list of words
+/// with commas between them. Of FSR frame generation (`crate::fsrfg`):
+/// `tear` its tear lines, `reset` its reset indicators, `view` its debug
+/// view, `pacing` its pacing lines (drawn by AMD's swap chain, so only
+/// under `LARP_FSR_FG_PROXY=1`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct DebugMarks {
+    pub tear: bool,
+    pub reset: bool,
+    pub view: bool,
+    pub pacing: bool,
+}
+
+impl DebugMarks {
+    /// The marks a list names (any case, spaces around the words), and
+    /// the words of it that name none, which are left out.
+    pub(crate) fn parse(list: &str) -> (DebugMarks, Vec<String>) {
+        let mut marks = DebugMarks::default();
+        let mut unknown = Vec::new();
+        for word in list.split(',').map(str::trim).filter(|w| !w.is_empty()) {
+            match word.to_ascii_lowercase().as_str() {
+                "tear" => marks.tear = true,
+                "reset" => marks.reset = true,
+                "view" => marks.view = true,
+                "pacing" => marks.pacing = true,
+                _ => unknown.push(word.to_owned()),
+            }
+        }
+        (marks, unknown)
+    }
+}
+
+/// The debug marks `LARP_FSR_DEBUG` asks for; none when it is unset. Read
+/// once, at the first ask: the words that name no mark are said then, in
+/// one line.
+pub(crate) fn debug_marks() -> DebugMarks {
+    static MARKS: OnceLock<DebugMarks> = OnceLock::new();
+    *MARKS.get_or_init(|| {
+        let Ok(list) = std::env::var("LARP_FSR_DEBUG") else { return DebugMarks::default() };
+        let (marks, unknown) = DebugMarks::parse(&list);
+        if !unknown.is_empty() {
+            tracing::warn!(
+                "FSR: LARP_FSR_DEBUG names no debug mark by {}; left out (the marks: tear, reset, view, pacing)",
+                unknown.join(", ")
+            );
+        }
+        if marks != DebugMarks::default() {
+            tracing::info!(?marks, "FSR: LARP_FSR_DEBUG asks for debug marks");
+        }
+        marks
+    })
+}
+
 /// The setting that has Proton's AMD driver shim (`amdxc64.dll`) report
 /// FP8 matrix work on RDNA3, emulated: `DXIL_SPIRV_CONFIG=wmma_rdna3_workaround`.
 const FP8_EMULATION: (&std::ffi::CStr, &std::ffi::CStr) = (c"DXIL_SPIRV_CONFIG", c"wmma_rdna3_workaround");
@@ -543,6 +596,25 @@ mod tests {
             "4.1.2 (id 0x123456789abcdef0), 4.1.2 (id 0xfedcba987654321), 3.1.6 (id 0x2a)"
         );
         assert_eq!(listed(&[]), "none");
+    }
+
+    #[test]
+    fn the_debug_marks_are_the_words_of_the_list_and_the_rest_is_named() {
+        assert_eq!(DebugMarks::parse(""), (DebugMarks::default(), vec![]));
+        assert_eq!(DebugMarks::parse(" , ,"), (DebugMarks::default(), vec![]));
+        let only = |list: &str| DebugMarks::parse(list).0;
+        assert_eq!(only("tear"), DebugMarks { tear: true, ..Default::default() });
+        assert_eq!(only("reset"), DebugMarks { reset: true, ..Default::default() });
+        assert_eq!(only("view"), DebugMarks { view: true, ..Default::default() });
+        assert_eq!(only("pacing"), DebugMarks { pacing: true, ..Default::default() });
+        let all = DebugMarks { tear: true, reset: true, view: true, pacing: true };
+        assert_eq!(DebugMarks::parse("tear,reset,view,pacing"), (all, vec![]));
+        assert_eq!(DebugMarks::parse(" Tear , RESET,view ,pacing,tear"), (all, vec![]));
+        // Words that name no mark are given back, as written, and the rest
+        // of the list still counts.
+        let (marks, unknown) = DebugMarks::parse("tear, lines ,1,view,Everything");
+        assert_eq!(marks, DebugMarks { tear: true, view: true, ..Default::default() });
+        assert_eq!(unknown, ["lines", "1", "Everything"]);
     }
 
     #[test]
