@@ -1559,8 +1559,11 @@ impl HostHeap {
         let stride = view.and_then(view_stride);
         // The stride, and in the bits above `VIEW_STRIDE_BITS` whether the
         // view is a typed one of an integer format (its d16 accesses move
-        // bits); readers of the stride mask them off.
-        let kind = view.map_or(0, view_kind);
+        // bits) or a constant view; readers of the stride mask them off.
+        let kind = match view {
+            Some(View::Constant(..)) => larp_shader::emit::VIEW_CONSTANT,
+            _ => view.map_or(0, view_kind),
+        };
         if let Some((_, _, data)) = &self.strides
             && index < larp_shader::emit::SLOT_STRIDES_COUNT
         {

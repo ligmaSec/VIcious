@@ -38,6 +38,11 @@ pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
+/// The whole [`SLOT_STRIDES`] dword of a constant buffer view. A shader
+/// reads a slot of stride 0 as a constant buffer only where its dword is
+/// this: another view's descriptor read so (a texture's, on AMD) is no
+/// buffer descriptor, and its bytes can name address 0.
+pub const VIEW_CONSTANT: u32 = VIEW_INTEGER;
 
 /// The root SRV `t<SLOT_SHIFTS>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads a buffer through a descriptor from a table or the view heap: a raw
