@@ -388,14 +388,32 @@ impl Drop for WithoutFp8Emulation {
 
 /// The version a made context runs, as the runtime names it.
 pub fn provider(context: &mut Context) -> Option<String> {
+    provider_id(context).map(|(_, name)| name)
+}
+
+/// The provider a made context runs: its id, as [`versions`] lists it, and
+/// the version the runtime names it by. Two providers can share a name (two
+/// upscalers are "4.1.2"); the id tells them apart.
+pub fn provider_id(context: &mut Context) -> Option<(u64, String)> {
     let api = api()?;
     let mut q = ProviderVersion { header: Header::new(QUERY_GET_PROVIDER_VERSION), id: 0, name: std::ptr::null() };
-    // SAFETY: a context the runtime made; it writes the name's pointer.
+    // SAFETY: a context the runtime made; it writes the id and the name's
+    // pointer.
     if unsafe { (api.query)(context, &mut q.header) } != OK || q.name.is_null() {
         return None;
     }
     // SAFETY: a terminated string the runtime keeps.
-    Some(unsafe { std::ffi::CStr::from_ptr(q.name.cast()) }.to_string_lossy().into_owned())
+    Some((q.id, unsafe { std::ffi::CStr::from_ptr(q.name.cast()) }.to_string_lossy().into_owned()))
+}
+
+/// The versions of a list as the log names them, each with its provider's
+/// id, in the list's order: "4.1.2 (id 0x1a), 3.1.6 (id 0x2b)"; "none" for
+/// an empty list.
+fn listed(versions: &[(u64, String)]) -> String {
+    if versions.is_empty() {
+        return "none".to_owned();
+    }
+    versions.iter().map(|(id, name)| format!("{name} (id {id:#x})")).collect::<Vec<_>>().join(", ")
 }
 
 /// Loads the runtime from `LARP_FSR_PATH` once the host device is made.
@@ -440,11 +458,28 @@ fn load() -> Result<String, String> {
         }
     };
     let _ = API.set(api);
-    let names = |kind| {
-        let v: Vec<String> = versions(kind).into_iter().map(|(_, name)| name).collect();
-        if v.is_empty() { "none".to_owned() } else { v.join(", ") }
-    };
-    let upscaler = names(CREATE_UPSCALE);
-    let framegeneration = names(CREATE_FRAMEGENERATION);
+    let upscaler = listed(&versions(CREATE_UPSCALE));
+    let framegeneration = listed(&versions(CREATE_FRAMEGENERATION));
     Ok(format!("FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_are_listed_with_their_ids() {
+        // Two upscalers of one name, as the runtime lists them on an FSR 4
+        // card: only the id tells them apart.
+        let offered = [
+            (0x1234_5678_9abc_def0, "4.1.2".to_owned()),
+            (0x0fed_cba9_8765_4321, "4.1.2".to_owned()),
+            (0x2a, "3.1.6".to_owned()),
+        ];
+        assert_eq!(
+            listed(&offered),
+            "4.1.2 (id 0x123456789abcdef0), 4.1.2 (id 0xfedcba987654321), 3.1.6 (id 0x2a)"
+        );
+        assert_eq!(listed(&[]), "none");
+    }
 }

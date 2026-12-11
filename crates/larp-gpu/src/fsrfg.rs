@@ -577,8 +577,10 @@ pub(crate) struct Context {
     configured_onto: AtomicUsize,
     /// The number of the next frame given to it.
     next: AtomicU64,
-    /// The version the runtime runs for it, as it names it.
+    /// The version the runtime runs for it, as it names it, and that
+    /// provider's id (0: not said).
     pub(crate) provider: String,
+    pub(crate) provider_id: u64,
     /// The card memory it took, in bytes (0: not said).
     pub(crate) memory: u64,
 }
@@ -701,12 +703,12 @@ impl Context {
         let Some(mut handle) = made else {
             return Err(format!("the context could not be made ({})", failed.join("; ")));
         };
-        let provider = ffx::provider(&mut handle).unwrap_or_else(|| "?".to_owned());
+        let (provider_id, provider) = ffx::provider_id(&mut handle).unwrap_or_else(|| (0, "?".to_owned()));
         let mut usage = MemoryUsage::default();
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
         // SAFETY: a context the runtime made; it writes the usage.
         let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
-        Ok(Context { handle, configured_onto: AtomicUsize::new(0), next: AtomicU64::new(0), provider, memory })
+        Ok(Context { handle, configured_onto: AtomicUsize::new(0), next: AtomicU64::new(0), provider, provider_id, memory })
     }
 
     /// Records the generation of the frame before `f`'s picture on `list`;

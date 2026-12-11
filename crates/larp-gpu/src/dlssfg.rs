@@ -1764,6 +1764,7 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Result<Feature,
         render = format_args!("{}x{}", render[0], render[1]),
         flags = format_args!("{:#x}", made.flags),
         version = %context.provider,
+        id = format_args!("{:#x}", context.provider_id),
         card_memory_mb = context.memory / (1 << 20),
         "FSR frame generation: context made"
     );
