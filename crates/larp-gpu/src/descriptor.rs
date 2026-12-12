@@ -81,6 +81,20 @@ impl Heap {
         self.desc.kind == SAMPLERS
     }
 
+    /// Whether this heap is a shader-visible view/sampler heap whose host
+    /// descriptor heap has not been materialized yet.
+    pub(crate) fn host_pending_init(&self) -> bool {
+        self.host.get().is_none()
+            && self.desc.flags & SHADER_VISIBLE != 0
+            && matches!(self.desc.kind, VIEWS_KIND | SAMPLERS)
+    }
+
+    /// The host heap if it has already been materialized (never allocates or
+    /// initializes the `OnceLock`).
+    pub(crate) fn host_if_ready(&self) -> Option<&host::HostHeap> {
+        self.host.get()?.as_deref()
+    }
+
     /// The host heap, made on first use from what the title wrote so far.
     /// Made late because a host view heap the size of the title's
     /// costs over 100 MB of commit, which its boot needs for its page pool.

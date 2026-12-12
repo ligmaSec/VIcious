@@ -318,6 +318,167 @@ impl crate::host::Reuse for Views {
     }
 }
 
+/// `LARP_HEAPS_EARLY` (default on): bind the title's descriptor heaps on the
+/// host command list when the title sets them (`SetDescriptorHeaps`) and when
+/// a host list takes over title state (`State::set_again`), rather than
+/// deferring until the next draw or dispatch. Under `vkd3d-proton`, clears,
+/// resolves, and meta copies recorded before the first draw then see the
+/// descriptor heaps already bound instead of falling back to the legacy
+/// layout and invalidating heaps. Set `LARP_HEAPS_EARLY=0` (or `off`,
+/// `false`, `no`) to defer binding until draw/dispatch.
+///
+/// Adapted from VictoryArch `VA-2.0.4-P` (`9aaef24`, GPL-3.0-or-later) while
+/// preserving `sampler_lists_wanted()` / `lists_heap()` invariants.
+fn heaps_early_from(value: Option<&str>) -> bool {
+    let Some(v) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    !(v == "0"
+        || v.eq_ignore_ascii_case("off")
+        || v.eq_ignore_ascii_case("false")
+        || v.eq_ignore_ascii_case("no"))
+}
+
+pub(crate) fn heaps_early() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("LARP_HEAPS_EARLY").ok();
+        let on = heaps_early_from(raw.as_deref());
+        if !on {
+            tracing::info!("LARP_HEAPS_EARLY=0: deferring descriptor heap binds until draw/dispatch");
+        }
+        on
+    })
+}
+
+/// Whether `bind_heaps` must call `SetDescriptorHeaps` given the host list's
+/// currently bound heaps (`host_heaps`), the title's active heaps (`heaps`),
+/// and whether static sampler lists are wanted (`wanted`).
+fn should_bind_heaps(host_heaps: Option<[usize; 2]>, heaps: [usize; 2], wanted: bool) -> bool {
+    host_heaps.or((!wanted).then_some([0; 2])) != Some(heaps)
+}
+
+/// Whether early heap binding should call `SetDescriptorHeaps` now: requires
+/// either non-empty title heaps or previously bound heaps on this host list
+/// (so copy lists and lists where the title has not bound heaps never get a
+/// spurious `lists_heap()`-only bind).
+fn should_bind_heaps_early(host_heaps: Option<[usize; 2]>, heaps: [usize; 2], wanted: bool) -> bool {
+    (heaps != [0; 2] || host_heaps.is_some()) && should_bind_heaps(host_heaps, heaps, wanted)
+}
+
+#[cfg(test)]
+#[test]
+fn heaps_early_flag_and_bind_predicates() {
+    assert!(heaps_early_from(None));
+    assert!(heaps_early_from(Some("")));
+    assert!(heaps_early_from(Some("1")));
+    assert!(heaps_early_from(Some("true")));
+    assert!(!heaps_early_from(Some("0")));
+    assert!(!heaps_early_from(Some(" off ")));
+    assert!(!heaps_early_from(Some("FALSE")));
+    assert!(!heaps_early_from(Some("No")));
+
+    // Empty title heaps on a fresh list: never bind early (copy-list & RDNA 3 safe);
+    // draw-time `bind()` still binds `lists_heap()` only when `wanted`.
+    assert!(!should_bind_heaps(None, [0, 0], false));
+    assert!(should_bind_heaps(None, [0, 0], true));
+    assert!(!should_bind_heaps_early(None, [0, 0], false));
+    assert!(!should_bind_heaps_early(None, [0, 0], true));
+
+    // Non-empty title heaps bind immediately on first set and skip identical rebinds.
+    assert!(should_bind_heaps_early(None, [0x100, 0], false));
+    assert!(should_bind_heaps_early(None, [0x100, 0], true));
+    assert!(!should_bind_heaps(Some([0x100, 0]), [0x100, 0], false));
+    assert!(!should_bind_heaps(Some([0x100, 0]), [0x100, 0], true));
+    assert!(!should_bind_heaps_early(Some([0x100, 0]), [0x100, 0], false));
+    assert!(!should_bind_heaps_early(Some([0x100, 0]), [0x100, 0], true));
+
+    // Changing heaps or clearing previously bound heaps binds immediately.
+    assert!(should_bind_heaps_early(Some([0x100, 0]), [0x200, 0], false));
+    assert!(should_bind_heaps_early(Some([0x100, 0]), [0, 0], false));
+    assert!(should_bind_heaps_early(Some([0x100, 0]), [0, 0], true));
+    assert!(!should_bind_heaps_early(Some([0, 0]), [0, 0], false));
+    assert!(!should_bind_heaps_early(Some([0, 0]), [0, 0], true));
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires D3D12; a real shader-visible heap, no title"]
+fn heaps_bound_early_are_kept_and_not_bound_again() {
+    let mut list = crate::host::host().unwrap().new_list().unwrap();
+    list.mark_title();
+    let heap = crate::descriptor::test_view_heap();
+    let mut state = Box::<State>::default();
+    state.bind_heaps_early(&list);
+    assert_eq!(state.host_heaps, None);
+    assert!(list.untouched());
+    assert!(list.idle_for_test());
+
+    // Materialize the heap first (simulating post-first-draw steady state).
+    let host_heap = heap.host().unwrap();
+    state.set_heaps(&[std::ptr::from_ref(heap.as_ref()).cast()]);
+    state.host_roots = [1, 1];
+    state.bind_heaps_early(&list);
+    assert_eq!(state.host_heaps, Some(state.heaps));
+    assert_eq!(state.host_roots, [0; 2], "root signatures follow the heaps");
+    assert!(list.kept_for_test(&host_heap.heap));
+    // Heap-only binding must leave the list untouched and idle for
+    // wait coalescing and `LARP_OPT_SKIP_UNTOUCHED_LISTS`.
+    assert!(list.untouched());
+    assert!(list.idle_for_test());
+
+    // Rebinding the same heaps is a no-op and preserves host_roots.
+    state.host_roots = [1, 1];
+    state.bind_heaps_early(&list);
+    assert_eq!(state.host_roots, [1, 1]);
+
+    // Replaying inherited heaps onto a fresh list also keeps it untouched/idle.
+    let mut replayed = crate::host::host().unwrap().new_list().unwrap();
+    replayed.mark_title();
+    state.replay(&replayed);
+    assert!(replayed.untouched());
+    assert!(replayed.idle_for_test());
+    if heaps_early() {
+        assert_eq!(state.host_heaps, Some(state.heaps));
+        assert!(replayed.kept_for_test(&host_heap.heap));
+    }
+
+    replayed.close();
+    replayed.release();
+    list.close();
+    list.release();
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires D3D12; two real shader-visible heaps, no title"]
+fn heaps_early_preserves_lazy_init_order_for_two_heaps() {
+    let list = crate::host::host().unwrap().new_list().unwrap();
+    let heap_a = crate::descriptor::test_view_heap();
+    let heap_b = crate::descriptor::test_view_heap();
+    let mut state = Box::<State>::default();
+
+    // SetDescriptorHeaps(A) -> SetDescriptorHeaps(B) before any draw must not
+    // materialize either heap early.
+    state.on_set_heaps(&list, &[std::ptr::from_ref(heap_a.as_ref()).cast()]);
+    assert!(heap_a.host_if_ready().is_none());
+    assert_eq!(state.host_heaps, None);
+
+    state.on_set_heaps(&list, &[std::ptr::from_ref(heap_b.as_ref()).cast()]);
+    assert!(heap_a.host_if_ready().is_none());
+    assert!(heap_b.host_if_ready().is_none());
+    assert_eq!(state.host_heaps, None);
+
+    // Draw-time bind materializes B only, leaving A uninitialized.
+    state.bind_heaps(&list);
+    assert!(heap_a.host_if_ready().is_none());
+    assert!(heap_b.host_if_ready().is_some());
+    assert_eq!(state.host_heaps, Some(state.heaps));
+
+    list.close();
+    list.release();
+}
+
 #[cfg(test)]
 #[test]
 #[ignore = "requires D3D12; two real shader-visible heaps, no title"]
@@ -2508,6 +2669,89 @@ impl State {
         }
     }
 
+    /// Sets the title's descriptor heaps (`self.heaps`) on `list` when they
+    /// differ from `self.host_heaps`, preserving `sampler_lists_wanted()` /
+    /// `lists_heap()` semantics. Root signatures are cleared whenever
+    /// `SetDescriptorHeaps` runs because root signatures with directly indexed
+    /// heaps must follow it.
+    pub(crate) fn bind_heaps(&mut self, list: &HostList) {
+        // Without the static sampler lists (no_descriptor_heap) the heaps are
+        // set as before them: the title's only, and none after a reset until it
+        // binds some. Nothing reads our lists heap there, and binding it was
+        // followed by an RDNA 3 page fault (SQC data, 0x30000) 20-30 min in.
+        let wanted = crate::descriptor::host::sampler_lists_wanted();
+        if !should_bind_heaps(self.host_heaps, self.heaps, wanted) {
+            return;
+        }
+        self.bind_heaps_inner(list, wanted, true);
+    }
+
+    fn bind_heaps_inner(&mut self, list: &HostList, wanted: bool, allow_init: bool) {
+        let mut hosts: Vec<&crate::descriptor::host::HostHeap> = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .filter_map(|&h| {
+                let heap = crate::descriptor::heap(h as This);
+                if allow_init { heap.host() } else { heap.host_if_ready() }
+            })
+            .collect();
+        // Static samplers are read from the bound sampler heap's lists
+        // (`Stage::sampler_table`): ours where the title binds none.
+        if wanted
+            && !hosts.iter().any(|h| h.samplers())
+            && let Some(lists) = crate::descriptor::host::lists_heap()
+        {
+            hosts.push(lists);
+        }
+        let heaps: Vec<Option<ID3D12DescriptorHeap>> = hosts.iter().map(|h| Some(h.heap.clone())).collect();
+        // Keep bound heaps alive for the list without counting state-only
+        // binding as executable GPU work in `untouched()` / `idle()`.
+        heaps.iter().flatten().for_each(|h| list.keep_state(h));
+        // SAFETY: an open list and shader-visible heaps.
+        unsafe { list.list.SetDescriptorHeaps(&heaps) };
+        self.host_heaps = Some(self.heaps);
+        self.host_roots = [0; 2];
+    }
+
+    /// Early-bind variant called from `SetDescriptorHeaps` and
+    /// `State::set_again` when `LARP_HEAPS_EARLY` is active.
+    ///
+    /// Preserves lazy [`crate::descriptor::Heap::host`] creation: if any
+    /// shader-visible title heap in `self.heaps` has not yet materialized its
+    /// host heap, early binding skips without touching `self.host_heaps`,
+    /// leaving allocation and binding to draw/dispatch time (`State::bind`).
+    pub(crate) fn bind_heaps_early(&mut self, list: &HostList) {
+        let wanted = crate::descriptor::host::sampler_lists_wanted();
+        if !should_bind_heaps_early(self.host_heaps, self.heaps, wanted) {
+            return;
+        }
+        if self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .any(|&h| crate::descriptor::heap(h as This).host_pending_init())
+        {
+            return;
+        }
+        self.bind_heaps_inner(list, wanted, false);
+    }
+
+    /// Handles `ID3D12GraphicsCommandList::SetDescriptorHeaps`: updates
+    /// `self.heaps` and, when `LARP_HEAPS_EARLY` is active, binds them on
+    /// `list` immediately (restoring title state first if an internal
+    /// depth-twin pass left its own state on `list`).
+    pub(crate) fn on_set_heaps(&mut self, list: &HostList, heaps: &[This]) {
+        self.set_heaps(heaps);
+        if heaps_early() {
+            if list.pass_state_left() {
+                self.set_again(list);
+            } else {
+                self.bind_heaps_early(list);
+            }
+        }
+    }
+
     fn roots(&mut self, compute: bool) -> &mut Vec<Root> {
         if compute {
             &mut self.compute
@@ -2777,12 +3021,14 @@ impl State {
     /// `list` is a new host list that continues the title's list (it was
     /// cut at a wait for a memory value, `crate::list::cut`): a new host
     /// list has nothing set, so what the title set so far is set again.
-    /// The pipeline, the root signatures and the heaps are set by the next
-    /// draw or dispatch (`bind`, which is told here that the host list has
-    /// none); root arguments, vertex and index buffers are set by every
-    /// draw anyway. The dynamic descriptor slots and the lists that name
-    /// them stay: the parts before the cut have not run yet, and they are
-    /// given back when the title's list has run or is reset.
+    /// The pipeline and root signatures (and heaps when `LARP_HEAPS_EARLY=0`
+    /// or not yet materialized) are set by the next draw or dispatch (`bind`,
+    /// which is told here that the host list has none); already-materialized
+    /// heaps are bound immediately when `LARP_HEAPS_EARLY` is enabled; root
+    /// arguments, vertex and index buffers are set by every draw anyway. The
+    /// dynamic descriptor slots and the lists that name them stay: the parts
+    /// before the cut have not run yet, and they are given back when the
+    /// title's list has run or is reset.
     pub(crate) fn replay(&mut self, list: &HostList) {
         crate::cardzones::own(list, crate::cardzones::START);
         self.part += 1;
@@ -2794,18 +3040,24 @@ impl State {
 
     /// Something not of ours recorded into `list` and left it in a state of
     /// its own (NGX, `crate::dlss`): as for a new list ([`Self::replay`]),
-    /// the next draw or dispatch sets the heaps, root signatures and
-    /// pipeline, and the fixed-function state the title set is set again.
+    /// the next draw or dispatch sets root signatures and pipeline (and heaps
+    /// when `LARP_HEAPS_EARLY=0` or not yet materialized), while
+    /// already-materialized heaps (when `LARP_HEAPS_EARLY` is enabled) and the
+    /// fixed-function state the title set are set again immediately.
     pub(crate) fn after_foreign(&mut self, list: &HostList) {
         self.set_again(list);
     }
 
-    /// The host list has none of the state the title set: the pipeline, root
-    /// signatures and heaps are set by the next bind, the rest here.
+    /// The host list has none of the state the title set: the pipeline and
+    /// root signatures (and heaps when `LARP_HEAPS_EARLY=0`) are set by the
+    /// next bind, the rest here.
     fn set_again(&mut self, list: &HostList) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = None;
+        if heaps_early() {
+            self.bind_heaps_early(list);
+        }
         self.input_vertex = None;
         self.input_index = None;
         if self.topology_set {
@@ -3196,33 +3448,7 @@ impl State {
         self.watch_picks(p, compute);
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
-        // Without the static sampler lists (no_descriptor_heap) the heaps are
-        // set as before them: the title's only, and none after a reset until it
-        // binds some. Nothing reads our lists heap there, and binding it was
-        // followed by an RDNA 3 page fault (SQC data, 0x30000) 20-30 min in.
-        let wanted = crate::descriptor::host::sampler_lists_wanted();
-        if self.host_heaps.or((!wanted).then_some([0; 2])) != Some(self.heaps) {
-            let mut hosts: Vec<&crate::descriptor::host::HostHeap> = self
-                .heaps
-                .iter()
-                .filter(|&&h| h != 0)
-                .filter_map(|&h| crate::descriptor::heap(h as This).host())
-                .collect();
-            // Static samplers are read from the bound sampler heap's lists
-            // (`Stage::sampler_table`): ours where the title binds none.
-            if wanted
-                && !hosts.iter().any(|h| h.samplers())
-                && let Some(lists) = crate::descriptor::host::lists_heap()
-            {
-                hosts.push(lists);
-            }
-            let heaps: Vec<Option<ID3D12DescriptorHeap>> = hosts.iter().map(|h| Some(h.heap.clone())).collect();
-            heaps.iter().flatten().for_each(|h| list.keep(h));
-            // SAFETY: an open list and shader-visible heaps.
-            unsafe { l.SetDescriptorHeaps(&heaps) };
-            self.host_heaps = Some(self.heaps);
-            self.host_roots = [0; 2];
-        }
+        self.bind_heaps(list);
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
             // SAFETY: an open list and a live root signature.

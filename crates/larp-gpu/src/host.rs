@@ -4480,11 +4480,15 @@ struct Deferred {
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
-    /// descriptor heaps): the title may release its objects before it
-    /// submits the list.
+    /// resources): the title may release its objects before it submits the
+    /// list.
     kept: Vec<windows::core::IUnknown>,
-    /// The objects of `kept`, by interface pointer: each is kept once
-    /// however often the list's commands name it.
+    /// Host state objects (such as bound descriptor heaps) kept alive until
+    /// the list is reset without counting as executable GPU work in
+    /// [`HostList::untouched`] or [`HostList::idle`].
+    kept_state: Vec<windows::core::IUnknown>,
+    /// The objects of `kept` and `kept_state`, by interface pointer: each is
+    /// kept once however often the list's commands name it.
     kept_ids: FastSet<usize>,
     /// Host copies whose card buffer is the layer's that the list's commands
     /// read or write, each once, by pointer ([`HostList::hold_copy`]).
@@ -4565,6 +4569,7 @@ impl Deferred {
             uploads,
             upload_bytes,
             kept,
+            kept_state,
             kept_ids,
             copies_held,
             held,
@@ -4592,6 +4597,7 @@ impl Deferred {
         uploads.reuse();
         *upload_bytes = 0;
         kept.reuse();
+        kept_state.reuse();
         kept_ids.reuse();
         copies_held.reuse();
         held.reuse();
@@ -12755,9 +12761,25 @@ impl HostList {
         }
     }
 
+    /// Keeps a state-only COM object (such as a bound descriptor heap) alive
+    /// until the list is reset, without marking the list touched or non-idle.
+    pub(crate) fn keep_state(&self, object: &impl Interface) {
+        let mut deferred = self.deferred();
+        if deferred.kept_ids.insert(object.as_raw() as usize)
+            && let Ok(object) = object.cast::<windows::core::IUnknown>()
+        {
+            deferred.kept_state.push(object);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn kept_for_test(&self, object: &impl Interface) -> bool {
         self.deferred().kept_ids.contains(&(object.as_raw() as usize))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn idle_for_test(&self) -> bool {
+        self.idle()
     }
 
     /// Whether this is the list's first sight of `id` since its reset: the

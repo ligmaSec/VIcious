@@ -279,6 +279,7 @@ Game, Render and Submit show each sampled thread's CPU time per rendered frame. 
 | `LARP_RT_COPY_BARRIER` | on (NVIDIA under Wine) | Set `0` to drop the barrier between the positions copies and the structure builds (NVIDIA Xid 109 workaround off). |
 | `LARP_ALIAS_SHARE` | auto | Force `1` or `0` for host alias-pool resource sharing regardless of card VRAM. |
 | `LARP_ONE_QUEUE` | `0` | Set `1` to collapse async compute onto a single D3D12 queue (fault isolation). |
+| `LARP_HEAPS_EARLY` | `1` | Bind the title's descriptor heaps on the host command list immediately at `SetDescriptorHeaps` and `State::set_again` so `vkd3d-proton` meta clears/resolves/copies see heaps already bound instead of invalidating heaps. Set `0` (`off`/`false`/`no`) to defer binding until draw/dispatch. |
 | `LARP_OPT_SKIP_UNTOUCHED_LISTS` | on | Set `0` to send the host side of a title command list into which nothing that runs was recorded (no draw, dispatch, copy, clear, barrier, query or bottom-of-pipe write; the part after a list's last fence write) instead of leaving it out of its submission, for A/B comparison. |
 | `LARP_SKIP_SAME_UPLOADS` | on | Set `0` (or `off`) to disable skipping write-lock close uploads whose 128-bit BLAKE3 digest matches the bytes already held by an owned buffer object or taken buffer copy. |
 | `LARP_TRANSFER_STATS` (ini: `LARP_TRANSFER_STATS`) | `0` | Set `1` to log GPU upload/transfer statistics. |
