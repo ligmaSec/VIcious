@@ -104,6 +104,8 @@ mod buffer_tests;
 /// Tables' constant views as constant buffers.
 #[cfg(test)]
 mod constant_tests;
+#[cfg(test)]
+mod latch_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for, set_reflection_stability};
 pub mod sites;
@@ -893,6 +895,9 @@ fn widen(
         _ => return Err(NOT),
     }
     let mut wide = std::collections::HashSet::new();
+    // the tests of loops each lane leaves on its own taken wave-wide ([`lower::own_latches`]),
+    // for the lowering ([`structure::Structured::latched`])
+    let mut latched = std::collections::HashSet::new();
     let per_lane = if per_lane_resources {
         let st = structure::structure(p)?;
         Some(resource::track(p, &native.layout, native.stage, Some(&st))?)
@@ -900,7 +905,8 @@ fn widen(
         None
     };
     loop {
-        let st = structure::structure_wide(p, &wide)?;
+        let mut st = structure::structure_wide(p, &wide)?;
+        st.latched = wide.iter().any(|b| latched.contains(b));
         let io = io::raise(p, native)?;
         let tracked;
         let res = match &per_lane {
@@ -934,14 +940,15 @@ fn widen(
             }
             return r;
         }
-        let more: Vec<usize> = lower::branches_around_of(p, &st, res, &needs)
-            .unwrap_or_default()
+        let (more, added) = lower::branches_and_latches(p, &st, res, &needs).unwrap_or_default();
+        let more: Vec<usize> = more
             .into_iter()
             .filter(|b| !wide.contains(b))
             .collect();
         if more.is_empty() {
             return r;
         }
+        latched.extend(added);
         wide.extend(more);
     }
 }

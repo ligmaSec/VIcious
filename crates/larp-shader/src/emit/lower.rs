@@ -439,6 +439,12 @@ struct Lower<'a> {
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
     exchange: Option<(u32, bool, Vec<bool>)>,
+    /// With `exchange`: per IR block whether it is the test of a loop each lane leaves on its
+    /// own ([`own_loop_tests`]) that every lane reaches ([`all_lane_blocks`]), where a lane
+    /// read takes no shortcut: the console wave's first lane is read there once the loop's
+    /// test is taken wave-wide ([`own_latches`]). (A test inside a region only some lanes
+    /// run keeps the shortcut it took before: its lane reads never met.)
+    own_tests: Vec<bool>,
     /// With `exchange`: nothing is exchanged, each host wave acts as a wave
     /// of its own ([`with_local_waves`]).
     local: bool,
@@ -506,6 +512,10 @@ struct Lower<'a> {
     made_phis: Vec<(V, usize, usize)>,
     /// An instruction is being evaluated for every lane, whatever EXEC ([`Self::make`]).
     unguarded: bool,
+    /// A test of a loop each lane leaves on its own is taken wave-wide here
+    /// ([`Structured::latched`]): the lanes that left walk the loop on outside EXEC, and
+    /// their LDS reads stay in the group's memory as [`with_idle_lds_reads`] keeps them.
+    latched: bool,
     /// Index of the instruction being lowered in its IR block.
     cur_inst: usize,
     /// With `exchange` and [`with_made`]: the values made of scalars alone and the first-lane
@@ -915,6 +925,13 @@ pub(super) fn branch_regions(st: &Structured, every: bool) -> Option<Vec<(usize,
 /// through it a different number of times, and all of them run on behind the loop. None with
 /// an indirect exit.
 pub(super) fn own_loop_tests(st: &Structured) -> Option<Vec<bool>> {
+    own_loop_tests_with(st, None)
+}
+
+/// [`own_loop_tests`], respecting `alike`'s uniformity proofs (`Alike::together`)
+/// when `by_hash::ALIKE` is active so branches proven uniform across the whole
+/// wave are not misclassified as per-lane loop exits.
+pub(super) fn own_loop_tests_with(st: &Structured, alike: Option<&super::alike::Alike>) -> Option<Vec<bool>> {
     let n = st.exits.len();
     let succ = |b: usize| -> Vec<usize> {
         match st.exits[b] {
@@ -924,12 +941,26 @@ pub(super) fn own_loop_tests(st: &Structured) -> Option<Vec<bool>> {
         }
     };
     let mut tests = vec![false; n];
-    for (d, region) in lane_regions(st)? {
+    let mut mark = |d: usize, region: &[bool]| {
         // what the branch leads to: its region, and the blocks the region ends at
         let next: Vec<usize> = (0..n).filter(|&b| b == d || region[b]).flat_map(succ).collect();
         let again = region[d] || next.contains(&d);
         let rejoin = next.iter().any(|&b| b != d && !region[b]);
         tests[d] = again && rejoin;
+    };
+    match alike {
+        Some(a) => {
+            for (d, region) in &a.regions {
+                if !a.together[*d] {
+                    mark(*d, region);
+                }
+            }
+        }
+        None => {
+            for (d, region) in lane_regions(st)? {
+                mark(d, &region);
+            }
+        }
     }
     Some(tests)
 }
@@ -1092,16 +1123,83 @@ pub(super) fn branches_around(st: &Structured, needs: &[usize]) -> Option<Vec<us
 
 /// [`branches_around`] for the program being emitted: with `by_hash::ALIKE`, the branches
 /// at which lanes may part are those [`super::alike`] finds.
+#[allow(dead_code)]
 pub(super) fn branches_around_of(
     p: &Program,
     st: &Structured,
     res: &crate::resource::Resources,
     needs: &[usize],
 ) -> Option<Vec<usize>> {
-    if super::by_hash::current_lowering().alike {
-        return super::alike::find(p, st, &res.waterfall.reads)?.branches_around(p, st, needs);
+    branches_and_latches(p, st, res, needs).map(|(out, _)| out)
+}
+
+/// [`branches_around_of`], and of them every selected test of a loop each lane leaves on its
+/// own ([`Structured::latched`]), tracked independently of branch-list deduplication so
+/// `Structured::latched` still guards idle LDS reads when `branches_around` selected the
+/// latch first.
+pub(super) fn branches_and_latches(
+    p: &Program,
+    st: &Structured,
+    res: &crate::resource::Resources,
+    needs: &[usize],
+) -> Option<(Vec<usize>, Vec<usize>)> {
+    let alike = if super::by_hash::current_lowering().alike {
+        Some(super::alike::find(p, st, &res.waterfall.reads)?)
+    } else {
+        None
+    };
+    let mut out = match &alike {
+        Some(a) => a.branches_around(p, st, needs)?,
+        None => branches_around(st, needs)?,
+    };
+    let tests = own_loop_tests_with(st, alike.as_ref())?;
+    let mut added = Vec::new();
+    for d in own_latches_with(st, &tests, needs) {
+        if !out.contains(&d) {
+            out.push(d);
+        }
+        if !added.contains(&d) {
+            added.push(d);
+        }
     }
-    branches_around(st, needs)
+    for &d in &out {
+        if tests.get(d).copied().unwrap_or(false) && !added.contains(&d) {
+            added.push(d);
+        }
+    }
+    Some((out, added))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`own_latches`] finds none (the translation as before fix A).
+    pub(super) static NO_OWN_LATCHES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The blocks of `needs` that are the test of a loop each lane leaves on its own
+/// ([`own_loop_tests`]) and whose branch has a known wave-wide meaning
+/// ([`Structured::wave_any`]): no branch's region holds such a block (it post-dominates
+/// itself), but its own branch is what parts the lanes there. Taken wave-wide it is the
+/// console's latch (`s_cbranch_execnz`, `vccnz`, SCC of a mask operation): the whole wave
+/// goes around while some lane of its 64 is left, the lanes that left carried along with
+/// their EXEC bit clear ([`crate::structure::structure_wide`]), so both host waves pass the
+/// test, and every meeting in it, equally often.
+#[allow(dead_code)]
+pub(super) fn own_latches(st: &Structured, needs: &[usize]) -> Vec<usize> {
+    let Some(tests) = own_loop_tests(st) else { return Vec::new() };
+    own_latches_with(st, &tests, needs)
+}
+
+fn own_latches_with(st: &Structured, tests: &[bool], needs: &[usize]) -> Vec<usize> {
+    #[cfg(test)]
+    if NO_OWN_LATCHES.get() {
+        return Vec::new();
+    }
+    needs
+        .iter()
+        .copied()
+        .filter(|&b| tests.get(b).copied().unwrap_or(false) && st.wave_any.get(b).copied().flatten().is_some())
+        .collect()
 }
 
 /// Whether a refusal is of code that needs every lane of the wave where it stands (two host
@@ -3580,6 +3678,7 @@ impl<'a> Lower<'a> {
         let mut lds_left = LdsLeft::default();
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
+        let mut own_tests: Vec<bool> = Vec::new();
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
         // by hash: the blocks every lane runs are those the whole console wave reaches together
@@ -3665,7 +3764,6 @@ impl<'a> Lower<'a> {
                             })
                         };
                         let split = s.lds_dwords > 0 && group > 32;
-                        let mut lds_ok = !split || within(&all);
                         // A barrier is passed by every thread of the group, each time: not so
                         // in the test of a loop each lane leaves on its own, which the lanes
                         // pass a different number of times ([`own_loop_tests`]) – a thread
@@ -3679,30 +3777,53 @@ impl<'a> Lower<'a> {
                         // with those only some lanes run: the waves meet before the loop and
                         // behind it ([`lds_meetings`]), as the console has no barrier in the
                         // loop either. Where that cannot keep the order (a read and a write
-                        // in the loop) the accesses keep their barriers as before.
-                        let tests = own_loop_tests(x.st).unwrap_or_default();
+                        // in the loop), a barrier in the loop's test is no answer: the host
+                        // waves pass it a different number of times, so they wait at
+                        // different barriers, or one waits at a barrier the other never
+                        // reaches (the group hangs: Xid 109 CTX SWITCH TIMEOUT). Such a block
+                        // counts with those only some lanes run all the way: the branches
+                        // around it, the loop's exit among them, are taken wave-wide (`need`,
+                        // `structure_wide`), so both waves go around as often as the console
+                        // wave does, the lanes that left guarded off as on the console.
+                        let tests = own_loop_tests_with(x.st, alike.as_ref()).unwrap_or_default();
                         let once: Vec<bool> = all
                             .iter()
                             .enumerate()
                             .map(|(b, &a)| a && !tests.get(b).copied().unwrap_or(false))
                             .collect();
+                        let mut lds_ok = !split || within(&once);
+                        let lds_in_tests = p.blocks.iter().enumerate().any(|(b, blk)| {
+                            tests.get(b).copied().unwrap_or(false) && blk.insts.iter().any(lds)
+                        });
                         if split && !own_barriers && !within(&once) {
                             let lane = half_lane(p, x.native);
                             if let Some(meet) = lds_meetings(p, x.st, &once, lane) {
-                                lds_meet = Some((once, meet));
+                                lds_meet = Some((once.clone(), meet));
                                 lds_ok = true;
-                            } else if !lds_ok
+                            } else if !within(&all)
+                                && !lds_in_tests
                                 && let Some(meet) = lds_meetings(p, x.st, &all, lane)
                             {
-                                lds_meet = Some((all.clone(), meet));
-                                lds_ok = true;
+                                // Reject fallback plans that place a retained start or exit
+                                // meeting on a divergent loop test: host waves traverse that
+                                // test a different number of times, causing barrier divergence.
+                                let left = lds_left_out(x.native, x.io, p, x.st, &all, Some(&meet));
+                                let meet_in_tests = meet.iter().enumerate().any(|(b, m)| {
+                                    tests.get(b).copied().unwrap_or(false)
+                                        && ((m.start && !left.start[b]) || (m.exit && !left.exit[b]))
+                                });
+                                if !meet_in_tests {
+                                    lds_meet = Some((all.clone(), meet));
+                                    lds_ok = true;
+                                }
                             }
                         }
                         if !lds_ok && !own_barriers {
-                            // (the blocks whose LDS accesses not every lane runs: with the
-                            // branches around them taken wave-wide they get their barriers)
+                            // (the blocks whose LDS accesses not every lane runs, a loop's
+                            // test included: with the branches around them taken wave-wide
+                            // they get their barriers)
                             for (b, blk) in p.blocks.iter().enumerate() {
-                                if !all.get(b).copied().unwrap_or(false) && blk.insts.iter().any(lds) {
+                                if !once.get(b).copied().unwrap_or(false) && blk.insts.iter().any(lds) {
                                     need(b);
                                 }
                             }
@@ -3724,7 +3845,8 @@ impl<'a> Lower<'a> {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
                                 // numbers go through two exchange dwords past the program's LDS
                                 // (none for host waves on their own, which exchange nothing)
-                                exchange = Some((s.lds_dwords, group <= 32, all));
+                                exchange = Some((s.lds_dwords, group <= 32, once));
+                                own_tests = tests.iter().zip(&all).map(|(&t, &a)| t && a).collect();
                                 if !own_barriers {
                                     s.lds_dwords += 2 * group.div_ceil(64);
                                 }
@@ -4000,6 +4122,7 @@ impl<'a> Lower<'a> {
             lane_batch: HashMap::new(),
             own_bits,
             exchange,
+            own_tests,
             clane: None,
             pair: None,
             halves,
@@ -4039,6 +4162,7 @@ impl<'a> Lower<'a> {
             made: HashMap::new(),
             made_phis: Vec::new(),
             unguarded: false,
+            latched: x.st.latched,
             cur_inst: 0,
             scalars,
             free: HashMap::new(),
@@ -4861,6 +4985,12 @@ impl<'a> Lower<'a> {
         let typed_buffer_accesses = self.s.m.typed_buffer_accesses()
             .map(|(name, props, mask)| (name.to_owned(), props, mask))
             .collect();
+        #[cfg(test)]
+        super::bitcode::sim::note_form(super::bitcode::sim::Form {
+            wave: wave_size,
+            exchange: self.exchange.is_some(),
+            local: self.local,
+        });
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()
@@ -8300,7 +8430,7 @@ impl<'a> Lower<'a> {
         // that every lane walks to the barriers, which puts many lanes there outside EXEC:
         // for the programs named ([`with_idle_lds_reads`]) they read dword 0 instead.
         let idle = match guard {
-            Some(g) if IDLE_LDS_READS.get() && name.starts_with("ds_read") => Some(g),
+            Some(g) if (IDLE_LDS_READS.get() || self.latched) && name.starts_with("ds_read") => Some(g),
             _ => None,
         };
         // shortcut: LDS addresses are taken as dword-aligned and in bounds
@@ -12429,6 +12559,12 @@ impl<'a> Lower<'a> {
                 let halves = self.exchange.as_ref().is_some_and(|e| !e.1) && !self.local;
                 let r = if halves && !alike {
                     if !self.all_lanes(self.cur_ir) {
+                        if self.own_tests.get(self.cur_ir).copied().unwrap_or(false) {
+                            // (in the test of a loop each lane leaves on its own the halves
+                            // part: the loop's exit is to be taken wave-wide, `need`)
+                            need(self.cur_ir);
+                            return Err("a lane read where not every lane runs");
+                        }
                         // shortcut: this takes the host wave's own first lane, exact when
                         // the value is the same in every lane of the console wave (the
                         // ray-tracing builder's scans read a sum of scalars this way, inside

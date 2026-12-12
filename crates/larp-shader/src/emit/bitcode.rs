@@ -9,6 +9,8 @@ use std::collections::HashMap;
 
 pub mod opt;
 mod pairs;
+#[cfg(test)]
+pub(crate) mod sim;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
@@ -1146,7 +1148,10 @@ impl Module {
         }
         w.exit();
         w.exit();
-        w.finish()
+        let out = w.finish();
+        #[cfg(test)]
+        sim::capture(self, &out);
+        out
     }
 }
 

@@ -28,8 +28,15 @@ fn sources(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
             if name != "src/emit/by_hash" {
                 sources(root, &rel, out);
             }
-        } else if name.ends_with(".rs") && name != "src/emit/sites/table.rs" && name != "src/emit/buffer_tests.rs"
-            && name != "src/emit/constant_tests.rs"
+        } else if name.ends_with(".rs")
+            && !matches!(
+                name.as_str(),
+                "src/emit/sites/table.rs"
+                    | "src/emit/buffer_tests.rs"
+                    | "src/emit/constant_tests.rs"
+                    | "src/emit/bitcode/sim.rs"
+                    | "src/emit/latch_tests.rs"
+            )
         {
             out.push(rel);
         }

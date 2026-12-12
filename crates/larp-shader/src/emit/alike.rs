@@ -58,7 +58,7 @@ pub(super) struct Alike {
     /// Per block closed by a branch: the whole wave goes one way.
     pub together: Vec<bool>,
     /// Per branch block: the blocks only reached one way from it (its region).
-    regions: Vec<(usize, Vec<bool>)>,
+    pub(super) regions: Vec<(usize, Vec<bool>)>,
     /// Per block: every lane of the console wave that has not ended runs it together.
     pub all: Vec<bool>,
     /// The `v_readfirstlane` results that are the lane's own value (`find`'s `own_reads`).
