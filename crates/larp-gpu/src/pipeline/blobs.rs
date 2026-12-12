@@ -167,6 +167,11 @@ pub(crate) fn save_created() -> bool {
             }
             true
         }
+        Some(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            static BUSY: std::sync::Once = std::sync::Once::new();
+            BUSY.call_once(|| tracing::warn!("pipeline creations: cache writer busy, deferring this run's saves"));
+            false
+        }
         Some(Err(e)) => {
             tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved");
             false

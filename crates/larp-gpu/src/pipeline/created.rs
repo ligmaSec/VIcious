@@ -231,17 +231,58 @@ pub(crate) fn waiting() -> bool {
 /// records, the hashes of the stored containers, each file's length up to
 /// its last whole record, and the pipelines with a quad mask variant.
 struct Disk {
+    // Keep ownership as long as we cache append offsets. Another process
+    // must re-read both files after acquiring the lock for the first time.
+    _writer: std::fs::File,
     keys: HashSet<String>,
     whole: u64,
     shaders: HashSet<String>,
     shaders_whole: u64,
     quads: HashSet<String>,
-    /// The drawn list was written anew this run (its aged and capped
-    /// entries, [`drawn_kept`]); later saves append.
+    // A previous writer may have appended after our startup prewarm read.
+    drawn: (Vec<(String, u32)>, u32),
+    /// The drawn list was written anew this run. Later saves append.
     drawn_rewritten: bool,
 }
 
 static DISK: Mutex<Option<Disk>> = Mutex::new(None);
+
+#[allow(clippy::incompatible_msrv)] // As in cache_gc, the repo pins Rust 1.98.1.
+fn writer(dir: &Path) -> std::io::Result<std::fs::File> {
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join("created.lock"))?;
+    lock.try_lock()?;
+    Ok(lock)
+}
+
+// Only a genuinely absent file starts at offset zero. A transient read
+// error must never cause the next append to truncate a valid cache.
+fn existing(path: &Path) -> std::io::Result<Vec<u8>> {
+    match std::fs::read(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        other => other,
+    }
+}
+
+fn open_disk(dir: &Path) -> std::io::Result<Disk> {
+    let writer = writer(dir)?;
+    let (records, whole) = parse(&existing(&dir.join(FILE))?);
+    let (stored, shaders_whole) = parse_shaders(&existing(&dir.join(SHADERS_FILE))?);
+    Ok(Disk {
+        _writer: writer,
+        keys: records.iter().map(Listed::key).collect(),
+        whole,
+        shaders: stored.into_keys().collect(),
+        shaders_whole,
+        quads: quads_checked_at(dir).0,
+        drawn: drawn_list(&String::from_utf8_lossy(&existing(&dir.join(DRAWN_FILE))?), DRAWN_CAP, DRAWN_AGE),
+        drawn_rewritten: false,
+    })
+}
 
 /// Writes `bodies`, each behind its length, at `whole` of the file at
 /// `path` (behind `tag` in a new file); the file's length then.
@@ -271,6 +312,18 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     let dir = super::blobs::dir()?;
     // Held over the writes: one save at a time.
     let mut disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
+    if disk.is_none() {
+        if !waiting() {
+            return None;
+        }
+        // Acquire before draining NOTED. On contention the pending records
+        // stay queued and can be saved on a later sweep.
+        match open_disk(dir) {
+            Ok(opened) => *disk = Some(opened),
+            Err(e) => return Some(Err(e)),
+        }
+    }
+    let disk = disk.as_mut()?;
     let (fresh, fresh_shaders, fresh_quads, fresh_drawn) = {
         let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
         let noted = noted.as_mut()?;
@@ -284,18 +337,6 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     if fresh.is_empty() && fresh_shaders.is_empty() && fresh_quads.is_empty() && fresh_drawn.is_empty() {
         return None;
     }
-    let disk = disk.get_or_insert_with(|| {
-        let (records, whole) = parse(&std::fs::read(dir.join(FILE)).unwrap_or_default());
-        let (stored, shaders_whole) = parse_shaders(&std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default());
-        Disk {
-            keys: records.iter().map(Listed::key).collect(),
-            whole,
-            shaders: stored.into_keys().collect(),
-            shaders_whole,
-            quads: quads(),
-            drawn_rewritten: false,
-        }
-    });
     let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|(hash, _)| !disk.shaders.contains(hash)).collect();
     let new: Vec<_> = fresh.into_iter().filter(|(key, _)| !disk.keys.contains(key)).collect();
     let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.quads.contains(key)).collect();
@@ -351,7 +392,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         }
     }
     if !new_drawn.is_empty() {
-        let (kept, session) = drawn_kept();
+        let (kept, session) = &disk.drawn;
         let lines = |entries: &mut dyn Iterator<Item = (&str, u32)>| {
             entries.map(|(key, session)| format!("{key} {session}\n")).collect::<String>()
         };
@@ -843,6 +884,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn only_one_writer_can_cache_offsets_and_the_next_opens_the_latest_file() {
+        let dir = temp("writers");
+        let first = open_disk(&dir).unwrap();
+        assert_eq!(first.whole, 0);
+        assert!(matches!(open_disk(&dir), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+        let path = dir.join(FILE);
+        assert!(existing(&path).unwrap().is_empty());
+        std::fs::write(&path, TAG).unwrap();
+        std::fs::write(dir.join(DRAWN_FILE), b"recent 3\n").unwrap();
+        drop(first);
+        let next = open_disk(&dir).unwrap();
+        assert_eq!(next.whole, TAG.len() as u64);
+        assert_eq!(next.drawn, (vec![("recent".to_string(), 3)], 4));
+        assert_eq!(existing(&path).unwrap(), TAG);
+        assert!(existing(&dir).is_err());
+        drop(next);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
