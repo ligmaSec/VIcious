@@ -57,6 +57,7 @@ pub const SOURCE_FILES: &str = env!("LARP_SHADER_SOURCE_FILES");
 /// what a kept translation was made with. (For `LARP_MESH_COUNTS`, each
 /// mesh program's own key takes whether it is exact, `emit::rules_for`.)
 pub const SWITCHES: &[&str] = &[
+    "LARP_BVH_FAR_SLACK",
     "LARP_F16_NATIVE",
     "LARP_FLAT_WAVE_BASE",
     "LARP_HEAP_FIRST_LANE",

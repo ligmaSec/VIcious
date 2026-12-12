@@ -34,6 +34,12 @@
 //! box the ray enters before its extent, nearest entry first when the
 //! descriptor enables box sorting (bit 63), and `0xffff_ffff` for the rest.
 //!
+//! A plain slab test in single precision can round about one ray in a thousand
+//! that meets an axis-aligned box near its faces (walls, window frames) out of
+//! the box. When opt-in `LARP_BVH_FAR_SLACK=1` is enabled, the far end of the
+//! ray's span through the box is pushed out by [`FAR_SLACK`] of its size, the
+//! bound on the rounding of the span's three operations ([`box_entry`]).
+//!
 //! # Triangle nodes
 //!
 //! Five vertices of three 32-bit floats at bytes 0-59 and a dword at byte
@@ -92,3 +98,202 @@ pub fn vertex_map(k: u32) -> u32 {
 
 /// What a triangle the ray misses returns.
 pub const MISS: [f32; 4] = [f32::INFINITY, 1.0, 0.0, 0.0];
+
+/// How far the box test pushes out the far end of a ray's span through a
+/// box, relative to its size: `2 γ₃` with `γ₃ = 3u / (1 − 3u)` and
+/// `u = 2⁻²⁴`, which bounds the rounding of the subtraction, the
+/// multiplication and the comparison the span's ends come from (Ize,
+/// "Robust BVH Ray Traversal", JCGT 2013).
+pub const FAR_SLACK: f32 = 3.576_279_5e-7;
+
+/// The box test of one box as the lowering does it (`emit/intersect.rs`
+/// `bvh_boxes`), op for op in single precision: the distance the ray
+/// enters the box at if it meets the box before `extent`, else `None`. The
+/// inverse direction is held finite; the far end is pushed out by
+/// [`FAR_SLACK`] of its size; a NaN anywhere misses, and a box whose
+/// minimum x is NaN is switched off.
+pub fn box_entry(min: [f32; 3], max: [f32; 3], origin: [f32; 3], inverse: [f32; 3], extent: f32) -> Option<f32> {
+    box_entry_with(min, max, origin, inverse, extent, FAR_SLACK)
+}
+
+/// [`box_entry`] with the far end pushed out by `slack` of its size.
+fn box_entry_with(
+    min: [f32; 3],
+    max: [f32; 3],
+    origin: [f32; 3],
+    inverse: [f32; 3],
+    extent: f32,
+    slack: f32,
+) -> Option<f32> {
+    // The host's minimum and maximum return the operand that is a number.
+    let (mut near, mut far) = ([0.0f32; 3], [0.0f32; 3]);
+    for a in 0..3 {
+        let inverse = inverse[a].max(-f32::MAX).min(f32::MAX);
+        let low = (min[a] - origin[a]) * inverse;
+        let high = (max[a] - origin[a]) * inverse;
+        near[a] = low.min(high);
+        far[a] = low.max(high);
+    }
+    let enter = near[0].max(near[1]).max(near[2]);
+    let leave = far[0].min(far[1]).min(far[2]);
+    let leave = leave + leave.abs() * slack;
+    let from = enter.max(0.0);
+    (leave >= from && enter < extent && !min[0].is_nan()).then_some(enter)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A small deterministic generator (xorshift64*), so the cases are the
+    /// same on every run.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+        /// Uniform in [lo, hi).
+        fn range(&mut self, lo: f32, hi: f32) -> f32 {
+            lo + (hi - lo) * ((self.next() >> 40) as f32 / (1u64 << 24) as f32)
+        }
+        /// A coordinate in [lo, hi], on one of its ends a third of the time
+        /// each way: points on a box's faces, edges and corners.
+        fn on_or_in(&mut self, lo: f32, hi: f32) -> f32 {
+            match self.next() % 6 {
+                0 | 1 => lo,
+                2 | 3 => hi,
+                _ => self.range(lo, hi),
+            }
+        }
+    }
+
+    fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+        [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+    }
+
+    fn inverse(d: [f32; 3]) -> [f32; 3] {
+        d.map(|x| 1.0 / x)
+    }
+
+    /// Rays from `origin(rng, target)` through a point of a box that
+    /// `make(rng)` gives (minimum, maximum), the point on the box's faces,
+    /// edges and corners as often as inside (along the axes `faces` names;
+    /// inside along the others): how many the test with `slack` loses, of
+    /// `n`. Every such ray meets the box.
+    fn lost(
+        seed: u64,
+        n: usize,
+        slack: f32,
+        faces: [bool; 3],
+        make: impl Fn(&mut Rng) -> ([f32; 3], [f32; 3]),
+        ray: impl Fn(&mut Rng, [f32; 3]) -> ([f32; 3], [f32; 3]),
+    ) -> usize {
+        let mut rng = Rng(seed);
+        (0..n)
+            .filter(|_| {
+                let (min, max) = make(&mut rng);
+                let target: [f32; 3] = std::array::from_fn(|a| {
+                    if faces[a] { rng.on_or_in(min[a], max[a]) } else { rng.range(min[a], max[a]) }
+                });
+                let (origin, direction) = ray(&mut rng, target);
+                box_entry_with(min, max, origin, inverse(direction), f32::INFINITY, slack).is_none()
+            })
+            .count()
+    }
+
+    /// A wall's box: flat in z at 3, 0.5 to 3 wide in x and y.
+    fn wall(rng: &mut Rng) -> ([f32; 3], [f32; 3]) {
+        let min = [rng.range(-5.0, 5.0), rng.range(-5.0, 5.0), 3.0];
+        (min, [min[0] + rng.range(0.5, 3.0), min[1] + rng.range(0.5, 3.0), 3.0])
+    }
+
+    /// A box of any shape.
+    fn any_box(rng: &mut Rng) -> ([f32; 3], [f32; 3]) {
+        let min: [f32; 3] = std::array::from_fn(|_| rng.range(-5.0, 5.0));
+        let size: [f32; 3] = std::array::from_fn(|_| rng.range(0.01, 4.0));
+        (min, std::array::from_fn(|a| min[a] + size[a]))
+    }
+
+    /// From a point in front of the wall.
+    fn from_front(rng: &mut Rng, target: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+        let origin = [rng.range(-6.0, 6.0), rng.range(-6.0, 6.0), rng.range(-2.0, 2.9)];
+        (origin, sub(target, origin))
+    }
+
+    /// From a millimetre off the wall's plane: the ray all but runs along it.
+    fn grazing(rng: &mut Rng, target: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+        let origin = [rng.range(-6.0, 6.0), rng.range(-6.0, 6.0), 2.999];
+        (origin, sub(target, origin))
+    }
+
+    /// In the plane x = the target's x: the direction's x is 0. (The target
+    /// is not on a face of x: a ray that lies in the plane of a face is
+    /// neither in nor out of the box, and the test keeps it on the minimum's
+    /// face and drops it on the maximum's.)
+    fn flat_x(rng: &mut Rng, target: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+        let origin = [target[0], rng.range(-6.0, 6.0), rng.range(-2.0, 2.9)];
+        let mut d = sub(target, origin);
+        d[0] = 0.0;
+        (origin, d)
+    }
+
+    /// From anywhere around.
+    fn from_anywhere(rng: &mut Rng, target: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+        let origin: [f32; 3] = std::array::from_fn(|_| rng.range(-8.0, 8.0));
+        (origin, sub(target, origin))
+    }
+
+    const N: usize = 1_000_000;
+    const ALL: [bool; 3] = [true; 3];
+    const NOT_X: [bool; 3] = [false, true, true];
+
+    #[test]
+    fn a_ray_that_meets_a_box_is_never_lost() {
+        let cases = [
+            ("wall-aligned", lost(1, N, FAR_SLACK, ALL, wall, from_front), lost(1, N, 0.0, ALL, wall, from_front)),
+            ("grazing", lost(2, N, FAR_SLACK, ALL, wall, grazing), lost(2, N, 0.0, ALL, wall, grazing)),
+            ("zero component", lost(3, N, FAR_SLACK, NOT_X, wall, flat_x), lost(3, N, 0.0, NOT_X, wall, flat_x)),
+            ("random", lost(4, N, FAR_SLACK, ALL, any_box, from_anywhere), lost(4, N, 0.0, ALL, any_box, from_anywhere)),
+        ];
+        for (name, now, plain) in cases {
+            eprintln!("{name}: {now} of {N} lost ({plain} by the plain slab test)");
+        }
+        assert!(cases.iter().all(|c| c.1 == 0), "rays lost: {cases:?}");
+    }
+
+    #[test]
+    fn the_plain_slab_test_loses_rays_at_walls() {
+        // What the slack is for: without it, rays through a wall's box near
+        // its edges are lost.
+        assert!(lost(1, N, 0.0, ALL, wall, from_front) > 0);
+        assert!(lost(2, N, 0.0, ALL, wall, grazing) > 0);
+    }
+
+    #[test]
+    fn a_ray_that_misses_a_box_by_a_thousandth_still_misses() {
+        let mut rng = Rng(5);
+        for _ in 0..N {
+            let (min, max) = any_box(&mut rng);
+            let size: [f32; 3] = std::array::from_fn(|a| max[a] - min[a]);
+            let gap = 1e-3;
+            // A line in a plane of z inside the box, past the corner at the
+            // box's maximum x and y by a thousandth of the box's size: it
+            // runs along x + y = c and never enters.
+            let z = rng.range(min[2], max[2]);
+            let s = rng.range(0.5, 4.0);
+            let past = [max[0] + gap * size[0], max[1] + gap * size[1]];
+            let origin = [past[0] - s * size[0], past[1] + s * size[1], z];
+            let direction = [size[0], -size[1], 0.0];
+            assert_eq!(box_entry(min, max, origin, inverse(direction), f32::INFINITY), None, "{min:?} {max:?} {origin:?}");
+            // Beside a face: in the plane a thousandth past the box's maximum
+            // z, running across it.
+            let above = max[2] + gap * size[2];
+            let origin = [min[0] - 1.0, rng.range(min[1], max[1]), above];
+            let direction = [rng.range(0.1, 1.0), rng.range(-0.2, 0.2), 0.0];
+            assert_eq!(box_entry(min, max, origin, inverse(direction), f32::INFINITY), None, "{min:?} {max:?} {origin:?}");
+        }
+    }
+}

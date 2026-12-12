@@ -27,6 +27,27 @@ use super::{Attr, Bin, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, p
 use crate::bvh;
 use crate::resource::BvhNodes;
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_BVH_FAR_SLACK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn parse_bvh_far_slack(v: Option<&str>) -> bool {
+    matches!(v.map(str::trim), Some("1"))
+}
+
+/// Opt-in `LARP_BVH_FAR_SLACK=1`: push each BVH box slab's far bound out by
+/// `bvh::FAR_SLACK` (`2 * gamma_3`) so grazing rays near axis-aligned boxes do
+/// not round out. Off by default (adds 12 FP ops per 4-box test).
+fn bvh_far_slack() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_BVH_FAR_SLACK.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bvh_far_slack(std::env::var("LARP_BVH_FAR_SLACK").ok().as_deref()))
+}
+
 /// Where the instruction's node is.
 #[derive(Clone, Copy)]
 enum NodeAt {
@@ -356,6 +377,7 @@ impl<'a> Lower<'a> {
             self.s.m.f32(f32::INFINITY.to_bits()),
             self.s.m.f32(0),
         );
+        let far_slack = bvh_far_slack().then(|| self.s.m.f32(bvh::FAR_SLACK.to_bits()));
         let mut ids = [none; 4];
         let mut distances = [infinity; 4];
         for n in 0..4 {
@@ -373,6 +395,17 @@ impl<'a> Lower<'a> {
             let enter = self.binary(35, enter, near[2]);
             let leave = self.binary(36, far[0], far[1]);
             let leave = self.binary(36, leave, far[2]);
+            // Opt-in (`LARP_BVH_FAR_SLACK=1`): push the far end out by
+            // `bvh::FAR_SLACK` of its size so a grazing ray is not lost to
+            // rounding ([`bvh::box_entry`] is this test on the CPU, op for op).
+            // Omitted completely when off so the default path stays zero-cost.
+            let leave = if let Some(far_slack) = far_slack {
+                let size = self.unary(6, leave);
+                let slack = self.s.m.bin(c, Bin::Mul, size, far_slack);
+                self.s.m.bin(c, Bin::Add, leave, slack)
+            } else {
+                leave
+            };
             let from = self.binary(35, enter, fzero);
             // Ordered compares: a NaN anywhere is a miss.
             let through = self.s.m.cmp(c, pred::OGE, leave, from);
@@ -537,5 +570,164 @@ impl<'a> Lower<'a> {
             let f = self.s.m.select(c, hit, out[n], miss[n]);
             self.as_int(f)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TEST_BVH_FAR_SLACK, bvh_far_slack, parse_bvh_far_slack};
+    use crate::bvh;
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo,
+        UsedResource,
+    };
+    use crate::{io, ir, resource, structure};
+
+    fn with_far_slack<R>(on: bool, f: impl FnOnce() -> R) -> R {
+        struct Reset(Option<bool>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_BVH_FAR_SLACK.set(self.0);
+            }
+        }
+        let prev = TEST_BVH_FAR_SLACK.replace(Some(on));
+        let _reset = Reset(prev);
+        f()
+    }
+
+    #[test]
+    fn bvh_far_slack_switch_parsing_and_cache_key() {
+        assert!(!parse_bvh_far_slack(None));
+        assert!(!parse_bvh_far_slack(Some("")));
+        assert!(!parse_bvh_far_slack(Some("0")));
+        assert!(!parse_bvh_far_slack(Some("off")));
+        assert!(!parse_bvh_far_slack(Some("true")));
+        assert!(parse_bvh_far_slack(Some("1")));
+        assert!(parse_bvh_far_slack(Some(" 1 ")));
+        assert!(
+            crate::SWITCHES.contains(&"LARP_BVH_FAR_SLACK"),
+            "LARP_BVH_FAR_SLACK must be registered in SWITCHES"
+        );
+    }
+
+    #[test]
+    fn bvh_boxes_gates_far_slack_on_switch() {
+        // Minimal Wave32 compute program: load BVH SRV s[4:7] from table s0
+        // and UAV s[8:11] from table s2, execute `image_bvh_intersect_ray`
+        // (op 0xe6, dmask 0xf, vdata v4..v7, vaddr v8..v18, srsrc s[4:7]),
+        // store v4 to the UAV so the result stays live, and terminate.
+        let s_mov_zero = |dst: u32| 0xBE80_0380 | (dst << 16);
+        let s_load_x4 = |dst: u32, base: u32| {
+            [(0x3D << 26) | (0x02 << 18) | (dst << 6) | (base >> 1), 125 << 25]
+        };
+        let bvh_ray = [
+            (0x3C << 26) | ((0xE6 & 0x7F) << 18) | (1 << 15) | (0xF << 8) | ((0xE6 >> 7) & 1),
+            ((4 >> 2) << 16) | (4 << 8) | 8,
+        ];
+        let store_v4 = [
+            (0x38 << 26) | (0x1C << 18),
+            (0x80 << 24) | ((12 >> 2) << 16) | (4 << 8),
+        ];
+        let mut words = vec![s_mov_zero(1), s_mov_zero(3)];
+        words.extend_from_slice(&s_load_x4(4, 0));
+        words.extend_from_slice(&s_load_x4(12, 2));
+        // Seed ray operands v8..=v18 from thread id v0 so the slab test stays
+        // runtime-dependent and is not constant-folded away by bitcode opt.
+        for r in 8..=18u32 {
+            words.push(0x7E00_0000 | (r << 17) | (1 << 9) | 0x100);
+        }
+        words.extend_from_slice(&bvh_ray);
+        words.extend_from_slice(&store_v4);
+        words.push(0xBF81_0000);
+
+        let table = |user_data: u8, slot: u8| RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data,
+            slot,
+        };
+        let used = |kind: ResourceType, user_data: u8, slot: u8| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data,
+            slot,
+        };
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 20,
+            layout: vec![table(0, 0), table(2, 1)],
+            used: vec![
+                used(ResourceType::Srv, 0, 0),
+                used(ResourceType::Uav, 2, 1),
+            ],
+            io: StageIo::Cs(ComputeIo {
+                threads: [32, 1, 1],
+                rsrc2: 0,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let run = || {
+            super::super::lower(&super::super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower")
+        };
+
+        let off = with_far_slack(false, || {
+            assert!(!bvh_far_slack());
+            run()
+        });
+        let on = with_far_slack(true, || {
+            assert!(bvh_far_slack());
+            run()
+        });
+
+        let slack_bits = u64::from(bvh::FAR_SLACK.to_bits());
+        let has_slack_const = |dxil: &[u8]| {
+            let mut found = false;
+            super::super::dxil_records(dxil, |blk, code, ops| {
+                if blk == Some(11) && code == 6 && ops.first() == Some(&slack_bits) {
+                    found = true;
+                }
+            });
+            found
+        };
+        let count_insts = |dxil: &[u8]| {
+            let mut n = 0usize;
+            super::super::dxil_records(dxil, |blk, _code, _ops| {
+                if blk == Some(12) {
+                    n += 1;
+                }
+            });
+            n
+        };
+
+        assert!(!has_slack_const(&off.dxil), "default off must not emit FAR_SLACK constant");
+        assert!(has_slack_const(&on.dxil), "opt-in on must emit FAR_SLACK constant");
+        assert_eq!(
+            count_insts(&on.dxil),
+            count_insts(&off.dxil) + 12,
+            "opt-in FAR_SLACK must add exactly 12 ops (3 per box x 4 boxes) and omit all 12 when off"
+        );
     }
 }
