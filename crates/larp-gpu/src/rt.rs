@@ -1389,15 +1389,15 @@ fn ended(at: u64, gone: Option<Structure>) {
     let old_built = if let Some(s) = heap_slots().as_mut() {
         let old = s.built.remove(&at);
         let ready_frame = crate::frame::current().saturating_add(REUSE_FRAMES);
-        let ended_slots: Vec<(u64, u64)> = s
+        let ended_slots: Vec<(SlotKey, u64)> = s
             .by_handle
             .iter()
-            .filter_map(|(&h, (title, now, _))| {
-                (*title == at).then(|| now.as_ref().map(|n| (h, n.gpu))).flatten()
+            .filter_map(|(&handle, (title, now, serial))| {
+                (*title == at).then(|| now.as_ref().map(|n| (SlotKey { handle, serial: *serial }, n.gpu))).flatten()
             })
             .collect();
-        for (handle, gpu) in ended_slots {
-            s.pending_ended.push_back(PendingEnded { handle, title: at, gpu, ready_frame, stamp: 0 });
+        for (key, gpu) in ended_slots {
+            s.pending_ended.push_back(PendingEnded { key, title: at, gpu, ready_frame, stamp: 0 });
         }
         PENDING_ENDED_COUNT.store(s.pending_ended.len(), Ordering::Release);
         old
@@ -2015,7 +2015,7 @@ struct Shown {
 /// `ready_frame` + GPU submission fence pass so neither in-flight nor
 /// pre-recorded dispatches read a torn or freed TLAS descriptor.
 struct PendingEnded {
-    handle: u64,
+    key: SlotKey,
     title: u64,
     gpu: u64,
     ready_frame: u64,
@@ -2040,7 +2040,7 @@ struct Slots {
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Slots {}
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct SlotKey {
     handle: u64,
     serial: u64,
@@ -2146,11 +2146,13 @@ pub(crate) fn reclaim_ended() {
                 break;
             }
             let p = s.pending_ended.pop_front().unwrap();
-            if let Some((title, Some(now), serial)) = s.by_handle.get(&p.handle)
-                && *title == p.title && now.gpu == p.gpu
+            if let Some((title, Some(now), serial)) = s.by_handle.get(&p.key.handle)
+                && *serial == p.key.serial
+                && *title == p.title
+                && now.gpu == p.gpu
                 && s.built.get(&p.title).is_none_or(|b| b.gpu != p.gpu)
             {
-                ready.push(SlotKey { handle: p.handle, serial: *serial });
+                ready.push(p.key);
             }
         }
         PENDING_ENDED_COUNT.store(s.pending_ended.len(), Ordering::Release);
@@ -2200,18 +2202,18 @@ pub(crate) fn sweep() {
             if !dead.is_empty() {
                 // One pass over the shown slots and one over what waits, not
                 // one per dead top level.
-                let waiting: crate::host::FastSet<(u64, u64, u64)> =
-                    s.pending_ended.iter().filter(|p| dead.contains(&p.title)).map(|p| (p.handle, p.title, p.gpu)).collect();
-                let ended_slots: Vec<(u64, u64, u64)> = s
+                let waiting: crate::host::FastSet<SlotKey> =
+                    s.pending_ended.iter().filter(|p| dead.contains(&p.title)).map(|p| p.key).collect();
+                let ended_slots: Vec<(SlotKey, u64, u64)> = s
                     .by_handle
                     .iter()
-                    .filter_map(|(&h, (title, now, _))| {
-                        dead.contains(title).then(|| now.as_ref().map(|n| (h, *title, n.gpu))).flatten()
+                    .filter_map(|(&handle, (title, now, serial))| {
+                        let key = SlotKey { handle, serial: *serial };
+                        (dead.contains(title) && !waiting.contains(&key)).then_some((key, *title, now.as_ref()?.gpu))
                     })
-                    .filter(|e| !waiting.contains(e))
                     .collect();
-                for (handle, title, gpu) in ended_slots {
-                    s.pending_ended.push_back(PendingEnded { handle, title, gpu, ready_frame, stamp: 0 });
+                for (key, title, gpu) in ended_slots {
+                    s.pending_ended.push_back(PendingEnded { key, title, gpu, ready_frame, stamp: 0 });
                 }
             }
             PENDING_ENDED_COUNT.store(s.pending_ended.len(), Ordering::Release);
@@ -2866,6 +2868,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         // The source may have been replaced while placing the destination.
         // Never submit an overlapping copy or compact into an undersized span.
         if copy_overlaps(dest, size, from.gpu, from.size) {
+            gone(m, dest);
             return;
         }
         if compact.is_some()
