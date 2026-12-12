@@ -111,6 +111,7 @@ pub use by_hash::{code_key, rules_for, set_reflection_stability};
 pub mod sites;
 mod container;
 mod counted;
+mod f16native;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod lower;
@@ -127,6 +128,7 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
+pub use f16native::{F16Native, f16_native, f16_native_setting};
 pub use sampler::StaticSampler;
 pub use lower::{
     heap_first_lane, heap_nonuniform_programs, host_min_wave, host_uses_wave32, rcp_rounded,

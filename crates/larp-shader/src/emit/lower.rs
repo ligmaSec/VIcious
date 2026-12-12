@@ -3311,6 +3311,11 @@ fn packed_half(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_NATIVE_F16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// `LARP_NATIVE_F16` on a host with native 16-bit shader operations ([`set_host_native16`]):
 /// console 16-bit float results rounded by the host's own conversion to half
 /// ([`Lower::f16_native`], native 16-bit types in the module) instead of on the bits; the same
@@ -3319,6 +3324,10 @@ fn packed_half(
 /// round toward zero or flush half subnormals, which `Native16BitShaderOpsSupported` does not
 /// say; `0|1` overrides.
 pub fn native_f16() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = TEST_NATIVE_F16.get() {
+        return enabled;
+    }
     static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let wanted = *ON.get_or_init(|| match std::env::var("LARP_NATIVE_F16").ok().as_deref().map(str::trim) {
         Some("0") => Some(false),
@@ -5480,7 +5489,7 @@ impl<'a> Lower<'a> {
         };
         let (fa, fb) = (wide(self, a), wide(self, b));
         let f = self.s.m.bin(c, Bin::Add, fa, fb);
-        self.f16_narrow(f)
+        self.f16_narrow(f, false)
     }
 
     /// `WaveActiveSum` of 16-bit floats (`x`: each lane's term in its low half, +0 in the
@@ -7238,13 +7247,98 @@ impl<'a> Lower<'a> {
     /// where the program set that (the title does around its 16-bit interpolation), else
     /// to nearest even ([`Self::f16_bits`]). (`f` is an f32 result of halves here;
     /// rounding it again to 16 bits gives the rounding of the exact result, 24 bits being
-    /// more than twice 11 and two.)
+    /// more than twice 11 and two.) `exact` is true when `f` is already a half, an
+    /// infinity, or a NaN ([`super::f16native::EXACT_KINDS`]).
     // shortcut: rounding toward +-infinity, or a mode not known at this point (paths that
     // set it differently join, or a write of a register), rounds to nearest even; the
     // title has neither.
-    fn f16_narrow(&mut self, f: V) -> V {
+    fn f16_narrow(&mut self, f: V, exact: bool) -> V {
         let rtz = self.mode16 == Some(3);
-        self.f16_bits(f, rtz)
+        self.f16_bits(f, rtz, exact)
+    }
+
+    /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even:
+    /// use the host conversion when enabled and supported. Otherwise
+    /// `LARP_F16_NATIVE` selects the short or original software sequence.
+    fn f16_bits(&mut self, f: V, rtz: bool, exact: bool) -> V {
+        if native_f16() {
+            self.f16_native(f, rtz)
+        } else if super::f16native::f16_native() == super::f16native::F16Native::Live {
+            self.f16_short(f, rtz, exact)
+        } else {
+            self.f16_emulated(f, rtz)
+        }
+    }
+
+    /// [`Self::f16_emulated`]'s result by a shorter sequence of operations D3D fixes
+    /// exactly (integers, bit casts, `Round_ne`/`Round_z` to an integer, `fptoui` of an
+    /// integer under 2^11): the normal halves as there; below the smallest normal half
+    /// `fptoui(round(|x| * 2^24))`, the product made exactly by adding 24 to the exponent
+    /// field; the NaN as there. `exact` (the f32 is a half, an infinity or a NaN): no
+    /// rounding. Ported from `skuza-oss/vodka` (`8c65543`, GPL-3.0-or-later).
+    fn f16_short(&mut self, f: V, rtz: bool, exact: bool) -> V {
+        let c = self.cur;
+        let x = self.as_int(f);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (k13, k16) = (k(self, 13), k(self, 16));
+        let t = self.s.m.bin(c, Bin::LShr, x, k16);
+        let m = k(self, 0x8000);
+        let sign = self.s.m.bin(c, Bin::And, t, m);
+        let m = k(self, 0x7FFF_FFFF);
+        let a = self.s.m.bin(c, Bin::And, x, m);
+        // Normal halves: the exponent rebased, the mantissa rounded (not for exact ones).
+        let bias = k(self, 0x3800_0000);
+        let rebased = self.s.m.bin(c, Bin::Sub, a, bias);
+        let normal = if exact || rtz {
+            self.s.m.bin(c, Bin::LShr, rebased, k13)
+        } else {
+            let one = k(self, 1);
+            let lsb = self.s.m.bin(c, Bin::LShr, rebased, k13);
+            let lsb = self.s.m.bin(c, Bin::And, lsb, one);
+            let half = k(self, 0xFFF);
+            let up = self.s.m.bin(c, Bin::Add, rebased, half);
+            let up = self.s.m.bin(c, Bin::Add, up, lsb);
+            self.s.m.bin(c, Bin::LShr, up, k13)
+        };
+        let inf = k(self, 0x7C00);
+        let over = self.s.m.cmp(c, pred::IUGE, normal, inf);
+        let infinity = k(self, 0x7F80_0000);
+        let normal = if rtz && !exact {
+            // An overflow is the largest half toward zero; an infinity stays one.
+            let big = k(self, 0x7BFF);
+            let normal = self.s.m.select(c, over, big, normal);
+            let is_inf = self.s.m.cmp(c, pred::EQ, a, infinity);
+            self.s.m.select(c, is_inf, inf, normal)
+        } else {
+            // (to nearest an infinity is past the largest half too)
+            self.s.m.select(c, over, inf, normal)
+        };
+        // Below the smallest normal half: |x| * 2^24 (exact: the exponent field moved up by
+        // 24), rounded to an integer, is the half's bits; an f32 denormal gives 0.
+        // Gate the scaled bits to 0 whenever `a >= min_normal` so `fptoui` never sees an
+        // out-of-range/negative/NaN float (SPIR-V `OpConvertFToU` overflow is UB).
+        let min_normal = k(self, 0x3880_0000);
+        let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
+        let scale = k(self, 0x0C00_0000);
+        let scaled = self.s.m.bin(c, Bin::Add, a, scale);
+        let zero = k(self, 0);
+        let scaled = self.s.m.select(c, small, scaled, zero);
+        let scaled = self.as_float(scaled);
+        let scaled = if exact {
+            scaled
+        } else {
+            self.unary(if rtz { 29 } else { 26 }, scaled)
+        };
+        let den = self.s.m.cast(c, Cast::FpToUi, scaled, self.s.t.i32);
+        let r = self.s.m.select(c, small, den, normal);
+        // NaN: the top of its payload, quieted (as the emulation, as RDNA2 converts).
+        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+        let payload = self.s.m.bin(c, Bin::LShr, a, k13);
+        let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
+        let payload = self.s.m.bin(c, Bin::And, payload, low10);
+        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
+        let r = self.s.m.select(c, is_nan, nan, r);
+        self.s.m.bin(c, Bin::Or, r, sign)
     }
 
     /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even, on
@@ -7252,10 +7346,7 @@ impl<'a> Lower<'a> {
     /// toward zero; NVIDIA's, AMD's and WARP's do). f32 denormals read as zero (they round
     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
-    fn f16_bits(&mut self, f: V, rtz: bool) -> V {
-        if native_f16() {
-            return self.f16_native(f, rtz);
-        }
+    fn f16_emulated(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -13169,7 +13260,7 @@ impl<'a> Lower<'a> {
                     Some(Ok(o)) => o,
                     _ => self.s.m.i32(0),
                 };
-                let h = self.f16_narrow(r);
+                let h = self.f16_narrow(r, false);
                 let (keep, h) = if name == "v_fma_mixhi_f16" {
                     let k16 = self.s.m.i32(16);
                     (0xFFFF, self.s.m.bin(c, Bin::Shl, h, k16))
@@ -13185,8 +13276,8 @@ impl<'a> Lower<'a> {
             "v_cvt_pkrtz_f16_f32" => {
                 let (a, bb) = (f(self, 0)?, f(self, 1)?);
                 // (toward zero whatever MODE says)
-                let lo = self.f16_bits(a, true);
-                let hi = self.f16_bits(bb, true);
+                let lo = self.f16_bits(a, true, false);
+                let hi = self.f16_bits(bb, true, false);
                 let sh = self.s.m.i32(16);
                 let hi = self.s.m.bin(c, Bin::Shl, hi, sh);
                 let r = self.s.m.bin(c, Bin::Or, lo, hi);
@@ -13196,7 +13287,7 @@ impl<'a> Lower<'a> {
                 // Rounded as MODE says (nearest even by default) into the low half
                 // ([`Self::f16_narrow`]).
                 let a = f(self, 0)?;
-                let r = self.f16_narrow(a);
+                let r = self.f16_narrow(a, false);
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a 16-bit result outside a VGPR");
                 };
@@ -13873,7 +13964,9 @@ impl<'a> Lower<'a> {
     /// destination half op_sel bit 3 (or SDWA) selects, the other half kept
     /// ([`Self::write_half`]).
     fn finish_f16(&mut self, inst: &Inst, mut f: V, guard: Option<V>) -> Result<(), Why> {
+        let mut omod = 0;
         if let Fields::Valu(v) = &inst.fields {
+            omod = v.omod;
             if v.omod != 0 {
                 let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(v.omod)];
                 let factor = self.s.m.f32(factor.to_bits());
@@ -13883,8 +13976,10 @@ impl<'a> Lower<'a> {
                 f = self.unary(7, f);
             }
         }
-        // Rounded as MODE says ([`Self::f16_narrow`]).
-        let h = self.f16_narrow(f);
+        // Rounded as MODE says ([`Self::f16_narrow`]); operations whose result is already a
+        // half (and not scaled by `omod`) skip rounding in the short form.
+        let exact = omod == 0 && super::f16native::EXACT_KINDS.contains(&inst.name());
+        let h = self.f16_narrow(f, exact);
         self.write_half(inst, h, guard)
     }
 
@@ -14235,7 +14330,13 @@ impl<'a> Lower<'a> {
                 if v.clamp {
                     f = self.unary(7, f);
                 }
-                self.f16_narrow(f)
+                let kind = match op {
+                    "max_f16" => "v_pk_max_f16",
+                    "min_f16" => "v_pk_min_f16",
+                    _ => "",
+                };
+                let exact = super::f16native::EXACT_KINDS.contains(&kind);
+                self.f16_narrow(f, exact)
             } else {
                 let k16 = self.s.m.i32(16);
                 let sext = |l: &mut Self, x: V| {
@@ -15100,7 +15201,7 @@ impl<'a> Lower<'a> {
                         None => Ok(None),
                     }
                 };
-                let to_f16 = |l: &mut Self, f: V| l.f16_narrow(f);
+                let to_f16 = |l: &mut Self, f: V| l.f16_narrow(f, false);
                 let h = 2 * attribute.channel + u8::from(attribute.high);
                 let c = self.cur;
                 if name == "v_interp_p1ll_f16" {
@@ -16043,7 +16144,7 @@ impl<'a> Lower<'a> {
             xs.push(if *d16 {
                 // shortcut: d16 results are taken as floats, rounded to nearest even by
                 // the memory unit (not by MODE, untested); integer formats would keep 16 bits.
-                self.f16_bits(x, false)
+                self.f16_bits(x, false, false)
             } else {
                 self.as_int(x)
             });
@@ -16627,7 +16728,7 @@ impl<'a> Lower<'a> {
                         self.s.m.bin(c, Bin::And, f, low)
                     } else {
                         // (rounded to nearest even by the memory unit, as image d16 data)
-                        let h = self.f16_bits(f, false);
+                        let h = self.f16_bits(f, false, false);
                         match integer {
                             Some((int, _)) => {
                                 let bits = self.as_int(f);
@@ -18197,6 +18298,7 @@ mod color_output_tests {
 
 #[cfg(test)]
 mod f16_interp_tests {
+    use super::super::f16native::{F16Native, with_f16_native};
     use super::dxil_names;
     use crate::native::{HwStage, NativeProgram, PsInput, StageIo, Usage};
     use crate::{io, ir, resource, structure};
@@ -18306,13 +18408,19 @@ mod f16_interp_tests {
                 assert!(a != b, "two forms of v_interp_p2_f16 translated alike");
             }
         }
-        // The clamp is the host's saturate, which nothing else here calls.
-        let saturates = |dxil: &[u8]| dxil_names(dxil).iter().any(|n| n == "dx.op.unary.f32");
+        // The clamp is the host's saturate (`dx.op.unary.f32` opcode 7); `f16_short`
+        // calls `dx.op.unary.f32` with opcode 26 (`Round_ne`), so check opcode 7 specifically.
+        let saturates = |dxil: &[u8]| {
+            super::float_fold_tests::call_opcodes(dxil, "dx.op.unary.f32").contains(&7)
+        };
         assert!(!saturates(&plain));
         assert!(!saturates(&high));
         assert!(scaled.iter().all(|s| !saturates(s)));
         assert!(saturates(&clamped));
         assert!(saturates(&all));
+        // Emulation mode also keeps plain free of any `dx.op.unary.f32` call.
+        let plain_off = with_f16_native(F16Native::Off, || emit_ps(false, 0, 0));
+        assert!(!dxil_names(&plain_off).iter().any(|n| n == "dx.op.unary.f32"));
     }
 }
 
@@ -19500,6 +19608,117 @@ mod float_fold_tests {
         assert_eq!(fn_binops(&dyn_op), vec![2, 11], "dynamic operands must keep fmul + Or");
         assert_eq!(count_fn_records(&dyn_op, 28), 2);
         assert_eq!(count_fn_records(&dyn_op, 29), 1);
+    }
+
+    #[test]
+    fn f16_native_short_form_reduces_ops_and_honors_exact() {
+        use super::super::f16native::{F16Native, with_f16_native};
+
+        // Helper: count all `Cast` records in the function block with cast opcode `op`
+        // (LLVM bitcode FUNCTION_BLOCK=12, record 3 = INST_CAST, last operand = cast op;
+        // `Cast::FpToUi = 3`).
+        let count_casts = |dxil: &[u8], cast_op: u64| -> usize {
+            let mut n = 0;
+            super::dxil_records(dxil, |blk, code, ops| {
+                if blk == Some(12) && code == 3 && ops.last().copied() == Some(cast_op) {
+                    n += 1;
+                }
+            });
+            n
+        };
+        let total_fn_insts = |dxil: &[u8]| -> usize {
+            let mut n = 0;
+            super::dxil_records(dxil, |blk, code, _| {
+                if blk == Some(12) && matches!(code, 2 | 3 | 28 | 29 | 34) {
+                    n += 1;
+                }
+            });
+            n
+        };
+
+        // 1. `v_add_f16 v2, v0, v1` (RNE, non-exact): Live uses 1 FpToUi + Round_ne (26) and far fewer ops.
+        let add_body = [vop2(0x32, 2, 1, 256)];
+        let add_live = with_f16_native(F16Native::Live, || lower_float_ps(&add_body));
+        let add_off = with_f16_native(F16Native::Off, || lower_float_ps(&add_body));
+        assert_eq!(count_casts(&add_live, 3), 1, "Live v_add_f16 must emit FpToUi");
+        assert_eq!(count_casts(&add_off, 3), 0, "Off v_add_f16 must use bit emulation");
+        assert_eq!(call_opcodes(&add_live, "dx.op.unary.f32"), vec![26]);
+        assert!(call_opcodes(&add_off, "dx.op.unary.f32").is_empty());
+        assert!(
+            total_fn_insts(&add_live) + 15 <= total_fn_insts(&add_off),
+            "Live RNE narrowing must save at least 15 ops ({} vs {})",
+            total_fn_insts(&add_live),
+            total_fn_insts(&add_off)
+        );
+
+        // 2. `v_cvt_pkrtz_f16_f32 v2, v0, v1` (RTZ, non-exact, two narrowings): 2 FpToUi + 2 Round_z (29).
+        let pkrtz_body = [vop2(0x2F, 2, 1, 256)];
+        // With a supported, enabled host conversion both software settings
+        // must emit native fptrunc, and only RTZ needs the fpext correction.
+        super::with_variant(&super::TEST_NATIVE_F16, Some(true), || {
+            for mode in [F16Native::Live, F16Native::Off] {
+                with_f16_native(mode, || {
+                    let rne = lower_float_ps(&add_body);
+                    let rtz = lower_float_ps(&pkrtz_body);
+                    assert_eq!(count_casts(&rne, 7), 1);
+                    assert_eq!(count_casts(&rne, 8), 0);
+                    assert_eq!(count_casts(&rtz, 7), 2);
+                    assert_eq!(count_casts(&rtz, 8), 2);
+                    assert_eq!(count_casts(&rne, 3) + count_casts(&rtz, 3), 0);
+                });
+            }
+        });
+        let pkrtz_live = with_f16_native(F16Native::Live, || lower_float_ps(&pkrtz_body));
+        let pkrtz_off = with_f16_native(F16Native::Off, || lower_float_ps(&pkrtz_body));
+        assert_eq!(count_casts(&pkrtz_live, 3), 2, "Live v_cvt_pkrtz_f16_f32 must emit 2 FpToUi");
+        assert_eq!(count_casts(&pkrtz_off, 3), 0, "Off v_cvt_pkrtz_f16_f32 must use bit emulation");
+        assert_eq!(call_opcodes(&pkrtz_live, "dx.op.unary.f32"), vec![29, 29]);
+        assert!(
+            total_fn_insts(&pkrtz_live) < total_fn_insts(&pkrtz_off),
+            "Live RTZ narrowing must emit fewer ops ({} vs {})",
+            total_fn_insts(&pkrtz_live),
+            total_fn_insts(&pkrtz_off)
+        );
+
+        // 3. `v_max_f16` (exact when omod == 0) vs `v_max_f16` with omod = *2 (non-exact):
+        //    Exact skips Round_ne (26) while omod != 0 must keep Round_ne (26).
+        let max_exact_body = [vop2(0x39, 2, 1, 256)];
+        let max_omod_body = [
+            (0x35 << 26) | (0x139 << 16) | 2, // VOP3 v_max_f16 v2
+            (1 << 27) | (257 << 9) | 256,     // omod = 1 (*2), src1 = v1, src0 = v0
+        ];
+        let max_exact = with_f16_native(F16Native::Live, || lower_float_ps(&max_exact_body));
+        let max_omod = with_f16_native(F16Native::Live, || lower_float_ps(&max_omod_body));
+        assert_eq!(count_casts(&max_exact, 3), 1);
+        assert_eq!(count_casts(&max_omod, 3), 1);
+        assert!(call_opcodes(&max_exact, "dx.op.unary.f32").is_empty());
+        assert_eq!(call_opcodes(&max_omod, "dx.op.unary.f32"), vec![26]);
+        assert!(
+            total_fn_insts(&max_exact) + 5 <= total_fn_insts(&max_omod),
+            "omod=0 exact v_max_f16 must omit rounding ops ({} vs {})",
+            total_fn_insts(&max_exact),
+            total_fn_insts(&max_omod)
+        );
+
+        // 4. Packed `v_pk_max_f16` (exact: no Round_ne) vs `v_pk_add_f16` (non-exact: 2 Round_ne)
+        //    and Live vs Off on `v_pk_max_f16`, with `opsel_hi = 0b11` (word 1 bits 28:27) so
+        //    low and high lanes read distinct halves.
+        let pk_max_body = [(0x33 << 26) | (0x012 << 16) | 2, (3 << 27) | (257 << 9) | 256];
+        let pk_add_body = [(0x33 << 26) | (0x00f << 16) | 2, (3 << 27) | (257 << 9) | 256];
+        let pk_max = with_f16_native(F16Native::Live, || lower_float_ps(&pk_max_body));
+        let pk_max_off = with_f16_native(F16Native::Off, || lower_float_ps(&pk_max_body));
+        let pk_add = with_f16_native(F16Native::Live, || lower_float_ps(&pk_add_body));
+        assert_eq!(count_casts(&pk_max, 3), 2);
+        assert_eq!(count_casts(&pk_max_off, 3), 0);
+        assert_eq!(count_casts(&pk_add, 3), 2);
+        assert!(call_opcodes(&pk_max, "dx.op.unary.f32").is_empty());
+        assert_eq!(call_opcodes(&pk_add, "dx.op.unary.f32"), vec![26, 26]);
+        assert!(
+            total_fn_insts(&pk_max) + 30 <= total_fn_insts(&pk_max_off),
+            "exact Live v_pk_max_f16 must emit far fewer ops than emulated Off ({} vs {})",
+            total_fn_insts(&pk_max),
+            total_fn_insts(&pk_max_off)
+        );
     }
 
     #[test]
