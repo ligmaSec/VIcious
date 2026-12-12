@@ -816,6 +816,7 @@ impl HostPipeline {
                     ?shaders,
                     "host pipeline: refused with shader replacement on healthy device, retrying with translated stages"
                 );
+                super::manifest::fallback();
                 match try_build(&fallback_stages, Some(&fallbacks)) {
                     Ok(pso) => Some(pso),
                     Err(BuildOutcome::RootSignatureRefused) => {
@@ -1234,7 +1235,10 @@ impl HostPipeline {
             let vs = &dxils[0];
             match larp_shader::emit::rect_list_gs(vs, dxils.get(1).map(AsRef::as_ref)) {
                 Ok(gs) => rect_gs = Some(gs),
-                Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
+                Err(e) => {
+                    super::manifest::fallback();
+                    tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back");
+                }
             }
         }
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
@@ -1312,6 +1316,7 @@ impl HostPipeline {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline: refused with the rectangle geometry stage, made again without it");
             log_messages();
+            super::manifest::fallback();
             desc.GS = D3D12_SHADER_BYTECODE::default();
             rect_gs = None;
             made = make(&desc, &name(None));

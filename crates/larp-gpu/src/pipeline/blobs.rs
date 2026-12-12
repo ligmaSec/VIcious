@@ -157,10 +157,11 @@ fn vkd3d_host() -> Option<&'static str> {
 }
 
 /// Appends the title's creations the list on disk lacks
-/// (`super::created::save`), and says so. Returns `true` when nothing was
-/// pending or the save succeeded durably.
+/// (`super::created::save`), flushes the warm pipeline manifest if it
+/// changed (`super::manifest::flush`), and says so. Returns `true` when
+/// creations had nothing pending or saved durably.
 pub(crate) fn save_created() -> bool {
-    match super::created::save() {
+    let saved = match super::created::save() {
         Some(Ok((new, listed))) => {
             if new > 0 {
                 tracing::debug!(new, listed, "pipeline creations: listed for the next start");
@@ -177,7 +178,13 @@ pub(crate) fn save_created() -> bool {
             false
         }
         None => true,
+    };
+    match super::manifest::flush() {
+        Some(Ok(entries)) => tracing::debug!(entries, "pipeline warm manifest: saved for the next start"),
+        Some(Err(e)) => tracing::warn!(error = %e, "pipeline warm manifest: not saved"),
+        None => {}
     }
+    saved
 }
 
 /// The option of vkd3d-proton's `VKD3D_CONFIG` that has it keep compiled
@@ -338,6 +345,16 @@ thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
     /// and whether [`pipeline`] passed one over because it had one.
     static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    /// The name of the pipeline [`pipeline`] was last asked for on this
+    /// thread ([`take_last_name`]).
+    static LAST_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The name of the pipeline [`pipeline`] was last asked for on this thread,
+/// made, loaded, or passed over, taken (so `None` until asked for another):
+/// what `super::manifest` keeps against a title pipeline's key.
+pub(crate) fn take_last_name() -> Option<String> {
+    LAST_NAME.with(|name| name.borrow_mut().take())
 }
 
 /// `make`'s result and whether it was passed over: with `warming`, a
@@ -379,28 +396,28 @@ pub(crate) fn passed_over() -> bool {
     WARMING.get().1
 }
 
-#[cfg(test)]
-thread_local! {
-    static LAST_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-fn note_last_name(name: &str) {
-    LAST_NAME.with(|slot| *slot.borrow_mut() = Some(name.to_owned()));
-}
-
-#[cfg(test)]
-pub(crate) fn take_last_name() -> Option<String> {
-    LAST_NAME.with(|slot| slot.borrow_mut().take())
-}
-
 /// Whether the entry named `name` is queued for the writer or on disk at
 /// its full header's length (a damaged one is found when it is read).
-fn on_disk(name: &str) -> bool {
+pub(crate) fn on_disk(name: &str) -> bool {
     if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
         return true;
     }
-    entries().is_some_and(|dir| std::fs::metadata(path_of(&dir, name)).is_ok_and(|m| m.len() > HEADER as u64))
+    let Some(dir) = entries() else { return false };
+    let path = path_of(&dir, name);
+    if !path.parent().is_some_and(super::cache_gc::is_safe_dir) {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(&path) else { return false };
+    if !meta.is_file() || super::cache_gc::is_reparse_or_symlink(&meta) || meta.len() <= HEADER as u64 {
+        return false;
+    }
+    // Reject torn entries without reading the whole driver blob at startup.
+    // read() checks the payload digest on use (also in manifest verify mode).
+    use std::io::Read;
+    let mut header = [0; HEADER];
+    std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut header)).is_ok()
+        && &header[..8] == TAG
+        && u64::from_le_bytes(header[8..16].try_into().unwrap()) == meta.len() - HEADER as u64
 }
 
 /// What [`read`] found for a pipeline.
@@ -532,6 +549,7 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
     super::cache_gc::note(name);
     if WARMING.get().0 && kind != "compute" && on_disk(name) {
         WARMING.set((true, true));
@@ -559,8 +577,6 @@ pub(crate) fn pipeline(
                             began.elapsed().as_secs_f64() * 1e3
                         )
                     });
-                    #[cfg(test)]
-                    note_last_name(name);
                     return Ok(pso);
                 }
                 Err(e) => {
@@ -605,8 +621,7 @@ pub(crate) fn pipeline(
             began.elapsed().as_secs_f64() * 1e3
         )
     });
-    #[cfg(test)]
-    note_last_name(name);
+
     if DIR.get().is_none() {
         return Ok(pso);
     }
@@ -939,7 +954,7 @@ pub(crate) fn save_soon() {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && WRITTEN.load(Relaxed) == written {
+    if !super::created::waiting() && !super::manifest::dirty() && WRITTEN.load(Relaxed) == written {
         return;
     }
     LAST.store(now, Relaxed);

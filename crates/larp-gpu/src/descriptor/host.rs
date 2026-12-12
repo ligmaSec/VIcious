@@ -658,6 +658,18 @@ pub(crate) const SAMPLER_LISTS_BASE: u32 = 256;
 type SamplerLists = (Vec<D3D12_SAMPLER_DESC>, std::collections::HashMap<Vec<u32>, u32>);
 static SAMPLER_LISTS: std::sync::LazyLock<Mutex<SamplerLists>> = std::sync::LazyLock::new(Mutex::default);
 
+thread_local! {
+    /// Whether `sampler_list` fell back to static samplers on this thread
+    /// because the sampler-list region ran out of slots (run-order dependent,
+    /// so `pipeline::manifest` must not cache the resulting blob name).
+    static SAMPLER_LIST_OVERFLOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether `sampler_list` overflowed on this thread since the last call.
+pub(crate) fn take_sampler_list_overflow() -> bool {
+    SAMPLER_LIST_OVERFLOW.replace(false)
+}
+
 /// The first slot of the list `samplers` in every host sampler heap,
 /// registered at its first sight (and written into a heap when a bind reads
 /// it there, [`HostHeap::sampler_list_gpu`]); `None` when the lists' slots
@@ -702,6 +714,7 @@ pub(crate) fn sampler_list(samplers: &[D3D12_STATIC_SAMPLER_DESC]) -> Option<u32
         FULL.call_once(|| {
             tracing::warn!(lists = starts.len(), "static sampler lists: no slots left, further ones stay static samplers")
         });
+        SAMPLER_LIST_OVERFLOW.set(true);
         return None;
     }
     slots.extend(samplers.iter().map(|s| D3D12_SAMPLER_DESC {

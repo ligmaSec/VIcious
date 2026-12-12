@@ -154,19 +154,31 @@ impl Pending {
         done.notify_all();
     }
 
+    /// Releases an unasked warming pipeline back to `NOT_QUEUED` with
+    /// `warmed = true` under `QUEUE`'s lock. Returns `true` if released, or
+    /// `false` if a draw has asked for it in the meantime.
+    fn release_if_unasked(&self) -> bool {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
+        if !asked {
+            self.warmed.store(true, Ordering::Relaxed);
+            self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        }
+        !asked
+    }
+
     fn make_unguarded(&self) {
         if self.made.get().is_some() {
             return;
         }
         // A graphics pipeline nothing has asked for is made only for its
         // blob (released below), so not at all when its blob is there
-        // already (`super::blobs::unless_on_disk`): at a start after the
-        // first, the listed ones were all read and created from their blobs
-        // and released again, 102,687 in 43 to 47 s of the menu's hold
-        // (two runs: 17 GB of blobs read). A draw asking for it
-        // since makes it now; one asking later finds it released.
-        // One a draw of an earlier run asked for is made and kept, as if
-        // asked for already ([`drawn_before`]).
+        // already (`super::blobs::unless_on_disk` or `super::manifest`): at a
+        // start after the first, the listed ones with a blob on disk are
+        // passed over undescribed (no shader translation, no root signature).
+        // A draw asking for it since makes it now; one asking later finds it
+        // released. One a draw of an earlier run asked for is made and kept,
+        // as if asked for already ([`drawn_before`]).
         let drawn = !self.computes() && drawn_before(&self.key);
         let warming = !self.computes() && !drawn && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let host = |warming: bool| match &self.base {
@@ -193,6 +205,7 @@ impl Pending {
                 // (Passed over: its blob is there, nothing failed.)
                 if made.is_none() && with && !super::blobs::passed_over() && !crate::host::device_removed() {
                     tracing::debug!(shaders = ?self.shaders, "constant buffers: no host pipeline with them, made without");
+                    super::manifest::fallback();
                     made = HostPipeline::new(&self.shaders, self.graphics.as_deref(), false, false);
                 }
                 if let (Some(p), Some(with)) = (&mut made, compared) {
@@ -213,38 +226,65 @@ impl Pending {
                 made
             }
         };
-        let (mut made, passed) = super::blobs::unless_on_disk(warming, || host(warming));
-        if passed {
-            let released = {
-                let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
-                if !asked {
-                    self.warmed.store(true, Ordering::Relaxed);
-                    self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        // A comparison can build two PSOs. Its last name would describe
+        // the alternate, so leave those runs out of the one-name manifest.
+        let mode = super::manifest::mode();
+        let key = (!self.computes() && mode != super::manifest::Mode::Off && super::constant_buffers_compared().is_none())
+            .then(|| super::manifest::pipeline_key(&self.key, &self.shaders, self.base.is_some()));
+        let expected = if warming { key.as_deref().and_then(super::manifest::expected) } else { None };
+        let decision = super::manifest::warm_decision(
+            mode,
+            warming,
+            expected.is_some(),
+            expected.as_deref().is_some_and(super::blobs::on_disk),
+        );
+        let skip = decision == super::manifest::Warm::Skip;
+        let describe = |warm: bool| {
+            forget_described();
+            let verify = warm && decision == super::manifest::Warm::Verify;
+            let (made, passed) = super::blobs::unless_on_disk(warm && !verify, || host(warm));
+            if let Some(key) = &key {
+                let name = super::blobs::take_last_name();
+                let overflow = crate::descriptor::host::take_sampler_list_overflow();
+                let retried = super::manifest::take_fallback();
+                // Never associate a fallback (even a passed-over one) with
+                // the requested variant, or record a name from a failed call.
+                let exact = !retried && !overflow && (made.is_some() || passed);
+                if verify && let Some(exp) = &expected {
+                    super::manifest::verified(key, exp, name.as_deref().filter(|_| exact));
                 }
-                !asked
-            };
-            if released {
-                let (lock, done) = &DONE;
-                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-                done.notify_all();
-                return;
+                if name.is_some() {
+                    super::manifest::note(key, name, !exact);
+                } else {
+                    super::manifest::forget(key);
+                }
             }
-            made = host(false);
-        }
+            (made, passed)
+        };
+        let warmed = warm_or_make(
+            skip,
+            || describe(warming),
+            || self.release_if_unasked(),
+            || describe(false).0,
+        );
+        let Some(made) = warmed else {
+            if skip {
+                if let Some(exp) = expected.as_deref() {
+                    super::cache_gc::note(exp);
+                }
+                super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
+                super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
+            }
+            let (lock, done) = &DONE;
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            done.notify_all();
+            return;
+        };
         let compute = made.is_some() && self.computes();
         if drawn && made.is_some() {
             KEPT_DRAWN.fetch_add(1, Ordering::Relaxed);
         }
-        let keep = made.is_none() || compute || drawn || {
-            let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-            let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
-            if !asked {
-                self.warmed.store(true, Ordering::Relaxed);
-                self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
-            }
-            asked
-        };
+        let keep = made.is_none() || compute || drawn || !self.release_if_unasked();
         if keep {
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
@@ -305,6 +345,32 @@ impl Pending {
             .collect();
         named.join(", ")
     }
+}
+
+/// The host pipeline [`Pending::make`] ends with for a pipeline, or `None`
+/// if it was passed over for its blob and released ([`Pending::release_if_unasked`]).
+fn warm_or_make<P>(
+    skip: bool,
+    describe: impl FnOnce() -> (Option<P>, bool),
+    release: impl FnOnce() -> bool,
+    make: impl FnOnce() -> Option<P>,
+) -> Option<Option<P>> {
+    let (made, passed) = if skip { (None, true) } else { describe() };
+    if passed {
+        if release() {
+            return None;
+        }
+        return Some(make());
+    }
+    Some(made)
+}
+
+/// Forgets what this thread's last description left for the warm manifest
+/// before [`Pending::make`] describes a pipeline.
+fn forget_described() {
+    let _ = super::manifest::take_fallback();
+    let _ = super::blobs::take_last_name();
+    let _ = crate::descriptor::host::take_sampler_list_overflow();
 }
 
 /// What identifies a title pipeline across runs: its shaders, by stage and
@@ -1008,6 +1074,7 @@ fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
+        super::manifest::load();
         let (list, list_bytes, list_complete) = super::created::list_checked();
         let shader_file = super::created::container_bytes();
         let shaders_bytes = shader_file.len() as u64;
@@ -1187,6 +1254,7 @@ fn progress() {
                     tracing::info!(
                         made,
                         kept_drawn_before = KEPT_DRAWN.load(Ordering::Relaxed),
+                        manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
                         "pipelines: every queued one is made, the title gets its input"
                     );
                     super::shed_dxil_async();
@@ -1563,6 +1631,7 @@ fn say_drained() {
             released_unasked = RELEASED.load(Ordering::Relaxed),
             kept_drawn_before = KEPT_DRAWN.load(Ordering::Relaxed),
             not_made_blob_on_disk = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+            manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
             lasting_waits_kept = KEPT[0].load(Ordering::Relaxed),
             lasting_waits_lost = KEPT[1].load(Ordering::Relaxed),
             lasting_wait_ms = KEPT_MS.load(Ordering::Relaxed),
@@ -1610,6 +1679,7 @@ mod tests {
             stage,
             hash: name.to_owned(),
             cull: false,
+            manifest_rules: OnceLock::new(),
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
@@ -1747,5 +1817,75 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(5)).expect("waiter wakes when the last pipeline finishes");
         waiter.join().unwrap();
         assert_eq!(waiting.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn manifest_keys_follow_rules_and_requested_culling_survives_release() {
+        let with_rule = |rule| {
+            let mut s = shader("mesh", "000000000000002a");
+            Arc::get_mut(&mut s).unwrap().cull = true;
+            s.manifest_rules.set([rule; 32]).unwrap();
+            Pending::new(vec![s], None)
+        };
+        let p = with_rule(1);
+        let other = with_rule(2);
+        assert_eq!(p.key, other.key);
+        let key = |p: &Pending| super::super::manifest::pipeline_key(&p.key, &p.shaders, true);
+        assert_ne!(key(&p), key(&other));
+
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        p.asked.store(7, Ordering::Relaxed);
+        let made = warm_or_make(true, || unreachable!(), || p.release_if_unasked(), || Some(42));
+        assert_eq!(made, Some(Some(42)));
+        assert!(!p.warmed.load(Ordering::Relaxed));
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
+
+        other.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(other.release_if_unasked());
+        assert_eq!(other.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert!(other.warmed.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn warm_or_make_skips_describe_only_when_skip_and_unasked() {
+        // Manifest skip, unasked -> neither describe nor make runs; released (None).
+        let res: Option<Option<u32>> = warm_or_make(
+            true,
+            || panic!("describe should not run on manifest skip"),
+            || true,
+            || panic!("make should not run when released"),
+        );
+        assert_eq!(res, None);
+
+        // Manifest skip, asked mid-flight -> describe skipped, make runs.
+        let res = warm_or_make(
+            true,
+            || panic!("describe should not run on manifest skip"),
+            || false,
+            || Some(42u32),
+        );
+        assert_eq!(res, Some(Some(42)));
+
+        // Normal/Verify, passed over via unless_on_disk, unasked -> released (None).
+        let res: Option<Option<u32>> = warm_or_make(
+            false,
+            || (None, true),
+            || true,
+            || panic!("make should not run when released"),
+        );
+        assert_eq!(res, None);
+
+        // Normal/Verify, passed over, asked mid-flight -> make runs.
+        let res = warm_or_make(false, || (None, true), || false, || Some(7u32));
+        assert_eq!(res, Some(Some(7)));
+
+        // Normal, built/loaded directly -> release and make do not run.
+        let res = warm_or_make(
+            false,
+            || (Some(9u32), false),
+            || panic!("release should not run when not passed"),
+            || panic!("make should not run when not passed"),
+        );
+        assert_eq!(res, Some(Some(9)));
     }
 }

@@ -213,6 +213,7 @@ Game, Render and Submit show each sampled thread's CPU time per rendered frame. 
 | `LARP_DATA_DIR` | `%LOCALAPPDATA%\larp\data` (launcher: `./data`) | Persistent saves, `settings.ini`, `bindings.ini`. |
 | `LARP_LOG` | `info` | `tracing_subscriber` log filter (falls back to `RUST_LOG`; e.g. `larp_gpu=debug,info`). |
 | `LARP_CACHE_GC` (env: `CACHE_GC`) | on | Set `0` to disable automatic post-warmup pruning of stale shader and pipeline caches (>7 days unused / >8 GiB unseen blobs). |
+| `LARP_WARM_MANIFEST` | `1` (on) | Persist a validated `warm-manifest-v1.bin` mapping title pipeline keys to cached PSO blob hashes so warm launches can skip unrequested graphics and mesh pipelines. Validation includes replacement files, effective per-shader rules and constant-buffer variants. Set `0`/`off` to disable, or `verify` to rebuild descriptions and check cached blobs on manifest hits. |
 | `LARP_DSTORAGE_CACHE_GB` | `256` | Cap size (in GB) of the decoded DirectStorage cache under `cache/dstorage`. |
 | `LARP_DSTORAGE_CACHE_CHECK` | `0` | Set `1` in diagnostics builds to verify persistent BCPack DirectStorage cache reads against live decompression. |
 | `LARP_DSTORAGE_INFLATE_CACHE_MB` | `128` | Limit the 16-shard in-memory cache for file-backed zlib chunks to this many MiB (maximum `1024`). Set `0` to disable it. |

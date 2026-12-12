@@ -138,6 +138,8 @@ pub(crate) struct Shader {
     pub(crate) hash: String,
     /// Builds or consumes data in the title's GPU culling chain.
     cull: bool,
+    /// Per-container settings absent from the global translator build ID.
+    manifest_rules: OnceLock<[u8; 32]>,
     container: Vec<u8>,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
@@ -423,6 +425,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
                 cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
+                manifest_rules: OnceLock::new(),
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
@@ -729,6 +732,7 @@ impl Shader {
             hash: hash.to_owned(),
             container: Vec::new(),
             cull: false,
+            manifest_rules: OnceLock::new(),
             constant: OnceLock::new(),
             translated: cell,
             quad: OnceLock::new(),
@@ -922,6 +926,7 @@ pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shad
             if fallback { "-fallback" } else { "" }
         ),
         cull: false,
+        manifest_rules: OnceLock::new(),
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),
@@ -1468,6 +1473,7 @@ pub(crate) mod cache_gc;
 mod created;
 pub(crate) mod host;
 mod make;
+mod manifest;
 mod warm;
 pub use warm::warm_pipelines;
 
@@ -1662,6 +1668,7 @@ mod shed_tests {
             quad: quad_lock,
             constant: OnceLock::new(),
             cull: false,
+            manifest_rules: OnceLock::new(),
             unreplaced: OnceLock::new(),
             unreplaced_quad: OnceLock::new(),
         }
