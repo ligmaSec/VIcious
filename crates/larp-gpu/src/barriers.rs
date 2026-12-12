@@ -4,9 +4,9 @@
 //! `crate::list` `barrier_groups`): PC `D3D12_BARRIER_GROUP`s of buffer and
 //! texture barriers, the values PC sync, access and layout constants.
 //! Each call goes to the host as one `Barrier` call: its buffer
-//! entries as global barriers, one per entry with its four values
-//! unchanged (those that order nothing on the host, SyncBefore or
-//! SyncAfter NONE, are dropped), and its texture entries as texture
+//! entries as global barriers, combined only within the call where
+//! both sync and access are covered (entries with SyncBefore or
+//! SyncAfter NONE are dropped), and its texture entries as texture
 //! barriers on the host textures ([`Read::texture`]). A buffer barrier's
 //! resource has no host counterpart: a title buffer's bytes are served by
 //! whichever host buffer holds their address (its host copy,
@@ -98,7 +98,10 @@ pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
 const SYNC_DRAW: u32 = 0x2;
 const SYNC_INDEX_INPUT: u32 = 0x4;
+const SYNC_VERTEX_SHADING: u32 = 0x8;
+const SYNC_PIXEL_SHADING: u32 = 0x10;
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
+const SYNC_RENDER_TARGET: u32 = 0x40;
 pub(crate) const SYNC_COMPUTE_SHADING: u32 = 0x80;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
@@ -698,6 +701,9 @@ fn layout_name(layout: u32) -> String {
 pub(crate) struct Read {
     /// Entries kept, as global barriers, in the title's order.
     pub(crate) kept: Vec<Global>,
+    /// A split or NO_ACCESS entry that cannot be represented verbatim
+    /// as a host global must not turn into a coverer after normalization.
+    constrained: bool,
     /// Entries dropped: SyncBefore NONE; SyncAfter NONE (SyncBefore not).
     pub(crate) dropped: [u32; 2],
     /// Whether a kept entry orders execute-indirect after it
@@ -742,6 +748,7 @@ pub(crate) struct Read {
 /// outside the title's mappings, become [`FULL`] (counted).
 pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.kept.clear();
+    read.constrained = false;
     read.dropped = [0; 2];
     read.orders_indirect = false;
     read.widened = 0;
@@ -878,10 +885,15 @@ impl Read {
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
     }
 
-    /// Removes exact duplicate global barriers (or collapses to `[FULL]` when
-    /// [`FULL`] is present) after [`Self::widen`] and [`Self::host_access`].
+    /// Deduplicates, same-sync merges, and subsumption-prunes kept global
+    /// barriers after [`Self::widen`] and [`Self::host_access`].
     fn dedup(&mut self) {
-        dedup_globals(&mut self.kept);
+        // Preserve the extra globals that order a depth twin's copies.
+        // In particular a split texture is still emitted verbatim, but
+        // its auxiliary global may have needed a conservative fallback.
+        if !self.constrained && self.twins.is_empty() && self.any_access == 0 {
+            dedup_globals(&mut self.kept);
+        }
     }
 
     /// One texture entry of a group, as a barrier on the texture's host
@@ -889,6 +901,7 @@ impl Read {
     /// says to the list and to the texture's twin.
     fn texture(&mut self, r: &TextureRecord) {
         use windows::core::Interface;
+        self.constrained |= r.sync.contains(&SYNC_SPLIT) || r.access.contains(&ACCESS_NO_ACCESS);
         let resource = r.resource as crate::object::This;
         let Some((copy, twin)) = (!resource.is_null()).then(|| crate::resource::host_side(resource)).flatten() else {
             self.refused += 1;
@@ -937,6 +950,7 @@ impl Read {
 
     /// One entry of a group: kept, dropped, or made [`FULL`].
     fn take(&mut self, g: Global) {
+        self.constrained |= has_split(g) || g.access.contains(&ACCESS_NO_ACCESS);
         if !g.known() {
             #[cfg(feature = "diagnostics")]
             stats::add(stats::UNKNOWN_VALUES, 1);
@@ -1211,7 +1225,7 @@ fn apply_pfp_sync(globals: &mut [Global], textures: &[Texture]) -> bool {
     }
     if let Some(g) = globals
         .iter_mut()
-        .find(|g| g.sync[0] != SYNC_NONE && g.sync[1] != SYNC_NONE && g.sync[1] != SYNC_SPLIT)
+        .find(|g| !has_split(**g) && !g.sync.contains(&SYNC_NONE) && !g.access.contains(&ACCESS_NO_ACCESS))
     {
         g.sync[1] |= SYNC_INDEX_INPUT;
         return false;
@@ -1338,27 +1352,197 @@ pub(crate) unsafe fn resource_barrier(list: &ID3D12GraphicsCommandList, barriers
     }
 }
 
-/// Collapses `globals` to `[FULL]` when [`FULL`] is present, otherwise removes
-/// exact duplicate `Global` entries in-place while preserving first-seen order.
-/// Distinct entries are never bitwise-ORed so sync/access legality stays exact.
+/// Whether an entry is one half of a split barrier (`SYNC_SPLIT` in either
+/// sync slot). Split halves must keep identical access pairs and stay
+/// paired (Microsoft's D3D12 Enhanced Barriers spec, "Split Barriers"), so
+/// they are never merged, never used to cover another entry, and never
+/// dropped by subsumption.
+fn has_split(g: Global) -> bool {
+    g.sync.iter().any(|&s| s & SYNC_SPLIT != 0)
+}
+
+/// Expands the aggregate sync scopes to the scopes they supersede
+/// (Microsoft's D3D12 Enhanced Barriers spec, "Aggregate Synchronization
+/// Scopes"): `DRAW` supersedes `INDEX_INPUT`, `VERTEX_SHADING`,
+/// `PIXEL_SHADING`, `DEPTH_STENCIL` and `RENDER_TARGET`;
+/// `ALL_SHADING` supersedes `VERTEX_SHADING`, `PIXEL_SHADING` and
+/// `COMPUTE_SHADING`. Every other bit (including `SPLIT`) is kept as-is,
+/// so an aggregate made only of its constituents does not claim the
+/// aggregate bit itself: coverage stays conservative.
+///
+/// Ported (GPL-3.0-or-later) from `skuza-oss/vodka` `505b2e6` / OceanDrive `58d4718b8b`.
+fn expand_sync(s: u32) -> u32 {
+    let mut bits = s;
+    if s & SYNC_DRAW != 0 {
+        bits |= SYNC_INDEX_INPUT | SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_DEPTH_STENCIL | SYNC_RENDER_TARGET;
+    }
+    if s & SYNC_ALL_SHADING != 0 {
+        bits |= SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING;
+    }
+    bits
+}
+
+/// Whether sync scope `a` covers every stage of sync scope `b`, with
+/// aggregate scopes expanded on both sides ([`expand_sync`]). `ALL`
+/// covers every non-split scope; split scopes never participate in coverage.
+/// Exact `SYNC_ALL` is only covered by exact `SYNC_ALL` so subsumption
+/// never replaces an exact `SYNC_ALL` barrier with `SYNC_ALL | <other>`
+/// (vkd3d-proton checks exact equality with `D3D12_BARRIER_SYNC_ALL` when
+/// consuming pending fast UAV clears).
+fn sync_covers(a: u32, b: u32) -> bool {
+    if a & SYNC_SPLIT != 0 || b & SYNC_SPLIT != 0 {
+        return false;
+    }
+    if a == SYNC_NONE || b == SYNC_NONE {
+        return a == b;
+    }
+    if b == SYNC_ALL {
+        return a == SYNC_ALL;
+    }
+    a & SYNC_ALL != 0 || expand_sync(a) & expand_sync(b) == expand_sync(b)
+}
+
+/// Whether access mask `a` covers access mask `b` on one side of a
+/// barrier. `ACCESS_COMMON` (`0`) is a wildcard: as `AccessBefore` it
+/// implies all write accesses, and as `AccessAfter` the data must be
+/// available for any layout-compatible access (Microsoft's spec), so it
+/// covers any specific access — never `NO_ACCESS` (which is covered only
+/// by itself), and no specific non-`COMMON` mask can cover `ACCESS_COMMON`.
+/// Otherwise coverage is bitwise: every bit of `b` set in `a`.
+fn access_covers(a: u32, b: u32) -> bool {
+    a == b
+        || (a == ACCESS_COMMON && b != ACCESS_NO_ACCESS)
+        || (a != ACCESS_NO_ACCESS && b != ACCESS_NO_ACCESS && b != ACCESS_COMMON && a & b == b)
+}
+
+/// The union of two access masks for a merged barrier, or `None` when
+/// either is `NO_ACCESS`: a `NO_ACCESS` side flushes and invalidates
+/// nothing, so unioning it with a real access would invent work the
+/// entry never asked for. `COMMON` absorbs any specific access.
+fn merge_access(a: u32, b: u32) -> Option<u32> {
+    if a == ACCESS_NO_ACCESS || b == ACCESS_NO_ACCESS {
+        return None;
+    }
+    Some(if a == ACCESS_COMMON || b == ACCESS_COMMON { ACCESS_COMMON } else { a | b })
+}
+
+/// The `LARP_BARRIER_MERGE=0` kill-switch setting for a raw env value:
+/// only `0` (after trimming) disables the merge, anything else —
+/// including an unset variable — leaves it on, so an A/B run differs
+/// only by that one variable.
+fn barrier_merge_setting(value: Option<&str>) -> bool {
+    !matches!(value.map(str::trim), Some("0"))
+}
+
+/// Whether the same-sync merge and subsumption in [`dedup_globals`] run
+/// (default on; `LARP_BARRIER_MERGE=0` turns them off for A/B runs,
+/// leaving only exact-duplicate removal and `FULL` collapse).
+fn barrier_merge_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| barrier_merge_setting(std::env::var("LARP_BARRIER_MERGE").ok().as_deref()))
+}
+
+/// A single replacement must cover both halves in both domains. A wider
+/// sync scope cannot make up for a missing access (or vice versa).
+fn covers(a: Global, b: Global) -> bool {
+    sync_covers(a.sync[0], b.sync[0])
+        && sync_covers(a.sync[1], b.sync[1])
+        && access_covers(a.access[0], b.access[0])
+        && access_covers(a.access[1], b.access[1])
+}
+
+/// Only global barriers in this one title call participate. Layer waits,
+/// texture transitions, and resource-scoped RT barriers never enter here.
 fn dedup_globals(globals: &mut Vec<Global>) {
+    dedup_globals_with(globals, barrier_merge_enabled());
+}
+
+/// Keep split halves and constrained entries in place. Neither a merge
+/// nor a FULL collapse can reach past one, even with the switch off.
+fn dedup_globals_with(globals: &mut Vec<Global>, merge_enabled: bool) {
     if globals.len() <= 1 {
         return;
     }
+    let mut start = 0;
+    let mut write = 0;
+    for end in 0..=globals.len() {
+        if let Some(&g) = globals.get(end)
+            && !has_split(g) && !g.sync.contains(&SYNC_NONE) && g.global_takes()
+        {
+            continue;
+        }
+        let kept = dedup_run(&mut globals[start..end], merge_enabled);
+        globals.copy_within(start..start + kept, write);
+        write += kept;
+        if end < globals.len() {
+            globals[write] = globals[end];
+            write += 1;
+            start = end + 1;
+        }
+    }
+    globals.truncate(write);
+}
+
+/// A run contains no intervening commands or constrained entries. Keep
+/// the first representative of equivalent scopes, including after a
+/// union. With merging off only exact duplicates and FULL collapse apply.
+fn dedup_run(globals: &mut [Global], merge_enabled: bool) -> usize {
+    if globals.len() <= 1 {
+        return globals.len();
+    }
     if globals.contains(&FULL) {
-        globals.clear();
-        globals.push(FULL);
-        return;
+        globals[0] = FULL;
+        return 1;
     }
     let mut write = 0;
     for read in 0..globals.len() {
         let g = globals[read];
-        if !globals[..write].contains(&g) {
+        let mut combined = false;
+        for prev in &mut globals[..write] {
+            if *prev == g {
+                combined = true;
+                break;
+            }
+            if merge_enabled && prev.sync == g.sync
+                && let (Some(a0), Some(a1)) =
+                    (merge_access(prev.access[0], g.access[0]), merge_access(prev.access[1], g.access[1]))
+            {
+                let candidate = Global { sync: prev.sync, access: [a0, a1] };
+                if candidate.global_takes() && covers(candidate, *prev) && covers(candidate, g) {
+                    *prev = candidate;
+                    combined = true;
+                    break;
+                }
+            }
+        }
+        if !combined {
             globals[write] = g;
             write += 1;
         }
     }
-    globals.truncate(write);
+    if !merge_enabled {
+        return write;
+    }
+
+    // Only remove an entry with a surviving coverer. If that entry is
+    // itself replaced later, transitive coverage protects all its uses.
+    let mut kept = 0;
+    for i in 0..write {
+        let g = globals[i];
+        if globals[..kept].iter().any(|&a| covers(a, g)) {
+            continue;
+        }
+        let mut next = 0;
+        for j in 0..kept {
+            if !covers(g, globals[j]) {
+                globals[next] = globals[j];
+                next += 1;
+            }
+        }
+        globals[next] = g;
+        kept = next + 1;
+    }
+    kept
 }
 
 /// Like [`resource_barrier`], using `HostList`'s cached
@@ -2312,6 +2496,340 @@ mod pfp_sync_tests {
     }
 
     #[test]
+    fn expand_sync_covers_draw_and_all_shading_aggregates() {
+        let draw = expand_sync(SYNC_DRAW);
+        for bit in [SYNC_INDEX_INPUT, SYNC_VERTEX_SHADING, SYNC_PIXEL_SHADING, SYNC_DEPTH_STENCIL, SYNC_RENDER_TARGET] {
+            assert_ne!(draw & bit, 0, "DRAW must supersede {bit:#x}");
+        }
+        assert_eq!(draw & SYNC_COMPUTE_SHADING, 0, "DRAW must not claim compute shading");
+        let shading = expand_sync(SYNC_ALL_SHADING);
+        for bit in [SYNC_VERTEX_SHADING, SYNC_PIXEL_SHADING, SYNC_COMPUTE_SHADING] {
+            assert_ne!(shading & bit, 0, "ALL_SHADING must supersede {bit:#x}");
+        }
+        assert_eq!(shading & SYNC_DEPTH_STENCIL, 0, "ALL_SHADING must not claim depth-stencil");
+        assert_eq!(expand_sync(SYNC_COPY), SYNC_COPY);
+        assert_ne!(expand_sync(SYNC_SPLIT | SYNC_COMPUTE_SHADING) & SYNC_SPLIT, 0);
+    }
+
+    #[test]
+    fn sync_and_access_covers_are_conservative() {
+        assert!(sync_covers(SYNC_ALL, SYNC_COPY));
+        assert!(sync_covers(SYNC_ALL, SYNC_ALL));
+        assert!(sync_covers(SYNC_ALL, SYNC_ALL | SYNC_COMPUTE_SHADING));
+        assert!(!sync_covers(SYNC_ALL | SYNC_COMPUTE_SHADING, SYNC_ALL));
+        assert!(!sync_covers(SYNC_ALL, SYNC_SPLIT));
+        assert!(!sync_covers(SYNC_SPLIT, SYNC_COPY));
+        assert!(sync_covers(SYNC_DRAW, SYNC_VERTEX_SHADING));
+        assert!(sync_covers(SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING));
+        assert!(sync_covers(SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING));
+        assert!(!sync_covers(SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING));
+        assert!(!sync_covers(SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING, SYNC_ALL_SHADING));
+
+        // COMMON (0) is a wildcard for specific accesses, never for NO_ACCESS,
+        // and no specific non-COMMON mask may cover COMMON.
+        assert!(access_covers(ACCESS_COMMON, ACCESS_COMMON));
+        assert!(access_covers(ACCESS_COMMON, ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE));
+        assert!(!access_covers(ACCESS_UNORDERED_ACCESS, ACCESS_COMMON));
+        assert!(!access_covers(ACCESS_SHADER_RESOURCE, ACCESS_COMMON));
+        assert!(access_covers(ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE));
+        assert!(!access_covers(ACCESS_COMMON, ACCESS_NO_ACCESS));
+        assert!(!access_covers(ACCESS_UNORDERED_ACCESS, ACCESS_NO_ACCESS));
+        assert!(access_covers(ACCESS_NO_ACCESS, ACCESS_NO_ACCESS));
+        assert!(!access_covers(ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS));
+        assert!(!access_covers(ACCESS_NO_ACCESS, ACCESS_COMMON));
+
+        // NO_ACCESS never merges; COMMON absorbs a specific access.
+        assert_eq!(merge_access(ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE), None);
+        assert_eq!(merge_access(ACCESS_SHADER_RESOURCE, ACCESS_NO_ACCESS), None);
+        assert_eq!(merge_access(ACCESS_COMMON, ACCESS_SHADER_RESOURCE), Some(ACCESS_COMMON));
+        assert_eq!(merge_access(ACCESS_SHADER_RESOURCE, ACCESS_COMMON), Some(ACCESS_COMMON));
+        assert_eq!(
+            merge_access(ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE),
+            Some(ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE)
+        );
+    }
+
+    #[test]
+    fn dedup_globals_merges_same_sync_and_prunes_subsumed_safely() {
+        let g1 = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let g2 = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE],
+        };
+        let g3 = Global {
+            sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let no_acc = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let incompatible = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_WRITE],
+        };
+
+        // Same-sync compatible accesses merge into one barrier.
+        let mut mergeable = vec![g1, g2];
+        dedup_globals_with(&mut mergeable, true);
+        assert_eq!(
+            mergeable,
+            vec![Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE],
+            }]
+        );
+
+        // `ACCESS_NO_ACCESS` and layout-incompatible pairs stay separate.
+        let mut preserve = vec![g1, no_acc, incompatible];
+        dedup_globals_with(&mut preserve, true);
+        assert_eq!(preserve, vec![g1, no_acc, incompatible]);
+
+        // Broader aggregate sync + same access subsumes the narrower entry.
+        let mut subsumed = vec![g1, g3];
+        dedup_globals_with(&mut subsumed, true);
+        assert_eq!(subsumed, vec![g3]);
+
+        // A specific access must NEVER subsume an ACCESS_COMMON wildcard barrier.
+        let common_narrow = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+        };
+        let mut keep_common = vec![common_narrow, g3];
+        dedup_globals_with(&mut keep_common, true);
+        assert_eq!(keep_common, vec![common_narrow, g3]);
+    }
+
+    #[test]
+    fn dedup_globals_subsumes_via_aggregates_and_common() {
+        let narrow = Global {
+            sync: [SYNC_VERTEX_SHADING, SYNC_PIXEL_SHADING],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE],
+        };
+        let draw = Global {
+            sync: [SYNC_DRAW, SYNC_DRAW],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE],
+        };
+        let mut via_draw = vec![narrow, draw];
+        dedup_globals_with(&mut via_draw, true);
+        assert_eq!(via_draw, vec![draw]);
+
+        let specific = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let common = Global {
+            sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+        };
+        let mut via_common = vec![specific, common];
+        dedup_globals_with(&mut via_common, true);
+        assert_eq!(via_common, vec![common]);
+
+        let half = Global {
+            sync: [SYNC_ALL_SHADING, SYNC_COPY],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+        };
+        let mut not_covered = vec![specific, half];
+        dedup_globals_with(&mut not_covered, true);
+        assert_eq!(not_covered, vec![specific, half]);
+
+        // Mutually covering equivalent aggregate sync scopes (distinct bitmasks
+        // with identical expanded coverage) must retain the first representative
+        // rather than eliminating both barriers.
+        let equiv_pairs = [
+            (
+                Global {
+                    sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+                    access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                },
+                Global {
+                    sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING | SYNC_COMPUTE_SHADING],
+                    access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                },
+            ),
+            (
+                Global {
+                    sync: [SYNC_DRAW, SYNC_DRAW],
+                    access: [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE],
+                },
+                Global {
+                    sync: [SYNC_DRAW | SYNC_VERTEX_SHADING, SYNC_DRAW | SYNC_PIXEL_SHADING],
+                    access: [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE],
+                },
+            ),
+        ];
+        for (first, second) in equiv_pairs {
+            let mut forward = vec![first, second];
+            dedup_globals_with(&mut forward, true);
+            assert_eq!(forward, vec![first]);
+
+            let mut reverse = vec![second, first];
+            dedup_globals_with(&mut reverse, true);
+            assert_eq!(reverse, vec![second]);
+        }
+
+        // Exact SYNC_ALL must always be preferred over SYNC_ALL | <other> in either
+        // order (for vkd3d-proton fast UAV-clear visibility checks), and a broader
+        // access mask with SYNC_ALL | <other> must not drop an exact SYNC_ALL entry.
+        let exact_after = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+        };
+        let extra_after = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL | SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+        };
+        let mut exact_first = vec![exact_after, extra_after];
+        dedup_globals_with(&mut exact_first, true);
+        assert_eq!(exact_first, vec![exact_after]);
+        let mut extra_first = vec![extra_after, exact_after];
+        dedup_globals_with(&mut extra_first, true);
+        assert_eq!(extra_first, vec![exact_after]);
+
+        let exact_before = Global {
+            sync: [SYNC_ALL, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let extra_before_wider = Global {
+            sync: [SYNC_ALL | SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+        };
+        let mut keep_exact_before = vec![exact_before, extra_before_wider];
+        dedup_globals_with(&mut keep_exact_before, true);
+        assert_eq!(keep_exact_before, vec![exact_before, extra_before_wider]);
+    }
+
+    #[test]
+    fn dedup_globals_preserves_no_access_and_split_entries() {
+        let no_acc = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let common = Global {
+            sync: [SYNC_ALL, SYNC_ALL],
+            access: [ACCESS_COMMON, ACCESS_SHADER_RESOURCE],
+        };
+        let mut keep_no_access = vec![no_acc, common];
+        dedup_globals_with(&mut keep_no_access, true);
+        assert_eq!(keep_no_access, vec![no_acc, common]);
+
+        let split_a = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_SPLIT],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let split_b = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_SPLIT],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE],
+        };
+        let broad = Global {
+            sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let narrow = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let mut splits = vec![split_a, split_b, split_a];
+        dedup_globals_with(&mut splits, true);
+        assert_eq!(splits, vec![split_a, split_b, split_a]);
+        let mut split_beside_broad = vec![split_a, broad];
+        dedup_globals_with(&mut split_beside_broad, true);
+        assert_eq!(split_beside_broad, vec![split_a, broad]);
+        let mut split_not_coverer = vec![narrow, split_a];
+        dedup_globals_with(&mut split_not_coverer, true);
+        assert_eq!(split_not_coverer, vec![narrow, split_a]);
+        let mut full_with_split = vec![narrow, FULL, split_a];
+        dedup_globals_with(&mut full_with_split, true);
+        assert_eq!(full_with_split, vec![FULL, split_a]);
+        let mut full_with_split_off = vec![narrow, FULL, split_a];
+        dedup_globals_with(&mut full_with_split_off, false);
+        assert_eq!(full_with_split_off, vec![FULL, split_a]);
+    }
+
+    #[test]
+    fn constrained_entries_bound_full_collapse_and_preserve_both_split_halves() {
+        let g = Global {
+            sync: [SYNC_COMPUTE_SHADING; 2],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let begin = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_SPLIT], ..g };
+        let end = Global { sync: [SYNC_SPLIT, SYNC_COMPUTE_SHADING], ..g };
+        let no_access = Global { access: [ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE], ..g };
+        let none = Global { sync: [SYNC_NONE, SYNC_COMPUTE_SHADING], ..g };
+        for enabled in [false, true] {
+            for boundary in [begin, end, no_access, none] {
+                let mut batch = vec![g, g, boundary, FULL, g, boundary, g];
+                dedup_globals_with(&mut batch, enabled);
+                assert_eq!(batch, [g, boundary, FULL, boundary, g]);
+            }
+        }
+        let mut split = [begin, end];
+        assert!(apply_pfp_sync(&mut split, &[]));
+        assert_eq!(split, [begin, end]);
+    }
+
+    #[test]
+    fn each_reduced_global_batch_covers_both_sides_of_every_input() {
+        let compute = Global {
+            sync: [SYNC_COMPUTE_SHADING; 2],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let alternatives = [
+            compute,
+            Global { sync: [SYNC_ALL_SHADING; 2], ..compute },
+            Global { sync: [SYNC_ALL_SHADING, SYNC_COPY], access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE] },
+            Global { sync: [SYNC_ALL; 2], access: [ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE] },
+            Global { access: [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS], ..compute },
+            Global { access: [ACCESS_COMMON; 2], ..compute },
+            Wait::CopyBefore.global(),
+            Wait::CopyAfter.global(),
+            FULL,
+        ];
+        for a in alternatives {
+            for b in alternatives {
+                for c in alternatives {
+                    for enabled in [false, true] {
+                        let mut reduced = vec![a, b, c];
+                        dedup_globals_with(&mut reduced, enabled);
+                        for original in [a, b, c] {
+                            assert!(reduced.iter().any(|&g| covers(g, original)), "{original:?} lost in {reduced:?}");
+                        }
+                        assert!(reduced.iter().all(Global::global_takes));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn barrier_merge_kill_switch_disables_merge_and_subsumption() {
+        assert!(barrier_merge_setting(None));
+        assert!(barrier_merge_setting(Some("1")));
+        assert!(barrier_merge_setting(Some("")));
+        assert!(!barrier_merge_setting(Some("0")));
+        assert!(!barrier_merge_setting(Some(" 0 ")));
+
+        let g1 = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let g2 = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE],
+        };
+        let mut off = vec![g1, g2, g1];
+        dedup_globals_with(&mut off, false);
+        assert_eq!(off, vec![g1, g2]);
+        let mut off_full = vec![g1, FULL, g2];
+        dedup_globals_with(&mut off_full, false);
+        assert_eq!(off_full, vec![FULL]);
+    }
+
+    #[test]
     fn dedup_globals_removes_exact_duplicates_and_collapses_full() {
         let a = Global {
             sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
@@ -2326,27 +2844,31 @@ mod pfp_sync_tests {
             access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
         };
 
-        // Duplicates created by `widen` + `host_access` collapse cleanly while
-        // distinct entries stay separate in first-seen order.
+        // `b_already_wide` covers `a` on both sync and access slots, so merge/subsumption
+        // collapses `[a, b, a, b_already_wide, a]` to `[b_already_wide]` while preserving
+        // PFP-sync parity; disabling merge keeps both distinct entries.
         let mut read = Read { kept: vec![a, b, a, b_already_wide, a], ..Default::default() };
         read.widen();
         read.host_access();
         let pfp_before = enhanced_needs_in_call_pfp_sync(&read.kept, &[]);
-        read.dedup();
-        assert_eq!(read.kept, vec![a, b_already_wide]);
+        let mut exact_only = read.kept.clone();
+        dedup_globals_with(&mut exact_only, false);
+        assert_eq!(exact_only, vec![a, b_already_wide]);
+        dedup_globals_with(&mut read.kept, true);
+        assert_eq!(read.kept, vec![b_already_wide]);
         assert_eq!(enhanced_needs_in_call_pfp_sync(&read.kept, &[]), pfp_before);
 
         // Presence of `FULL` collapses to `[FULL]` and matches PFP-sync semantics.
         let mut with_full = vec![a, FULL, b_already_wide];
         assert!(!enhanced_needs_in_call_pfp_sync(&with_full, &[]));
-        dedup_globals(&mut with_full);
+        dedup_globals_with(&mut with_full, true);
         assert_eq!(with_full, vec![FULL]);
         assert!(!enhanced_needs_in_call_pfp_sync(&with_full, &[]));
 
         // PFP-sync parity on narrow global-only batches.
         let mut narrow_raw = vec![a, a, a];
         let mut narrow_dedup = narrow_raw.clone();
-        dedup_globals(&mut narrow_dedup);
+        dedup_globals_with(&mut narrow_dedup, true);
         assert_eq!(narrow_dedup.len(), 1);
         assert_eq!(apply_pfp_sync(&mut narrow_raw, &[]), apply_pfp_sync(&mut narrow_dedup, &[]));
         assert_eq!(narrow_raw[0].sync[1] & SYNC_INDEX_INPUT, SYNC_INDEX_INPUT);
