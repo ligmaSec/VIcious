@@ -101,6 +101,8 @@
 //! takes the choice, and this run keeps the generator it started with, at
 //! the count asked for ([`ask_generator`] does not take it).
 
+mod pacing;
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
@@ -1403,6 +1405,7 @@ struct Presenting {
     retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
     /// The pictures still to show of the title's last frame, with their times.
     waiting: VecDeque<(Instant, Shown)>,
+    fsr_pacing: pacing::Pacing,
     /// The title's last present, and the time between its presents.
     last: Option<Instant>,
     interval: Duration,
@@ -1442,6 +1445,7 @@ impl Presenting {
             refused: None,
             retiring: Vec::new(),
             waiting: VecDeque::new(),
+            fsr_pacing: pacing::Pacing::default(),
             last: None,
             interval: Duration::from_micros(33_333),
             earlier: None,
@@ -1550,8 +1554,8 @@ impl Presenting {
 
     /// Shows one of our pictures: put into the swap chain's buffer on a
     /// list of ours, with the planes over it, then presented.
-    fn show(&mut self, host: &Host, shown: Shown) {
-        let Some(pictures) = self.pictures.clone() else { return };
+    fn show(&mut self, host: &Host, shown: Shown) -> Option<pacing::Call> {
+        let pictures = self.pictures.clone()?;
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
@@ -1561,7 +1565,7 @@ impl Presenting {
             let index = self.swap_chain.GetCurrentBackBufferIndex();
             self.swap_chain.GetBuffer::<ID3D12Resource>(index)
         };
-        let Ok(back) = back else { return };
+        let back = back.ok()?;
         let (size, format) = self.window;
         // Under HDR output every plane is drawn by the HDR pass (`crate::hdr`),
         // decoded by the colour space it had when these pictures were made.
@@ -1649,22 +1653,26 @@ impl Presenting {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
         }
-        if ran {
-            self.present();
+        let call = if ran { self.present() } else { None };
+        if shown == Shown::Kept {
+            self.fsr_pacing.kept(call);
         }
+        call
     }
 
-    fn present(&self) {
+    fn present(&self) -> Option<pacing::Call> {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
         let before = Instant::now();
         let result = unsafe { self.swap_chain.Present(0, crate::host::present_flags()) };
-        let wait = before.elapsed();
+        let returned = Instant::now();
+        let wait = returned.duration_since(before);
         sample_present(result, wait);
         crate::host::presented(result);
         held(&WAITS).present.push(micros(wait));
         PRESENTED.fetch_add(1, Relaxed);
         shown_pacing();
+        (result == windows::Win32::Foundation::S_OK).then_some(pacing::Call { entered: before, returned })
     }
 
     /// The title's next frame is here: of what still waits, the generated
@@ -1878,6 +1886,7 @@ fn switch(
             p.anew = true;
             p.earlier = None;
             p.failures = 0;
+            p.fsr_pacing = pacing::Pacing::default();
             if running() != Some(generator) {
                 // The next generator's inputs are copied as it copies them
                 // (ANR's into their ring): none of the one before's are taken.
@@ -1964,6 +1973,7 @@ pub(crate) fn present(
         // Off, and nothing of ours is left.
         return false;
     }
+    let arrival = Instant::now();
     let mut presenting = held(&PRESENTING);
     let _zone = larp_tracy::zone!("frame generation: present");
     let each = switch(&mut presenting, host, swap_chain, (window, back), target);
@@ -2068,6 +2078,9 @@ pub(crate) fn present(
     };
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
     let reset = reset_frame(anr, p.anew, inputs.reset, p.earlier.is_some(), feature.is_none());
+    if reset {
+        p.fsr_pacing.discontinuity();
+    }
     // ANR starts its history anew on a reset frame: this frame against itself.
     let earlier = if anr && reset { view } else { p.earlier.unwrap_or(view) };
     // The matrices ANR's provider is pointed to, read until its list has
@@ -2253,12 +2266,17 @@ pub(crate) fn present(
     }
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
-    p.show(host, Shown::Generated(0));
+    let first = p.show(host, Shown::Generated(0));
     let step = p.interval / (each + 1);
     for k in 1..each {
         p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
     }
-    p.waiting.push_back((now + step * each, Shown::Kept));
+    let due = if generator == Generator::Fsr && each == 1 {
+        p.fsr_pacing.generated(arrival, now, step, first)
+    } else {
+        now + step * each
+    };
+    p.waiting.push_back((due, Shown::Kept));
     drop(presenting);
     WAITING.notify_one();
     true
