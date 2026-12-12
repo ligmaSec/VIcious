@@ -1083,6 +1083,44 @@ struct Queue {
 // only by the thread that cut the piece.
 unsafe impl Send for Queue {}
 
+/// One worker can reserve the next arena without holding the queue or
+/// a mutex across a driver call. A slow or reentrant allocation must not
+/// block the other workers indefinitely.
+struct ArenaGate {
+    busy: Mutex<bool>,
+    ready: std::sync::Condvar,
+}
+
+struct ArenaMaker<'a>(&'a ArenaGate);
+
+impl ArenaGate {
+    const fn new() -> Self {
+        Self { busy: Mutex::new(false), ready: std::sync::Condvar::new() }
+    }
+
+    fn reserve(&self, timeout: std::time::Duration) -> Option<ArenaMaker<'_>> {
+        let busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut busy, _) = self.ready.wait_timeout_while(busy, timeout, |busy| *busy).unwrap_or_else(|e| e.into_inner());
+        if *busy {
+            return None;
+        }
+        *busy = true;
+        Some(ArenaMaker(self))
+    }
+}
+
+impl Drop for ArenaMaker<'_> {
+    fn drop(&mut self) {
+        *self.0.busy.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.0.ready.notify_one();
+    }
+}
+
+fn arena_single() -> bool {
+    static SINGLE: OnceLock<bool> = OnceLock::new();
+    *SINGLE.get_or_init(|| std::env::var("LARP_DETILE_ARENA_SINGLE").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// Upload memory a cut lacks ([`Queue::cut`]): a buffer of its own of
 /// that many bytes, or a new arena.
 enum Want {
@@ -1171,6 +1209,30 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
             Err(want) => want,
         }
     };
+    static ARENAS: ArenaGate = ArenaGate::new();
+    let maker = if matches!(want, Want::Arena) && arena_single() {
+        let maker = ARENAS.reserve(std::time::Duration::from_millis(500));
+        if maker.is_none() {
+            static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+            let count = TIMEOUTS.fetch_add(1, Relaxed);
+            if count.is_power_of_two() || count == 0 {
+                tracing::warn!(timeouts = count + 1, "texture uploads: arena maker busy, allowing independent allocation");
+            }
+        }
+        // A worker may have installed an arena since our first cut, even
+        // if we did not have to wait. Recheck both the budget and the cut.
+        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let q = g.get_or_insert_with(Queue::default);
+        if !may(q) {
+            return None;
+        }
+        if let Ok((cut, _)) = q.cut(len, None) {
+            return Some(then(q, cut));
+        }
+        maker
+    } else {
+        None
+    };
     let made = make_upload(want)?;
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);
@@ -1182,6 +1244,8 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
     let (cut, spare) = q.cut(len, Some(made)).ok()?;
     let r = then(q, cut);
     drop(g);
+    // Wake a waiter only after the arena and this cut have been published.
+    drop(maker);
     drop(spare);
     Some(r)
 }
@@ -5098,6 +5162,25 @@ mod tests {
         Bytes, MAX_RETAINED_READ, READ, Reader, drain_unread_with, drop_for_release, settle_reading, shrink_read_scratch,
         texture_threads, with_runs,
     };
+
+    #[test]
+    fn one_arena_maker_until_publication_with_a_bounded_fallback() {
+        use std::time::Duration;
+        let gate = super::ArenaGate::new();
+        let maker = gate.reserve(Duration::ZERO).unwrap();
+        assert!(gate.reserve(Duration::ZERO).is_none());
+        let installed = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                let _maker = gate.reserve(Duration::from_secs(3)).unwrap();
+                assert!(installed.load(std::sync::atomic::Ordering::Relaxed));
+            });
+            installed.store(true, std::sync::atomic::Ordering::Relaxed);
+            drop(maker);
+            waiter.join().unwrap();
+        });
+        assert!(gate.reserve(Duration::ZERO).is_some());
+    }
 
     #[test]
     fn texture_threads_scale_with_the_processors_from_one_to_four() {

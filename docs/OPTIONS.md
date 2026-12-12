@@ -291,6 +291,7 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 | `LARP_AFTERMATH`, `LARP_AFTERMATH_PATH` | Enable NVIDIA Aftermath crash dumps into `<folder>` and optionally specify the Aftermath DLL path (Windows). |
 | `LARP_PIX`, `LARP_NAME_OBJECTS` | Load PIX capture libraries / attach debug names to host D3D12 objects. |
 | `LARP_GPU_TIMING`, `LARP_CARD_TIMES`, `LARP_SHADER_NAMES` | Collect GPU pass timing (`diag`), sum GPU time by shader/zone (including separate XeSS, FSR or DLSS dispatch and post-dispatch zones), and map shader hashes to names from a file. |
+| `LARP_DETILE_ARENA_SINGLE` | Set `1` to let one worker create a shared upload arena while others wait up to 500 ms and check again. Larger dedicated uploads bypass the wait. Off by default pending route timings. |
 | `LARP_HEAP_SPARES` | Empty system-memory heaps (upload, read-back, shared; 128 MiB each) kept for the next buffers instead of released (default `1`). A higher count may reduce allocation stalls at scene changes. Each kind retains up to this many empty heaps even under memory pressure. At 8 this can hold 3 GiB across all three kinds. The card's heaps always keep 1. |
 | `LARP_STALL_S` | Seconds without a new frame before logging a stall report (default `20`; `0` disables). |
 | `LARP_STALL_STACKS` | How many stalls of a run get every thread's stack with the first stall report (default `1`: the first stall only; `0`: none). With `LARP_STALL_S=1` raise it, or the one dump is spent at start or at a loading screen. |
