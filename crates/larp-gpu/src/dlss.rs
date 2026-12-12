@@ -380,9 +380,79 @@ const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
 /// for DLAA, Quality and Balanced.
 const PRESET_M: u32 = 13;
 
+/// `NVSDK_NGX_Result_FAIL_FeatureNotFound`.
+const NGX_FAIL_FEATURE_NOT_FOUND: u32 = 0xBAD0_0004;
+/// `NVSDK_NGX_Result_FAIL_InvalidParameter`.
+const NGX_FAIL_INVALID_PARAMETER: u32 = 0xBAD0_0005;
+/// `NVSDK_NGX_Result_FAIL_OutOfDate`.
+const NGX_FAIL_OUT_OF_DATE: u32 = 0xBAD0_000C;
+
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
     result & 0xFFF0_0000 != 0xBAD0_0000
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NgxStage {
+    Init,
+    Runtime,
+}
+
+/// Actionable explanation for common NGX error codes (`nvsdk_ngx_defs.h`),
+/// distinguishing initialization/capability errors from runtime feature calls.
+fn ngx_error_hint(code: u32, stage: NgxStage, streamline_active: bool) -> Option<&'static str> {
+    match (code, stage) {
+        (NGX_FAIL_FEATURE_NOT_FOUND, NgxStage::Init) if streamline_active => Some(
+            "NVSDK_NGX_Result_FAIL_FeatureNotFound: feature unavailable (often missing nvngx_dlss.dll in the \
+             Streamline plugin folder or LARP_DLSS_PATH)",
+        ),
+        (NGX_FAIL_FEATURE_NOT_FOUND, NgxStage::Init) => Some(
+            "NVSDK_NGX_Result_FAIL_FeatureNotFound: feature unavailable (often missing nvngx_dlss.dll in the search \
+             folder)",
+        ),
+        (NGX_FAIL_FEATURE_NOT_FOUND, NgxStage::Runtime) => {
+            Some("NVSDK_NGX_Result_FAIL_FeatureNotFound: NGX feature or handle not found")
+        }
+        (NGX_FAIL_INVALID_PARAMETER, NgxStage::Init) if streamline_active => Some(
+            "NVSDK_NGX_Result_FAIL_InvalidParameter: invalid NGX parameter (can indicate mismatched nvngx_dlss.dll / \
+             nvngx_dlssg.dll / Streamline versions; try matching DLSS and DLSS-G DLLs)",
+        ),
+        (NGX_FAIL_INVALID_PARAMETER, NgxStage::Init) => Some(
+            "NVSDK_NGX_Result_FAIL_InvalidParameter: invalid NGX parameter (can indicate an nvngx_dlss.dll / driver \
+             version mismatch)",
+        ),
+        (NGX_FAIL_INVALID_PARAMETER, NgxStage::Runtime) if streamline_active => Some(
+            "NVSDK_NGX_Result_FAIL_InvalidParameter: invalid NGX parameter (can also occur when nvngx_dlss.dll and \
+             nvngx_dlssg.dll / Streamline versions mismatch)",
+        ),
+        (NGX_FAIL_INVALID_PARAMETER, NgxStage::Runtime) => {
+            Some("NVSDK_NGX_Result_FAIL_InvalidParameter: invalid parameter passed to NGX")
+        }
+        (NGX_FAIL_OUT_OF_DATE, _) if streamline_active => Some(
+            "NVSDK_NGX_Result_FAIL_OutOfDate: nvngx_dlss.dll, nvngx_dlssg.dll, or the GPU driver is out of date; \
+             update to a matching release",
+        ),
+        (NGX_FAIL_OUT_OF_DATE, _) => Some(
+            "NVSDK_NGX_Result_FAIL_OutOfDate: nvngx_dlss.dll or the GPU driver is out of date; update the DLL or \
+             driver",
+        ),
+        _ => None,
+    }
+}
+
+/// Formats an optional `i32` NGX capability result as unsigned hex plus any
+/// initialization hint.
+fn format_ngx_result(code: Option<i32>, streamline_active: bool) -> String {
+    match code {
+        None => "none".to_owned(),
+        Some(raw) => {
+            let code = raw as u32;
+            match ngx_error_hint(code, NgxStage::Init, streamline_active) {
+                Some(hint) => format!("{code:#010x} ({hint})"),
+                None => format!("{code:#010x}"),
+            }
+        }
+    }
 }
 
 // The core's exports (`nvsdk_ngx.h`; `__cdecl`, the Win64 convention).
@@ -752,7 +822,10 @@ pub fn prepare() -> Result<String, String> {
         )
     };
     if !succeeded(result) {
-        return Err(format!("NGX init refused ({result:#x}; core {core})"));
+        let hint = ngx_error_hint(result, NgxStage::Init, crate::streamline::active())
+            .map(|h| format!("; {h}"))
+            .unwrap_or_default();
+        return Err(format!("NGX init refused ({result:#010x}; core {core}{hint})"));
     }
     let layout = probe(allocate, destroy).ok_or("NGX's parameter maps have neither known layout")?;
     let mut caps = std::ptr::null_mut();
@@ -771,8 +844,9 @@ pub fn prepare() -> Result<String, String> {
         return Err("DLSS needs a newer driver".to_owned());
     }
     if available != Some(1) {
+        let detail = format_ngx_result(init_result, crate::streamline::active());
         return Err(format!(
-            "DLSS is not available (SuperSampling.Available {available:?}, FeatureInitResult {init_result:?}; \
+            "DLSS is not available (SuperSampling.Available {available:?}, FeatureInitResult {detail}; \
              model folder {})",
             model.as_deref().unwrap_or("none: LARP_DLSS_PATH unset")
         ));
@@ -1174,11 +1248,20 @@ fn once_failed(what: &str, result: u32) {
     FAILED.fetch_add(1, Relaxed);
     static SAID: AtomicBool = AtomicBool::new(false);
     if !SAID.swap(true, Relaxed) {
-        tracing::error!(
-            what,
-            result = format_args!("{result:#x}"),
-            "DLSS: a call failed; the title's upscaled picture is not written (said once; counted)"
-        );
+        if let Some(hint) = ngx_error_hint(result, NgxStage::Runtime, crate::streamline::active()) {
+            tracing::error!(
+                what,
+                result = format_args!("{result:#010x}"),
+                hint,
+                "DLSS: a call failed; the title's upscaled picture is not written (said once; counted)"
+            );
+        } else {
+            tracing::error!(
+                what,
+                result = format_args!("{result:#010x}"),
+                "DLSS: a call failed; the title's upscaled picture is not written (said once; counted)"
+            );
+        }
     }
 }
 
@@ -1680,5 +1763,38 @@ mod tests {
         assert_eq!(sanitize_pre_exposure(f32::NAN), 1.0);
         assert_eq!(sanitize_pre_exposure(f32::INFINITY), 1.0);
         assert_eq!(sanitize_pre_exposure(f32::NEG_INFINITY), 1.0);
+    }
+
+    #[test]
+    fn ngx_invalid_parameter_and_out_of_date_match_sdk_codes() {
+        let invalid = format_ngx_result(Some(NGX_FAIL_INVALID_PARAMETER as i32), true);
+        assert!(invalid.starts_with("0xbad00005 ("), "got {invalid}");
+        assert!(invalid.contains("FAIL_InvalidParameter"), "got {invalid}");
+        assert!(invalid.contains("nvngx_dlssg.dll"), "got {invalid}");
+
+        let invalid_no_sl = format_ngx_result(Some(NGX_FAIL_INVALID_PARAMETER as i32), false);
+        assert!(invalid_no_sl.starts_with("0xbad00005 ("), "got {invalid_no_sl}");
+        assert!(invalid_no_sl.contains("FAIL_InvalidParameter"), "got {invalid_no_sl}");
+        assert!(!invalid_no_sl.contains("nvngx_dlssg.dll"), "got {invalid_no_sl}");
+
+        let out_of_date = format_ngx_result(Some(NGX_FAIL_OUT_OF_DATE as i32), true);
+        assert!(out_of_date.starts_with("0xbad0000c ("), "got {out_of_date}");
+        assert!(out_of_date.contains("FAIL_OutOfDate"), "got {out_of_date}");
+        assert!(out_of_date.contains("nvngx_dlssg.dll"), "got {out_of_date}");
+    }
+
+    #[test]
+    fn ngx_feature_not_found_distinguishes_init_and_runtime() {
+        let init_hint = format_ngx_result(Some(NGX_FAIL_FEATURE_NOT_FOUND as i32), true);
+        assert!(init_hint.starts_with("0xbad00004 ("), "got {init_hint}");
+        assert!(init_hint.contains("Streamline"), "got {init_hint}");
+
+        let runtime_hint = ngx_error_hint(NGX_FAIL_FEATURE_NOT_FOUND, NgxStage::Runtime, true).unwrap();
+        assert!(runtime_hint.contains("FAIL_FeatureNotFound"), "got {runtime_hint}");
+        assert!(!runtime_hint.contains("search folder"), "got {runtime_hint}");
+        assert!(!runtime_hint.contains("LARP_DLSS_PATH"), "got {runtime_hint}");
+
+        assert_eq!(format_ngx_result(Some(0xBAD0_0001u32 as i32), false), "0xbad00001");
+        assert_eq!(format_ngx_result(None, true), "none");
     }
 }

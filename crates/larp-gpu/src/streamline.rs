@@ -38,7 +38,7 @@
 
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::IDXGIFactory2;
@@ -484,6 +484,53 @@ fn log_error_once(text: &str) -> bool {
     SEEN.lock().unwrap_or_else(|e| e.into_inner()).should_log(text)
 }
 
+fn contains_ascii_icase(haystack: &str, needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// Whether `haystack` contains `needle` (ASCII case-insensitive) as a
+/// standalone hex token (not embedded inside a longer hexadecimal number).
+fn contains_hex_token_icase(haystack: &str, needle: &[u8]) -> bool {
+    let bytes = haystack.as_bytes();
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return false;
+    }
+    for i in 0..=bytes.len() - needle.len() {
+        if bytes[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+            let prev_hex = i > 0 && bytes[i - 1].is_ascii_hexdigit();
+            let next_hex = i + needle.len() < bytes.len() && bytes[i + needle.len()].is_ascii_hexdigit();
+            if !prev_hex && !next_hex {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NgxLogHint {
+    /// `0xBAD00005` (`NVSDK_NGX_Result_FAIL_InvalidParameter`).
+    InvalidParameter,
+    /// `0xBAD0000C` (`NVSDK_NGX_Result_FAIL_OutOfDate`).
+    OutOfDate,
+}
+
+/// Classifies a Streamline log line mentioning NGX `0xBAD00005`
+/// (`NVSDK_NGX_Result_FAIL_InvalidParameter`) or `0xBAD0000C`
+/// (`NVSDK_NGX_Result_FAIL_OutOfDate`).
+fn classify_ngx_log_hint(text: &str) -> Option<NgxLogHint> {
+    if contains_hex_token_icase(text, b"bad0000c") || contains_ascii_icase(text, b"fail_outofdate") {
+        Some(NgxLogHint::OutOfDate)
+    } else if contains_hex_token_icase(text, b"bad00005") || contains_ascii_icase(text, b"fail_invalidparameter") {
+        Some(NgxLogHint::InvalidParameter)
+    } else {
+        None
+    }
+}
+
 unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     if message.is_null() {
         return;
@@ -499,6 +546,29 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
         }
         1 => tracing::warn!("Streamline: {text}"),
         _ => tracing::debug!("Streamline: {text}"),
+    }
+    match classify_ngx_log_hint(text) {
+        Some(NgxLogHint::InvalidParameter) => {
+            static INVALID_PARAM_SAID: AtomicBool = AtomicBool::new(false);
+            if !INVALID_PARAM_SAID.swap(true, Relaxed) {
+                tracing::warn!(
+                    "Streamline reported NGX 0xbad00005 (NVSDK_NGX_Result_FAIL_InvalidParameter): this can occur when \
+                     nvngx_dlss.dll and nvngx_dlssg.dll (or Streamline) come from mismatched DLSS versions or receive \
+                     incompatible parameters; check that both DLLs are from a matching release (said once)"
+                );
+            }
+        }
+        Some(NgxLogHint::OutOfDate) => {
+            static OUT_OF_DATE_SAID: AtomicBool = AtomicBool::new(false);
+            if !OUT_OF_DATE_SAID.swap(true, Relaxed) {
+                tracing::warn!(
+                    "Streamline reported NGX 0xbad0000c (NVSDK_NGX_Result_FAIL_OutOfDate): nvngx_dlss.dll, \
+                     nvngx_dlssg.dll, or the GPU driver is out of date; update both DLLs and the driver to a \
+                     matching release (said once)"
+                );
+            }
+        }
+        None => {}
     }
 }
 
@@ -1061,5 +1131,37 @@ mod tests {
         assert!(!dedup.should_log(hot_repeat));
         let evicted = "[11-43-08][streamline][error][tid:9][9s:000ms:000us]file.cpp:1[fn] err 1";
         assert!(dedup.should_log(evicted));
+    }
+
+    #[test]
+    fn classifies_ngx_error_log_lines() {
+        assert_eq!(
+            classify_ngx_log_hint("ngx.cpp:123 failed with 0xBAD00005"),
+            Some(NgxLogHint::InvalidParameter)
+        );
+        assert_eq!(
+            classify_ngx_log_hint("error 0xbad00005 during dlssg init"),
+            Some(NgxLogHint::InvalidParameter)
+        );
+        assert_eq!(
+            classify_ngx_log_hint("status=(BAD00005)"),
+            Some(NgxLogHint::InvalidParameter)
+        );
+        assert_eq!(
+            classify_ngx_log_hint("NVSDK_NGX_Result_FAIL_InvalidParameter"),
+            Some(NgxLogHint::InvalidParameter)
+        );
+        assert_eq!(
+            classify_ngx_log_hint("ngx.cpp:456 failed with 0xBAD0000C"),
+            Some(NgxLogHint::OutOfDate)
+        );
+        assert_eq!(
+            classify_ngx_log_hint("NVSDK_NGX_Result_FAIL_OutOfDate"),
+            Some(NgxLogHint::OutOfDate)
+        );
+        assert_eq!(classify_ngx_log_hint("ptr=0x123bad000050"), None);
+        assert_eq!(classify_ngx_log_hint("ptr=0x123bad0000c0"), None);
+        assert_eq!(classify_ngx_log_hint("0xbad00004 feature not found"), None);
+        assert_eq!(classify_ngx_log_hint(""), None);
     }
 }
