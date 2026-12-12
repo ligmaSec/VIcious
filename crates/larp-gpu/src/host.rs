@@ -1307,12 +1307,20 @@ pub(crate) fn removal_context() -> String {
     text
 }
 
+/// Whether the host device has been removed (its `GetDeviceRemovedReason`
+/// fails); false while there is no device. Makes no device.
+pub fn device_removed() -> bool {
+    // SAFETY: a plain query.
+    host_if_initialized()
+        .is_some_and(|host| unsafe { host.device.GetDeviceRemovedReason() }.is_err())
+}
+
 /// Says [`removal_context`] in the log, once: called by whoever finds the
 /// host device removed. Then the flights still in the line, with their
 /// lists' pipelines (those the relay took out of it to land are said
 /// where it finds the removal, [`Host::relay_land`]); not waited for if
 /// another thread holds the line.
-pub(crate) fn log_removal_context() {
+pub fn log_removal_context() {
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if SAID.swap(true, Ordering::Relaxed) {
         return;

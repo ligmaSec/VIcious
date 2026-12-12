@@ -42,6 +42,7 @@ pub use larp_gpu::descriptor::view_slot_freed;
 pub use larp_gpu::descriptor::view_slot_freeing;
 pub use larp_gpu::heapfeed;
 pub use larp_gpu::mips;
+pub use larp_gpu::{device_removed, log_removal_context};
 pub use larp_gpu::name_build;
 pub use larp_gpu::overlay::boot as boot_screen;
 pub use larp_gpu::slotfree;
