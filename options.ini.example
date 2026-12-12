@@ -56,10 +56,9 @@ fsr_path=bin/fsr
 ; Apex Neural Rendering frame generation (F10 frame generator "anr"), installed by hand:
 ; the folder holding its nvngx_dlssg.dll. Default bin/anr/dlssg (docs/LINUX-GUIDE.md).
 ; anr_path=bin/anr/dlssg
-; Intel XeSS frame generation (F10 frame generator "xess", 2x): libxess_fg.dll and libxell.dll
-; from Intel's XeSS SDK 3.0.2, copied by hand into bin/xess/ (docs/LINUX-GUIDE.md). No key here.
-; Intel XeSS upscaling (F10 upscaler "xess", or UPSCALER=xess): libxess.dll from the same SDK,
-; copied by hand into bin/xess/; FSR upscales in its place where it is missing. No key here.
+; Intel XeSS SDK 3.0.2 goes in bin/xess/ (build.sh prompts before downloading it).
+; Select XeSS upscaling and frame generation separately in F10. Switching the
+; generator to or from XeSS requires a restart. See docs/LINUX-GUIDE.md.
 ; FSR4_MODEL=int8_lite
 ; FSR4_UPGRADE=1
 ; MLFG_UPGRADE=1

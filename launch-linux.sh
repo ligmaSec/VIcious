@@ -1709,13 +1709,13 @@ if [ "$PROBE_MODE" = 0 ]; then
   fi
 fi
 # XeSS named as the upscaler in the environment, but its runtime is not in xess/ beside the
-# larp.exe that is run (the layer looks there): say where it comes from. FSR answers in its place.
+# larp.exe that is run (the layer looks there): say where it comes from. The runtime chooses the first available fallback.
 if [ "$PROBE_MODE" = 0 ]; then
   case "${USER_UPSCALER:-}" in
     [Xx][Ee][Ss][Ss]|3)
       XESS_SR_CHECK_DIR="$(dirname "$EXE_PATH")/xess"
       if [ ! -f "$XESS_SR_CHECK_DIR/libxess.dll" ]; then
-        echo "warning: XeSS upscaling is asked for (LARP_UPSCALER=$USER_UPSCALER), but $XESS_SR_CHECK_DIR/libxess.dll is missing, so FSR upscales in its place. It is not downloaded for you: get XeSS_SDK_3.0.2.zip from https://github.com/intel/xess/releases/tag/v3.0.2, and copy libxess.dll from its bin folder, unchanged, with its LICENSE.txt, to $XESS_SR_CHECK_DIR." | tee -a "$LOG" >&2
+        echo "warning: XeSS upscaling is asked for (LARP_UPSCALER=$USER_UPSCALER), but $XESS_SR_CHECK_DIR/libxess.dll is missing, so the fallback order is FSR, DLSS, then the native renderer. Run ./build.sh --prompt-licenses or get XeSS_SDK_3.0.2.zip from https://github.com/intel/xess/releases/tag/v3.0.2, and copy libxess.dll from its bin folder, unchanged, with LICENSE.txt and third-party-programs.txt, to $XESS_SR_CHECK_DIR." | tee -a "$LOG" >&2
       fi
       ;;
   esac
@@ -1735,7 +1735,7 @@ if [ "$PROBE_MODE" = 0 ]; then
       XESS_CHECK_DIR="$(dirname "$EXE_PATH")/xess"
       for XESS_DLL in libxess_fg.dll libxell.dll; do
         if [ ! -f "$XESS_CHECK_DIR/$XESS_DLL" ]; then
-          echo "warning: XeSS frame generation is asked for (LARP_FRAME_GENERATOR=$LARP_FRAME_GENERATOR), but $XESS_CHECK_DIR/$XESS_DLL is missing. It is not downloaded for you: get XeSS_SDK_3.0.2.zip from https://github.com/intel/xess/releases/tag/v3.0.2, and copy libxess_fg.dll and libxell.dll from its bin folder, unchanged, with its LICENSE.txt, to $XESS_CHECK_DIR." | tee -a "$LOG" >&2
+          echo "warning: XeSS frame generation is asked for (LARP_FRAME_GENERATOR=$LARP_FRAME_GENERATOR), but $XESS_CHECK_DIR/$XESS_DLL is missing. Run ./build.sh --prompt-licenses or get XeSS_SDK_3.0.2.zip from https://github.com/intel/xess/releases/tag/v3.0.2, and copy libxess_fg.dll and libxell.dll from its bin folder, unchanged, with LICENSE.txt and third-party-programs.txt, to $XESS_CHECK_DIR." | tee -a "$LOG" >&2
           break
         fi
       done

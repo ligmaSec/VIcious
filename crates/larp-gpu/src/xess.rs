@@ -3,7 +3,7 @@
 //! pass a context made for XeSS here. Through the public API of Intel's XeSS
 //! SDK 3.0.2 (`xess.h`, `xess_d3d12.h`); only its exports are called.
 //!
-//! The runtime is not fetched: Intel's `libxess.dll` from the official
+//! The optional runtime is Intel's `libxess.dll` from the official
 //! `XeSS_SDK_3.0.2.zip`, copied unchanged with Intel's licence into `xess\`
 //! beside the program (the folder of [`crate::xefg`]'s DLLs). It is loaded
 //! from there by its full path, `LoadLibraryExW` searching only that folder

@@ -520,7 +520,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "What upscales the picture: NVIDIA DLSS (NVIDIA cards), AMD FSR (any card: FSR 4 on the AMD cards that have it, else FSR 3.1), or Intel XeSS (xess: any card, installed by hand into bin/xess; FSR answers where it cannot start); by default DLSS on NVIDIA, else FSR. Off: the title's own, at two thirds of the output size, which needs TAA on.",
+        about: "What upscales the picture: NVIDIA DLSS (NVIDIA cards), AMD FSR (any card: FSR 4 on the AMD cards that have it, else FSR 3.1), or Intel XeSS (bin/xess, with fallback to FSR, DLSS or the title); by default DLSS on NVIDIA, else FSR. Off: the title's own, at two thirds of the output size, which needs TAA on.",
         target: Target::Upscaler,
         // DLSS: NVIDIA's NGX, from NVIDIA's driver. XeSS: any card.
         choices: &[c("off", 0.0), only(Vendor::Nvidia, "dlss", 1.0), c("fsr", 2.0), c("xess", 3.0)],
@@ -531,7 +531,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Render size while DLSS or FSR upscales, as a part of the output's: native 1.0 (1:1), quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
+        about: "Render size while DLSS, FSR or XeSS upscales, as a part of the output's: native 1.0 (1:1), quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
         target: Target::UpscalerScale,
         choices: &[
             c("native", 1.0),
@@ -580,7 +580,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one, two or three to each (2x to 4x), as many as the running generator makes (FSR one). Needs DLSS or FSR upscaling.",
+        about: "Pictures generated between the title's frames: one, two or three to each (2x to 4x), as many as the running generator makes (FSR one). Needs DLSS, FSR or XeSS upscaling.",
         target: Target::FrameGeneration,
         choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0)],
         when: When::Now,
@@ -590,7 +590,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between frames: DLSS (NVIDIA cards), FSR, ANR or XeSS (anr, xess: installed by hand, any card). XeSS has a swap chain of its own: a switch to or from it is for the next start.",
+        about: "What generates the pictures between frames: DLSS (NVIDIA cards), FSR, ANR or XeSS (install ANR manually). XeSS has a swap chain of its own: a switch to or from it is for the next start.",
         target: Target::FrameGenerator,
         // DLSS: NVIDIA's Streamline and DLSS-G, on NVIDIA's driver.
         choices: &[only(Vendor::Nvidia, "dlss", 1.0), c("fsr", 2.0), c("anr", 3.0), c("xess", 4.0)],
@@ -667,7 +667,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "scaling_mode",
         page: Page::Picture,
         label: "Render scale (title's)",
-        about: "The title's own render size as a part of the output size; while DLSS or FSR upscales its size is used instead.",
+        about: "The title's own render size as a part of the output size; while DLSS, FSR or XeSS upscales its size is used instead.",
         // advancedGraphics.scalingMode: frame_render_ratio_by_mode_q.
         target: field(0x594, Kind::I32),
         choices: &[

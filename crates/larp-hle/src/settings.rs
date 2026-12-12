@@ -744,7 +744,7 @@ const TAA_DEFAULT_OFF: u8 = 1;
 const TAA_DEFAULT_TITLE: u8 = 2;
 static TAA_DEFAULT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(TAA_DEFAULT_UNDECIDED);
 
-/// Whether the TAA option's default is 0 this run: DLSS or FSR upscaled
+/// Whether the TAA option's default is 0 this run: DLSS, FSR or XeSS upscaled
 /// at the title's first settings apply ([`applying`] decides it once; a
 /// change of the upscaler takes it at the next start). Turning TAA off
 /// while the title runs costs some 100 ms a frame on the GPU, so the
@@ -762,7 +762,7 @@ fn decide_taa_default() {
 }
 
 /// The upscaler went to the title's own while the title runs, which needs
-/// its TAA: a TAA left at its default that was 0 for DLSS or FSR is given
+/// its TAA: a TAA left at its default that was 0 for DLSS, FSR or XeSS is given
 /// the title's value back at once (turning it on while the title runs is
 /// not the slow way). Whether it was.
 fn taa_back_on(opts: &mut [Opt]) -> bool {
@@ -789,8 +789,8 @@ fn opt_status(opts: &[Opt], o: &Opt) -> String {
         "upscaler" if own && taa_off => {
             "Warning: off needs TAA on; set TAA to 1 or 2 (next start).".to_owned()
         }
-        TAA if own && taa_off => "Warning: no DLSS or FSR, so TAA off leaves jagged edges.".to_owned(),
-        TAA if taa_default_off() => "Default 0 here: DLSS or FSR smooths the edges instead.".to_owned(),
+        TAA if own && taa_off => "Warning: no DLSS, FSR or XeSS, so TAA off leaves jagged edges.".to_owned(),
+        TAA if taa_default_off() => "Default 0 here: DLSS, FSR or XeSS smooths the edges instead.".to_owned(),
         _ => ours_status(o.def.target),
     }
 }

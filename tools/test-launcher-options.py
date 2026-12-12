@@ -191,7 +191,7 @@ class OptionsTests(unittest.TestCase):
                 self.assertEqual(r.returncode,0,r.stderr)
                 self.assertIn('XeSS_SDK_3.0.2.zip',r.stderr)
                 self.assertIn(f'{bin_dir}/xess/libxess.dll is missing',r.stderr)
-                self.assertIn('FSR upscales in its place',r.stderr)
+                self.assertIn('fallback order is FSR, DLSS, then the native renderer',r.stderr)
             for upscaler in ('','fsr','dlss','off','4'):
                 self.assertEqual(run(upscaler).stderr,'',upscaler)
             runtime=bin_dir/'xess';runtime.mkdir(parents=True);(runtime/'libxess.dll').write_bytes(b'MZ')

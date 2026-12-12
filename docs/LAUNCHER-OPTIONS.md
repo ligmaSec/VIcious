@@ -82,13 +82,13 @@ also need the distribution's 32-bit GameMode/MangoHud libraries.
 
 `./build.sh` asks before downloading the optional F10-menu files: AMD's
 FidelityFX SDK into `bin/fsr/`, NVIDIA's DLSS model into `bin/dlss/`, and
-NVIDIA Streamline into `bin/streamline/`. Each prompt names the licence that
+NVIDIA Streamline into `bin/streamline/` and Intel XeSS into `bin/xess/`. Each prompt names the licence that
 the download accepts. A declined licence is remembered in `deps/.licenses`;
 later builds skip that file with a note. `--reinstall` installs the files
 again, `--prompt-licenses` asks again after a decline, and the
-`FSR_ACCEPT_LICENSE`, `DLSS_ACCEPT_LICENSE` and `STREAMLINE_ACCEPT_LICENSE`
+`FSR_ACCEPT_LICENSE`, `DLSS_ACCEPT_LICENSE`, `STREAMLINE_ACCEPT_LICENSE` and `XESS_ACCEPT_LICENSE`
 environment variables answer without a prompt. `build.sh --deploy` copies the
-three folders beside `larp.exe`.
+installed runtimes beside `larp.exe`. XeSS deployment includes all three DLLs and both notices.
 
 ## Driver and runtime variables
 

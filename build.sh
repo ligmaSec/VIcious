@@ -11,7 +11,7 @@ Usage:
 Cross-compiles larp.exe for x86_64-pc-windows-msvc from Linux using
 clang-cl, lld-link, llvm-lib, and a Windows/MSVC SDK sysroot.
 
-  --reinstall                          Install the FSR, DLSS and Streamline files again
+  --reinstall                          Install the FSR, DLSS, XeSS and Streamline files again
   --prompt-licenses                    Ask about the licences again, even if an earlier run declined
 
 On a bare run, build.sh asks before downloading anything that needs a licence
@@ -37,6 +37,9 @@ Environment variables:
   D3DCOMPILER_47=/path/to/dll          Use this native d3dcompiler_47.dll (the launcher's variable)
   D3DCOMPILER_VERSION=10.0.26100.7705  Microsoft.Windows.SDK.CPP NuGet version to extract; a
                                        different one needs its D3DCOMPILER_SHA256 too
+  XESS_ACCEPT_LICENSE=1                Accept Intel's XeSS SDK licence and download SR, FG and XeLL
+  XESS_ACCEPT_LICENSE=0                Never download them
+  XESS_DIR=/path/to/dir                Where the XeSS files go (default: ./bin/xess)
   FSR_ACCEPT_LICENSE=1                 Accept AMD's FidelityFX SDK licence and download the FSR DLLs
   FSR_ACCEPT_LICENSE=0                 Never download them
   DLSS_ACCEPT_LICENSE=1                Accept NVIDIA's DLSS SDK licence and download nvngx_dlss.dll
@@ -65,7 +68,7 @@ D3DCOMPILER_DIR="${D3DCOMPILER_DIR:-$HERE/deps}"
 D3DCOMPILER_SHA256="${D3DCOMPILER_SHA256:-ff455660bee071a744715a9665666fa29c07681579d3d815959a9eec5a556424}"
 D3DCOMPILER_URL="${D3DCOMPILER_URL:-https://api.nuget.org/v3-flatcontainer/microsoft.windows.sdk.cpp/$D3DCOMPILER_VERSION/microsoft.windows.sdk.cpp.$D3DCOMPILER_VERSION.nupkg}"
 # The optional run-time pieces the F10 menu offers. larp.exe loads them from
-# bin/fsr, bin/dlss and bin/streamline at run time (LARP_FSR_PATH and
+# bin/fsr, bin/dlss, bin/xess and bin/streamline at run time (LARP_FSR_PATH and
 # LARP_DLSS_PATH, which launch-linux.sh sets when the folders are there, and
 # the default <exe>/streamline).
 FSR_VERSION="${FSR_VERSION:-2.4.0}"
@@ -567,6 +570,73 @@ extract_zip_member() {
   fi
 }
 
+# Intel XeSS SDK 3.0.2. Only the three redistributable runtime DLLs
+# and their notices are copied. The archive digest pins all five files.
+XESS_DIR="${XESS_DIR:-$HERE/bin/xess}"
+XESS_ASSET="XeSS_SDK_3.0.2.zip"
+XESS_URL="https://github.com/intel/xess/releases/download/v3.0.2/$XESS_ASSET"
+XESS_SHA256="88b8a373f30e33f3558a77a93e634f11b8132fc3047ea1a8edeead32b8471990"
+XESS_FILES=(LICENSE.txt third-party-programs.txt libxess.dll libxell.dll libxess_fg.dll)
+
+xess_complete() {
+  local f
+  for f in "${XESS_FILES[@]}"; do
+    [ -s "$1/$f" ] || return 1
+    if [[ "$f" == *.dll ]]; then
+      is_pe64 "$1/$f" || return 1
+    fi
+  done
+}
+
+# A partial manual installation can still run SR or FG independently.
+# Leave it alone unless --reinstall was requested, including at deployment.
+copy_xess() {
+  local src="$1" dest="$2" force="$3" f
+  xess_complete "$src" || return 1
+  [ "$src" -ef "$dest" ] && return 0
+  if [ "$force" != 1 ]; then
+    for f in "${XESS_FILES[@]}"; do
+      if [ -e "$dest/$f" ] && ! cmp -s -- "$src/$f" "$dest/$f"; then
+        echo "note: preserving different XeSS files in $dest (use --reinstall to replace)" >&2
+        return 0
+      fi
+    done
+  fi
+  mkdir -p "$dest" || return 1
+  for f in "${XESS_FILES[@]}"; do
+    install -m 0644 "$src/$f" "$dest/$f" || return 1
+  done
+  echo "Installed Intel XeSS files in $dest" >&2
+}
+
+fetch_xess() {
+  local force="$1" archive="$HERE/cache/xess/$XESS_ASSET" tmp f member
+  if [ "$force" != 1 ]; then
+    xess_complete "$XESS_DIR" && return 0
+    for f in "${XESS_FILES[@]}"; do
+      if [ -e "$XESS_DIR/$f" ]; then
+        echo "note: incomplete XeSS set in $XESS_DIR, keeping local files (use --reinstall to replace)" >&2
+        return 0
+      fi
+    done
+  fi
+  if ! accept_license xess \
+      "Intel XeSS SDK 3.0.2 (optional upscaling, frame generation and XeLL)" \
+      "https://github.com/intel/xess/blob/v3.0.2/LICENSE.txt" XESS_ACCEPT_LICENSE; then
+    echo "note: skipping the XeSS download (use --prompt-licenses to revisit the licence)" >&2
+    return 0
+  fi
+  fetch_archive "$XESS_URL" "$archive" "$XESS_SHA256" || return 1
+  tmp="$(mktemp -d "$HERE/cache/xess/install.XXXXXXXX")" || return 1
+  CLEANUP+=("$tmp")
+  for f in "${XESS_FILES[@]}"; do
+    member="$f"
+    if [[ "$f" == *.dll ]]; then member="bin/$f"; fi
+    extract_zip_member "$archive" "$member" "$tmp/$f" || return 1
+  done
+  copy_xess "$tmp" "$XESS_DIR" "$force"
+}
+
 # Fetches the FSR DLLs into $FSR_DIR. $1=1 replaces an earlier install even
 # when its files are present.
 fetch_fsr() {
@@ -703,6 +773,7 @@ fetch_streamline() {
 # What the F10 menu's upscaler, frame generator and Reflex rows need. Each is
 # optional and its licence is asked for before it is downloaded.
 fetch_f10_files() {
+  fetch_xess "$REINSTALL" || echo "warning: could not install the optional XeSS runtime" >&2
   fetch_fsr "$REINSTALL" || echo "warning: FSR files are not installed; FSR will not be offered in the F10 menu" >&2
   fetch_dlss "$REINSTALL" || echo "warning: DLSS files are not installed; DLSS will not be offered in the F10 menu" >&2
   fetch_streamline "$REINSTALL" \
@@ -944,6 +1015,10 @@ if [ -n "$DEPLOY_DIR" ]; then
       install -m 0644 "$D3DCOMPILER_DLL" "$DEPLOY_DIR/d3dcompiler_47.dll"
     fi
     echo "Deployed to: $DEPLOY_DIR/d3dcompiler_47.dll"
+  fi
+  if [ -d "$XESS_DIR" ]; then
+    copy_xess "$XESS_DIR" "$DEPLOY_DIR/xess" "$REINSTALL" \
+      || echo "warning: XeSS deploy needs all three 64-bit DLLs, LICENSE.txt and third-party-programs.txt" >&2
   fi
   deploy_dlls "$FSR_DIR" "$DEPLOY_DIR/fsr" || echo "warning: could not deploy the FSR files to $DEPLOY_DIR/fsr" >&2
   deploy_dlls "$DLSS_DIR" "$DEPLOY_DIR/dlss" || echo "warning: could not deploy the DLSS files to $DEPLOY_DIR/dlss" >&2

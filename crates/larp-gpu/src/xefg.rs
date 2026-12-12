@@ -2,7 +2,7 @@
 //! API of Intel's XeSS SDK 3.0.2: the fourth of [`crate::dlssfg`]'s
 //! choices, and the only one that owns the swap chain it presents to.
 //!
-//! The runtime is user-installed and never fetched or bundled: Intel's
+//! The optional runtime uses Intel's
 //! `libxess_fg.dll` and `libxell.dll` (its latency reduction, which XeSS-FG
 //! requires), from the official `XeSS_SDK_3.0.2.zip` release, copied
 //! unchanged with Intel's licence into `xess\` beside the program. Both are
@@ -464,7 +464,7 @@ fn status_of(
         }
     }
     if !upscaler {
-        return "Needs the layer's upscaler (DLSS or FSR) on.".to_owned();
+        return "Needs the layer's upscaler (DLSS, FSR or XeSS) on.".to_owned();
     }
     let mut said = if live && generated > 0 {
         format!("XeSS generates {generated} to each frame ({}x); its swap chain shows and paces them.", generated + 1)
