@@ -20,6 +20,7 @@ pub mod kernel;
 pub mod lifecycle;
 pub mod media;
 pub mod net;
+pub mod phase_tags;
 pub mod placement;
 pub mod prompts;
 pub mod ps5_icons;
@@ -42,7 +43,7 @@ pub mod xuser;
 use crate::HleModule;
 
 pub(crate) fn all() -> Vec<HleModule> {
-    vec![
+    let mut modules = vec![
         kernel::module(),
         xgameruntime::module(),
         gameinput::module(),
@@ -60,5 +61,7 @@ pub(crate) fn all() -> Vec<HleModule> {
         waits::module(),
         xmem::module(),
         xsystem::module(),
-    ]
+    ];
+    phase_tags::register(&mut modules);
+    modules
 }

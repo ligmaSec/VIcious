@@ -118,8 +118,10 @@
 #include "../../crates/larp-gpu/src/hdr/renodx/src/shaders/tonemap/psychov/test17.hlsl"
 #include "../hdr/anchored_tonal.hlsli"
 
-// ud[0].xy: host scene HDR enable (u32) and title-encoding peak in units of
-// 203 nits (f32 bits, capped at 10000/203 for PQ), otherwise unused.
+// ud[0].xy: host words, otherwise unused. .x: bit 0 scene HDR enable, bit 1 the
+// scene vignette removed, bit 2 the final vignette removed (larp-gpu vignette.rs);
+// .y: the title-encoding peak in units of 203 nits (f32 bits, capped at 10000/203
+// for PQ).
 cbuffer UserData : register(b0, space0) { uint4 ud[3]; };   // ud[2].x table A (dword 8), .y table B (dword 9)
 
 // Experimental scene retrofit: retain the grading LUTs, decode their
@@ -462,8 +464,13 @@ void frag_main()
     // not 0 (both uses test it). The console's two arms under EXEC (0x470 v_cmpx_gt_f32 1.0, 0x484 the other
     // lanes) are each lane's own branch.
     float4 _2181 = CB4(608);
-    float _2185 = _2181.w;
+    // Disable both the falloff and the later colour blend. A zero mask
+    // alone still multiplies the HDR colour difference by zero, which can
+    // propagate non-finite intermediate values into the composite.
+    float _2185 = (ud[0].x & 2u) == 0u ? _2181.w : 0.0f;
     uint _1336 = 0u;
+    // The scene vignette: with bit 1 of host word 0 its mask stays 0, as where 0x26c is 0 (the blend toward
+    // B +0x480 keeps row 0x50 .x, its part with no mask).
     if (asuint(_2185) != 0u)
     {
         float4 _1228 = CB4(592);
@@ -1132,7 +1139,7 @@ void frag_main()
         // Only run on unclamped HDR output (`!_4076`, already inside `if (_565)`)
         // with a non-degenerate LUT dimension (`_2620 > 1`); any rejection falls
         // back to the exact native LUT sample below.
-        [branch] if (ud[0].x != 0u && !_4076 && isfinite(_2620) && _2620 > 1.0f) {
+        [branch] if ((ud[0].x & 1u) != 0u && !_4076 && isfinite(_2620) && _2620 > 1.0f) {
             _3404_psychov = TryScenePsychoV(
                 float3(asfloat(_3358), asfloat(_3359), asfloat(_3360)),
                 _3404_lut, _13, _3374, _3376, _3404_rgb);
@@ -1198,7 +1205,9 @@ void frag_main()
     uint _3690;
     uint _3691;
     uint _3692;
-    if (asuint(_3449) == 0u)
+    // The final vignette (row 0x220: .xyz its colour, .w its strength; the mask from rows 0x210, 0x230, 0x240 and
+    // the 1-D curve at B +0xa0): skipped as where 0x22c is 0, and with bit 2 of host word 0.
+    if (asuint(_3449) == 0u || (ud[0].x & 4u) != 0u)
     {
         _3690 = _3412;
         _3691 = _3413;

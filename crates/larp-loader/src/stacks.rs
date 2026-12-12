@@ -61,6 +61,9 @@ struct Aligned(CONTEXT);
 /// only while its context is read and unwound into a buffer allocated
 /// beforehand (it may hold the heap lock).
 pub fn dump_stacks() {
+    // A scheduled dump and a stall dump must never suspend each other.
+    static DUMPING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Ok(_guard) = DUMPING.try_lock() else { return };
     // SAFETY: plain queries and a snapshot of this process's threads.
     let (me, process, snapshot) = unsafe {
         (

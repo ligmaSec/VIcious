@@ -19,6 +19,7 @@ mod stamp;
 mod subrender;
 mod translate;
 mod widescreen;
+mod warm;
 mod weather;
 
 use std::path::PathBuf;
@@ -78,6 +79,18 @@ enum Command {
         /// Also list the decoded native instructions (implies --verbose).
         #[arg(long)]
         disasm: bool,
+    },
+    /// Prepare compute and recorded graphics pipelines on this adapter without running the title.
+    Warm {
+        /// Also discover native compute programs from the installed game before its first run.
+        #[arg(long)]
+        from_game: bool,
+        /// Concurrent host pipeline makers (1-16).
+        #[arg(long, default_value = "4")]
+        jobs: std::num::NonZeroUsize,
+        /// Stop after this many unique recipes (including quad variants).
+        #[arg(long)]
+        limit: Option<std::num::NonZeroUsize>,
     },
     /// Run every shader found (containers, SGD5 files) through the
     /// translator and report what it cannot handle yet.
@@ -171,6 +184,7 @@ fn main() -> Result<()> {
             verbose,
             disasm,
         } => shader::run(paths, verbose || disasm, disasm),
+        Command::Warm { from_game, jobs, limit } => warm::run(from_game, jobs, limit),
         Command::Translate {
             paths,
             validate,

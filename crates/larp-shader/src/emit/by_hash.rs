@@ -21,7 +21,7 @@
 //! - Rules by the program's own hash ([`Rule`], [`WHOLE`], [`IDLE_LDS_READS`], and the
 //!   lowering lists [`ALIKE`], [`HALF_WAVE_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
 //!   [`CHOSEN_SAMPLERS`], [`OWN_BARRIERS`], [`ORDERED_VIEWS`], [`EXCHANGED_ADDS`],
-//!   [`STRIPPED_GONE`]): a
+//!   [`BOUNDED_SCALAR_READS`], [`STRIPPED_GONE`]): a
 //!   form chosen for the program in `emit`, or a lowering detail ([`rule`], [`idle_lds_reads`],
 //!   [`lowering`], [`stripped_gone`]: the lists' analyses are general, the lists say for which
 //!   programs they are on). The key is the hash a program is known by ([`hash`]): the first 16 hex digits of the BLAKE3 of
@@ -32,6 +32,7 @@
 
 use crate::dxbc::{Container, FourCC};
 use crate::ir::Reg;
+use std::sync::OnceLock;
 
 /// A stretch of one program's code replaced by other code.
 pub(crate) struct Code {
@@ -52,6 +53,17 @@ pub(crate) struct Code {
 /// The table.
 pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 
+static REFLECTION_STABILITY: OnceLock<bool> = OnceLock::new();
+const REFLECTION_WEIGHTS: &[Code] = include!("by_hash/reflection_weights.rs");
+
+/// Select the opaque reflection filter before the first translation or cache lookup.
+/// A running process keeps its compiled pipelines, so the choice is fixed for the run.
+pub fn set_reflection_stability(enabled: bool) {
+    if *REFLECTION_STABILITY.get_or_init(|| enabled) != enabled {
+        eprintln!("reflection_stability already fixed for this run, ignoring late change");
+    }
+}
+
 /// The replacement of CS_DefragHeap_ComputeRelocations' scan (0xcc..0x5dc), for the two builds
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
@@ -61,8 +73,22 @@ const S_NOP: u32 = 0xBF80_0000;
 /// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
 /// order: a program may have several, each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
-    let (len, fnv) = (code.len(), code_key(code));
-    CODE.iter()
+    code_rules_for(code, code_key(code), *REFLECTION_STABILITY.get_or_init(|| false))
+}
+
+fn code_rules_for(code: &[u8], fnv: u64, stabilize: bool) -> impl Iterator<Item = &'static Code> {
+    let len = code.len();
+    // Both the translation and its cache digest use this selection. Require all
+    // five original FP16 literals before changing any of the unrolled taps.
+    let tr2 = &REFLECTION_WEIGHTS[0];
+    let weights = if stabilize && len == tr2.len && fnv == tr2.fnv
+        && REFLECTION_WEIGHTS.iter().all(|r| code.get(r.from..r.to) == Some(&0x4500u32.to_le_bytes()[..]))
+    {
+        REFLECTION_WEIGHTS
+    } else {
+        &[]
+    };
+    CODE.iter().chain(weights)
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
@@ -324,6 +350,14 @@ const ORDERED_VIEWS: &[u64] = include!("by_hash/ordered_views.rs");
 /// the driver refuses: with the entries.
 const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 
+/// Programs whose scalar buffer reads (`s_buffer_load_dword*`) of a table's SRV at an offset
+/// the code computes must stop at the title's view (`Lower::smem`): each such entry is taken
+/// as a slot alone (`HostShader::slot_views`), so the host binds a raw view with the title's
+/// bounds and D3D12 gives zero past it, as the console's range check does. Elsewhere the
+/// entry may be served from the whole-heap view (`BYTES_IN_HEAP`), which keeps the view's
+/// start but not its end. What the program reads past its view: with the entries.
+const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -343,6 +377,10 @@ pub(super) struct Lowering {
     pub ordered_views: bool,
     /// [`EXCHANGED_ADDS`].
     pub exchanged_adds: bool,
+    /// [`BOUNDED_SCALAR_READS`].
+    pub bounded_scalar_reads: bool,
+    /// Table view containing a scalar unsigned UAV: user-data index and table dword.
+    pub uint_buffer: Option<(u8, u32)>,
 }
 
 /// The lowering details of the program in `c`.
@@ -360,6 +398,10 @@ fn lowering_of(h: u64) -> Lowering {
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
+        bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
+        // The shadow and raster classifiers access packed tile flags through R32_UINT.
+        uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
+            .then_some((4, 480)),
     }
 }
 
@@ -375,6 +417,8 @@ thread_local! {
             own_barriers: None,
             ordered_views: false,
             exchanged_adds: false,
+            bounded_scalar_reads: false,
+            uint_buffer: None,
         }) };
 }
 
@@ -409,6 +453,23 @@ pub(super) fn current_lowering() -> Lowering {
 /// (d3e5b737ea7cc150), whose APPROXIMATE local-waves form also leaves early-outs out, chose
 /// another form with it and stays as it was.
 pub(super) const STRIPPED_GONE: &[u64] = include!("by_hash/stripped_gone.rs");
+
+/// Programs that run one console wave per host group with `LARP_WAVE_PARTS` on (the default)
+/// (`super::wave_parts`): tiled shadow programs of 8 x 16 threads, two console waves a group,
+/// which share nothing (no LDS, no `s_barrier`). In a group of two console waves the form they
+/// take is the stripped one (every skip left out, a group barrier at each exchange between the
+/// host waves, all 128 threads walking every branch); with one console wave a host group the
+/// branches around their cross-lane code are taken by that wave alone (`super::widen`) and
+/// every other skip stays.
+pub(super) const WAVE_PARTS: &[u64] = &[
+    0x922e1d0ee1e19a85, // CS_ShadowRenderTiledCascadesAlphaCB
+    0xbe6ce5d849d51127, // CS_ShadowRenderTiledCascadesCB
+];
+
+/// Whether the program in `c` is one of [`WAVE_PARTS`].
+pub(super) fn wave_parts(c: &Container) -> bool {
+    WAVE_PARTS.contains(&hash(c))
+}
 
 /// Whether the program in `c` is one of [`STRIPPED_GONE`].
 pub(super) fn stripped_gone(c: &Container) -> bool {
@@ -499,11 +560,18 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         });
         any = true;
     }
+    // `LARP_MESH_COUNTS` is keyed by the effective choice for this mesh.
+    if program.as_ref().is_some_and(|p| p.stage == crate::native::HwStage::Ms) && super::lower::mesh_counts_exact(h) {
+        f.u64(8);
+        any = true;
+    }
     // the lowering lists
     let l = lowering_of(h);
     if l != Lowering::default() {
-        let Lowering { alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds } =
-            l;
+        let Lowering {
+            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
+            bounded_scalar_reads, uint_buffer,
+        } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
             f.bool(on);
@@ -517,6 +585,16 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         }
         f.bool(ordered_views);
         f.bool(exchanged_adds);
+        if let Some((user_data, dword)) = uint_buffer {
+            f.u64(10);
+            f.u64(u64::from(user_data));
+            f.u32(dword);
+        }
+        // Only when on, so that the digest of every program the list does not name stays
+        // as it was.
+        if bounded_scalar_reads {
+            f.u64(9);
+        }
         any = true;
     }
     if idle_lds_reads_of(h) {
@@ -583,6 +661,28 @@ impl Feed {
 mod tests {
     use super::*;
 
+    #[test]
+    fn reflection_weights_require_the_whole_opaque_resolve_and_opt_in() {
+        let key = 0x425f_4f8e_ab8c_7578;
+        let offsets = [0x894, 0x964, 0xa34, 0xb04, 0xbd4];
+        let mut code = vec![0; 8512];
+        for at in offsets {
+            code[at..at + 4].copy_from_slice(&0x4500u32.to_le_bytes());
+        }
+        assert_eq!(code_rules_for(&code, key, false).count(), 0);
+        assert_eq!(code_rules_for(&code, key ^ 1, true).count(), 0);
+        assert_eq!(code_rules_for(&code[..8511], key, true).count(), 0);
+        let rules: Vec<_> = code_rules_for(&code, key, true).collect();
+        assert_eq!(rules.len(), offsets.len());
+        for (rule, at) in rules.iter().zip(offsets) {
+            assert!(rule.every_host);
+            assert_eq!(rule.from..rule.to, at..at + 4);
+            assert_eq!(rule.words, &[0x4000]);
+        }
+        code[offsets[4]] ^= 1;
+        assert_eq!(code_rules_for(&code, key, true).count(), 0);
+    }
+
     /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
     /// twice only the first entry would be read, and a list that names one twice holds a copy
     /// meant for another program. ([`CODE`] may hold several stretches of one program's code.)
@@ -590,7 +690,7 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 12] = [
+        let tables: [(&str, Vec<u64>); 13] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -602,6 +702,7 @@ mod tests {
             ("CHOSEN_SAMPLERS", CHOSEN_SAMPLERS.to_vec()),
             ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
+            ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
         ];
         for (name, table) in tables {
@@ -623,6 +724,17 @@ mod tests {
         for h in [0xcbf9b65f2249ba96, 0xbad01f53f53248e5, 0x34992f2b65a789a5, 0x67353810417f6c19] {
             assert!(idle_lds_reads_of(h), "{h:#018x}");
         }
+    }
+
+    /// The decoration blur's two programs, and no other, read their table's SRV with bounds.
+    #[test]
+    fn bounded_scalar_reads_name_the_decoration_blur_only() {
+        for h in [0xfd67_a8f1_ed9d_bd52, 0x99c7_7b68_6a2d_332c] {
+            let on = Lowering { bounded_scalar_reads: true, ..Lowering::default() };
+            assert_eq!(lowering_of(h), on, "{h:016x}");
+        }
+        assert!(!lowering_of(0xfd67_a8f1_ed9d_bd53).bounded_scalar_reads);
+        assert_eq!(BOUNDED_SCALAR_READS.len(), 2);
     }
 
     /// The screen-space reflections' ray pre-passes: their stripped forms leave 4x4 squares in

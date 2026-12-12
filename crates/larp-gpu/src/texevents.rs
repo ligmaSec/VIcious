@@ -105,10 +105,6 @@ const BUFFER: u32 = 1;
 /// The most upload bytes that wait for a submission; past it an event's
 /// bytes are read and detiled at the drain instead.
 const BOUND: u64 = 256 << 20;
-/// Upload memory is cut from buffers of this size; a request over
-/// [`OWN_UPLOAD`] gets a buffer of its own.
-const ARENA: u64 = 32 << 20;
-const OWN_UPLOAD: u64 = 8 << 20;
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
 const PLACEMENT: u64 = 512;
 /// The host's shader-read state for textures.
@@ -437,8 +433,11 @@ pub(crate) struct Hosted {
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
     ready: AtomicBool,
+    /// No copy can supply this new texture. Already recorded lists may
+    /// still need a barrier, but no slot should retain it for a later draw.
+    refused: AtomicBool,
     /// The submission whose lists its first drain's copy went ahead of (0:
-    /// not drained yet): a list of a submission before it may run before
+    /// no copy sent): a list of a submission before it may run before
     /// the copy ([`hold`]).
     sent: AtomicU64,
     /// Copies into it queued and not drained yet.
@@ -515,6 +514,7 @@ impl Hosted {
             made: OnceLock::new(),
             kind,
             ready: AtomicBool::new(false),
+            refused: AtomicBool::new(false),
             sent: AtomicU64::new(0),
             queued: Default::default(),
             left: AtomicBool::new(false),
@@ -648,8 +648,11 @@ impl Hosted {
     /// Its drain is recorded: its copy went ahead of submission `number`'s
     /// lists (the first such number is kept).
     pub(crate) fn set_sent(&self, number: u64) {
-        let _ = self.sent.compare_exchange(0, number, Relaxed, Relaxed);
-        self.ready.store(true, Relaxed);
+        // A refused texture only received the barrier for recorded readers.
+        if !self.refused.load(Relaxed) {
+            let _ = self.sent.compare_exchange(0, number, Relaxed, Relaxed);
+        }
+        self.drained();
     }
 
     /// Whether every list that runs after a write of a slot now is ordered
@@ -830,6 +833,9 @@ enum Bytes {
     /// In upload memory (the buffer and the offset in it; none: they could
     /// not be detiled, no copy), with the bytes counted against [`BOUND`].
     Read(Option<(ID3D12Resource, u64)>, u64),
+    /// The drain could not stage this copy. An existing resource may
+    /// still need a transition for a view recorded before the refusal.
+    Refused,
     /// Their memory was released first: no copy, only the move to the
     /// shader-read state.
     Dropped,
@@ -850,7 +856,7 @@ fn drop_for_release(state: &Mutex<Bytes>, settled: &std::sync::Condvar) -> Optio
     let freed = match std::mem::replace(&mut *guard, Bytes::Dropped) {
         Bytes::Dropped => return None,
         Bytes::Read(_, bytes) => bytes,
-        Bytes::Waiting | Bytes::Reading => 0,
+        Bytes::Waiting | Bytes::Reading | Bytes::Refused => 0,
     };
     drop(guard);
     settled.notify_all();
@@ -878,6 +884,41 @@ fn settle_reading(
     kept
 }
 
+/// A first upload that ran out of host memory must not leave the new
+/// texture visible. Keep refills of a previously filled texture and any
+/// other copy of the same texture still available to this drain.
+fn refuse_late(late: &Late) {
+    add(REFUSED, 1);
+    let gone = with_registry(|r| {
+        if late.hosted.ready() {
+            return false;
+        }
+        let other_copy = with_queue(|q| {
+            if late.hosted.queued.load(Relaxed) > 1 && q.uploads.iter().any(|p| {
+                Arc::ptr_eq(&p.late.hosted, &late.hosted)
+                    && matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading | Bytes::Read(Some(_), _))
+            }) {
+                return true;
+            }
+            late.hosted.refused.store(true, Relaxed);
+            // Copied slots may already show this resource. A normal mirror
+            // can skip an unchanged record, so force a fresh lookup at drain.
+            if let Some(slots) = r.by_address.get(&late.address) {
+                q.remakes.extend(slots.iter().filter(|(_, h)| Arc::ptr_eq(h, &late.hosted)).map(|(slot, _)| *slot));
+            }
+            false
+        });
+        if other_copy || !r.entries.get(&late.address).is_some_and(|e| Arc::ptr_eq(&e.hosted, &late.hosted)) {
+            return false;
+        }
+        r.unplace(late.address);
+        true
+    });
+    if gone {
+        told(late.address);
+    }
+}
+
 /// Reads and detiles `late`'s bytes unless that is done, being done by the
 /// other reader (a drain then waits for it) or of no use any more.
 /// `by_drain`: a drain reads what the texture threads have not reached; a
@@ -903,17 +944,7 @@ fn read_late(late: &Late, by_drain: bool) {
     // copy, and its entry leaves: its views read null.
     if late.hosted.texture(if by_drain { Maker::Drain } else { Maker::Thread }).is_none() {
         if settle(Bytes::Read(None, 0)) {
-            add(REFUSED, 1);
-            let gone = with_registry(|r| {
-                let its = r.entries.get(&late.address).is_some_and(|e| Arc::ptr_eq(&e.hosted, &late.hosted));
-                if its {
-                    r.unplace(late.address);
-                }
-                its
-            });
-            if gone {
-                told(late.address);
-            }
+            refuse_late(late);
         }
         return;
     }
@@ -931,8 +962,10 @@ fn read_late(late: &Late, by_drain: bool) {
         )
     });
     let (Some(f), Some((buffer, offset, at))) = (footprints, memory) else {
-        // No upload memory: the drain's turn, which goes without the copy.
-        settle(if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting });
+        // A worker can defer to the drain. Only the drain gives up.
+        if settle(if by_drain { Bytes::Refused } else { Bytes::Waiting }) && by_drain {
+            refuse_late(late);
+        }
         return;
     };
     let mut hash = None;
@@ -1058,139 +1091,69 @@ fn send_late(late: &Arc<Late>) {
     }
 }
 
-struct Arena {
-    buffer: ID3D12Resource,
-    data: *mut u8,
-    used: u64,
-}
+mod upload_pool;
+
+use upload_pool::{ARENA, Cut, UploadQueue, Want};
 
 #[derive(Default)]
 struct Queue {
     uploads: Vec<Pending>,
     /// Title slots the events wrote, to make at the drain.
     mirrors: Vec<u64>,
+    /// Slots to look up again even if the title record is unchanged.
+    remakes: Vec<u64>,
     /// Title slots to make null at the drain if their host slot still shows
     /// that texture (its memory was released).
     unbind: Vec<(u64, Arc<Hosted>)>,
     /// Upload bytes waiting.
     bytes: u64,
-    arena: Option<Arena>,
     /// Uploads into title texture objects' host copies (the video planes),
     /// in event order, their bytes taken at the event ([`take_objects`]).
     objects: Vec<ObjectUpload>,
 }
-// SAFETY: D3D12 objects are free-threaded; the arena's mapping is written
-// only by the thread that cut the piece.
-unsafe impl Send for Queue {}
+static QUEUE: std::sync::LazyLock<UploadQueue<Queue, ID3D12Resource>> =
+    std::sync::LazyLock::new(|| UploadQueue::new(Queue::default()));
 
-/// Upload memory a cut lacks ([`Queue::cut`]): a buffer of its own of
-/// that many bytes, or a new arena.
-enum Want {
-    Own(u64),
-    Arena,
+fn arena_timeout(backup: bool) {
+    static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+    let count = TIMEOUTS.fetch_add(1, Relaxed) + 1;
+    if count.is_power_of_two() {
+        tracing::warn!(timeouts = count, backup, "texture uploads: arena creation delayed");
+    }
 }
 
-/// Upload memory made for a [`Want`], with no lock held ([`make_upload`]).
-enum Made {
-    Own(ID3D12Resource, *mut u8),
-    Arena(Arena),
-}
-
-/// A cut of upload memory: the buffer, the offset in it, where the CPU
-/// writes the bytes.
-type Cut = (ID3D12Resource, u64, *mut u8);
-
-/// The upload memory `want` asks for. Called with no lock held: a creation
-/// is a driver call.
-fn make_upload(want: Want) -> Option<Made> {
+/// Called without the queue lock. Both creation and mapping can reach the driver.
+fn make_upload(want: Want) -> Option<(ID3D12Resource, *mut u8)> {
     let host = crate::host::host()?;
-    Some(match want {
-        Want::Own(len) => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, len)?;
-            Made::Own(buffer, data)
-        }
+    match want {
+        Want::Own(len) => host.upload_buffer(crate::hostmem::Pool::Upload, len),
         Want::Arena => {
             let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, ARENA)?;
             crate::host::name(&buffer, || "texture events' upload memory".into());
-            Made::Arena(Arena { buffer, data, used: 0 })
+            Some((buffer, data))
         }
-    })
-}
-
-impl Queue {
-    /// `len` bytes of upload memory on [`PLACEMENT`], cut from the arena, or
-    /// what must be made first. `made`, memory made for an earlier `Want` of
-    /// the same `len`: a buffer of its own is taken; an arena replaces the
-    /// current one only if that still lacks room. What is not used any more
-    /// (the made arena, or the one it replaced) is handed back, to be let go
-    /// after the lock.
-    fn cut(&mut self, len: u64, made: Option<Made>) -> Result<(Cut, Option<Made>), Want> {
-        if len > OWN_UPLOAD {
-            return match made {
-                Some(Made::Own(buffer, data)) => Ok(((buffer, 0, data), None)),
-                _ => Err(Want::Own(len)),
-            };
-        }
-        let len = len.next_multiple_of(PLACEMENT);
-        let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > ARENA) {
-            match made {
-                Some(Made::Arena(a)) => self.arena.replace(a).map(Made::Arena),
-                _ => return Err(Want::Arena),
-            }
-        } else {
-            made
-        };
-        let a = self.arena.as_mut().ok_or(Want::Arena)?;
-        let at = a.used;
-        a.used += len;
-        // SAFETY: inside the arena's mapping (`ARENA` bytes).
-        Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
     }
 }
 
-/// `len` bytes of upload memory cut under `QUEUE`, and `then` run on the
-/// queue with the cut in the same lock section. `may` decides under the
-/// lock whether to cut at all (`None` if not).
-///
-/// `QUEUE` protects the queue only: memory to be made (a new arena, or a
-/// buffer of its own over [`OWN_UPLOAD`]) is made with the lock let go
-/// ([`make_upload`]), so that the drains are not held up by a creation;
-/// then the lock is taken again, `may` decided again, and the cut made
-/// with the new memory, which replaces the arena only if it still lacks
-/// room (another cut may have made one meanwhile; the spare is let go after
-/// the lock).
-fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
-    let want = {
-        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        let q = g.get_or_insert_with(Queue::default);
-        if !may(q) {
-            return None;
-        }
-        match q.cut(len, None) {
-            Ok((cut, _)) => return Some(then(q, cut)),
-            Err(want) => want,
-        }
-    };
-    let made = make_upload(want)?;
-    let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    let q = g.get_or_insert_with(Queue::default);
-    if !may(q) {
-        drop(g);
-        drop(made);
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_NEXT_UPLOAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn upload_then<R>(
+    len: u64,
+    may: impl Fn(&Queue) -> bool,
+    then: impl FnOnce(&mut Queue, Cut<ID3D12Resource>) -> R,
+) -> Option<R> {
+    #[cfg(test)]
+    if FAIL_NEXT_UPLOAD.replace(false) {
         return None;
     }
-    let (cut, spare) = q.cut(len, Some(made)).ok()?;
-    let r = then(q, cut);
-    drop(g);
-    drop(spare);
-    Some(r)
+    QUEUE.upload(len, may, make_upload, then)
 }
 
-static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
-
 fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
-    let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(Queue::default))
+    QUEUE.with(f)
 }
 
 /// One event at a time: its registry decision, host texture and upload.
@@ -1749,6 +1712,21 @@ fn from_level(w: &mut [u32; 10], base: u32, held: u32, levels: u32) -> bool {
 /// does not fit it): it reads null and shows no texture of the registry.
 pub(crate) fn unshown(handle: u64) {
     with_registry(|r| r.forget_slot(handle));
+}
+
+/// Under the host heap's made lock, forget only the refused resource
+/// still shown by this slot. A hold for its replacement stays pending.
+/// Freed and lingering slots keep their normal fence-based retirement.
+pub(crate) fn forget_refused(handle: u64) -> bool {
+    with_registry(|r| {
+        let Some(shown) = r.by_handle.get(&handle) else { return false };
+        let Some(slots) = r.by_address.get(&shown.address) else { return false };
+        if !slots.iter().any(|(slot, texture)| *slot == handle && texture.refused.load(Relaxed)) {
+            return false;
+        }
+        r.forget_slot(handle);
+        true
+    })
 }
 
 /// The title slot at `handle` shows no texture of the registry any more.
@@ -3764,6 +3742,7 @@ pub(crate) struct Drained {
     pub(crate) unbind: Vec<(u64, Arc<Hosted>)>,
     pub(crate) uploads: Vec<Upload>,
     pub(crate) mirrors: Vec<u64>,
+    pub(crate) remakes: Vec<u64>,
 }
 
 /// The drain's reads of the uploads not read yet ([`take`]): `visit` (which
@@ -3808,7 +3787,7 @@ pub(crate) fn take() -> Option<Drained> {
     // where a release of its memory still finds it: the drain reads those
     // the texture threads have not reached, and waits for those they are in
     // ([`drain_unread_with`]).
-    let (pending, mirrors, unbind) = loop {
+    let (pending, mirrors, remakes, unbind) = loop {
         let unread: Vec<Arc<Late>> = with_queue(|q| {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
             q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
@@ -3825,11 +3804,16 @@ pub(crate) fn take() -> Option<Drained> {
             if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
                 return None;
             }
-            if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
+            if q.uploads.is_empty() && q.mirrors.is_empty() && q.remakes.is_empty() && q.unbind.is_empty() {
                 return Some(None);
             }
             q.bytes = 0;
-            Some(Some((std::mem::take(&mut q.uploads), std::mem::take(&mut q.mirrors), std::mem::take(&mut q.unbind))))
+            Some(Some((
+                std::mem::take(&mut q.uploads),
+                std::mem::take(&mut q.mirrors),
+                std::mem::take(&mut q.remakes),
+                std::mem::take(&mut q.unbind),
+            )))
         });
         match taken {
             Some(taken) => break taken?,
@@ -3846,6 +3830,10 @@ pub(crate) fn take() -> Option<Drained> {
         #[cfg(feature = "diagnostics")]
         waited(now.saturating_sub(p.frame), late.hosted.ready());
         let from = match std::mem::replace(&mut *late.state(), Bytes::Dropped) {
+            // A staged or list-held view may already reference this texture.
+            // Include it in the drain's deduplicated barriers without a copy.
+            Bytes::Refused if late.hosted.ready() || late.hosted.made().is_none() => continue,
+            Bytes::Refused => None,
             Bytes::Read(Some((buffer, offset)), _) => Some((buffer, offset, late.shape.clone())),
             _ => None,
         };
@@ -3858,7 +3846,7 @@ pub(crate) fn take() -> Option<Drained> {
     }
     #[cfg(feature = "diagnostics")]
     add(DRAIN_US, began.elapsed().as_micros() as u64);
-    Some(Drained { unbind, uploads, mirrors })
+    Some(Drained { unbind, uploads, mirrors, remakes })
 }
 
 /// The host state of the registry's textures after a drain.
@@ -5098,6 +5086,68 @@ mod tests {
         Bytes, MAX_RETAINED_READ, READ, Reader, drain_unread_with, drop_for_release, settle_reading, shrink_read_scratch,
         texture_threads, with_runs,
     };
+
+    #[test]
+    #[ignore = "requires an isolated D3D12 host for late texture uploads"]
+    fn failed_drain_refuses_only_unfilled_textures() {
+        use super::*;
+        let key = crate::resource::placed_desc_key(&[3, 0, 0, 0, 256, 0, 256, (9 << 16) | 1, 28, 1, 0, 0, 0, 0]);
+        let shape = handle_shape(&key, 0).unwrap();
+        let bytes = vec![0u8; shape.size];
+        let address = bytes.as_ptr() as u64;
+        for ready in [false, true] {
+            let hosted = Arc::new(Hosted::make(&shape, NEW).unwrap());
+            hosted.enter();
+            hosted.queued.store(2, Relaxed);
+            if ready {
+                hosted.set_sent(1);
+            }
+            with_registry(|r| {
+                r.entries.insert(address, Entry {
+                    key, first: 0, serial: 1, kind: NEW, shape: shape.clone(), hosted: hosted.clone(),
+                    hash: None, frame: 0,
+                    #[cfg(feature = "diagnostics")]
+                    chain: [0; crate::writers::DEPTH],
+                });
+            });
+            // The first slot was copied before the drain. The second slot
+            // at the same address still shows a different resource.
+            let other = Arc::new(Hosted::make(&shape, NEW).unwrap());
+            with_registry(|r| {
+                r.by_address.insert(address, vec![(3, hosted.clone()), (4, other)]);
+                for slot in [3, 4] {
+                    r.by_handle.insert(slot, Shown { address, key, view: [0; 10] });
+                }
+            });
+            let events = [(); 2].map(|_| Late::new(hosted.clone(), shape.clone(), address));
+            with_queue(|q| q.uploads.extend(events.iter().map(|late| Pending { late: late.clone(), frame: 0 })));
+            let present = || with_registry(|r| r.entries.contains_key(&address));
+            FAIL_NEXT_UPLOAD.set(true);
+            read_late(&events[0], false);
+            assert!(matches!(*events[0].state(), Bytes::Waiting));
+            for (i, event) in events.iter().enumerate() {
+                FAIL_NEXT_UPLOAD.set(true);
+                read_late(event, true);
+                assert!(!FAIL_NEXT_UPLOAD.get());
+                assert_eq!(present(), ready || i == 0);
+            }
+            let drained = take().unwrap();
+            assert_eq!(drained.uploads.is_empty(), ready);
+            assert!(drained.uploads.iter().all(|u| u.buffer().is_none()));
+            assert_eq!(drained.remakes, if ready { vec![] } else { vec![3] });
+            assert!(!forget_refused(4));
+            assert_eq!(forget_refused(3), !ready);
+            assert!(!forget_refused(3));
+            hosted.set_sent(2);
+            assert!(hosted.ready());
+            assert_eq!(hosted.sent.load(Relaxed), if ready { 1 } else { 0 });
+            with_registry(|r| {
+                r.forget_slot(3);
+                r.forget_slot(4);
+                r.remove_entry(address);
+            });
+        }
+    }
 
     #[test]
     fn texture_threads_scale_with_the_processors_from_one_to_four() {

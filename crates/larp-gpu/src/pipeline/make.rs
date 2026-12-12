@@ -127,6 +127,15 @@ impl Pending {
         self.guarded(|| self.make_unguarded());
     }
 
+    /// A private pending recipe, never published to the live queue. Use
+    /// gameplay bindings (including constant buffers) and verify existing
+    /// blobs by loading them. Drop the driver object after this recipe.
+    pub(super) fn offline(&self) -> bool {
+        self.asked.store(0, Ordering::Relaxed);
+        self.make();
+        self.made.get().is_some_and(Option::is_some)
+    }
+
     /// Runs `make`; if it panics, the pipeline is refused (made as `None`,
     /// as one the host cannot make) and its waiters are woken. Without this
     /// the panic ended the worker thread (or unwound into the title's
@@ -147,18 +156,6 @@ impl Pending {
         if self.made.get().is_some() {
             return;
         }
-        let host = || match &self.base {
-            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
-            Some(base) => {
-                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
-                if let Some(p) = &made {
-                    tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
-                    #[cfg(feature = "diagnostics")]
-                    crate::draw::quad_variant_made(p.quad_stage);
-                }
-                made
-            }
-        };
         // A graphics pipeline nothing has asked for is made only for its
         // blob (released below), so not at all when its blob is there
         // already (`super::blobs::unless_on_disk`): at a start after the
@@ -170,7 +167,51 @@ impl Pending {
         // asked for already ([`drawn_before`]).
         let drawn = !self.computes() && drawn_before(&self.key);
         let warming = !self.computes() && !drawn && self.asked.load(Ordering::Relaxed) == u64::MAX;
-        let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
+        let host = |warming: bool| match &self.base {
+            None => {
+                // A pipeline with a stage that reads constant buffers
+                // (`super::constant_buffers_for`): it is made so, or, compared, made
+                // a second time so (`HostPipeline::compared`).
+                // (Nothing to make or compare where no stage has such a translation;
+                // and not where a program has a second version of its code to compare
+                // (`LARP_SHADER_AB`), which is made for the plain translation's bindings;
+                // nor for a graphics pipeline warmed in a comparing run, which makes both.)
+                // (A pipeline warmed is made as its draw will make it, so the blob is the
+                // one that reads: warmed without constant buffers, a draw of it compiled it
+                // anew in the world.)
+                let constant = !(warming && super::constant_buffers_compared().is_some())
+                    && self.shaders.iter().all(|s| crate::shader_replace::second(&s.hash).is_none())
+                    && self
+                        .shaders
+                        .iter()
+                        .any(|s| super::constant_buffers_for(s) && s.constant_translated().is_some());
+                let compared = super::constant_buffers_compared().filter(|_| constant);
+                let with = constant && compared.is_none();
+                let mut made = HostPipeline::new(&self.shaders, self.graphics.as_deref(), false, with);
+                // (Passed over: its blob is there, nothing failed.)
+                if made.is_none() && with && !super::blobs::passed_over() {
+                    tracing::debug!(shaders = ?self.shaders, "constant buffers: no host pipeline with them, made without");
+                    made = HostPipeline::new(&self.shaders, self.graphics.as_deref(), false, false);
+                }
+                if let (Some(p), Some(with)) = (&mut made, compared) {
+                    p.alt = HostPipeline::new(&self.shaders, self.graphics.as_deref(), false, with).map(Box::new);
+                    if let Some(alt) = &mut p.alt {
+                        alt.is_alt = true;
+                    }
+                }
+                made
+            }
+            Some(base) => {
+                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true, false);
+                if let Some(p) = &made {
+                    tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
+                    #[cfg(feature = "diagnostics")]
+                    crate::draw::quad_variant_made(p.quad_stage);
+                }
+                made
+            }
+        };
+        let (mut made, passed) = super::blobs::unless_on_disk(warming, || host(warming));
         if passed {
             let released = {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -187,7 +228,7 @@ impl Pending {
                 done.notify_all();
                 return;
             }
-            made = host();
+            made = host(false);
         }
         let compute = made.is_some() && self.computes();
         if drawn && made.is_some() {
@@ -1437,7 +1478,7 @@ fn worker_count() -> usize {
 /// overflow on a worker ends the process. `LARP_WORKER_STACK_MB=<n>` sets
 /// the size (`0`: the default); unset, 64 MiB under Wine and the default
 /// elsewhere. It is reserved, not committed: address space, not memory.
-fn worker_stack() -> Option<usize> {
+pub(super) fn worker_stack() -> Option<usize> {
     let mb = std::env::var("LARP_WORKER_STACK_MB").ok().and_then(|v| v.trim().parse::<usize>().ok());
     match mb {
         Some(0) => None,
@@ -1561,6 +1602,7 @@ mod tests {
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            constant: OnceLock::new(),
         })
     }
 

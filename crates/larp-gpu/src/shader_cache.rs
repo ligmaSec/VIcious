@@ -158,13 +158,17 @@ fn build() -> &'static [u8; 32] {
         hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
         hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
         // And whether the host runs waves of 32 (wave64 programs are made
-        // for them then), whether RDNA 2 pixel heap-index scalarization is
-        // active and whether rounded reciprocals are corrected (not on AMD):
-        // known once the host is made, as it is now.
+        // for them then), whether AMD pixel heap-index scalarization is
+        // active, whether rounded reciprocals are corrected (not on AMD) and
+        // whether halves are rounded natively (`LARP_NATIVE_F16` on a host with them)
+        // and whether packed halves travel packed (`LARP_PACKED_HALVES` on a host with
+        // barycentrics): known once the host is made, as it is now.
         hash.update(&[
             u8::from(larp_shader::emit::host_uses_wave32()),
             u8::from(larp_shader::emit::heap_first_lane()),
             u8::from(larp_shader::emit::rcp_rounded()),
+            u8::from(larp_shader::emit::native_f16()),
+            u8::from(larp_shader::emit::packed_halves()),
         ]);
         // And the programs whose heap indices are marked non-uniform: their
         // default list depends on the host (RDNA 2), not only on
@@ -176,6 +180,11 @@ fn build() -> &'static [u8; 32] {
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
         for name in larp_shader::SWITCHES {
+            // Keyed per mesh in emit::rules_for. A list edit need only
+            // invalidate the programs whose effective setting changed.
+            if *name == "LARP_MESH_COUNTS" {
+                continue;
+            }
             hash.update(name.as_bytes());
             hash.update(b"=");
             if let Some(value) = std::env::var_os(name) {
@@ -195,6 +204,14 @@ fn build() -> &'static [u8; 32] {
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
     translation(container, "shader.dxil", translate)
+}
+
+/// The translation that reads tables' constant views as constant buffers
+/// (`larp_shader::emit::translate_constant_buffers`), from the cache when there
+/// is one: an entry of its own, beside the program's translation.
+pub(crate) fn host_shader_constant_buffers(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| larp_shader::emit::translate_constant_buffers(c).map_err(|e| e.to_string());
+    translation(container, "shader-constant-buffers.dxil", translate)
 }
 
 /// The quad mask variant of a pixel program's translation
@@ -409,6 +426,11 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    word(&mut out, s.table_cbvs.len() as u32);
+    for &(slot, dword) in &s.table_cbvs {
+        word(&mut out, u32::from(slot));
+        word(&mut out, dword);
+    }
     word(&mut out, s.slot_views.len() as u32);
     for &(slot, entry) in &s.slot_views {
         word(&mut out, u32::from(slot));
@@ -495,6 +517,11 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         constant_reads.push((u8::try_from(r.word()?).ok()?, r.word()?, r.word()?, r.word()?));
     }
     let n = r.word()? as usize;
+    let mut table_cbvs = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        table_cbvs.push((u8::try_from(r.word()?).ok()?, r.word()?));
+    }
+    let n = r.word()? as usize;
     let mut slot_views = Vec::with_capacity(n.min(256));
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
@@ -513,6 +540,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         half_accesses,
         lds_meetings,
         constant_reads,
+        table_cbvs,
         slot_views,
     })
 }

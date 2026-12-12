@@ -767,13 +767,30 @@ pub(crate) fn log_pool(textures: &[(usize, usize, u64)], all: &[(usize, usize, u
     );
 }
 
+/// One alias pool at a time. Even an identical address range gets new
+/// physical pages on reset. Retire all fragments of the old placement,
+/// including an unused tail when the new render size needs less space.
+fn replace_pool(owned: &mut BTreeMap<usize, (usize, Owner)>, base: usize, end: usize) -> Vec<(usize, usize)> {
+    let mut gone = Vec::new();
+    owned.retain(|&b, &mut (e, owner)| {
+        if owner == Owner::Pool {
+            gone.push((b, e));
+        }
+        owner != Owner::Pool
+    });
+    owned.insert(base, (end, Owner::Pool));
+    gone
+}
+
 /// The owned ranges as they change with a reservation of `[base, base +
 /// len)`: added if it is the pool's, else, where we chose the address (not
 /// a part of a reservation the title placed itself), cut out of the pool's
 /// ranges: the pool that held those addresses was given back. Taken buffers
 /// lie in the write-combined heap, which is never given back.
 fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_placed: bool) {
-    if title_placed && (kind, flags, protect) != POOL {
+    // The title passes a null address for each new alias pool. Splitting
+    // a placeholder at a specified address keeps the current placement.
+    if title_placed {
         return;
     }
     let mut released: Vec<(usize, usize)> = Vec::new();
@@ -781,30 +798,12 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
         let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
         let end = base + len;
         if (kind, flags, protect) == POOL {
-            POOL_PLACEMENTS.fetch_add(1, Relaxed);
-            let held = owned.range(..=base).next_back().is_some_and(|(_, v)| end <= v.0);
-            if !held {
-                // One pool at a time: the title releases the whole pool before
-                // it reserves the next (a frame reset, a rebuild), so the
-                // ranges of an earlier one are free addresses by now.
-                let gone: Vec<(usize, usize)> =
-                    owned.iter().filter(|(_, v)| v.1 == Owner::Pool).map(|(&b, v)| (b, v.0)).collect();
-                for (b, e) in gone {
-                    owned.remove(&b);
-                    released.push((b, e));
-                    tracing::debug!(
-                        base = format_args!("{b:#x}"),
-                        len = format_args!("{:#x}", e - b),
-                        "alias pool: a reservation of it was given back: the title reserved its next pool"
-                    );
-                }
-                owned.insert(base, (end, Owner::Pool));
-                tracing::debug!(
-                    base = format_args!("{base:#x}"),
-                    len = format_args!("{len:#x}"),
-                    "alias pool: its reservation (its memory is the GPU's)"
-                );
+            if meeting(&owned, base, end).any(|r| r.2 == Owner::Taken) {
+                tracing::error!(base, len, "alias pool: new reservation overlaps a live write-combined buffer");
+                return;
             }
+            released = replace_pool(&mut owned, base, end);
+            POOL_PLACEMENTS.fetch_add(1, Relaxed);
         } else {
             let cut: Vec<(usize, usize)> =
                 meeting(&owned, base, end).filter(|r| r.2 == Owner::Pool).map(|r| (r.0, r.1)).collect();
@@ -826,6 +825,17 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
             }
         }
         ANY_OWNED.store(!owned.is_empty(), Relaxed);
+    }
+    if (kind, flags, protect) == POOL {
+        let reused = released.iter().any(|&(b, e)| b <= base && base + len <= e);
+        tracing::debug!(base, len, ?released, "alias pool: new reservation");
+        if crate::hostmem::vram_log() {
+            let old: usize = released.iter().map(|(b, e)| e - b).sum();
+            tracing::info!(
+                frame = crate::frame::current(), reused, old_mib = old >> 20, new_mib = len >> 20,
+                "alias pool: virtual address reservation replaced"
+            );
+        }
     }
     // Outside `OWNED`: lock order is `shadow::LOOSE` -> `regions::OWNED`.
     for (b, e) in released {
@@ -1394,6 +1404,26 @@ pub(crate) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pool_reset_retires_even_an_identical_or_smaller_reservation() {
+        for (start, end) in [(0x10000, 0x90000), (0x10000, 0x60000), (0x20000, 0x60000), (0x10000, 0xa0000)] {
+            let mut owned = BTreeMap::from([(0x10000, (0x90000, Owner::Pool)), (0xb0000, (0xc0000, Owner::Taken))]);
+            assert_eq!(replace_pool(&mut owned, start, end), [(0x10000, 0x90000)]);
+            assert_eq!(owned, BTreeMap::from([(start, (end, Owner::Pool)), (0xb0000, (0xc0000, Owner::Taken))]));
+        }
+    }
+
+    #[test]
+    fn pool_reset_retires_all_old_fragments_and_preserves_taken_buffers() {
+        let mut owned = BTreeMap::from([
+            (0x10000, (0x30000, Owner::Pool)),
+            (0x30000, (0x40000, Owner::Taken)),
+            (0x40000, (0x60000, Owner::Pool)),
+        ]);
+        assert_eq!(replace_pool(&mut owned, 0x40000, 0x50000), [(0x10000, 0x30000), (0x40000, 0x60000)]);
+        assert_eq!(owned, BTreeMap::from([(0x30000, (0x40000, Owner::Taken)), (0x40000, (0x50000, Owner::Pool))]));
+    }
 
     #[test]
     fn range_set_inline_and_overflow_contains_and_meets() {

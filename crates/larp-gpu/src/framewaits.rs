@@ -113,7 +113,12 @@ thread_local! {
     /// Whether this thread is inside a call counted here: a call of the
     /// title's that another one makes (the extended form of one) counts
     /// once.
+    static PRESENT_ENTRY: Cell<Option<Instant>> = const { Cell::new(None) };
     static INSIDE: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn present_us(at: Instant) -> Option<u64> {
+    PRESENT_ENTRY.get().map(|t| at.saturating_duration_since(t).as_micros() as u64)
 }
 
 /// A call being timed ([`call`]).
@@ -122,7 +127,7 @@ pub(crate) struct Timed(Option<(Call, Instant)>);
 /// The title made the call `what` on this thread: timed until what this
 /// returns is dropped.
 pub(crate) fn call(what: Call) -> Timed {
-    if !crate::cardzones::times() || INSIDE.replace(true) {
+    if (!crate::cardzones::times() && !crate::hitch::enabled()) || INSIDE.replace(true) {
         return Timed(None);
     }
     match what {
@@ -130,7 +135,11 @@ pub(crate) fn call(what: Call) -> Timed {
         Call::Execute => happened(Then::Execute),
         _ => {}
     }
-    Timed(Some((what, Instant::now())))
+    let since = Instant::now();
+    if matches!(what, Call::Present) {
+        PRESENT_ENTRY.set(Some(since));
+    }
+    Timed(Some((what, since)))
 }
 
 impl Drop for Timed {
@@ -138,6 +147,15 @@ impl Drop for Timed {
         let Some((what, since)) = self.0 else { return };
         INSIDE.set(false);
         let us = since.elapsed().as_micros() as u64;
+        if matches!(what, Call::Present) {
+            PRESENT_ENTRY.set(None);
+        }
+        if crate::hitch::enabled() {
+            crate::hitch::call(what, us);
+        }
+        if !crate::cardzones::times() {
+            return;
+        }
         let sum = &IN[what as usize];
         sum[0].fetch_add(1, Relaxed);
         sum[1].fetch_add(us, Relaxed);

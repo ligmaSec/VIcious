@@ -41,7 +41,7 @@ VIctory (Marvisak)  ──►  larp (cnf)  ──►  mythical - larp (this repo
    ```bash
    ./build.sh
    ```
-   On a first interactive run, `build.sh` prompts before downloading license-gated components (MSVC/Windows SDK via `xwin`, native 64-bit `d3dcompiler_47.dll` for Wine host ray tracing, and optional AMD FSR / NVIDIA DLSS / Streamline DLLs) and saves your choices in `deps/.licenses`. Use `--prompt-licenses` to re-ask or pass `*_ACCEPT_LICENSE=1` non-interactively (see [docs/OPTIONS.md](docs/OPTIONS.md#2-buildsh-flags--variables)).
+   On a first interactive run, `build.sh` prompts before downloading license-gated components (MSVC/Windows SDK via `xwin`, native 64-bit `d3dcompiler_47.dll` for Wine host ray tracing, and optional AMD FSR / NVIDIA DLSS / Streamline / Intel XeSS DLLs) and saves your choices in `deps/.licenses`. Use `--prompt-licenses` to re-ask or pass `*_ACCEPT_LICENSE=1` non-interactively (see [docs/OPTIONS.md](docs/OPTIONS.md#2-buildsh-flags--variables)).
 3. **Configure & launch:**
    ```bash
    cp options.ini.example options.ini

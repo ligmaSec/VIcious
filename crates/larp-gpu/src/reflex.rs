@@ -58,6 +58,15 @@
 //! where the host device is sure to be there. Under Proton NVAPI is not
 //! loaded at all while the mode stays off; on Windows the driver profile
 //! has loaded it before the device (`crate::nvprofile`).
+//!
+//! While Intel's XeSS frame generation presents (`crate::xefg`), the same
+//! places go to its latency reduction, XeLL, which it needs, whatever the
+//! mode asked for: XeLL's sleep at the tick (its first call for the
+//! frame's number), the simulation's markers, and the submission's start
+//! for a frame a tick gave; the end of the submission and the present's
+//! markers are XeSS's own, around its list and its Present. The number is
+//! also XeSS's present ID for the frame. Intel requires every other latency
+//! reduction off beside XeLL, so NVIDIA's mode is turned off then.
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -148,9 +157,26 @@ pub fn set(mode: Mode) {
     WANTED.store(mode as u8, Relaxed);
 }
 
+/// The mode given to the driver: the one asked for on an NVIDIA card; off
+/// on another maker's (the menu does not offer it there, and its default,
+/// on, is not tried), unless every maker's features are shown
+/// (`crate::vendor::nvidia_features`).
+fn wanted() -> u8 {
+    wanted_on(WANTED.load(Relaxed), crate::vendor::nvidia_features())
+}
+
+fn wanted_on(asked: u8, nvidia: bool) -> u8 {
+    if nvidia { asked } else { Mode::Off as u8 }
+}
+
 /// For the settings menu: how the mode stands now.
 pub fn status() -> String {
-    let wanted = WANTED.load(Relaxed);
+    if crate::xefg::live() {
+        return "Off in this run: XeSS frame generation paces the frames with Intel's XeLL, and no other latency \
+                reduction may run beside it."
+            .to_owned();
+    }
+    let wanted = wanted();
     if GIVEN.load(Relaxed) != wanted {
         return "Given to the driver at the title's next frame.".to_owned();
     }
@@ -168,12 +194,18 @@ pub fn status() -> String {
 enum Backend {
     Nvapi(&'static Api),
     Streamline,
+    /// Intel's XeLL, while XeSS frame generation presents (`crate::xefg`).
+    Xell,
 }
 
-/// The calls while the mode is on. A change of what is asked for is given
-/// to the driver first.
+/// The calls while the mode is on, or while XeSS frame generation presents
+/// (XeLL's). A change of what is asked for is given to the driver first.
 fn api() -> Option<Backend> {
-    let wanted = WANTED.load(Relaxed);
+    if crate::xefg::live() {
+        nvapi_off_for_xell();
+        return Some(Backend::Xell);
+    }
+    let wanted = wanted();
     if GIVEN.load(Relaxed) != wanted {
         give(wanted);
     }
@@ -194,12 +226,62 @@ pub(crate) fn presenting_frame() -> u64 {
     PRESENTING.load(Relaxed)
 }
 
+/// The frame the present being made carries, and whether a tick gave it
+/// (XeLL slept before it). A proxy created during the first Present
+/// still needs an ID from the same sequence, but gets no markers.
+pub(crate) fn xess_present_id() -> (u64, bool) {
+    let frame = presenting_frame();
+    if frame == 0 { (number(), false) } else { (frame, PRESENTING_TICKED.load(Relaxed)) }
+}
+
+static PRESENTING_TICKED: AtomicBool = AtomicBool::new(false);
+
+/// The mode is being given to the driver, or taken from it for XeLL.
+static GIVING: Mutex<()> = Mutex::new(());
+
+/// XeSS frame generation presents: NVIDIA's mode goes off (Intel: no other
+/// latency reduction beside XeLL), once, said in the log. Given again as
+/// asked for if XeSS is given up ([`GIVEN`] is cleared).
+fn nvapi_off_for_xell() {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if DONE.load(Relaxed) {
+        return;
+    }
+    let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
+    if DONE.swap(true, Relaxed) {
+        return;
+    }
+    let was_on = ACTIVE.swap(false, Relaxed);
+    if was_on && let Some(Ok(api)) = API.get() {
+        let mut mode = SleepMode {
+            version: version::<SleepMode>(),
+            low_latency: 0,
+            boost: 0,
+            minimum_interval_us: 0,
+            use_markers: 0,
+            use_min_queue_time: 0,
+            reserved: [0; 30],
+        };
+        // SAFETY: the host device and a structure of the version it names.
+        let status = unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) };
+        if status != 0 {
+            tracing::warn!(status, "Reflex: NvAPI_D3D_SetSleepMode did not turn the low latency mode off for XeLL");
+        }
+    }
+    GIVEN.store(NONE, Relaxed);
+    tracing::info!(
+        was_on,
+        "Reflex: NVIDIA's low latency mode is off while XeSS frame generation presents; Intel's XeLL paces the \
+         frames (Intel requires other latency reduction off beside it)"
+    );
+}
+
 /// Gives the mode asked for to the driver: one thread at a time.
 #[cold]
 fn give(wanted: u8) {
-    static GIVING: Mutex<()> = Mutex::new(());
     let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
-    if GIVEN.load(Relaxed) == wanted {
+    // XeSS's swap chain was made meanwhile: XeLL's turn ([`api`]).
+    if GIVEN.load(Relaxed) == wanted || crate::xefg::live() {
         return;
     }
     let on = wanted != Mode::Off as u8;
@@ -336,6 +418,8 @@ fn number() -> u64 {
 
 /// The frame of the tick being run (only the update thread ticks), and the
 /// last one whose heaps flipped.
+// Ticks queued before the proxy was created did not sleep through XeLL.
+static FIRST_XELL: AtomicU64 = AtomicU64::new(u64::MAX);
 static TICK: AtomicU64 = AtomicU64::new(0);
 static FLIPPED: AtomicU64 = AtomicU64::new(0);
 
@@ -352,6 +436,7 @@ type Frame = (u64, bool);
 struct Submitting {
     posted: VecDeque<Frame>,
     current: Option<Frame>,
+    origin: u64,
 }
 
 /// The render thread ends a frame only when the submit thread has made the
@@ -380,6 +465,8 @@ static REFUSED: AtomicU64 = AtomicU64::new(0);
 fn mark(api: Backend, frame: u64, kind: Kind) {
     let given = match api {
         Backend::Streamline => crate::streamline::marker(kind as u32, frame),
+        // `xell_latency_marker_type_t` has NVIDIA's numbers.
+        Backend::Xell => crate::xefg::xell_mark(frame, kind as u32),
         Backend::Nvapi(api) => {
             let mut marker = Marker { version: version::<Marker>(), frame, kind: kind as u32, reserved0: 0, reserved: [0; 56] };
             // SAFETY: the host device and a structure of the version it names.
@@ -394,6 +481,7 @@ fn mark(api: Backend, frame: u64, kind: Kind) {
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
+    crate::overlay::perf::samples::thread(crate::overlay::perf::samples::Role::Game);
     let Some(api) = api() else { return };
     // Numbered first: Streamline's sleep is for the frame about to begin.
     let frame = number();
@@ -402,11 +490,20 @@ pub fn tick_begin() {
         let before = Instant::now();
         let slept_ok = match api {
             Backend::Streamline => crate::streamline::reflex_sleep(frame),
+            Backend::Xell => crate::xefg::xell_sleep(frame),
             // SAFETY: the host device.
             Backend::Nvapi(api) => unsafe { (api.sleep)(api.device as *mut c_void) == 0 },
         };
         if !slept_ok {
             REFUSED.fetch_add(1, Relaxed);
+            if matches!(api, Backend::Xell) {
+                // XeLL must accept the sleep before any marker for this ID.
+                TICK.store(0, Relaxed);
+                BUILT.store(0, Relaxed);
+                return;
+            }
+        } else if matches!(api, Backend::Xell) {
+            FIRST_XELL.fetch_min(frame, Relaxed);
         }
         let slept = before.elapsed().as_micros() as u64;
         SLEEPS.fetch_add(1, Relaxed);
@@ -423,7 +520,9 @@ pub fn tick_end() {
     if frame != 0
         && let Some(api) = api()
     {
-        mark(api, frame, Kind::SimulationEnd);
+        if !matches!(api, Backend::Xell) || frame >= FIRST_XELL.load(Relaxed) {
+            mark(api, frame, Kind::SimulationEnd);
+        }
     }
 }
 
@@ -437,17 +536,32 @@ pub fn frame_built() {
     }
 }
 
-/// The render thread posts a frame's token item, with the token the frame's
-/// record has: 0 for a new frame, whose item the submit thread runs as the
-/// origin event. A record that has its token is shown again with no origin
-/// event; its present takes a number of its own.
+impl Submitting {
+    // A blocking ORIGIN can precede the render thread's post. Match that
+    // token exactly. A reused or already consumed token starts no new tick.
+    fn attach_tick(&mut self, token: u64, built: u64) -> bool {
+        if built == 0 || token != self.origin || !matches!(self.current, Some((_, false))) {
+            return false;
+        }
+        self.current = Some((built, true));
+        true
+    }
+}
+
+/// A zero token will acquire an origin on the submit thread. A frame
+/// carrying a token may already have acquired its origin.
 pub fn frame_posted(token: u64) {
+    crate::overlay::perf::samples::thread(crate::overlay::perf::samples::Role::Render);
     let built = BUILT.swap(0, Relaxed);
     if token != 0 {
-        NOT_BEGUN.fetch_add(u64::from(built != 0), Relaxed);
+        if crate::xefg::live() && built >= FIRST_XELL.load(Relaxed) && submitting().attach_tick(token, built) {
+            mark(Backend::Xell, built, Kind::SubmitStart);
+        } else if built != 0 {
+            NOT_BEGUN.fetch_add(1, Relaxed);
+        }
         return;
     }
-    if !ACTIVE.load(Relaxed) {
+    if !ACTIVE.load(Relaxed) && !crate::xefg::live() {
         return;
     }
     let frame = if built != 0 { (built, true) } else { (number(), false) };
@@ -461,15 +575,22 @@ pub fn frame_posted(token: u64) {
 
 /// The title's submit thread begins a frame at the origin event: the oldest
 /// posted one, or with none posted one of its own.
-pub(crate) fn submit_begin() {
+pub(crate) fn submit_begin(origin: u64) {
+    crate::overlay::perf::samples::thread(crate::overlay::perf::samples::Role::Submit);
     let Some(api) = api() else { return };
-    let frame = {
+    let (frame, ticked) = {
         let mut submitting = submitting();
-        let frame = submitting.posted.pop_front().unwrap_or_else(|| (number(), false));
+        let frame = submitting.posted.pop_front()
+            .filter(|&(id, _)| !matches!(api, Backend::Xell) || id >= FIRST_XELL.load(Relaxed))
+            .unwrap_or_else(|| (number(), false));
+        submitting.origin = origin;
         submitting.current = Some(frame);
-        frame.0
+        frame
     };
-    mark(api, frame, Kind::SubmitStart);
+    // XeLL takes no marker for a frame it did not sleep before.
+    if ticked || !matches!(api, Backend::Xell) {
+        mark(api, frame, Kind::SubmitStart);
+    }
 }
 
 /// The title presents: the frame its submission ends and its present
@@ -477,9 +598,15 @@ pub(crate) fn submit_begin() {
 pub(crate) fn present_begin() -> u64 {
     let Some(api) = api() else { return 0 };
     let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
+    let ticked = ticked && (!matches!(api, Backend::Xell) || frame >= FIRST_XELL.load(Relaxed));
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
-    mark(api, frame, Kind::SubmitEnd);
-    mark(api, frame, Kind::PresentStart);
+    // XeSS marks the submission's end and its present itself, around its
+    // present's list and its Present (`crate::xefg::Presentation`).
+    if !matches!(api, Backend::Xell) {
+        mark(api, frame, Kind::SubmitEnd);
+        mark(api, frame, Kind::PresentStart);
+    }
+    PRESENTING_TICKED.store(ticked && matches!(api, Backend::Xell), Relaxed);
     PRESENTING.store(frame, Relaxed);
     frame
 }
@@ -487,8 +614,10 @@ pub(crate) fn present_begin() -> u64 {
 /// The present [`present_begin`] opened has been made.
 pub(crate) fn present_end(frame: u64) {
     PRESENTING.store(0, Relaxed);
+    PRESENTING_TICKED.store(false, Relaxed);
     if frame != 0
         && let Some(api) = api()
+        && !matches!(api, Backend::Xell)
     {
         mark(api, frame, Kind::PresentEnd);
     }
@@ -496,7 +625,7 @@ pub(crate) fn present_end(frame: u64) {
 
 /// The log's line of what was counted since the last, while the mode is on.
 pub(crate) fn line() {
-    if !ACTIVE.load(Relaxed) {
+    if !ACTIVE.load(Relaxed) && !crate::xefg::live() {
         return;
     }
     let sleeps = SLEEPS.swap(0, Relaxed);
@@ -512,4 +641,28 @@ pub(crate) fn line() {
         NOT_RUN.swap(0, Relaxed),
         REFUSED.swap(0, Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Mode, wanted_on};
+
+    #[test]
+    fn early_origin_only_accepts_its_own_tick_once() {
+        let mut s = super::Submitting { origin: 17, current: Some((20, false)), ..Default::default() };
+        assert!(!s.attach_tick(16, 19));
+        assert!(!s.attach_tick(17, 0));
+        assert!(s.attach_tick(17, 19));
+        assert!(!s.attach_tick(17, 21));
+        assert_eq!(s.current.take(), Some((19, true)));
+        assert!(!s.attach_tick(17, 22));
+    }
+
+    #[test]
+    fn the_mode_is_off_on_another_makers_card() {
+        for mode in [Mode::Off, Mode::On, Mode::Boost] {
+            assert_eq!(wanted_on(mode as u8, true), mode as u8);
+            assert_eq!(wanted_on(mode as u8, false), Mode::Off as u8, "{mode:?}: not tried off NVIDIA");
+        }
+    }
 }

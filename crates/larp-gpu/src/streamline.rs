@@ -334,6 +334,13 @@ pub fn status() -> Option<String> {
     }
 }
 
+/// Leaves Streamline out of the run (`why`, for [`status`]): another owner
+/// of the swap chain was asked for at the start (`crate::xefg`).
+pub(crate) fn left_out(why: String) {
+    tracing::info!("Streamline: left out ({why})");
+    let _ = API.set(Err(why));
+}
+
 /// Sets Streamline up for `device`: right after the host device is made,
 /// before any swap chain.
 pub(crate) fn init(device: &ID3D12Device) {
@@ -362,6 +369,110 @@ fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
     s.encode_wide().chain(Some(0)).collect()
 }
 
+/// Cap on remembered Streamline error keys so a message carrying a changing
+/// counter or address cannot grow the table without bound over a long run.
+const MAX_LOG_DEDUP_ENTRIES: usize = 256;
+
+struct LogDedup {
+    seen: Vec<String>,
+}
+
+impl LogDedup {
+    const fn new() -> Self {
+        Self { seen: Vec::new() }
+    }
+
+    /// Returns `true` when `log_key(text)` is not currently in the bounded LRU
+    /// cache (recording it and evicting the least-recently-seen entry when full),
+    /// and `false` on repeats.
+    fn should_log(&mut self, text: &str) -> bool {
+        let key = log_key(text);
+        if let Some(pos) = self.seen.iter().position(|s| s == key) {
+            if pos + 1 < self.seen.len() {
+                self.seen[pos..].rotate_left(1);
+            }
+            return false;
+        }
+        if self.seen.len() == MAX_LOG_DEDUP_ENTRIES {
+            self.seen.remove(0);
+        }
+        self.seen.push(key.to_owned());
+        true
+    }
+}
+
+fn split_bracket(s: &str) -> Option<(&str, &str)> {
+    s.strip_prefix('[')?.split_once(']')
+}
+
+fn is_wall_clock_tag(tag: &str) -> bool {
+    tag.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        && tag.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'-' | b':' | b'.' | b'/' | b' '))
+        && tag.bytes().any(|b| matches!(b, b'-' | b':'))
+}
+
+fn is_level_tag(tag: &str) -> bool {
+    ["error", "warn", "warning", "info", "debug", "verbose"]
+        .iter()
+        .any(|s| tag.eq_ignore_ascii_case(s))
+}
+
+/// Streamline elapsed timers (`0s:000ms:693us`, `2014s:799ms:415us`).
+fn is_elapsed_tag(tag: &str) -> bool {
+    let mut parts = tag.split(':');
+    let (Some(sec), Some(ms), Some(us), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let digits_with_suffix = |part: &str, suffix: &str| {
+        part.strip_suffix(suffix)
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+    };
+    digits_with_suffix(sec, "s") && digits_with_suffix(ms, "ms") && digits_with_suffix(us, "us")
+}
+
+/// Strips Streamline's per-call bracketed header fields in order:
+/// optional wall-clock timestamp, `[streamline]`, optional severity,
+/// optional `[tid:...]`, and optional elapsed timer (`[Xs:Yms:Zus]`).
+/// Everything after the header is preserved verbatim as the deduplication key.
+fn log_key(text: &str) -> &str {
+    let mut rest = text.trim_start();
+    while let Some((tag, after)) = split_bracket(rest)
+        && is_wall_clock_tag(tag)
+    {
+        rest = after.trim_start();
+    }
+    let Some((tag, after)) = split_bracket(rest) else {
+        return text;
+    };
+    if !tag.eq_ignore_ascii_case("streamline") {
+        return text;
+    }
+    rest = after.trim_start();
+
+    if let Some((tag, after)) = split_bracket(rest)
+        && is_level_tag(tag)
+    {
+        rest = after.trim_start();
+    }
+    if let Some((tag, after)) = split_bracket(rest)
+        && tag.as_bytes().get(..4).is_some_and(|p| p.eq_ignore_ascii_case(b"tid:"))
+    {
+        rest = after.trim_start();
+    }
+    if let Some((tag, after)) = split_bracket(rest)
+        && is_elapsed_tag(tag)
+    {
+        rest = after.trim_start();
+    }
+    rest
+}
+
+fn log_error_once(text: &str) -> bool {
+    use std::sync::Mutex;
+    static SEEN: Mutex<LogDedup> = Mutex::new(LogDedup::new());
+    SEEN.lock().unwrap_or_else(|e| e.into_inner()).should_log(text)
+}
+
 unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     if message.is_null() {
         return;
@@ -370,7 +481,11 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     let text = unsafe { CStr::from_ptr(message) }.to_string_lossy();
     let text = text.trim_end();
     match kind {
-        2 => tracing::error!("Streamline: {text}"),
+        2 => {
+            if log_error_once(text) {
+                tracing::error!("Streamline: {text} (repeats suppressed)");
+            }
+        }
         1 => tracing::warn!("Streamline: {text}"),
         _ => tracing::debug!("Streamline: {text}"),
     }
@@ -817,4 +932,106 @@ pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
     let result = unsafe { (api.dlssg_get_state)(&viewport, &mut state, std::ptr::null()) };
     said("slDLSSGGetState", result);
     (result == 0).then_some((state.status, state.num_frames_actually_presented, state.num_frames_to_generate_max))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_key_strips_streamline_header_variants() {
+        let expected = "rsync.cpp:660[setDynamicMFGParams] RSYNC: setDynamicMFGParams failed with status 1";
+        let variants = [
+            "[11-42-59][streamline][error][tid:26968][0s:000ms:693us]rsync.cpp:660[setDynamicMFGParams] RSYNC: setDynamicMFGParams failed with status 1",
+            "[11-43-00][streamline][error][tid:99999][12s:345ms:678us]rsync.cpp:660[setDynamicMFGParams] RSYNC: setDynamicMFGParams failed with status 1",
+            "[streamline][error][tid:52156][14s:954ms:054us]rsync.cpp:660[setDynamicMFGParams] RSYNC: setDynamicMFGParams failed with status 1",
+            "[streamline][error]rsync.cpp:660[setDynamicMFGParams] RSYNC: setDynamicMFGParams failed with status 1",
+            "[12-09-2026 14:23:05][streamline][error][tid:1][0s:001ms:002us]rsync.cpp:660[setDynamicMFGParams] RSYNC: setDynamicMFGParams failed with status 1",
+            "[11-42-59][Streamline][ERROR][TID:1][0s:001ms:002us] rsync.cpp:660[setDynamicMFGParams] RSYNC: setDynamicMFGParams failed with status 1",
+        ];
+        for line in variants {
+            assert_eq!(log_key(line), expected, "line: {line}");
+        }
+    }
+
+    #[test]
+    fn log_key_preserves_meaningful_brackets_and_non_streamline_lines() {
+        assert_eq!(
+            log_key("[streamline][error][0x887a0005] device removed"),
+            "[0x887a0005] device removed"
+        );
+        assert_ne!(
+            log_key("[streamline][error][0x887a0005] failed"),
+            log_key("[streamline][error][0x887a0006] failed")
+        );
+        assert_eq!(
+            log_key("[11-42-59][streamline][error][tid:1][0s:001ms:002us][1/2] failed"),
+            "[1/2] failed"
+        );
+        assert_ne!(
+            log_key("[11-42-59][streamline][error][tid:1][0s:001ms:002us][1/2] failed"),
+            log_key("[11-42-59][streamline][error][tid:1][0s:001ms:002us][2/2] failed")
+        );
+        assert_ne!(
+            log_key("[streamline][error][1/2] failed"),
+            log_key("[streamline][error][2/2] failed")
+        );
+        assert_eq!(
+            log_key("[11-42-59][streamline][error][tid:1][0s:001ms:002us][1s] failed"),
+            "[1s] failed"
+        );
+        assert_eq!(log_key("[streamline][error][1ms] timeout"), "[1ms] timeout");
+        assert_ne!(
+            log_key("[streamline][error][1ms] timeout"),
+            log_key("[streamline][error][2ms] timeout")
+        );
+        assert_ne!(
+            log_key("[11-42-59][streamline][error][tid:1][0s:001ms:002us][funcA] failed"),
+            log_key("[11-42-59][streamline][error][tid:1][0s:001ms:002us][funcB] failed")
+        );
+        assert_eq!(log_key("[0s:001ms:002us] plain line"), "[0s:001ms:002us] plain line");
+        assert_eq!(log_key("[foo] mentions [streamline] later"), "[foo] mentions [streamline] later");
+        assert_eq!(log_key("[€€][streamline][error][€€€] body"), "[€€][streamline][error][€€€] body");
+        assert_eq!(log_key("[streamline][error][€€€] body"), "[€€€] body");
+        assert_eq!(log_key("[11-42-59][streamline][error][tid:1][0s:001ms:002us]"), "");
+    }
+
+    #[test]
+    fn dedup_suppresses_repeats_across_timestamps_and_threads() {
+        let mut dedup = LogDedup::new();
+        let frame1 = "[11-42-59][streamline][error][tid:100][0s:016ms:000us]rsync.cpp:660[setDynamicMFGParams] RSYNC: setDynamicMFGParams failed with status 1";
+        let frame2 = "[11-42-59][streamline][error][tid:200][0s:033ms:123us]rsync.cpp:660[setDynamicMFGParams] RSYNC: setDynamicMFGParams failed with status 1";
+        let other = "[11-42-59][streamline][error][tid:100][0s:001ms:000us]generic.cpp:1408[setReflexSyncFG] NvAPI_D3D_SetReflexSync(...) failed error -3";
+
+        assert!(dedup.should_log(frame1));
+        assert!(!dedup.should_log(frame2));
+        assert!(dedup.should_log(other));
+        assert!(!dedup.should_log(other));
+    }
+
+    #[test]
+    fn dedup_lru_evicts_cold_entries_and_suppresses_post_saturation_repeats() {
+        let mut dedup = LogDedup::new();
+        for i in 0..MAX_LOG_DEDUP_ENTRIES {
+            let msg = format!("[11-42-59][streamline][error][tid:1][0s:000ms:001us]file.cpp:{i}[fn] err {i}");
+            assert!(dedup.should_log(&msg));
+        }
+        assert_eq!(dedup.seen.len(), MAX_LOG_DEDUP_ENTRIES);
+
+        // Touch entry 0 so it moves to the MRU end; entry 1 is now the LRU entry.
+        let hot_repeat = "[11-43-05][streamline][error][tid:9][6s:000ms:000us]file.cpp:0[fn] err 0";
+        assert!(!dedup.should_log(hot_repeat));
+
+        // A new error past saturation logs once, evicts entry 1, and suppresses repeats.
+        let overflow1 = "[11-43-06][streamline][error][tid:9][7s:000ms:000us]file.cpp:999[fn] overflow";
+        let overflow2 = "[11-43-07][streamline][error][tid:4][8s:000ms:000us]file.cpp:999[fn] overflow";
+        assert!(dedup.should_log(overflow1));
+        assert!(!dedup.should_log(overflow2));
+        assert_eq!(dedup.seen.len(), MAX_LOG_DEDUP_ENTRIES);
+
+        // The hot entry stayed cached while the evicted cold entry can log again.
+        assert!(!dedup.should_log(hot_repeat));
+        let evicted = "[11-43-08][streamline][error][tid:9][9s:000ms:000us]file.cpp:1[fn] err 1";
+        assert!(dedup.should_log(evicted));
+    }
 }

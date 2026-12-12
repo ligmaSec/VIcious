@@ -176,6 +176,9 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
     let mut emitted: Vec<Vec<[V; 6]>> = Vec::new();
     for (id, columns) in corners.iter().enumerate() {
         let float = s.inputs[id].comp == 9;
+        // `LARP_PACKED_HALVES`: the console's dwords of two 16-bit values each, which the
+        // console extends into the fourth corner like any other output: each half as a float.
+        let packed = s.inputs[id].name == super::lower::PACKED_SEMANTIC;
         let mut out = Vec::new();
         for &[p0, p1, p2] in columns {
             // The fourth vertex: `a + b - corner`. Integers (flat), and
@@ -190,6 +193,27 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
                     let sum = s.m.bin(b, Bin::Add, a, c);
                     let opposite = s.m.bin(b, Bin::Sub, sum, at);
                     fourth = s.m.select(b, corner[k], opposite, fourth);
+                }
+            } else if packed {
+                for (k, (a, c, at)) in [(p1, p2, p0), (p2, p0, p1), (p0, p1, p2)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let mut dword = s.m.i32(0);
+                    for high in [false, true] {
+                        let [a, c, at] = [a, c, at].map(|x| half(&mut s, x, high));
+                        let sum = s.m.bin(b, Bin::Add, a, c);
+                        let opposite = s.m.bin(b, Bin::Sub, sum, at);
+                        let h = s.op(b, "legacyF32ToF16", Attr::ReadNone, s.t.i32, 130, &[opposite]);
+                        let h = if high {
+                            let k16 = s.m.i32(16);
+                            s.m.bin(b, Bin::Shl, h, k16)
+                        } else {
+                            h
+                        };
+                        dword = s.m.bin(b, Bin::Or, dword, h);
+                    }
+                    fourth = s.m.select(b, corner[k], dword, fourth);
                 }
             }
             // Corner first: (v0, v1, v3), (v0, v3, v2). Second: (v0, v1,
@@ -256,6 +280,20 @@ fn load(s: &mut Shader, id: usize, col: u8, vertex: u32) -> V {
     ];
     let entry = s.entry;
     s.op(entry, name, Attr::ReadNone, ty, 4, &args)
+}
+
+/// The low or high 16-bit float of a dword, as a float.
+fn half(s: &mut Shader, x: V, high: bool) -> V {
+    let entry = s.entry;
+    let x = if high {
+        let k16 = s.m.i32(16);
+        s.m.bin(entry, Bin::LShr, x, k16)
+    } else {
+        x
+    };
+    let mask = s.m.i32(0xFFFF);
+    let x = s.m.bin(entry, Bin::And, x, mask);
+    s.op(entry, "legacyF16ToF32", Attr::ReadNone, s.t.f32, 131, &[x])
 }
 
 /// Two floats are equal.

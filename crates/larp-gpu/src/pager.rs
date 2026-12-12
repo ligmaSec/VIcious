@@ -977,6 +977,9 @@ static BREACHES: AtomicU64 = AtomicU64::new(0);
 static COMMITTED: AtomicU64 = AtomicU64::new(0);
 
 fn add(i: usize, n: u64) {
+    if i == SYSTEM_NS {
+        crate::hitch::pager(n);
+    }
     FRAME[i].fetch_add(n, Relaxed);
 }
 

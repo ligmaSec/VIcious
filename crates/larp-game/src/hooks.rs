@@ -1389,11 +1389,43 @@ pub struct Widescreen {
     pub devcfg_output: usize,
 }
 
+/// Native view manager and first-person camera helpers. Only the first
+/// three entries are detoured. The others are checked before calling them.
+#[derive(Debug, Clone, Copy)]
+pub struct FirstPerson {
+    pub enforce: Function,
+    pub hood: Function,
+    pub attach: Function,
+    pub set_mode: Function,
+    pub head: Function,
+    pub pitch: Function,
+    pub cycle: Function,
+    pub next_distance: Function,
+    pub skeleton: Function,
+    pub bone_index: Function,
+    /// User cycle and second distance lookup (after crossing the end).
+    pub cycle_call: (usize, [u8; 5]),
+    pub wrap_call: (usize, [u8; 5]),
+}
+
+/// Title frame trace globals and Win32 import return addresses, as RVAs.
+#[derive(Debug, Clone, Copy)]
+pub struct FrameTrace {
+    pub ring: usize,
+    pub enabled: usize,
+    pub present_id: usize,
+    pub sync_begin: usize,
+    pub sync_end: usize,
+    pub peek: usize,
+    pub fence: usize,
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
     /// BLAKE3 of the original executable, hex.
     pub blake3: &'static str,
+    pub first_person: Option<FirstPerson>,
     pub pieces: Option<Pieces>,
     pub streamed: Option<StreamedChunks>,
     pub stream_pager: Option<StreamPager>,
@@ -1410,6 +1442,7 @@ pub struct Hooks {
     /// and builds the frame's draws. The loading screen does not come
     /// through it.
     pub ingame_tick: Option<Function>,
+    pub frame_trace: Option<FrameTrace>,
     /// `frame_post_frame_token(token)`: the render thread, at the start of
     /// each of its frames (`frame_new_gpu_frame_q`, its one caller), posts
     /// the frame's token item to the submit thread. `token` is 0 for a
@@ -1496,6 +1529,49 @@ pub struct Hooks {
 const HOOKS: &[Hooks] = &[Hooks {
     blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
     constant_alignments: &[0x4D9_F530, 0x4EE_CCD0, 0x3_78DD, 0x4_C11D, 0x248_D6ED, 0x248_D79D],
+    first_person: Some(FirstPerson {
+        skeleton: Function {
+            rva: 0x4fd_5130,
+            entry: &[0x48, 0x8b, 0x01, 0x48, 0x8d, 0x15, 0x16, 0, 0, 0],
+            rip_relative: &[6],
+        },
+        bone_index: Function { rva: 0x4_7dc0, entry: &[0x56, 0x83, 0x79, 0x1c, 0], rip_relative: &[] },
+        cycle_call: (0x422_43d9, [0xe8, 0xe2, 1, 0, 0]),
+        wrap_call: (0x422_460b, [0xe8, 0x60, 2, 0, 0]),
+        cycle: Function {
+            rva: 0x422_45c0,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x8b, 0x91, 0xac, 0, 0, 0],
+            rip_relative: &[],
+        },
+        next_distance: Function {
+            rva: 0x422_4870,
+            entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x30],
+            rip_relative: &[],
+        },
+        // View manager update +0x387 calls this after accepting view input.
+        enforce: Function {
+            rva: 0x422_4620,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x83, 0x79, 0x30, 0x00],
+            rip_relative: &[],
+        },
+        hood: Function { rva: 0x510_c6b0, entry: &[0x80, 0xb9, 0xdc, 0, 0, 0, 1], rip_relative: &[] },
+        attach: Function {
+            rva: 0x427_e590,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0xc5, 0xf8, 0x57, 0xc0],
+            rip_relative: &[],
+        },
+        set_mode: Function { rva: 0x571_1080, entry: &[0x8b, 0x81, 0x98, 0, 0, 0, 0x39, 0xd0], rip_relative: &[] },
+        head: Function {
+            rva: 0x427_e850,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53],
+            rip_relative: &[],
+        },
+        pitch: Function {
+            rva: 0x427_f050,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0xc5, 0xf8, 0x29, 0x74, 0x24, 0x20],
+            rip_relative: &[],
+        },
+    }),
     pieces: Some(Pieces {
         create: Function {
             rva: 0x006_DC20,
@@ -1667,6 +1743,10 @@ const HOOKS: &[Hooks] = &[Hooks {
     render_phases_create: Some(Function { rva: 0x1D8_7EF0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57], rip_relative: &[] }),
     // `push rsi`, `sub rsp, 30h`; `mov rsi, rcx` and a call follow.
     ingame_tick: Some(Function { rva: 0x81_2620, entry: &[0x56, 0x48, 0x83, 0xEC, 0x30], rip_relative: &[] }),
+    frame_trace: Some(FrameTrace {
+        ring: 0x75D_E4B0, enabled: 0x75D_EDC0, present_id: 0x75E_0E20,
+        sync_begin: 0x23C_F6E0, sync_end: 0x23C_F76B, peek: 0x248_47D8, fence: 0x4FB_0C27,
+    }),
     // `sub rsp, 58h`, `mov rax, cs:g_frame_index`.
     post_frame_token: Some(Function {
         rva: 0x248_44D0,
@@ -2296,6 +2376,41 @@ const HOOKS: &[Hooks] = &[Hooks {
         as3_release_2: 0x1A1_BBD0,
     }),
     weather: Some(Weather {
+        // Weather constant producer, upload descriptor through CALL, then
+        // the forwarding thunk and upload prologue (rbx = source descriptor).
+        coverage: WeatherUpload {
+            site: 0x545_f66c,
+            upload: 0x52d_d400,
+            block: 0x849_2070,
+            checks: &[
+                (0x545d62f, &[
+                    0x48, 0x8d, 0x05, 0xda, 0xbe, 0x6e, 0x05, 0x48, 0x0f, 0x44, 0xc8, 0x49,
+                    0x8b, 0x87, 0x50, 0x04, 0x03, 0x00, 0xc5, 0xfa, 0x10, 0x01, 0xc5, 0xfa,
+                    0x11, 0x05, 0x4f, 0x52, 0x03, 0x03,
+                ]),
+                (0x545f608, &[
+                    0x4c, 0x8d, 0x85, 0x90, 0x0f, 0x00, 0x00, 0x48, 0x8d, 0x05, 0x5a, 0x2a,
+                    0x03, 0x03, 0xc5, 0xc8, 0x57, 0xf6, 0x48, 0x8d, 0x95, 0xe0, 0x0d, 0x00,
+                    0x00, 0x4c, 0x8d, 0x0d, 0xa8, 0x37, 0x03, 0x03, 0xc6, 0x81, 0xa4, 0x21,
+                    0x01, 0x00, 0x01, 0x41, 0xc7, 0x00, 0x01, 0x00, 0x00, 0x00, 0x49, 0x89,
+                    0x40, 0x08, 0x31, 0xc0, 0x49, 0xc7, 0x40, 0x10, 0x60, 0x0d, 0x00, 0x00,
+                    0xc7, 0x02, 0x00, 0x00, 0x00, 0x00, 0x4c, 0x89, 0x4a, 0x08, 0x48, 0x89,
+                    0x42, 0x10, 0xc5, 0xf8, 0x11, 0x72, 0x20, 0xc5, 0xf8, 0x11, 0x72, 0x2c,
+                    0x49, 0x89, 0x40, 0x18, 0x48, 0xc7, 0x42, 0x18, 0xff, 0xff, 0xff, 0xff,
+                    0x48, 0x83, 0xec, 0x20, 0xe8, 0x8f, 0xdd, 0xe7, 0xff,
+                ]),
+                (0x52dd400, &[
+                    0x48, 0x81, 0xc1, 0x80, 0x27, 0x01, 0x00, 0xe9, 0x04, 0x6e, 0x21, 0xfb,
+                ]),
+                (0x4f4210, &[
+                    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+                    0x48, 0x81, 0xec, 0x88, 0x01, 0x00, 0x00, 0xc5, 0xf9, 0x7f, 0xbc, 0x24,
+                    0x70, 0x01, 0x00, 0x00, 0xc5, 0xf9, 0x7f, 0xb4, 0x24, 0x60, 0x01, 0x00,
+                    0x00, 0x48, 0x8b, 0x41, 0x48, 0x4c, 0x89, 0xc3, 0x48, 0x89, 0xd7, 0x48,
+                    0x89, 0x44, 0x24, 0x58, 0x48, 0x85, 0xc0,
+                ]),
+            ],
+        },
         // `mov r8b, 1` -> `mov r8b, bl` inside SET_WEATHER_TYPE (honors bPersist=0 on overtime transitions).
         overtime_persist_patch: Load {
             rva: 0x3E9_5141,
@@ -2323,6 +2438,12 @@ const HOOKS: &[Hooks] = &[Hooks {
         // push rsi, rdi, rbx; sub rsp, 40h.
         handoff_to_dynamic: Function {
             rva: 0x237_0C10,
+            entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40],
+            rip_relative: &[],
+        },
+        // push rsi, rdi, rbx; sub rsp, 40h.
+        eval_schedule: Function {
+            rva: 0x158_1280,
             entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40],
             rip_relative: &[],
         },
@@ -2367,6 +2488,7 @@ const HOOKS: &[Hooks] = &[Hooks {
             unlock_mutex: 0x4D9_DAB0,
             condition_is_active: 0x00F_CE80,
             get_ms_per_game_min: 0x036_39B0,
+            effective_ms_per_game_min: 0x103_44A0,
             eval_dynamic_at_date: 0x158_12E0,
             set_weather_cycle_season: 0x237_0890,
             clear_forced_weather: 0x237_0E70,
@@ -2387,8 +2509,8 @@ const HOOKS: &[Hooks] = &[Hooks {
             script_mutex: 0xAAD_44E0,
             atmos_preset_mgr_ptr: 0x856_E340,
             on_mission_flag: 0x9E4_0E38,
-            clock_paused_flag: 0x7F0_28B3,
             clock: 0xAB5_CDC0,
+            clock_remainder: 0x7F0_28F0,
             frame_dt: 0xABB_EF4C,
             clock_time_scale: 0xAB4_9E78,
             day_offset: 0xAB4_6140,
@@ -2405,6 +2527,13 @@ const HOOKS: &[Hooks] = &[Hooks {
             script_trans_prev: 0xAB4_61E8,
             script_trans_next: 0xAB4_61EC,
             override_type_idx: 0xAB4_6418,
+            catalog: 0xAB4_5E80,
+            current: 0xAB4_6190,
+            rain_level: 0xAB4_6204,
+            wetness: 0xAB4_6220,
+            wetness_b: 0xAB4_622C,
+            wetness_override: 0xAB4_6410,
+            wetness_b_override: 0xAB4_6414,
             transition_frac: 0xAB4_651C,
             day_patterns_ptr: 0xAB4_6528,
             day_patterns_count: 0xAB4_6530,
@@ -2424,6 +2553,15 @@ const HOOKS: &[Hooks] = &[Hooks {
     }),
 }];
 
+/// One verified constant upload, only for the optional weather experiment.
+#[derive(Debug, Clone, Copy)]
+pub struct WeatherUpload {
+    pub site: usize,
+    pub upload: usize,
+    pub block: usize,
+    pub checks: &'static [(usize, &'static [u8])],
+}
+
 /// Dynamic weather progression and seasonal schedule fixes (`apps/larp`
 /// `weather.rs`). Addresses the build's compounding weather-lock, seasonal
 /// lookup, overtime release clock-domain, day-0 wraparound, cleanup stub,
@@ -2432,6 +2570,7 @@ const HOOKS: &[Hooks] = &[Hooks {
 /// changes the season the next save records.
 #[derive(Debug, Clone, Copy)]
 pub struct Weather {
+    pub coverage: WeatherUpload,
     /// Inside `SET_WEATHER_TYPE`: replaces hardcoded `mov r8b, 1` with
     /// `mov r8b, bl` so temporary (`bPersist == 0`) overtime transitions do
     /// not leave a permanent forced-weather lock behind.
@@ -2451,6 +2590,9 @@ pub struct Weather {
     /// dynamic weather instead of leaving `force_type_idx` set when lookup
     /// fails with `allow_fallback == 0`.
     pub handoff_to_dynamic: Function,
+    /// `EvalSchedule(hours, state, out)`: shared by the forecast wrapper
+    /// and the live schedule, which passes the two global output records.
+    pub eval_schedule: Function,
     /// `EvalOffsetHoursWrapper(hours_ahead, out)`: includes `time_offset`
     /// (in hours) so forecast queries align with the shifted weather clock.
     pub eval_offset_hours: Function,
@@ -2484,6 +2626,8 @@ pub struct WeatherCalls {
     pub unlock_mutex: usize,
     pub condition_is_active: usize,
     pub get_ms_per_game_min: usize,
+    /// Clock tick period including time-of-day, script scale and the scale bypass.
+    pub effective_ms_per_game_min: usize,
     pub eval_dynamic_at_date: usize,
     pub set_weather_cycle_season: usize,
     pub clear_forced_weather: usize,
@@ -2507,8 +2651,9 @@ pub struct WeatherGlobals {
     pub script_mutex: usize,
     pub atmos_preset_mgr_ptr: usize,
     pub on_mission_flag: usize,
-    pub clock_paused_flag: usize,
     pub clock: usize,
+    /// Elapsed milliseconds within the game minute, preserved on pause.
+    pub clock_remainder: usize,
     pub frame_dt: usize,
     pub clock_time_scale: usize,
     pub day_offset: usize,
@@ -2525,6 +2670,22 @@ pub struct WeatherGlobals {
     pub script_trans_prev: usize,
     pub script_trans_next: usize,
     pub override_type_idx: usize,
+    /// Weather type, sky preset and forecast tables. Read only for the state log.
+    pub catalog: usize,
+    /// The weather shown this frame: previous type (u32), next type (u32),
+    /// blend between them (f32).
+    pub current: usize,
+    /// f32 the surface wetness rises towards while it is above 0. It comes
+    /// from a separate system, not from the weather type.
+    pub rain_level: usize,
+    /// f32 surface wetness, easing towards wet or dry at set rates.
+    pub wetness: usize,
+    /// f32 second wetness value, also eased towards a target each frame.
+    pub wetness_b: usize,
+    /// f32 script overrides of `wetness` and `wetness_b`; below 0 (the
+    /// title's clear value is -0.01) means none.
+    pub wetness_override: usize,
+    pub wetness_b_override: usize,
     pub transition_frac: usize,
     pub day_patterns_ptr: usize,
     pub day_patterns_count: usize,

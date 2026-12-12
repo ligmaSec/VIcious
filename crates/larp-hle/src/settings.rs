@@ -21,6 +21,10 @@
 mod file;
 mod menu;
 
+// F9 input and F10 menu tests both change the process-wide HUD.
+#[cfg(test)]
+pub(crate) static HUD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -81,17 +85,29 @@ impl Opt {
                 When::Start("no hook of the condition of the settings manager's update")
             }
             When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !larp_gpu::dlss::live() => {
-                When::Start("neither DLSS nor FSR is there, or no hook of the title's frame reset")
+                When::Start("upscaling or frame reset hooks unavailable")
             }
             w => w,
         }
     }
 
+    /// When choosing `pick` takes effect in this run: as [`Opt::when`] says,
+    /// unless it is for the next start only ([`restart_bound`]).
+    fn when_for(&self, live: bool, pick: Pick) -> When {
+        match restart_bound(self.def.target, pick.map(|i| self.def.choices[i].value)) {
+            Some(why) => When::Start(why),
+            None => self.when(live),
+        }
+    }
+
     fn text(&self, pick: Pick) -> String {
         match pick {
-            Some(i) => self.def.choices[i].text.to_owned(),
+            Some(i) => match capped(self.def, self.def.choices[i].value) {
+                Some(here) => format!("{} ({here})", self.def.choices[i].text),
+                None => self.def.choices[i].text.to_owned(),
+            },
             None if self.def.key == TAA && taa_default_off() => "default (0)".to_owned(),
-            None if let Some(ours) = self.def.target.layer_default() => {
+            None if let Some(ours) = self.def.target.layer_default_on(every_choice_shown(self.def)) => {
                 if self.def.target.default_is_a_mode() {
                     ours.to_owned()
                 } else {
@@ -155,6 +171,193 @@ struct State {
     applied: bool,
     /// How this run started, for the menu's restart page.
     launch: Launch,
+    /// The values of other makers' features were set aside ([`gate`]), once
+    /// the card was known.
+    gated: bool,
+}
+
+/// The card the game plays on (its PCI vendor ID; `None` before the host
+/// device is made) and whether every maker's features are offered on it
+/// all the same (`larp_gpu::vendor`).
+fn card() -> (Option<u32>, bool) {
+    #[cfg(test)]
+    if let Some(card) = TEST_CARD.get() {
+        return card;
+    }
+    (larp_gpu::vendor::host(), larp_gpu::vendor::show_all())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's card, in place of the host device's.
+    static TEST_CARD: std::cell::Cell<Option<(Option<u32>, bool)>> = const { std::cell::Cell::new(None) };
+    /// A test's most generated frames ([`most_generated`]), and how its
+    /// swap chain was made ([`xess_run`]), in place of the layer's.
+    static TEST_MOST: std::cell::Cell<Option<Option<u32>>> = const { std::cell::Cell::new(None) };
+    static TEST_XESS_RUN: std::cell::Cell<Option<Option<bool>>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the menu shows option `def` on this card: not where it is
+/// another maker's feature alone (`larp_game::settings::offered_on`).
+fn shown(def: &Setting) -> bool {
+    let (host, all) = card();
+    def.offered(host, all).is_ok()
+}
+
+/// Whether the menu offers choice `i` of option `def` on this card: not
+/// another maker's feature alone, nor more generated frames than the
+/// generator of this run makes ([`capped`]).
+fn choice_shown(def: &Setting, i: usize) -> bool {
+    let (host, all) = card();
+    def.choice_offered(i, host, all).is_ok() && capped(def, def.choices[i].value).is_none()
+}
+
+/// The most frames the generator of this run generates to each of the
+/// title's (`larp_gpu::dlssfg::most_generated`), once it is known.
+fn most_generated() -> Option<u32> {
+    #[cfg(test)]
+    if let Some(most) = TEST_MOST.get() {
+        return most;
+    }
+    larp_gpu::dlssfg::most_generated()
+}
+
+/// Where `value` of option `def` asks for more generated frames than the
+/// generator of this run makes, what it gives here instead (`2x here`):
+/// the menu offers no more, and a value of the file or the environment
+/// above it is shown with it. The file keeps its value, for a run whose
+/// generator makes more.
+fn capped(def: &Setting, value: f64) -> Option<String> {
+    let most = most_generated().filter(|_| def.target == Target::FrameGeneration)?;
+    (value > f64::from(most)).then(|| format!("{}x here", most + 1))
+}
+
+/// Whether every choice of `def` is offered on this card.
+fn every_choice_shown(def: &Setting) -> bool {
+    (0..def.choices.len()).all(|i| choice_shown(def, i))
+}
+
+/// Why value `value` of option `def` is not used on this card (`host`), if
+/// it is another maker's feature alone: the whole option's, or the choice
+/// with that number's. Its default is always used.
+fn why_not_offered(def: &Setting, value: Option<f64>, host: Option<u32>, all: bool) -> Option<String> {
+    let value = value?;
+    if let Err(why) = def.offered(host, all) {
+        return Some(why);
+    }
+    let i = def.choices.iter().position(|c| (c.value - value).abs() < 1e-4)?;
+    def.choice_offered(i, host, all).err()
+}
+
+/// Once the card the game plays on is known, a value of the settings file
+/// or of the environment for another maker's feature (DLSS on an AMD card,
+/// Reflex on any but NVIDIA's) is set aside for this run: the option goes
+/// to its default, with one line in the log. The file keeps the value,
+/// for a run on a card that has it. Nothing is set aside while
+/// `LARP_SHOW_ALL_VENDOR_FEATURES=1`.
+fn gate(s: &mut State) {
+    if s.gated {
+        return;
+    }
+    let (Some(host), all) = card() else { return };
+    s.gated = true;
+    GATE_WAITS.store(false, Ordering::Release);
+    for i in 0..s.opts.len() {
+        let o = &mut s.opts[i];
+        let def = o.def;
+        let mut changed = false;
+        if let Some((text, v)) = o.env.clone()
+            && let Some(why) = why_not_offered(def, Some(v), Some(host), all)
+        {
+            let var = def.env.unwrap_or_default();
+            println!(
+                "settings       {var}={text}: {why} (this card's vendor ID is {host:#06x}), not used for {}, \
+                 which goes to its default; LARP_SHOW_ALL_VENDOR_FEATURES=1 offers it",
+                def.key
+            );
+            // The variable stood over the file's value, which this run did
+            // not take: the option goes to its default, not to the file's.
+            o.env = None;
+            o.running = None;
+            o.custom_running = None;
+            o.wanted = None;
+            o.custom_wanted = None;
+            if let Some(launch) = s.launch.wanted.get_mut(i) {
+                *launch = (None, None);
+            }
+            changed = true;
+        }
+        let o = &mut s.opts[i];
+        if let Some(why) = why_not_offered(def, o.wanted.map(|p| def.choices[p].value), Some(host), all) {
+            let text = o.wanted_text();
+            println!(
+                "settings       {} = {text} in {}: {why} (this card's vendor ID is {host:#06x}), so the default is used; \
+                 the file keeps it, and LARP_SHOW_ALL_VENDOR_FEATURES=1 offers it",
+                def.key,
+                s.path.display()
+            );
+            let o = &mut s.opts[i];
+            if o.running == o.wanted {
+                o.running = None;
+                changed = true;
+            }
+            o.wanted = None;
+            // Not a change of the menu's: the restart page does not list it.
+            if let Some(launch) = s.launch.wanted.get_mut(i) {
+                *launch = (None, None);
+            }
+        }
+        if changed && !s.launch.safe {
+            let o = &s.opts[i];
+            ours(def.target, o.written());
+        }
+    }
+}
+
+/// Not gated yet ([`gate`]): the title's per-frame hook looks once the card
+/// is known.
+static GATE_WAITS: AtomicBool = AtomicBool::new(true);
+
+/// The host device is made, and with it the card known: other makers'
+/// features are set aside now ([`gate`]), before the layer readies its
+/// frame generators and before the menu can show them, not at the title's
+/// first settings apply.
+pub fn card_known() {
+    if GATE_WAITS.load(Ordering::Acquire)
+        && let Some(s) = state().as_mut()
+    {
+        gate(s);
+    }
+}
+
+/// Why a change of `target` to `value` (`None`: its default) is for the
+/// next start only, where the layer cannot take it while the title runs:
+/// a frame generator of the other kind than the swap chain this run made
+/// (XeSS's own, or the host's; `larp_gpu::dlssfg::next_start_only`). The
+/// file takes it; this run keeps the generator it started with.
+fn restart_bound(target: Target, value: Option<f64>) -> Option<&'static str> {
+    match target {
+        Target::FrameGenerator => larp_gpu::dlssfg::next_start_only_in(value.map(|v| v as u32), xess_run()),
+        _ => None,
+    }
+}
+
+/// How this run's swap chain was made (`larp_gpu::dlssfg::xess_run`).
+fn xess_run() -> Option<bool> {
+    #[cfg(test)]
+    if let Some(run) = TEST_XESS_RUN.get() {
+        return run;
+    }
+    larp_gpu::dlssfg::xess_run()
+}
+
+/// The menu's line under an option whose value is for the next start only
+/// ([`restart_bound`]): what this run keeps meanwhile, and how it stands.
+fn next_start_status(target: Target, value: Option<f64>) -> String {
+    match target {
+        Target::FrameGenerator => larp_gpu::dlssfg::next_start_status(value.map(|v| v as u32)),
+        _ => String::new(),
+    }
 }
 
 /// How this run started: what a restart from the menu goes back to, or
@@ -201,6 +404,12 @@ static MENU_SUPPRESSED: AtomicBool = AtomicBool::new(false);
 static REQUESTED_OUTPUT: AtomicU64 = AtomicU64::new(0);
 /// The live camera FOV multiplier (`f32::to_bits`), defaulting to `1.0`.
 static FOV_SCALE: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static FIRST_PERSON: AtomicBool = AtomicBool::new(false);
+
+/// The view manager consumes this preference on its own update thread.
+pub fn first_person() -> bool {
+    FIRST_PERSON.load(Ordering::Relaxed)
+}
 
 /// Whether the F10 settings overlay is currently open.
 pub fn menu_open() -> bool {
@@ -297,7 +506,10 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     s.choices
         .iter()
         .position(|c| (c.value - n).abs() < 1e-4)
-        .map(Some)
+        .map(|i| match s.target {
+            Target::HudSlot(slot) if slot as usize == i => None,
+            _ => Some(i),
+        })
 }
 
 /// The environment's value for `s`, if a variable fixes it.
@@ -323,17 +535,27 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             .map(f64::from),
         // One of the option's own values, by its text, or its number; off
         // also leaves the title's upscaler unhooked
-        // (`larp_gpu::dlss::wanted`).
+        // (`larp_gpu::dlss::wanted`). 3 is XeSS as the upscaler and ANR as
+        // the generator; 4 XeSS, a generator only.
         Target::Upscaler | Target::FrameGenerator => match text.trim() {
             "0" if s.target == Target::Upscaler => Some(0.0),
             "1" => Some(1.0),
             "2" => Some(2.0),
+            "3" => Some(3.0),
+            "4" if s.target == Target::FrameGenerator => Some(4.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
         Target::Sharpening => match text.trim() {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
+        },
+        // One of the option's own values, by its text or its number.
+        Target::Fsr3Tuning => match text.trim() {
+            "0" => Some(0.0),
+            "1" => Some(1.0),
+            "2" => Some(2.0),
+            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // One of the option's own values, by its text.
         Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
@@ -355,6 +577,9 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                 parse_output_size(trimmed).map(|(w, h)| size(w, h))
             }
         }
+        Target::HudMode => Some(larp_gpu::overlay::perf::startup_mode(&text) as u8 as f64),
+        Target::HudScale => larp_gpu::overlay::perf::parse_scale_env(&text).map(f64::from),
+        Target::HudLayout | Target::HudTransparency | Target::HudCycleCount | Target::HudSlot(_) => None,
         // Camera FOV multiplier (`0.5` to `2.0`).
         Target::FovScale => text
             .trim()
@@ -368,6 +593,14 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "0" | "off" | "false" => Some(0.0),
             "1" | "on" | "true" => Some(1.0),
             "2" | "auto" | "" => Some(2.0),
+            _ => None,
+        },
+        // on, off, or one of the two alone off; the mask's numbers too.
+        Target::Vignette => match text.trim().to_ascii_lowercase().as_str() {
+            "on" | "true" | "0" => Some(0.0),
+            "off" | "false" | "none" | "3" => Some(3.0),
+            "1" | "scene off" | "scene_off" => Some(1.0),
+            "2" | "final off" | "final_off" => Some(2.0),
             _ => None,
         },
         Target::HdrTonemapper => match text.trim().to_ascii_lowercase().as_str() {
@@ -398,7 +631,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "mouse and keyboard" | "keyboard and mouse" | "keyboard" | "kbm" | "mkb" => Some(2.0),
             _ => None,
         },
-        Target::MouseInvertY | Target::MouseAimAssist => match text.trim().to_ascii_lowercase().as_str() {
+        Target::FirstPerson | Target::MouseInvertY | Target::MouseAimAssist => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" => Some(0.0),
             "1" | "on" | "true" => Some(1.0),
             _ => None,
@@ -421,6 +654,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "keys" | "kbm" | "keyboard" | "pc" => Some(3.0),
             _ => None,
         },
+        Target::ReflectionStability => None,
         // These have no environment variable of their own; `load` seeds
         // them from the launcher's owned-durables list (`licenses` in
         // `options.ini`).
@@ -451,8 +685,10 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
+        Target::Fsr3Tuning => larp_gpu::fsr::ask_tuning(value.unwrap_or(0.0) as u32),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
+        Target::ReflectionStability => larp_gpu::set_reflection_stability(value != Some(0.0)),
         Target::SpeakerGain => larp_loader::haptics::ask_speaker_gain(value.map(|v| v as f32)),
         Target::HdrMode => larp_gpu::hdr::ask_mode(value.map(|v| v as u32)),
         Target::HdrTonemapper | Target::HdrPeak | Target::HdrPaperWhite => {
@@ -510,7 +746,15 @@ fn ours(target: Target, value: Option<f64>) {
             crate::modules::xstore::Dlc::ViceCityPack,
             value.map(|v| v != 0.0),
         ),
+        Target::HudMode => larp_gpu::overlay::perf::select(value.unwrap_or_default() as u8),
+        Target::HudLayout => larp_gpu::overlay::perf::layout(value.unwrap_or_default() as u8),
+        Target::HudScale => larp_gpu::overlay::perf::scale(value.unwrap_or(8.0) as u32),
+        Target::HudTransparency => larp_gpu::overlay::perf::transparency(value.unwrap_or(10.0) as u8),
+        Target::HudCycleCount => larp_gpu::overlay::perf::cycle_count(value.unwrap_or(8.) as u8),
+        Target::HudSlot(i) => larp_gpu::overlay::perf::cycle_slot(i, value.map_or(i + 1, |v| v as u8)),
+        Target::FirstPerson => FIRST_PERSON.store(value == Some(1.0), Ordering::Relaxed),
         Target::FovScale => set_fov_scale(value.unwrap_or(1.0) as f32),
+        Target::Vignette => larp_gpu::vignette::ask(value.map_or(0, |v| v as u32)),
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
@@ -525,7 +769,7 @@ const TAA_DEFAULT_OFF: u8 = 1;
 const TAA_DEFAULT_TITLE: u8 = 2;
 static TAA_DEFAULT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(TAA_DEFAULT_UNDECIDED);
 
-/// Whether the TAA option's default is 0 this run: DLSS or FSR upscaled
+/// Whether the TAA option's default is 0 this run: DLSS, FSR or XeSS upscaled
 /// at the title's first settings apply ([`applying`] decides it once; a
 /// change of the upscaler takes it at the next start). Turning TAA off
 /// while the title runs costs some 100 ms a frame on the GPU, so the
@@ -543,7 +787,7 @@ fn decide_taa_default() {
 }
 
 /// The upscaler went to the title's own while the title runs, which needs
-/// its TAA: a TAA left at its default that was 0 for DLSS or FSR is given
+/// its TAA: a TAA left at its default that was 0 for DLSS, FSR or XeSS is given
 /// the title's value back at once (turning it on while the title runs is
 /// not the slow way). Whether it was.
 fn taa_back_on(opts: &mut [Opt]) -> bool {
@@ -570,8 +814,8 @@ fn opt_status(opts: &[Opt], o: &Opt) -> String {
         "upscaler" if own && taa_off => {
             "Warning: off needs TAA on; set TAA to 1 or 2 (next start).".to_owned()
         }
-        TAA if own && taa_off => "Warning: no DLSS or FSR, so TAA off leaves jagged edges.".to_owned(),
-        TAA if taa_default_off() => "Default 0 here: DLSS or FSR smooths the edges instead.".to_owned(),
+        TAA if own && taa_off => "Warning: no DLSS, FSR or XeSS, so TAA off leaves jagged edges.".to_owned(),
+        TAA if taa_default_off() => "Default 0 here: DLSS, FSR or XeSS smooths the edges instead.".to_owned(),
         _ => ours_status(o.def.target),
     }
 }
@@ -584,20 +828,26 @@ fn ours_status(target: Target) -> String {
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
+        Target::Fsr3Tuning => larp_gpu::fsr::tuning_status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::SpeakerGain => larp_loader::haptics::speaker_status(),
         Target::HdrMode | Target::HdrTonemapper | Target::HdrPeak | Target::HdrPaperWhite => larp_gpu::hdr::status(),
         Target::Prompts => crate::modules::prompts::status(),
+        Target::Vignette => larp_gpu::vignette::status(),
         Target::DlcUltimateEdition => crate::modules::xstore::dlc_status(crate::modules::xstore::Dlc::UltimateEdition),
         Target::DlcViceCityPack => crate::modules::xstore::dlc_status(crate::modules::xstore::Dlc::ViceCityPack),
-        Target::InputMethod
+        Target::ReflectionStability
+        | Target::InputMethod
         | Target::MouseSensitivity
         | Target::MouseInvertY
         | Target::MouseAimAssist
         | Target::WheelSensitivity
         | Target::VehicleAutoCentre
+        | Target::HudMode | Target::HudLayout | Target::HudScale | Target::HudTransparency
+        | Target::HudCycleCount | Target::HudSlot(_)
         | Target::FovScale
+        | Target::FirstPerson
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -608,6 +858,40 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
     let new = path.with_extension("ini.new");
     std::fs::write(&new, text)?;
     std::fs::rename(&new, path)
+}
+
+fn safe_mode() -> bool {
+    std::env::var("LARP_SAFE_MODE").is_ok_and(|v| v.trim() == "1")
+}
+
+// Keep the stock reflection filter available even with no settings file.
+// The restart menu uses this same choice when previewing safe mode.
+fn safe_pick(def: &Setting) -> Pick {
+    match def.target {
+        Target::ReflectionStability => parse(def, "off").expect("reflection stability has an off choice"),
+        _ => None,
+    }
+}
+
+// As in `load`, the last valid entry wins, including an explicit default.
+fn warm_reflection_stability(text: &str, safe: bool) -> bool {
+    let def = SETTINGS.iter().find(|s| s.target == Target::ReflectionStability).unwrap();
+    let pick = if safe {
+        safe_pick(def)
+    } else {
+        let file = file::File::parse(text);
+        file.entries().filter(|e| e.key == def.key).filter_map(|e| parse(def, e.value)).last().flatten()
+    };
+    pick.is_none_or(|i| def.choices[i].value != 0.0)
+}
+
+/// Prepare the same shader variant as gameplay without creating settings or
+/// applying unrelated options.
+pub fn warm_shader_settings(path: Option<&Path>) {
+    let text = path.and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+    let enabled = warm_reflection_stability(&text, safe_mode());
+    larp_gpu::set_reflection_stability(enabled);
+    println!("warm           reflection_stability={}", if enabled { "on" } else { "off" });
 }
 
 /// Reads the settings file at `path`, writing it with its defaults first
@@ -641,7 +925,7 @@ pub fn load(path: PathBuf) {
     let file = file::File::parse(&text);
     // The launcher's safe mode: nothing of the file or the environment is
     // put into the title, so a value that stops the game can be changed.
-    let safe = std::env::var("LARP_SAFE_MODE").is_ok_and(|v| v.trim() == "1");
+    let safe = safe_mode();
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
         .map(|def| Opt {
@@ -706,7 +990,9 @@ pub fn load(path: PathBuf) {
         // A DLC entry at `default` stays `None` here, so xstore follows the
         // launcher's allowlist (`options.ini` `licenses`/`owned_durables`)
         // and an `on` chosen from the menu is still written to the file.
-        if !safe {
+        if safe {
+            o.running = safe_pick(o.def);
+        } else {
             o.running = o.wanted;
             o.custom_running = o.custom_wanted.clone();
         }
@@ -788,7 +1074,7 @@ pub fn load(path: PathBuf) {
         "settings       {}: {}{}",
         path.display(),
         if set.is_empty() {
-            "every option at default (the title's own values)".to_owned()
+            "every option at default".to_owned()
         } else {
             format!(
                 "{} of {} options set: {}",
@@ -838,6 +1124,7 @@ pub fn load(path: PathBuf) {
         live: false,
         applied: false,
         launch,
+        gated: false,
     });
 }
 
@@ -990,9 +1277,11 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::Fsr3Tuning
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::ReflectionStability
             | Target::SpeakerGain
             | Target::HdrMode
             | Target::HdrTonemapper
@@ -1007,7 +1296,11 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Prompts
             | Target::DlcUltimateEdition
             | Target::DlcViceCityPack
-            | Target::FovScale => None,
+            | Target::HudMode | Target::HudLayout | Target::HudScale | Target::HudTransparency
+            | Target::HudCycleCount | Target::HudSlot(_)
+            | Target::FovScale
+            | Target::FirstPerson
+            | Target::Vignette => None,
         }
     }
 }
@@ -1031,9 +1324,11 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::Fsr3Tuning
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::ReflectionStability
             | Target::SpeakerGain
             | Target::HdrMode
             | Target::HdrTonemapper
@@ -1048,7 +1343,11 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Prompts
             | Target::DlcUltimateEdition
             | Target::DlcViceCityPack
-            | Target::FovScale => {}
+            | Target::HudMode | Target::HudLayout | Target::HudScale | Target::HudTransparency
+            | Target::HudCycleCount | Target::HudSlot(_)
+            | Target::FovScale
+            | Target::FirstPerson
+            | Target::Vignette => {}
         }
     }
 }
@@ -1137,6 +1436,7 @@ unsafe fn put_title_peak(block: *mut u8) -> Option<u32> {
 pub unsafe fn applying(block: *mut u8) {
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
+    gate(s);
     let first = !s.applied;
     s.applied = true;
     if first {
@@ -1301,6 +1601,18 @@ pub unsafe fn updating(manager: usize) {
 pub unsafe fn asking(manager: usize) {
     #[cfg(feature = "diagnostics")]
     count::asked();
+    if GATE_WAITS.load(Ordering::Acquire) && larp_gpu::vendor::host().is_some() {
+        if let Some(s) = state().as_mut() {
+            gate(s);
+        }
+    }
+    // A runtime refusal can switch to the title's own upscaler without
+    // an F10 edit. Restore the title's TAA through the usual update path.
+    if taa_default_off() && !larp_gpu::dlss::external_active()
+        && let Some(s) = state().as_mut()
+    {
+        taa_back_on(&mut s.opts);
+    }
     if !QUEUED.load(Ordering::Acquire) {
         return;
     }
@@ -1422,4 +1734,60 @@ fn thread() -> String {
     // SAFETY: a plain query.
     let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     format!("thread {id}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warming_uses_the_last_valid_reflection_setting_unless_safe() {
+        let on = "[picture]\nreflection_stability = off\nreflection_stability = ON ; saved\n";
+        assert!(warm_reflection_stability(on, false));
+        assert!(!warm_reflection_stability(on, true));
+        assert!(warm_reflection_stability("", false));
+        assert!(!warm_reflection_stability("", true));
+        assert!(warm_reflection_stability("reflection_stability = invalid", false));
+        let off = "reflection_stability = 0\n";
+        assert!(!warm_reflection_stability(&format!("{off}reflection_stability = invalid"), false));
+        assert!(warm_reflection_stability(&format!("{off}reflection_stability = default"), false));
+        for (value, enabled) in [("off", false), ("default", true), ("invalid", true)] {
+            let text = format!("{on}reflection_stability = {value}\n");
+            assert_eq!(warm_reflection_stability(&text, false), enabled);
+        }
+    }
+
+    /// `target`'s option read from a variable of the test's own, so no
+    /// other test or the user's environment races it.
+    fn from_env(target: Target, value: &str) -> Option<(String, f64)> {
+        const VAR: &str = "LARP_TEST_ANR_FRAME_GENERATOR";
+        let def = SETTINGS.iter().find(|s| s.target == target).unwrap();
+        let s = Setting { env: Some(VAR), ..*def };
+        // SAFETY: only this test reads or writes the variable.
+        unsafe { std::env::set_var(VAR, value) };
+        let got = env(&s);
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(VAR) };
+        got
+    }
+
+    #[test]
+    fn the_generator_variable_takes_anr_and_xess_by_name_or_number() {
+        for (text, value) in [("anr", Some(3.0)), (" ANR ", Some(3.0)), ("3", Some(3.0)), ("fsr", Some(2.0)), ("1", Some(1.0)), ("5", None), ("junk", None)] {
+            assert_eq!(from_env(Target::FrameGenerator, text).map(|(_, v)| v), value, "{text:?}");
+        }
+        assert_eq!(from_env(Target::Upscaler, "3").map(|(_, v)| v), Some(3.0), "3 is XeSS as the upscaler");
+        for (text, value) in [("xess", Some(3.0)), (" XeSS ", Some(3.0)), ("fsr", Some(2.0)), ("0", Some(0.0)), ("xefg", None)] {
+            assert_eq!(from_env(Target::Upscaler, text).map(|(_, v)| v), value, "upscaler {text:?}");
+        }
+        // XeSS, in the same test: the variable is the test's own.
+        for (text, value) in [("xess", Some(4.0)), (" XeSS ", Some(4.0)), ("4", Some(4.0)), ("xefg", None)] {
+            assert_eq!(from_env(Target::FrameGenerator, text).map(|(_, v)| v), value, "{text:?}");
+        }
+        assert_eq!(from_env(Target::Upscaler, "4"), None, "4 names no upscaler");
+        // FSR 3.1's tuning, in the same test for the same reason.
+        for (text, value) in [("off", Some(0.0)), ("stability", Some(1.0)), (" Motion ", Some(2.0)), ("0", Some(0.0)), ("2", Some(2.0)), ("3", None), ("custom", None)] {
+            assert_eq!(from_env(Target::Fsr3Tuning, text).map(|(_, v)| v), value, "tuning {text:?}");
+        }
+    }
 }

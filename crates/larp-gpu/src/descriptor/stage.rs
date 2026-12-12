@@ -2166,6 +2166,7 @@ pub(crate) fn sweep() {
     if frame < last + SWEEP_FRAMES || SWEPT.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
+    let start = crate::hitch::enabled().then(std::time::Instant::now);
     let now = frame + 1;
     for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
         for (p, page) in table.0.iter().enumerate() {
@@ -2254,6 +2255,9 @@ pub(crate) fn sweep() {
         if frame >= mine.framed_in + 4 * SWEEP_FRAMES {
             mine.next_set(frame);
         }
+    }
+    if let Some(start) = start {
+        crate::hitch::sweep(start.elapsed().as_micros() as u64, None);
     }
 }
 

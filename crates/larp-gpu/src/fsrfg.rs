@@ -1,8 +1,9 @@
 //! AMD FSR frame generation: the second of [`crate::dlssfg`]'s two
 //! generators, through AMD's runtime ([`crate::ffx`]), which runs the newest
 //! version the card has (FSR 4's frame generation on the cards that have
-//! it, else FSR 3.1's frame interpolation). It generates one frame to each
-//! of the title's.
+//! it, else FSR 3.1's frame interpolation), or the one
+//! `LARP_FSR_FG_VERSION` names ([`pinned_provider`]). It generates one
+//! frame to each of the title's.
 //!
 //! It is driven by hand (`frame-interpolation-api.md`, "Dispatch frame
 //! generation"): AMD's replacement swap chain is not made, since
@@ -50,8 +51,34 @@ const MOTION_VECTORS_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
 const HIGH_DYNAMIC_RANGE: u32 = 1 << 5;
 
+/// `FfxApiDispatchFrameGenerationFlags`: the debug marks
+/// (`FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_*`) and
 /// `FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY`.
+const DRAW_DEBUG_TEAR_LINES: u32 = 1 << 0;
+const DRAW_DEBUG_RESET_INDICATORS: u32 = 1 << 1;
+const DRAW_DEBUG_VIEW: u32 = 1 << 2;
 const NO_SWAP_CHAIN: u32 = 1 << 3;
+const DRAW_DEBUG_PACING_LINES: u32 = 1 << 4;
+
+/// The flags of a frame's configuration and of its preparation: off the
+/// swap chain unless AMD's presents (`proxy`), and the debug marks
+/// `LARP_FSR_DEBUG` asks for ([`ffx::debug_marks`]). The pacing lines are
+/// drawn by AMD's swap chain as it presents, so they are asked for only
+/// under it.
+fn frame_flags(proxy: bool, marks: ffx::DebugMarks) -> u32 {
+    let mut flags = if proxy { 0 } else { NO_SWAP_CHAIN };
+    for (on, flag) in [
+        (marks.tear, DRAW_DEBUG_TEAR_LINES),
+        (marks.reset, DRAW_DEBUG_RESET_INDICATORS),
+        (marks.view, DRAW_DEBUG_VIEW),
+        (marks.pacing && proxy, DRAW_DEBUG_PACING_LINES),
+    ] {
+        if on {
+            flags |= flag;
+        }
+    }
+    flags
+}
 
 /// The frame-generation API level used by these descriptions (4.0.1).
 /// PrepareV2 and the direct-generation descriptions used here are available
@@ -186,6 +213,13 @@ pub(crate) fn flags(
 }
 
 /// Whether a picture of this format, presented by the title in the colour
+/// space `space`, is high dynamic range ([`transfer`]); ANR's frame
+/// generation (`crate::anrfg`) is told the same.
+pub(crate) fn hdr_picture(picture: DXGI_FORMAT, space: u32) -> bool {
+    transfer(picture, space).0
+}
+
+/// Whether a picture of this format, presented by the title in the colour
 /// space `space` (`DXGI_COLOR_SPACE_TYPE`), is high dynamic range, with the
 /// transfer function and the luminance range (least, most, in nits) the
 /// generation is told for it. A half-float picture is linear scRGB; under
@@ -240,24 +274,86 @@ fn version_number(name: &str) -> Option<u32> {
     Some((major << 22) | (minor << 12) | patch)
 }
 
-/// The ways a context is tried, in order. First the newest version the
-/// runtime offers, as the headers these descriptions are from are told
-/// to it; then the same without telling the headers' version, and telling
-/// the version it runs instead, in case it refuses headers newer than
-/// itself; then each older version it offers, as the first.
-fn attempts() -> Vec<Attempt> {
-    let offered = ffx::versions(ffx::CREATE_FRAMEGENERATION);
-    let mut attempts = vec![
-        Attempt { version: None, declared: Some(HEADERS_VERSION) },
-        Attempt { version: None, declared: None },
-    ];
+/// `LARP_FSR_FG_VERSION`: the frame generation a context is made on in
+/// place of the newest, a version (`3.1`, `4`: the first offered of it) or
+/// a provider's id (`id:<hex>`, as the start-up line gives them). Read
+/// once. `None`: unset or empty.
+fn version_asked() -> Option<&'static str> {
+    static ASKED: OnceLock<Option<String>> = OnceLock::new();
+    ASKED.get_or_init(|| std::env::var("LARP_FSR_FG_VERSION").ok().filter(|v| !v.trim().is_empty())).as_deref()
+}
+
+/// The provider `LARP_FSR_FG_VERSION` names among those `offered`
+/// ([`ffx::pinned`]). `None`: no pin, or one that names none offered (said
+/// once), and the runtime picks the newest.
+fn pinned_provider(offered: &[(u64, String)]) -> Option<(u64, String)> {
+    let asked = version_asked()?;
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    match ffx::pinned(Some(asked), offered) {
+        Ok(pick) => {
+            if let Some((id, name)) = &pick
+                && !SAID.swap(true, Relaxed)
+            {
+                tracing::info!(
+                    asked,
+                    version = %name,
+                    id = format_args!("{id:#x}"),
+                    "FSR frame generation: LARP_FSR_FG_VERSION names the version a context is made on (said once)"
+                );
+            }
+            pick
+        }
+        Err(why) => {
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!("FSR frame generation: LARP_FSR_FG_VERSION {why}; the runtime picks the newest (said once)");
+            }
+            None
+        }
+    }
+}
+
+/// The ways a context is tried, in order, of the versions the runtime
+/// offers (`offered`, newest first). First the newest, as the headers
+/// these descriptions are from are told to it; then the same without
+/// telling the headers' version, and telling the version it runs instead,
+/// in case it refuses headers newer than itself; then each older version
+/// it offers, as the first.
+///
+/// With a version pinned (`pin`, [`pinned_provider`]) the pin's ways come
+/// before all of those: that version named to the runtime, in the same
+/// three tellings. The rest follow in case the runtime refuses the pin,
+/// less the one that is the pin's first way again. The second value is how
+/// many of the ways are the pin's (0 without one).
+fn attempts(offered: &[(u64, String)], pin: Option<&(u64, String)>) -> (Vec<Attempt>, usize) {
+    let mut attempts = Vec::new();
+    if let Some((id, name)) = pin {
+        let version = Some((*id, name.clone()));
+        attempts.push(Attempt { version: version.clone(), declared: Some(HEADERS_VERSION) });
+        attempts.push(Attempt { version: version.clone(), declared: None });
+        if let Some(own) = version_number(name).filter(|&v| v != HEADERS_VERSION) {
+            attempts.push(Attempt { version, declared: Some(own) });
+        }
+    }
+    let pinned = attempts.len();
+    attempts.push(Attempt { version: None, declared: Some(HEADERS_VERSION) });
+    attempts.push(Attempt { version: None, declared: None });
     if let Some(own) = offered.first().and_then(|(_, name)| version_number(name)).filter(|&v| v != HEADERS_VERSION) {
         attempts.push(Attempt { version: None, declared: Some(own) });
     }
-    for (id, name) in offered.iter().skip(1) {
+    for (id, name) in offered.iter().skip(1).filter(|(id, _)| pin.is_none_or(|(pinned, _)| pinned != id)) {
         attempts.push(Attempt { version: Some((*id, name.clone())), declared: Some(HEADERS_VERSION) });
     }
-    attempts
+    (attempts, pinned)
+}
+
+/// The order `count` ways are tried in: the one that last made a context
+/// (`last`, [`WORKED`]) first, then the rest as listed. With a version
+/// pinned (the first `pinned` ways are its) a way that is not the pin's is
+/// never put first, even if it was the one that worked: the pin is tried
+/// before it at every making, so the remembered way cannot pass it by.
+fn order(count: usize, pinned: usize, last: usize) -> Vec<usize> {
+    let first = (last < count && (pinned == 0 || last < pinned)).then_some(last);
+    first.into_iter().chain((0..count).filter(|&i| Some(i) != first)).collect()
 }
 
 /// Makes a context the way `attempt` says. Err: the runtime's code.
@@ -570,8 +666,10 @@ pub(crate) struct Context {
     configured_onto: AtomicUsize,
     /// The number of the next frame given to it.
     next: AtomicU64,
-    /// The version the runtime runs for it, as it names it.
+    /// The version the runtime runs for it, as it names it, and that
+    /// provider's id (0: not said).
     pub(crate) provider: String,
+    pub(crate) provider_id: u64,
     /// The card memory it took, in bytes (0: not said).
     pub(crate) memory: u64,
 }
@@ -663,15 +761,15 @@ impl Context {
     /// A context for pictures of `size` and `format`, from inputs of
     /// `render` at most, with creation `flags` ([`flags`]).
     ///
-    /// The ways of [`attempts`] are tried in turn, the one that last worked
-    /// first, until one makes it: each that fails is logged with the
-    /// runtime's code.
+    /// The ways of [`attempts`] are tried in turn, in [`order`] (the one
+    /// that last worked first, behind a pinned version's), until one makes
+    /// it: each that fails is logged with the runtime's code.
     pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2], flags: u32) -> Result<Context, String> {
         let api = ffx::api().ok_or("no FidelityFX runtime")?;
         let backend = ffx::backend().ok_or("no host device")?;
-        let attempts = attempts();
-        let last = WORKED.load(Relaxed);
-        let order = (last < attempts.len()).then_some(last).into_iter().chain((0..attempts.len()).filter(|&i| i != last));
+        let offered = ffx::versions(ffx::CREATE_FRAMEGENERATION);
+        let (attempts, pinned) = attempts(&offered, pinned_provider(&offered).as_ref());
+        let order = order(attempts.len(), pinned, WORKED.load(Relaxed));
         let mut failed = Vec::new();
         let mut made = None;
         for i in order {
@@ -694,12 +792,12 @@ impl Context {
         let Some(mut handle) = made else {
             return Err(format!("the context could not be made ({})", failed.join("; ")));
         };
-        let provider = ffx::provider(&mut handle).unwrap_or_else(|| "?".to_owned());
+        let (provider_id, provider) = ffx::provider_id(&mut handle).unwrap_or_else(|| (0, "?".to_owned()));
         let mut usage = MemoryUsage::default();
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
         // SAFETY: a context the runtime made; it writes the usage.
         let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
-        Ok(Context { handle, configured_onto: AtomicUsize::new(0), next: AtomicU64::new(0), provider, memory })
+        Ok(Context { handle, configured_onto: AtomicUsize::new(0), next: AtomicU64::new(0), provider, provider_id, memory })
     }
 
     /// Records the generation of the frame before `f`'s picture on `list`;
@@ -716,7 +814,7 @@ impl Context {
         // the context goes onto it, with the callback that records the
         // generation, and only the configuration and preparation are ours.
         let onto = proxy();
-        let own_flags = if onto { 0 } else { NO_SWAP_CHAIN };
+        let own_flags = frame_flags(onto, ffx::debug_marks());
         let configure = Configure {
             header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
             swap_chain: f.swap_chain,
@@ -794,5 +892,116 @@ impl Context {
             return Err(format!("the generation returned FidelityFX {result}"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The frame generations of an FSR 4 card, as the runtime lists them.
+    fn offered() -> Vec<(u64, String)> {
+        vec![(0x40, "4.0.2".to_owned()), (0x31, "3.1.6".to_owned())]
+    }
+
+    /// Each way as (the version's id named to the runtime, the headers'
+    /// version told).
+    fn ways(attempts: &[Attempt]) -> Vec<(Option<u64>, Option<u32>)> {
+        attempts.iter().map(|a| (a.version.as_ref().map(|v| v.0), a.declared)).collect()
+    }
+
+    const V402: u32 = (4 << 22) | 2;
+    const V316: u32 = (3 << 22) | (1 << 12) | 6;
+
+    #[test]
+    fn without_a_pin_the_newest_is_tried_first_and_the_way_that_worked_before_it() {
+        let (tried, pinned) = attempts(&offered(), None);
+        assert_eq!(pinned, 0);
+        assert_eq!(
+            ways(&tried),
+            [(None, Some(HEADERS_VERSION)), (None, None), (None, Some(V402)), (Some(0x31), Some(HEADERS_VERSION))]
+        );
+        // Nothing worked yet: as listed.
+        assert_eq!(order(4, 0, usize::MAX), [0, 1, 2, 3]);
+        // The way that last worked goes first, whichever it is.
+        assert_eq!(order(4, 0, 0), [0, 1, 2, 3]);
+        assert_eq!(order(4, 0, 3), [3, 0, 1, 2]);
+        // An index of a longer list (no such way now) is not used.
+        assert_eq!(order(4, 0, 4), [0, 1, 2, 3]);
+        // Nothing offered: the runtime's pick alone.
+        assert_eq!(ways(&attempts(&[], None).0), [(None, Some(HEADERS_VERSION)), (None, None)]);
+    }
+
+    #[test]
+    fn a_pinned_version_is_tried_before_every_other_way() {
+        let offered = offered();
+        // The older one pinned: named to the runtime in the three tellings,
+        // then the ways without a pin, less the pin's first again.
+        let (tried, pinned) = attempts(&offered, Some(&offered[1]));
+        assert_eq!(pinned, 3);
+        assert_eq!(
+            ways(&tried),
+            [
+                (Some(0x31), Some(HEADERS_VERSION)),
+                (Some(0x31), None),
+                (Some(0x31), Some(V316)),
+                (None, Some(HEADERS_VERSION)),
+                (None, None),
+                (None, Some(V402)),
+            ]
+        );
+        // The newest pinned: named as well, so the pick does not rest on
+        // the runtime's.
+        let (tried, pinned) = attempts(&offered, Some(&offered[0]));
+        assert_eq!(pinned, 3);
+        assert_eq!(ways(&tried)[..3], [(Some(0x40), Some(HEADERS_VERSION)), (Some(0x40), None), (Some(0x40), Some(V402))]);
+        assert_eq!(
+            ways(&tried)[3..],
+            [(None, Some(HEADERS_VERSION)), (None, None), (None, Some(V402)), (Some(0x31), Some(HEADERS_VERSION))]
+        );
+    }
+
+    #[test]
+    fn the_way_that_last_worked_cannot_pass_a_pin_by() {
+        // One of the pin's own ways worked: it goes first.
+        assert_eq!(order(6, 3, 1), [1, 0, 2, 3, 4, 5]);
+        assert_eq!(order(6, 3, 2), [2, 0, 1, 3, 4, 5]);
+        // A way that is not the pin's worked (the runtime refused the pin):
+        // the pin's ways are still tried first at the next making.
+        for last in 3..6 {
+            assert_eq!(order(6, 3, last), [0, 1, 2, 3, 4, 5], "{last}");
+        }
+        assert_eq!(order(6, 3, usize::MAX), [0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn a_frames_flags_are_the_swap_chains_and_the_debug_marks_asked() {
+        let none = ffx::DebugMarks::default();
+        // No mark asked: as before, off the swap chain unless AMD's presents.
+        assert_eq!(frame_flags(false, none), NO_SWAP_CHAIN);
+        assert_eq!(frame_flags(true, none), 0);
+        // Each mark is its bit of the header's.
+        let one = |list: &str, proxy: bool| frame_flags(proxy, ffx::DebugMarks::parse(list).0);
+        assert_eq!(one("tear", false), NO_SWAP_CHAIN | 1);
+        assert_eq!(one("reset", false), NO_SWAP_CHAIN | 2);
+        assert_eq!(one("view", false), NO_SWAP_CHAIN | 4);
+        assert_eq!(one("tear,reset,view", false), 0xf);
+        assert_eq!(one("tear,reset,view", true), 0x7);
+        // The pacing lines are AMD's swap chain's: only under it.
+        assert_eq!(one("pacing", false), NO_SWAP_CHAIN);
+        assert_eq!(one("pacing", true), 0x10);
+        assert_eq!(one("tear,reset,view,pacing", false), 0xf);
+        assert_eq!(one("tear,reset,view,pacing", true), 0x17);
+        // A word that names no mark sets nothing.
+        assert_eq!(one("lines,tear", false), NO_SWAP_CHAIN | 1);
+    }
+
+    #[test]
+    fn the_pin_takes_the_values_the_upscalers_does() {
+        let offered = offered();
+        assert_eq!(ffx::pinned(Some("3.1"), &offered), Ok(Some((0x31, "3.1.6".to_owned()))));
+        assert_eq!(ffx::pinned(Some("4"), &offered), Ok(Some((0x40, "4.0.2".to_owned()))));
+        assert_eq!(ffx::pinned(Some("id:31"), &offered), Ok(Some((0x31, "3.1.6".to_owned()))));
+        assert!(ffx::pinned(Some("2"), &offered).is_err());
     }
 }

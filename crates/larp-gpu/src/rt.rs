@@ -66,10 +66,12 @@
 //! The title's compacted-size asks are answered from the host structure's own post-build
 //! information (emitted into a layer buffer at the build, copied into the title's destination
 //! on the same list, which the layer puts back into title memory after the submission), and a
-//! compaction copy compacts the host structure to the size in that layer buffer. Without host
-//! ray tracing ([`ready`]: no hooks, or a device below tier 1.1) the calls make nothing, the
-//! prebuild is the console library's own and the title's memory functions run as they were
-//! ([`crate::bvh`]).
+//! compaction copy compacts the host structure to the size in that layer buffer. On NVIDIA under
+//! Wine a structure built with `ALLOW_UPDATE` is kept whole instead ([`kept_whole`]): its
+//! compacted size is its full size, written by the CPU, and its compaction copy is a clone.
+//! Without host ray tracing ([`ready`]: no hooks, or a device below tier 1.1) the calls make
+//! nothing, the prebuild is the console library's own and the title's memory functions run as
+//! they were ([`crate::bvh`]).
 //!
 //! Each host bottom level also has a copy of its triangles' positions in one pool buffer
 //! ([`Range`]), written by a pass of ours ([`TRIANGLES`]) from the inputs its build reads, and
@@ -96,7 +98,7 @@
 //! instance array).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -923,9 +925,12 @@ const C_SCRATCH_UNALIGNED: usize = 51;
 /// Updates of a structure whose update before left another compacted size than its full
 /// build's ([`Structure::resized`]).
 const C_UPDATE_RESIZED: usize = 52;
+/// Copies in the compacting mode made as clones because the source is kept whole
+/// ([`kept_whole`]).
+const C_COMPACT_WHOLE: usize = 53;
 /// Refusals of a build by [`Refusal`], from here; then prebuilds answered 0, by [`Refusal`],
 /// from [`C_PREBUILD_ZERO`].
-const C_REFUSED: usize = 53;
+const C_REFUSED: usize = 54;
 /// Structure buffers made before streamed memory's range was reserved that meet it
 /// ([`window_opened`]; a total, not a count since the last report).
 static MET_AT_OPEN: AtomicU64 = AtomicU64::new(0);
@@ -1066,11 +1071,13 @@ struct Structure {
     /// Built with `ALLOW_COMPACTION` (a clone keeps the flag; a compacted structure is not
     /// compacted again).
     compactable: bool,
-    /// Where the card writes the compacted size of the full build it stands on (a [`PostBuild`]
-    /// and its qword), kept through its updates: the size the title is given (only a full build
-    /// asks) and sizes a compaction copy's destination from.
+    /// Where the card (the CPU for one kept whole, [`kept_whole`]) writes the compacted size of
+    /// the full build it stands on (a [`PostBuild`] and its qword), kept through its updates:
+    /// the size the title is given (only a full build asks) and sizes a compaction copy's
+    /// destination from.
     compacted: Option<(Arc<PostBuild>, u32)>,
-    /// An updated structure: where the card writes its newest update's compacted size.
+    /// An updated structure: where the card (or the CPU) writes its newest update's compacted
+    /// size.
     updated: Option<(Arc<PostBuild>, u32)>,
 }
 
@@ -1110,14 +1117,16 @@ impl Structure {
 
 /// A layer buffer the host builds of one call write their compacted sizes into
 /// (D3D12 post-build information), a qword a structure built with `ALLOW_COMPACTION`: mapped,
-/// zero until the card has written it. Held by the structures whose sizes it has (read at a
-/// compaction copy) and by the list that writes it.
+/// zero until the card has written it (or the CPU, for one kept whole: [`kept_whole`]). Held
+/// by the structures whose sizes it has (read at a compaction copy) and by the list that
+/// writes it.
 struct PostBuild {
     resource: ID3D12Resource,
     data: *mut u8,
 }
 
-// SAFETY: D3D12 objects are free-threaded; `data` is a persistent mapping only read.
+// SAFETY: D3D12 objects are free-threaded; `data` is a persistent mapping, read, and written
+// only by the recording that owns a qword before its structure is published ([`record_jobs`]).
 unsafe impl Send for PostBuild {}
 // SAFETY: as above.
 unsafe impl Sync for PostBuild {}
@@ -1380,15 +1389,15 @@ fn ended(at: u64, gone: Option<Structure>) {
     let old_built = if let Some(s) = heap_slots().as_mut() {
         let old = s.built.remove(&at);
         let ready_frame = crate::frame::current().saturating_add(REUSE_FRAMES);
-        let ended_slots: Vec<(u64, u64)> = s
+        let ended_slots: Vec<(SlotKey, u64)> = s
             .by_handle
             .iter()
-            .filter_map(|(&h, (title, now))| {
-                (*title == at).then(|| now.as_ref().map(|n| (h, n.gpu))).flatten()
+            .filter_map(|(&handle, (title, now, serial))| {
+                (*title == at).then(|| now.as_ref().map(|n| (SlotKey { handle, serial: *serial }, n.gpu))).flatten()
             })
             .collect();
-        for (handle, gpu) in ended_slots {
-            s.pending_ended.push_back(PendingEnded { handle, title: at, gpu, ready_frame, stamp: 0 });
+        for (key, gpu) in ended_slots {
+            s.pending_ended.push_back(PendingEnded { key, title: at, gpu, ready_frame, stamp: 0 });
         }
         PENDING_ENDED_COUNT.store(s.pending_ended.len(), Ordering::Release);
         old
@@ -2006,7 +2015,7 @@ struct Shown {
 /// `ready_frame` + GPU submission fence pass so neither in-flight nor
 /// pre-recorded dispatches read a torn or freed TLAS descriptor.
 struct PendingEnded {
-    handle: u64,
+    key: SlotKey,
     title: u64,
     gpu: u64,
     ready_frame: u64,
@@ -2017,7 +2026,9 @@ struct PendingEnded {
 /// and what it shows (`None`: a null view, made before [`Ready`]).
 #[derive(Default)]
 struct Slots {
-    by_handle: HashMap<u64, (u64, Option<Shown>)>,
+    by_handle: HashMap<u64, (u64, Option<Shown>, u64)>,
+    // A handle, title address and GPU address can all be reused.
+    serial: u64,
     /// By title address, the newest top level whose build has finished: what a slot shows.
     built: HashMap<u64, Shown>,
     /// Slots whose top level ended and are waiting for `REUSE_FRAMES` + GPU
@@ -2028,6 +2039,28 @@ struct Slots {
 
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Slots {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct SlotKey {
+    handle: u64,
+    serial: u64,
+}
+
+impl Slots {
+    fn replace(&mut self, handle: u64, title: u64, now: Option<Shown>) -> Option<Shown> {
+        self.serial = self.serial.wrapping_add(1);
+        self.by_handle.insert(handle, (title, now, self.serial)).and_then(|(_, old, _)| old)
+    }
+
+    fn remove(&mut self, handle: u64, expected: Option<u64>) -> Option<Shown> {
+        if let std::collections::hash_map::Entry::Occupied(slot) = self.by_handle.entry(handle)
+            && expected.is_none_or(|serial| serial == slot.get().2)
+        {
+            return slot.remove().1;
+        }
+        None
+    }
+}
 
 static HEAP_SLOTS: Mutex<Option<Slots>> = Mutex::new(None);
 /// Current number of entries in `Slots::pending_ended` (O(1) fast-path check).
@@ -2053,13 +2086,27 @@ static HEAP_SLOTS_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::Ato
 /// Title slot `handle` no longer holds a structure view: removes it from
 /// `HEAP_SLOTS.by_handle` and retires any `Shown` (and its `Arc<Holds>`) it kept.
 pub(crate) fn unshow(handle: u64) {
+    unshow_if(handle, None);
+}
+
+// Remaking the descriptor may call show or unshow. Never hold HEAP_SLOTS
+// across it. If the heap is gone, retire only the exact slot we inspected.
+fn remake_stale(key: SlotKey) {
+    if !crate::slotfree::waits(key.handle)
+        && !crate::descriptor::remake(key.handle, crate::descriptor::host::By::Write)
+    {
+        unshow_if(key.handle, Some(key.serial));
+    }
+}
+
+fn unshow_if(handle: u64, expected: Option<u64>) {
     if HEAP_SLOTS_COUNT.load(Ordering::Relaxed) == 0 {
         return;
     }
     let old = {
         let mut s = heap_slots();
         let Some(s) = s.as_mut() else { return };
-        let old = s.by_handle.remove(&handle).and_then(|(_, now)| now);
+        let old = s.remove(handle, expected);
         HEAP_SLOTS_COUNT.store(s.by_handle.len(), Ordering::Relaxed);
         old
     };
@@ -2079,7 +2126,7 @@ pub(crate) fn reclaim_ended() {
     }
     let frame = crate::frame::current();
     let (started, finished) = crate::host::submissions();
-    let to_remake: Vec<u64> = {
+    let to_remake: Vec<SlotKey> = {
         let mut s = heap_slots();
         let Some(s) = s.as_mut() else {
             PENDING_ENDED_COUNT.store(0, Ordering::Release);
@@ -2099,26 +2146,20 @@ pub(crate) fn reclaim_ended() {
                 break;
             }
             let p = s.pending_ended.pop_front().unwrap();
-            let still_ended = s
-                .by_handle
-                .get(&p.handle)
-                .is_some_and(|(t, now)| *t == p.title && now.as_ref().is_some_and(|n| n.gpu == p.gpu))
-                && s.built.get(&p.title).is_none_or(|b| b.gpu != p.gpu);
-            if still_ended {
-                ready.push(p.handle);
+            if let Some((title, Some(now), serial)) = s.by_handle.get(&p.key.handle)
+                && *serial == p.key.serial
+                && *title == p.title
+                && now.gpu == p.gpu
+                && s.built.get(&p.title).is_none_or(|b| b.gpu != p.gpu)
+            {
+                ready.push(p.key);
             }
         }
         PENDING_ENDED_COUNT.store(s.pending_ended.len(), Ordering::Release);
         ready
     };
-    for handle in to_remake {
-        // Keep descriptor and `Shown` together while `slotfree` holds the slot.
-        if crate::slotfree::waits(handle) {
-            continue;
-        }
-        if !crate::descriptor::remake(handle, crate::descriptor::host::By::Write) {
-            unshow(handle);
-        }
+    for key in to_remake {
+        remake_stale(key);
     }
 }
 
@@ -2161,18 +2202,18 @@ pub(crate) fn sweep() {
             if !dead.is_empty() {
                 // One pass over the shown slots and one over what waits, not
                 // one per dead top level.
-                let waiting: crate::host::FastSet<(u64, u64, u64)> =
-                    s.pending_ended.iter().filter(|p| dead.contains(&p.title)).map(|p| (p.handle, p.title, p.gpu)).collect();
-                let ended_slots: Vec<(u64, u64, u64)> = s
+                let waiting: crate::host::FastSet<SlotKey> =
+                    s.pending_ended.iter().filter(|p| dead.contains(&p.title)).map(|p| p.key).collect();
+                let ended_slots: Vec<(SlotKey, u64, u64)> = s
                     .by_handle
                     .iter()
-                    .filter_map(|(&h, (title, now))| {
-                        dead.contains(title).then(|| now.as_ref().map(|n| (h, *title, n.gpu))).flatten()
+                    .filter_map(|(&handle, (title, now, serial))| {
+                        let key = SlotKey { handle, serial: *serial };
+                        (dead.contains(title) && !waiting.contains(&key)).then_some((key, *title, now.as_ref()?.gpu))
                     })
-                    .filter(|e| !waiting.contains(e))
                     .collect();
-                for (handle, title, gpu) in ended_slots {
-                    s.pending_ended.push_back(PendingEnded { handle, title, gpu, ready_frame, stamp: 0 });
+                for (key, title, gpu) in ended_slots {
+                    s.pending_ended.push_back(PendingEnded { key, title, gpu, ready_frame, stamp: 0 });
                 }
             }
             PENDING_ENDED_COUNT.store(s.pending_ended.len(), Ordering::Release);
@@ -2184,22 +2225,13 @@ pub(crate) fn sweep() {
     }
     reclaim_ended();
     if HEAP_SLOTS_COUNT.load(Ordering::Relaxed) != 0 {
-        let entries: Vec<(u64, u64)> = heap_slots()
+        let entries: Vec<(SlotKey, u64)> = heap_slots()
             .as_ref()
-            .map(|s| s.by_handle.iter().map(|(&h, &(t, _))| (h, t)).collect())
+            .map(|s| s.by_handle.iter().map(|(&handle, &(title, _, serial))| (SlotKey { handle, serial }, title)).collect())
             .unwrap_or_default();
-        let stale: Vec<u64> = entries
-            .into_iter()
-            .filter(|&(h, t)| !crate::slotfree::waits(h) && crate::descriptor::structure_view_at(h) != Some(t))
-            .map(|(h, _)| h)
-            .collect();
-        for h in stale {
-            // Rewrite/null the host descriptor slot before retiring its `Shown`
-            // (`make_from` calls `rt::unshow(h)` once the slot no longer holds
-            // a structure view of `t`). If the descriptor heap itself is gone,
-            // retire and remove `Shown` directly.
-            if !crate::descriptor::remake(h, crate::descriptor::host::By::Write) {
-                unshow(h);
+        for (key, title) in entries {
+            if !crate::slotfree::waits(key.handle) && crate::descriptor::structure_view_at(key.handle) != Some(title) {
+                remake_stale(key);
             }
         }
     }
@@ -2232,7 +2264,9 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     });
     let Some(shown) = shown else {
         H[H_UNREADY].fetch_add(1, Ordering::Relaxed);
-        s.by_handle.insert(handle, (title, None));
+        if let Some(old) = s.replace(handle, title, None) {
+            crate::host::retire(old);
+        }
         HEAP_SLOTS_COUNT.store(s.by_handle.len(), Ordering::Relaxed);
         return None;
     };
@@ -2250,7 +2284,7 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     crate::shows::wrote(at, None, "as a structure's view");
     let resource = shown.resource.clone();
     // What it showed before goes once the submissions running now have finished.
-    if let Some((_, Some(old))) = s.by_handle.insert(handle, (title, Some(shown))) {
+    if let Some(old) = s.replace(handle, title, Some(shown)) {
         crate::host::retire(old);
     }
     HEAP_SLOTS_COUNT.store(s.by_handle.len(), Ordering::Relaxed);
@@ -2278,7 +2312,7 @@ fn shown_built(
             // (the bottom levels of before go once the submissions running now have finished;
             // a list that binds the slots keeps them too, `heap_structures`).
             let shown = s.built.get_mut(&dest).into_iter().chain(
-                s.by_handle.values_mut().filter(|(t, _)| *t == dest).filter_map(|(_, now)| now.as_mut()),
+                s.by_handle.values_mut().filter(|(t, _, _)| *t == dest).filter_map(|(_, now, _)| now.as_mut()),
             );
             for now in shown.filter(|n| n.gpu == gpu) {
                 if let Some(old) = std::mem::replace(&mut now.holds, holds.clone()) {
@@ -2308,7 +2342,7 @@ impl Drop for Remake {
     fn drop(&mut self) {
         let Some(shown) = self.shown.take() else { return };
         H[H_RUN].fetch_add(1, Ordering::Relaxed);
-        let handles: Vec<u64> = {
+        let handles: Vec<SlotKey> = {
             // Lock order matches `released` (`MAP`, then `HEAP_SLOTS`): do not
             // resurrect a top level in `s.built` if `ended` already removed it
             // while this build submission was in flight.
@@ -2327,8 +2361,8 @@ impl Drop for Remake {
             }
             s.by_handle
                 .iter()
-                .filter(|(_, (title, now))| *title == self.dest && now.as_ref().is_none_or(|n| n.gpu != gpu))
-                .map(|(&h, _)| h)
+                .filter(|(_, (title, now, _))| *title == self.dest && now.as_ref().is_none_or(|n| n.gpu != gpu))
+                .map(|(&handle, &(_, _, serial))| SlotKey { handle, serial })
                 .collect()
         };
         // Only a slot that still holds a view of this top level is remade to
@@ -2337,22 +2371,47 @@ impl Drop for Remake {
         // remade/nulled before its `Shown` is retired.
         let mut now = Vec::new();
         let mut stale = Vec::new();
-        for h in handles {
-            if crate::descriptor::structure_view_at(h) == Some(self.dest) {
-                now.push(h);
-            } else if !crate::slotfree::waits(h) {
-                stale.push(h);
+        for key in handles {
+            if crate::slotfree::waits(key.handle) {
+                continue;
+            }
+            if crate::descriptor::structure_view_at(key.handle) == Some(self.dest) {
+                now.push(key.handle);
+            } else {
+                stale.push(key);
             }
         }
-        for handle in stale {
-            if !crate::descriptor::remake(handle, crate::descriptor::host::By::Write) {
-                unshow(handle);
-            }
+        for key in stale {
+            remake_stale(key);
         }
         for handle in now {
             crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
         }
     }
+}
+
+/// Classifies snapshotted `(slot key, title, is_unmade)` heap slots into
+/// `stale` (descriptor no longer names `title` and not held by `slotfree`)
+/// and `unmade` (needs initial host descriptor creation; excludes handles
+/// already classified as `stale` so they are not remade twice).
+fn classify_heap_slots(
+    entries: &[(SlotKey, u64, bool)],
+    mut waits: impl FnMut(u64) -> bool,
+    mut view_at: impl FnMut(u64) -> Option<u64>,
+) -> (Vec<SlotKey>, Vec<u64>) {
+    let mut stale = Vec::new();
+    let mut unmade = Vec::new();
+    for &(key, t, is_unmade) in entries {
+        if waits(key.handle) {
+            continue;
+        }
+        if view_at(key.handle) != Some(t) {
+            stale.push(key);
+        } else if is_unmade {
+            unmade.push(key.handle);
+        }
+    }
+    (stale, unmade)
 }
 
 /// At a bind of a program that picks structures from the view heap (`shader_replace`, a
@@ -2366,49 +2425,61 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         return false;
     }
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
+    // Single `HEAP_SLOTS` lock on the common path (no stale or unmade slots):
+    // keep every shown slot now and snapshot `(slot key, title, is_unmade)` for
+    // outside-the-lock validation against title descriptor memory and `slotfree`.
+    let mut entries: Vec<(SlotKey, u64, bool)> = Vec::new();
+    let mut titles: BTreeSet<u64> = BTreeSet::new();
+    let mut shown = 0usize;
+    {
+        let s = heap_slots();
+        if let Some(s) = s.as_ref() {
+            entries.reserve(s.by_handle.len());
+            for (&handle, (title, now, serial)) in &s.by_handle {
+                entries.push((SlotKey { handle, serial: *serial }, *title, now.is_none()));
+                if let Some(now) = now {
+                    shown += 1;
+                    list.keep(&now.resource);
+                    keep_span(list, &now.span);
+                    if let Some(holds) = &now.holds {
+                        keep_holds(list, holds);
+                    }
+                }
+                titles.insert(*title);
+            }
+        }
+    }
     // A slot the title wrote with another view since is remade/nulled here,
     // except slots held back by `slotfree` (whose descriptor and `Shown` stay
     // coupled until `slotfree::send()` releases them).
-    let entries: Vec<(u64, u64)> = heap_slots()
-        .as_ref()
-        .map(|s| s.by_handle.iter().map(|(&h, &(t, _))| (h, t)).collect())
-        .unwrap_or_default();
-    let stale: Vec<u64> = entries
-        .iter()
-        .filter(|&&(h, t)| !crate::slotfree::waits(h) && crate::descriptor::structure_view_at(h) != Some(t))
-        .map(|&(h, _)| h)
-        .collect();
-    for handle in stale {
-        if !crate::descriptor::remake(handle, crate::descriptor::host::By::Write) {
-            unshow(handle);
+    let (stale, unmade) =
+        classify_heap_slots(&entries, crate::slotfree::waits, crate::descriptor::structure_view_at);
+    if !stale.is_empty() || !unmade.is_empty() {
+        for key in stale {
+            remake_stale(key);
         }
-    }
-    let unmade: Vec<u64> = {
-        let mut s = heap_slots();
-        let s = s.get_or_insert_with(Slots::default);
-        s.by_handle.iter().filter(|(_, (_, now))| now.is_none()).map(|(&h, _)| h).collect()
-    };
-    for handle in unmade {
-        crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
-    }
-    let mut titles: Vec<u64> = Vec::new();
-    let mut shown = 0usize;
-    if let Some(s) = heap_slots().as_ref() {
-        for (title, now) in s.by_handle.values() {
-            if let Some(now) = now {
-                shown += 1;
-                list.keep(&now.resource);
-                keep_span(list, &now.span);
-                if let Some(holds) = &now.holds {
-                    keep_holds(list, holds);
+        for handle in unmade {
+            crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
+        }
+        titles.clear();
+        shown = 0;
+        if let Some(s) = heap_slots().as_ref() {
+            for (title, now, _) in s.by_handle.values() {
+                if let Some(now) = now {
+                    shown += 1;
+                    list.keep(&now.resource);
+                    keep_span(list, &now.span);
+                    if let Some(holds) = &now.holds {
+                        keep_holds(list, holds);
+                    }
                 }
-            }
-            if !titles.contains(title) {
-                titles.push(*title);
+                titles.insert(*title);
             }
         }
     }
-    if let Some(m) = map().as_ref() {
+    if !titles.is_empty()
+        && let Some(m) = map().as_ref()
+    {
         for title in &titles {
             if let Some(s) = m.get(title).filter(|s| s.top) {
                 list.keep(&s.resource);
@@ -2442,7 +2513,7 @@ fn heap_counts() -> [u64; 7] {
         unsafe { r.empty.GetGPUVirtualAddress() }
     });
     if let Some(s) = heap_slots().as_ref() {
-        for (_, now) in s.by_handle.values() {
+        for (_, now, _) in s.by_handle.values() {
             match now {
                 Some(n) if Some(n.gpu) == empty_gpu => empty += 1,
                 Some(_) => host += 1,
@@ -2723,15 +2794,25 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     record(list, jobs, true);
 }
 
+// CopyRaytracingAccelerationStructure requires disjoint source and destination.
+// Compare differences so an address near u64::MAX cannot wrap the end.
+fn copy_overlaps(dest: u64, size: u64, source: u64, source_size: u64) -> bool {
+    if dest <= source { source - dest < size } else { dest - source < source_size }
+}
+
 /// In place of the DLL's `CopyRaytracingAccelerationStructure(list, dest, source, mode)`: a
-/// copy in the compacting mode (D3D12's, 1) of a source built with `ALLOW_COMPACTION` whose
-/// compacted size the card has written compacts the host structure to that size; any other
-/// copy is a clone, counted by why. The copy is made at its destination, in its block, when
-/// its size fits the range the title gave it ([`placed`]).
+/// copy in the compacting mode (D3D12's, 1) of a source built with `ALLOW_COMPACTION`, not kept
+/// whole ([`kept_whole`]), whose compacted size the card has written compacts the host
+/// structure to that size; any other copy is a clone, counted by why. The copy is made at its
+/// destination, in its block, when its size fits the range the title gave it ([`placed`]).
 pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     let Some(ready) = ready() else { return };
     const COMPACT: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT.0 as u32;
     C[C_CALL_COPIES].fetch_add(1, Ordering::Relaxed);
+    // Even placement failure would retire the source on a self-copy.
+    if dest == source {
+        return;
+    }
     if mode != COMPACT && mode != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE.0 as u32 {
         C[C_COPY_OTHER_MODE].fetch_add(1, Ordering::Relaxed);
         static SAID: Mutex<Vec<u32>> = Mutex::new(Vec::new());
@@ -2744,13 +2825,18 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             );
         }
     }
-    // The compacted size when this copy compacts, read once (the card writes it), and the
+    // The compacted size when this copy compacts, rechecked before recording, and the
     // bytes the copy needs: the map is not held over the title's arena entries ([`placed`]).
     let sized = map().as_ref().and_then(|m| m.get(&source)).map(|from| {
         let compact = (mode == COMPACT)
             .then(|| {
                 if !from.compactable {
                     C[C_COMPACT_UNFLAGGED].fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+                // (its compacted size was answered as its full size)
+                if keeps_whole(from.updatable) {
+                    C[C_COMPACT_WHOLE].fetch_add(1, Ordering::Relaxed);
                     return None;
                 }
                 let n = from.compacted_size();
@@ -2779,6 +2865,25 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             gone(m, dest);
             return;
         };
+        // The source may have been replaced while placing the destination.
+        // Never submit an overlapping copy or compact into an undersized span.
+        if copy_overlaps(dest, size, from.gpu, from.size) {
+            gone(m, dest);
+            return;
+        }
+        if compact.is_some()
+            && (!from.compactable || keeps_whole(from.updatable) || from.compacted_size().is_none_or(|n| n > size))
+        {
+            gone(m, dest);
+            return;
+        }
+        // (rebuilt larger since its size was read: the destination was placed for the size
+        // before, which a clone of it would overrun)
+        if compact.is_none() && from.size > size {
+            C[C_LARGER].fetch_add(1, Ordering::Relaxed);
+            gone(m, dest);
+            return;
+        }
         let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
         // A compacted structure takes updates as its source did (D3D12 keeps in it what an
         // update needs while ALLOW_UPDATE is set, and an update's output needs its input's
@@ -3630,6 +3735,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // The builds.
     let mut descs = Vec::new();
+    // Beside each of `descs`: its compacted size was written by the CPU, no query is attached.
+    let mut sized_here: Vec<bool> = Vec::new();
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
     // offset in it, for a rehydrate).
     let mut scratch_at: Vec<Result<u64, u64>> = Vec::new();
@@ -3783,6 +3890,21 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 (p.clone(), slots - 1)
             });
             let at = slot.as_ref().map(|s| s.1);
+            // One kept whole ([`kept_whole`]), built in full or updated: its compacted size is
+            // its full size (the structure's own: a slab range's rounded length, or for an
+            // update the size it keeps), written here and not asked of the card, so the title
+            // sizes its compaction copy's destination to that and the copy, a clone of that
+            // size, fits it ([`placed`]).
+            let whole = slot.is_some() && keeps_whole(flags & ALLOW_UPDATE != 0);
+            if let (true, Some((p, s))) = (whole, &slot) {
+                // SAFETY: the mapping of the call's post-build buffer, a qword a compactable
+                // build; no query writes this one, and the structure is not in the map (where
+                // a compaction copy reads it) before `put` below.
+                unsafe {
+                    std::ptr::write_volatile(p.data.cast::<u64>().add(*s as usize), size)
+                };
+            }
+            sized_here.push(whole);
             if job.top {
                 tops.push((job.dest, resource.clone(), gpu, span.clone(), holds.clone()));
             }
@@ -3791,8 +3913,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             if updating && m.get(&job.dest).is_some_and(Structure::resized) {
                 C[C_UPDATE_RESIZED].fetch_add(1, Ordering::Relaxed);
             }
-            let (compacted, updated) =
-                if updating { (m.get(&job.dest).and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
+            // (one kept whole holds none: no compaction copy reads its size, and the call's
+            // buffer is not held past the call by a structure that lives on)
+            let (compacted, updated) = if whole {
+                (None, None)
+            } else if updating {
+                (m.get(&job.dest).and_then(|s| s.compacted.clone()), slot)
+            } else {
+                (slot, None)
+            };
             put(
                 m,
                 job.dest,
@@ -3803,7 +3932,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     lease,
                     span,
                     top: job.top,
-                    updatable: flags & 0x1 != 0,
+                    updatable: flags & ALLOW_UPDATE != 0,
                     holds,
                     range,
                     ranges,
@@ -3910,18 +4039,22 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         write_copies(&ready.copies, l, &jobs, &writes);
         passes = true;
     }
+    if barrier_after_copies(!writes.is_empty()) {
+        // SAFETY: an open list.
+        unsafe { crate::barriers::resource_barrier_host(l, &[uav_barrier()]) };
+    }
     crate::cardzones::own(l, "layer: ray-tracing structure builds");
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
     // them; the geometry descriptions live through the calls.
     unsafe {
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
-        for ((desc, _, slot), at) in descs.iter_mut().zip(&scratch_at) {
+        for (((desc, _, slot), at), &here) in descs.iter_mut().zip(&scratch_at).zip(&sized_here) {
             desc.ScratchAccelerationStructureData = match *at {
                 Ok(title) => title,
                 Err(offset) => base + offset,
             };
-            let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+            let info = slot.filter(|_| !here).map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: post_gpu + 8 * u64::from(s),
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
@@ -3942,6 +4075,87 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
 
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
 const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
+
+/// D3D12's (and the title's build descriptions') `ALLOW_UPDATE` build flag.
+const ALLOW_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+
+/// NVIDIA's PCI vendor id (DXGI's `VendorId`).
+const NVIDIA_VENDOR: u32 = 0x10de;
+
+/// Whether a structure is kept whole: on an NVIDIA card under Wine, one built with
+/// `ALLOW_UPDATE`. Its compacted size is answered as its full size (written by the CPU, no
+/// post-build query, for its full build and its updates alike) and a compaction copy of it is
+/// a clone, so no compacted structure is ever updated in place. D3D12 allows such updates, but
+/// on NVIDIA under vkd3d-proton they fault (Xid 13 / 109 with reads of never-bound addresses,
+/// #2426) once the title updates its compacted skinned structures every frame; other vendors
+/// keep the memory compaction saves until the fault is shown there.
+fn kept_whole(updatable: bool, wine: bool, nvidia: bool) -> bool {
+    updatable && wine && nvidia
+}
+
+/// [`kept_whole`] on this host; said once. `LARP_RT_KEEP_WHOLE=0` turns it off (structures
+/// that take updates are compacted as on other hosts), for an A/B.
+fn keeps_whole(updatable: bool) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    static SAID: AtomicBool = AtomicBool::new(false);
+    let on = *ON.get_or_init(|| wine_nvidia() && !switched_off("LARP_RT_KEEP_WHOLE"));
+    let whole = kept_whole(updatable, on, on);
+    if whole && !SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!("host ray tracing: NVIDIA under Wine, structures that take updates are not compacted (#2426)");
+    }
+    whole
+}
+
+/// An NVIDIA adapter under Wine (vkd3d-proton): where the workarounds for its ray-tracing
+/// hangs apply ([`keeps_whole`], [`barrier_after_copies`]).
+fn wine_nvidia() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if !crate::host::on_wine() {
+            return false;
+        }
+        let Some(adapter) = host().and_then(|h| h.adapter_info()) else {
+            tracing::warn!(
+                "host ray tracing: the host adapter is not known; the NVIDIA-under-Wine workarounds \
+                 (LARP_RT_KEEP_WHOLE, LARP_RT_COPY_BARRIER) are off"
+            );
+            return false;
+        };
+        adapter.vendor_id == NVIDIA_VENDOR
+    })
+}
+
+/// Whether the workaround switch `name` is set to `0` (said once, when it is).
+fn switched_off(name: &str) -> bool {
+    let off = std::env::var(name).is_ok_and(|v| v.trim() == "0");
+    if off {
+        tracing::info!("host ray tracing: {name}=0, its NVIDIA-under-Wine workaround is off");
+    }
+    off
+}
+
+/// Whether a UAV barrier goes between the copies of the positions and the first build of a
+/// call: on an NVIDIA adapter under Wine, unless `LARP_RT_COPY_BARRIER=0`. D3D12 asks for none
+/// (the copies write only the positions' pool, which no build reads or writes), but there an
+/// acceleration-structure build that starts while those dispatches still run hung the card
+/// (Xid 109 CTX SWITCH TIMEOUT) and one barrier between them stopped it.
+fn barrier_after_copies(copied: bool) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = copy_barrier(wine_nvidia(), || switched_off("LARP_RT_COPY_BARRIER"));
+        if on {
+            tracing::info!("host ray tracing: NVIDIA under Wine, a barrier between the positions copies and the builds");
+        }
+        on
+    });
+    copied && on
+}
+
+/// [`barrier_after_copies`]'s switch: on an NVIDIA adapter under Wine, unless switched off
+/// (`off` is asked only there).
+fn copy_barrier(wine_nvidia: bool, off: impl FnOnce() -> bool) -> bool {
+    wine_nvidia && !off()
+}
 
 /// A [`PostBuild`] of `qwords` qwords, zeroed; `None` (counted: no buffer) when it cannot be
 /// made, and then the call's structures have no compacted size.
@@ -5431,8 +5645,9 @@ pub(crate) fn report(frames: f64) {
             "  host ray tracing, the title's calls per frame: builds {:.2}, rehydrates {:.2}, copies {:.2}; \
              compaction copies {:.2} \
              ({:.2} MB compacted to {:.2} MB over these frames), compaction copies made as clones: source without \
-             ALLOW_COMPACTION {:.2}, its compacted size not read back yet {:.2}; updates of a structure whose update \
-             before left another compacted size than its build's {:.2} (taken to be 0); copies of another mode {:.2}; the \
+             ALLOW_COMPACTION {:.2}, its compacted size not read back yet {:.2}, source kept whole (NVIDIA, Wine) \
+             {:.2}; updates of a structure whose update before left another compacted size than its build's {:.2} \
+             (taken to be 0); copies of another mode {:.2}; the \
              title's asks for a compacted size {:.2}, given (copied into its readback) {:.2}, not given: structure \
              without ALLOW_COMPACTION {:.2}, no post-build buffer {:.2}, destination with no copy the title reads \
              {:.2}, the rest (no host structure built) {:.2}; asks of another type {:.2}; dispatches of programs \
@@ -5445,6 +5660,7 @@ pub(crate) fn report(frames: f64) {
             mb(C_COMPACTED_TO),
             per(C_COMPACT_UNFLAGGED),
             per(C_COMPACT_UNREAD),
+            per(C_COMPACT_WHOLE),
             per(C_UPDATE_RESIZED),
             per(C_COPY_OTHER_MODE),
             per(C_POST_ASKED),
@@ -5837,5 +6053,91 @@ mod live_parts_tests {
         assert_eq!(leases, [10]);
         assert_eq!(spans, [20]);
         assert_eq!(ranges, [30, 40]);
+    }
+
+    #[test]
+    fn stale_cleanup_cannot_remove_a_replacement_at_the_same_handle_and_address() {
+        let mut slots = super::Slots::default();
+        slots.replace(1, 42, None);
+        let before = slots.serial;
+        slots.replace(1, 42, None);
+        slots.remove(1, Some(before));
+        assert!(slots.by_handle.contains_key(&1));
+        slots.remove(1, Some(slots.serial));
+        assert!(slots.by_handle.is_empty());
+    }
+
+    #[test]
+    fn classify_heap_slots_detects_stale_unmade_and_slotfree_holds() {
+        let key = |handle| super::SlotKey { handle, serial: 1 };
+        let entries = [
+            // Steady-state matching slot.
+            (key(0x100), 0xA000, false),
+            // Title overwrote descriptor memory to another view (not held by slotfree).
+            (key(0x120), 0xA000, false),
+            // Freed slot still held back by slotfree: must stay coupled (not stale).
+            (key(0x140), 0xB000, false),
+            // Unmade slot still naming its top level: needs initial remake.
+            (key(0x160), 0xC000, true),
+            // Unmade slot overwritten by title before remake: stale only (not double-remade).
+            (key(0x180), 0xD000, true),
+        ];
+        let mut waiting = true;
+        let view_at = |h| match h {
+            0x100 => Some(0xA000),
+            0x120 => Some(0x9999),
+            0x140 => None,
+            0x160 => Some(0xC000),
+            0x180 => None,
+            _ => None,
+        };
+        let (stale, unmade) = super::classify_heap_slots(&entries, |h| h == 0x140 && waiting, view_at);
+        assert_eq!(stale, [key(0x120), key(0x180)]);
+        assert_eq!(unmade, [0x160]);
+
+        // Once `slotfree::send()` releases 0x140, the next validation detects it as stale.
+        waiting = false;
+        let (stale, unmade) = super::classify_heap_slots(&entries, |h| h == 0x140 && waiting, view_at);
+        assert_eq!(stale, [key(0x120), key(0x140), key(0x180)]);
+        assert_eq!(unmade, [0x160]);
+    }
+}
+
+#[cfg(test)]
+mod kept_whole_tests {
+    use super::kept_whole;
+
+    #[test]
+    fn copies_need_disjoint_ranges() {
+        use super::copy_overlaps;
+        assert!(copy_overlaps(100, 1, 100, 2));
+        assert!(copy_overlaps(100, 20, 119, 30));
+        assert!(copy_overlaps(119, 20, 100, 30));
+        assert!(!copy_overlaps(100, 20, 120, 30));
+        assert!(!copy_overlaps(130, 20, 100, 30));
+        assert!(copy_overlaps(u64::MAX - 2, 2, u64::MAX - 1, 1));
+    }
+
+    #[test]
+    fn on_nvidia_under_wine_a_structure_that_takes_updates_is_kept_whole() {
+        assert!(kept_whole(true, true, true));
+    }
+
+    #[test]
+    fn the_copy_barrier_is_on_only_for_nvidia_under_wine_unless_switched_off() {
+        use super::copy_barrier;
+        assert!(copy_barrier(true, || false));
+        assert!(!copy_barrier(true, || true));
+        assert!(!copy_barrier(false, || false));
+        // (the switch is not read off NVIDIA under Wine)
+        assert!(!copy_barrier(false, || panic!("asked")));
+    }
+
+    #[test]
+    fn static_structures_native_windows_and_other_vendors_keep_compaction() {
+        assert!(!kept_whole(false, true, true));
+        assert!(!kept_whole(true, false, true));
+        assert!(!kept_whole(true, true, false));
+        assert!(!kept_whole(false, false, false));
     }
 }

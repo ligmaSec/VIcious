@@ -14,6 +14,12 @@ These extensions apply to the Linux launcher, not an external Windows launcher.
 Wine, copy runtime DLLs, request GameMode, validate GPU execution, or run the game.
 Missing game/Proton paths are checked by normal startup, after configuration.
 
+To prepare pipelines without starting the title, use `./start.sh warm --from-game`
+for compute discovery plus recorded state or `./start.sh warm` for recorded state alone.
+Place launcher options before `warm`. The optional `--jobs N` and `--limit N`
+follow it. Close any running session using the same cache first. See
+[offline pipeline preparation](OPTIONS.md#offline-pipeline-preparation).
+
 Priority: command-line arguments (such as `--game-dir`) > inherited environment >
 INI > defaults. For example `GAMEMODE=1 ./start.sh` overrides `gamemode=0`.
 `FRAME_RATE` and the legacy `LARP_FRAME_RATE` environment alias remain supported.
@@ -44,6 +50,7 @@ contains a comment marker.
 | `licenses` | Offline add-on licences by name: `ultimate` (Ultimate Edition Upgrade, `9PN4LLBR8RCH`) and `vice_city` (Vintage Vice City Pack, `9PLVSSH8849X`), comma-separated; empty or `none` = none. These are allowlist entries, not real entitlement checks. |
 | `owned_durables` | Raw Xbox Store durable IDs, comma-separated; added to `licenses`. Empty or `none` = none. |
 | `intro` | `0` skips the intro; `1` plays it. |
+| `show_all_vendor_features` | `0` by default: the F10 menu lists DLSS upscaling, DLSS frame generation and Reflex only on an NVIDIA card, and a saved value for one of them goes to its default on another maker's card (one line in the log). `1` lists and uses every maker's features on any card. Same as `SHOW_ALL_VENDOR_FEATURES=1` or `LARP_SHOW_ALL_VENDOR_FEATURES=1`. |
 | `gamemode` / `gamemoderun` | `0` by default; `1` wraps Wine in `gamemoderun`. |
 | `mangohud` | `0` by default; `1` wraps Wine in `mangohud`. |
 | `gamescope` | `0` by default; `1` runs the game in a fullscreen [gamescope](https://github.com/ValveSoftware/gamescope) window (`-S fit -f`), which keeps the picture's shape: black bars at the sides on a wider monitor (pillarbox), at the top and bottom on a taller one. `--gamescope` / `--no-gamescope` override it for one launch. |
@@ -55,6 +62,7 @@ contains a comment marker.
 | `mesa_icd` | Alias for `VK_DRIVER_FILES`; selects an installed Vulkan ICD. |
 | `vkd3d_dir` | Folder with x64 `d3d12.dll` and `d3d12core.dll`; default project `vkd3d-proton/`. `proton` explicitly selects the runner's stock DLLs. With `VKD3D_STRIX_HALO_UMA=1` and no other folder chosen, `vkd3d-proton-strix-halo/`. |
 | `fsr_path` | Alias for `LARP_FSR_PATH`; folder of `amd_fidelityfx_loader_dx12.dll`, `amd_fidelityfx_upscaler_dx12.dll` and `amd_fidelityfx_framegeneration_dx12.dll`; default `bin/fsr/` when present. A bare `./build.sh` offers to fetch these. |
+| `anr_path` | Alias for `LARP_ANR_PATH`; folder of Apex Neural Rendering's `nvngx_dlssg.dll` (the `dlssg` folder of `anr-fg-V.B20-addon.zip`, copied unchanged); default `bin/anr/dlssg/` when present. Installed by hand, never fetched; see the Linux guide. |
 | `fsr4_fg` | `1` turns on FSR 4 frame generation, like `--fsr4-fg` or `FSR4_FG=1`. |
 | `dlss_path` | Alias for `LARP_DLSS_PATH`; folder of the DLSS model `nvngx_dlss.dll`; default `bin/dlss/` when present. A bare `./build.sh` offers to fetch it. |
 | `streamline_dir` | Alias for `LARP_STREAMLINE_DIR`: the folder with NVIDIA Streamline's files, which DLSS frame generation needs; default `bin/streamline/` when present, else `streamline/` beside larp.exe. A bare `./build.sh` offers to fetch these. |
@@ -80,13 +88,13 @@ also need the distribution's 32-bit GameMode/MangoHud libraries.
 
 `./build.sh` asks before downloading the optional F10-menu files: AMD's
 FidelityFX SDK into `bin/fsr/`, NVIDIA's DLSS model into `bin/dlss/`, and
-NVIDIA Streamline into `bin/streamline/`. Each prompt names the licence that
+NVIDIA Streamline into `bin/streamline/` and Intel XeSS into `bin/xess/`. Each prompt names the licence that
 the download accepts. A declined licence is remembered in `deps/.licenses`;
 later builds skip that file with a note. `--reinstall` installs the files
 again, `--prompt-licenses` asks again after a decline, and the
-`FSR_ACCEPT_LICENSE`, `DLSS_ACCEPT_LICENSE` and `STREAMLINE_ACCEPT_LICENSE`
+`FSR_ACCEPT_LICENSE`, `DLSS_ACCEPT_LICENSE`, `STREAMLINE_ACCEPT_LICENSE` and `XESS_ACCEPT_LICENSE`
 environment variables answer without a prompt. `build.sh --deploy` copies the
-three folders beside `larp.exe`.
+installed runtimes beside `larp.exe`. XeSS deployment includes all three DLLs and both notices.
 
 ## Driver and runtime variables
 
@@ -110,7 +118,7 @@ The existing controller/DSP aliases are also accepted: `sony_pad`,
 `dualsense_rumble`, `haptics_gain_db`, `haptics_log`, `pad_effects_log`,
 `dualsense_icons`, `dualsense_icons_path`, `phone_photo_back`, `dsp_pass`,
 `dsp_pass_gain`, `dsp_pass_max_ir`, `dsp_phone`, `dsp_log`, `shader_opt`,
-`mesh_edge_flags`.
+`mesh_edge_flags`, `show_all_vendor_features`.
 
 Personal `options.ini` is ignored by Git. Keep changes to the launcher/parser
 in a separate commit when rebasing upstream. Do not copy a Linux launch script
@@ -193,7 +201,8 @@ layer performance panel at startup. F9 toggles it while playing.
 
 `LARP_VRAM_LOG` (alias `vram_log`) accepts a boolean and logs the card's
 memory to the play log: a `vram:` line of `key=value` figures every 10 seconds
-and the layer's memory by pool every 30 (`docs/OPTIONS.md`). For following VRAM
+and the layer's memory by pool every 30 (`docs/OPTIONS.md`). The `upscaler memory`
+lines also sample local and shared usage and submissions around renderer resets. For following VRAM
 growth over a long session; `grep 'vram:' logs/play-*.log` gives the samples.
 
 Any `LARP_*` variable in the environment reaches the title unless the same
@@ -201,22 +210,22 @@ option's short name is set to a non-empty value in the environment (`SONY_PAD`
 wins over `LARP_SONY_PAD`), or the launcher replaces it itself
 (`LARP_CACHE_DIR`, `LARP_DATA_DIR`, the path variables it converts to Windows
 form: `LARP_DLSS_PATH`, `LARP_STREAMLINE_DIR`, `LARP_FSR_PATH`,
-`LARP_SDL_PATH`, `LARP_BINDINGS`, `LARP_DUALSENSE_ICONS_PATH`, plus
+`LARP_ANR_PATH`, `LARP_SDL_PATH`, `LARP_BINDINGS`, `LARP_DUALSENSE_ICONS_PATH`, plus
 `LARP_DUALSENSE_ICONS`, `LARP_OWNED_DURABLES`, `LARP_FRAME_RATE` and the
 internal `LARP_RELAUNCHED_FROM` / `LARP_RELAUNCH_ARGS_FILE` /
 `LARP_RELAUNCH_CWD`). For example,
 `LARP_LOG=debug ./launch-linux.sh` sets the title's log filter. Unmanaged path
 variables (such as `LARP_AFTERMATH_PATH` or `LARP_INPUT_SCRIPT`) are passed
 verbatim and must already be Windows-usable paths. `SDL_PATH`, `FSR_PATH`,
-`DLSS_PATH` and `STREAMLINE_DIR` are read as Linux paths like their `LARP_*`
-names.
+`ANR_PATH`, `DLSS_PATH` and `STREAMLINE_DIR` are read as Linux paths like their
+`LARP_*` names.
 
 `options.ini` never overrides an inherited `LARP_*` variable. For the
 short-name options the launcher hands to the title as `LARP_<name>`
 (`shader_opt`, `mesh_edge_flags`, `sony_pad`, `dualsense_rumble`,
 `haptics_gain_db`, `haptics_log`, `pad_effects_log`, `dualsense_icons`,
 `dualsense_icons_path`, `phone_photo_back`, `dsp_pass`, `dsp_pass_gain`,
-`dsp_pass_max_ir`, `dsp_phone`, `dsp_log`), an inherited `LARP_<name>` counts
+`dsp_pass_max_ir`, `dsp_phone`, `dsp_log`, `show_all_vendor_features`), an inherited `LARP_<name>` counts
 as the environment setting the option: it wins over `options.ini` and is
 checked and normalized like the short name (`LARP_SONY_PAD=true` reaches the
 title as `1`; an invalid value stops the launch). An empty one counts as set,

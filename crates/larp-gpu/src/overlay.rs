@@ -5,16 +5,18 @@
 //! Drawn on the host side, at the output size, after the title's frame is
 //! copied into the swap chain's buffer.
 //!
-//! A panel is opaque. It is drawn into pixels on the processor once per
+//! A panel is drawn into pixels on the processor once per
 //! change of its content, into an upload buffer of its own, and each
 //! present while it shows copies that buffer into the back buffer
-//! (`CopyTextureRegion`), on either path a picture reaches the swap chain
+//! (`CopyTextureRegion`) or blends a translucent HUD background, on either path a picture reaches the swap chain
 //! by (`Host::present`, and frame generation's own presents). With none
 //! shown, the present reads one flag and nothing else is done; nothing runs
 //! on the recording threads.
 
+mod blend;
 pub mod boot;
 mod font;
+mod hud;
 pub mod perf;
 
 use std::sync::Mutex;
@@ -141,7 +143,7 @@ pub enum HudToken {
     Emblem,
     /// Vertically centered subtle dot separator between subsystems within a group.
     Dot { gap_before: u16 },
-    /// Monospace text token with `gap_before` logical pixels before it.
+    /// Tabular text token with `gap_before` logical pixels before it.
     Text { text: String, tone: Tone, gap_before: u16 },
     /// Compact framed pill badge (e.g. `XSX`, `SAM`, `No ReBAR`).
     Pill { text: String, fg: [u8; 3], bg: [u8; 3], border: [u8; 3], gap_before: u16 },
@@ -171,7 +173,7 @@ pub struct Badge {
 }
 
 /// What a row is, which sets its height and its background.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Band {
     Plain,
     /// The panel's title row (draws mini Event Horizon emblem and active tab pill).
@@ -196,17 +198,19 @@ pub enum Band {
     /// the right margin: each bar's height (255 the row's) and colour.
     /// Its spans are not drawn.
     Bars(Vec<(u8, Tone)>),
-    /// Frametime bar graph with a subtle dashed reference hairline (e.g. 16.6ms).
+    /// One peak per time bin, or consecutive min/max pairs when paired.
     Graph {
         bars: Vec<(u8, Tone)>,
-        /// Reference line height in `0..=255` from the baseline (None = hidden).
+        paired: bool,
         ref_line: Option<u8>,
-        ref_label: Option<&'static str>,
     },
-    /// A row of two lines' height whose first span is drawn at twice the
-    /// size (each of its characters takes two columns); the other spans
-    /// stand on its baseline. Optional top-right sub-span sits at the last span
-    /// when `sub_right` is true.
+    /// Discrete per-core utilization. Span columns are core slots (0..16).
+    Cores(Vec<(u8, Tone)>),
+    Section,
+    /// A device label followed by readings aligned to shared column ends.
+    Hardware,
+    Percentiles,
+    /// Large frame rate with output rate and frame time.
     Head,
     /// A thin bar across the row, `thick` pixels high before scaling.
     Meter { parts: Vec<(u16, [u8; 3])>, mark: Option<u16>, thick: u8 },
@@ -222,6 +226,10 @@ pub enum Band {
         left: (&'static str, String, [u8; 3]),
         right: Option<(&'static str, String, [u8; 3])>,
     },
+    /// Equal-height groups of rows, separated by two grid cells.
+    Columns(Vec<Panel>),
+    /// CPU/GPU busy fraction between the label and the right-aligned time.
+    Load { fraction: u8, tone: Tone, history: Vec<u8> },
     /// Proportional single-row Event Horizon horizontal HUD bar.
     HudBar {
         groups: Vec<HudGroup>,
@@ -503,9 +511,9 @@ const INSPECTOR_BORDER: [u8; 3] = [34, 22, 28];
 const FOOTER_BG: [u8; 3] = [9, 7, 10];
 const RULE: [u8; 3] = [33, 23, 30];
 const GRAPH_BG: [u8; 3] = [10, 10, 15];
-const GRAPH_REF: [u8; 3] = [165, 62, 74];
-const DIVIDER: [u8; 3] = [52, 36, 46];
-const DOT_SEP: [u8; 3] = [96, 86, 98];
+const CONSOLE_BG: [u8; 3] = [20, 12, 17];
+const SAM_BG: [u8; 3] = [14, 34, 22];
+const WARN_BG: [u8; 3] = [38, 28, 10];
 const SCROLL_TRACK: [u8; 3] = [22, 20, 26];
 const SCROLL_THUMB: [u8; 3] = [220, 56, 62];
 const TAB_ACTIVE_BG: [u8; 3] = [26, 12, 18];
@@ -613,8 +621,8 @@ fn hud_token_width(tok: &HudToken) -> u32 {
     match tok {
         HudToken::Emblem => 22,
         HudToken::Dot { gap_before } => u32::from(*gap_before) + 3,
-        HudToken::Text { text, gap_before, .. } => u32::from(*gap_before) + text.chars().count() as u32 * CELL_W,
-        HudToken::Pill { text, gap_before, .. } => u32::from(*gap_before) + text.chars().count() as u32 * CELL_W + 14,
+        HudToken::Text { text, gap_before, .. } => u32::from(*gap_before) + hud::slot(text),
+        HudToken::Pill { text, gap_before, .. } => u32::from(*gap_before) + hud::slot(text) + 14,
         HudToken::Spark { slots, gap_before, .. } => {
             u32::from(*gap_before) + (u32::from((*slots).clamp(16, 48)) * 3 + 5)
         }
@@ -645,14 +653,19 @@ pub(crate) fn hud_bar_natural_width(groups: &[HudGroup], right: &[HudToken]) -> 
 
 fn row_height(band: &Band, look: &Look) -> u32 {
     match band {
+        Band::Columns(parts) => parts.iter().map(|p| p.rows.iter().map(|r| row_height(&r.band,look)).sum()).max().unwrap_or(0),
+        Band::Load { .. } => look.row + 2,
+        Band::Section | Band::Percentiles => look.row + 6,
+        Band::Cores(_) => 3 * look.row,
         Band::Title => TITLE_H,
         Band::Rule => RULE_H,
-        Band::Bars(_) | Band::Graph { .. } | Band::Head => 2 * look.row,
+        Band::Graph { .. } => 4 * look.row,
+        Band::Bars(_) | Band::Head => 2 * look.row,
         Band::Meter { thick, .. } | Band::DualMeter { thick, .. } => u32::from(*thick) + 5,
         Band::HudBar { .. } => HUD_BAR_H,
         Band::Footer => look.row + 4,
         Band::PoolRow { .. } => look.row.saturating_sub(2).max(18),
-        Band::Plain | Band::Selected | Band::MenuRow { .. } | Band::Inspector { .. } => look.row,
+        Band::Hardware | Band::Plain | Band::Selected | Band::MenuRow { .. } | Band::Inspector { .. } => look.row,
     }
 }
 
@@ -765,6 +778,9 @@ fn draw_text_at(
 
 /// Draws `panel` as `look` has it.
 fn raster(panel: &Panel, look: Look) -> Picture {
+    if matches!(panel.rows.first().map(|r| &r.band), Some(Band::Head | Band::Columns(_) | Band::HudBar { .. })) {
+        return hud::raster(panel, look);
+    }
     let (w, h) = size(panel, &look);
     let px = |v: u32| look.px(v);
     let (width, height) = (px(w).max(1), px(h).max(1));
@@ -927,39 +943,6 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 y += rh;
                 continue;
             }
-            Band::Graph { bars, ref_line, ref_label } => {
-                let (left, right) = (look.margin, w - look.margin);
-                let base = y + rh - 1;
-                fill(&mut pixels, px(left), y0, px(right), y1, GRAPH_BG);
-                fill(&mut pixels, px(left), px(base), px(right), y1, RULE);
-                let shown = bars.len().min(((right - left) / 3) as usize);
-                let mut x = right - shown as u32 * 3;
-                for &(tall, tone_of) in &bars[bars.len() - shown..] {
-                    let bar = (u32::from(tall) * (rh - 3) / 255).max(u32::from(tall > 0));
-                    fill(&mut pixels, px(x), px(base - bar), px(x + 2), px(base), tone(tone_of));
-                    x += 3;
-                }
-                if let Some(rl) = *ref_line {
-                    let ry = px(base.saturating_sub(u32::from(rl) * (rh - 3) / 255));
-                    // Draw dashed reference hairline after bars so it stays clearly legible.
-                    let dash = px(4).max(3);
-                    let step = dash * 2;
-                    let mut rx = px(left);
-                    while rx < px(right) {
-                        fill(&mut pixels, rx, ry, (rx + dash).min(px(right)), ry + one, GRAPH_REF);
-                        rx += step;
-                    }
-                }
-                if let Some(label) = ref_label {
-                    let lw = label.chars().count() as u32 * CELL_W;
-                    let lx = right.saturating_sub(lw + 2);
-                    let ly = y + 2;
-                    fill(&mut pixels, px(lx.saturating_sub(2)), px(ly), px(right), px(ly + GLYPH_H), BACKGROUND);
-                    texts.push((lx, ly, right, 1, (*label).to_owned(), tone(Tone::Dim)));
-                }
-                y += rh;
-                continue;
-            }
             Band::Meter { parts, mark, thick } => {
                 let (left, right) = (px(look.margin), px(w - look.margin));
                 let (top_m, bottom_m) = (px(y + 2), px(y + 2 + u32::from(*thick)));
@@ -979,192 +962,20 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 y += rh;
                 continue;
             }
-            Band::DualMeter { parts, target, budget, thick } => {
-                let (left, right) = (px(look.margin), px(w - look.margin));
-                let (top_m, bottom_m) = (px(y + 2), px(y + 2 + u32::from(*thick)));
-                let bottom_m = bottom_m.max(top_m + 1);
-                fill(&mut pixels, left, top_m, right, bottom_m, RULE);
-                let along = |at: u64| left + (at * u64::from(right - left) / u64::from(u16::MAX)) as u32;
-                let mut at = 0u64;
-                for &(len, colour) in parts {
-                    let next = (at + u64::from(len)).min(u64::from(u16::MAX));
-                    fill(&mut pixels, along(at), top_m, along(next), bottom_m, colour);
-                    at = next;
-                }
-                if let Some(tgt) = target {
-                    let x = along(u64::from(*tgt)).min(right.saturating_sub(one));
-                    fill(&mut pixels, x, y0, x + one, y1, TARGET_MARK);
-                }
-                if let Some(bgt) = budget {
-                    let x = along(u64::from(*bgt)).min(right.saturating_sub(one));
-                    fill(&mut pixels, x, y0, x + one, y1, MARK);
-                }
-                y += rh;
-                continue;
-            }
-            Band::PoolRow { left: (lname, lval, lcol), right } => {
-                let half_w = (w - 2 * look.margin).saturating_sub(14) / 2;
-                let ty = y + rh.saturating_sub(GLYPH_H) / 2;
-                let sw = px(6).max(4);
-                let sy = (y0 + y1).saturating_sub(sw) / 2;
-                // Left cell
-                let lx = look.margin;
-                fill(&mut pixels, px(lx), sy, px(lx) + sw, sy + sw, *lcol);
-                let lval_w = lval.chars().count() as u32 * CELL_W;
-                let lval_x = lx + half_w.saturating_sub(lval_w);
-                texts.push((lx + 12, ty, lval_x.saturating_sub(4), 1, (*lname).to_owned(), tone(Tone::Text)));
-                texts.push((lval_x, ty, lx + half_w, 1, lval.clone(), tone(Tone::Dim)));
-                // Right cell
-                if let Some((rname, rval, rcol)) = right {
-                    let rx = look.margin + half_w + 14;
-                    fill(&mut pixels, px(rx), sy, px(rx) + sw, sy + sw, *rcol);
-                    let rval_w = rval.chars().count() as u32 * CELL_W;
-                    let rval_x = rx + half_w.saturating_sub(rval_w);
-                    texts.push((rx + 12, ty, rval_x.saturating_sub(4), 1, (*rname).to_owned(), tone(Tone::Text)));
-                    texts.push((rval_x, ty, rx + half_w, 1, rval.clone(), tone(Tone::Dim)));
-                }
-                y += rh;
-                continue;
-            }
-            Band::HudBar { groups, right } => {
-                // +1 optical vertical shift compensates for glyph descender space so capitals/digits align cleanly with pills & emblem.
-                let ty = y + rh.saturating_sub(GLYPH_H) / 2 + 1;
-                let div_y0 = px(y + 8);
-                let div_y1 = px(y + rh - 8);
-                let right_w: u32 = right.iter().map(hud_token_width).sum();
-                let right_limit = if right.is_empty() {
-                    w - look.margin
-                } else {
-                    w.saturating_sub(look.margin + right_w + 2 * HUD_GROUP_DIV_PAD + 1)
-                };
-
-                let mut draw_tok = |pixels: &mut [[u8; 3]], x_cur: &mut u32, max_x: u32, tok: &HudToken| {
-                    match tok {
-                        HudToken::Emblem => {
-                            let diam = (look.scale * 20.0).max(11.0);
-                            let cx = px(*x_cur + 11) as f32;
-                            let cy = (y0 + y1) as f32 * 0.5;
-                            draw_emblem(pixels, width, height, cx, cy, diam);
-                            *x_cur += 22;
-                        }
-                        HudToken::Dot { gap_before } => {
-                            *x_cur += u32::from(*gap_before);
-                            if *x_cur + 3 <= max_x {
-                                let d = px(3).max(2);
-                                let dx = px(*x_cur);
-                                let dy = (y0 + y1).saturating_sub(d) / 2;
-                                fill(pixels, dx, dy, dx + d, dy + d, DOT_SEP);
-                            }
-                            *x_cur += 3;
-                        }
-                        HudToken::Text { text, tone: t, gap_before } => {
-                            *x_cur += u32::from(*gap_before);
-                            if *x_cur < max_x {
-                                texts.push((*x_cur, ty, max_x, 1, text.clone(), tone(*t)));
-                            }
-                            *x_cur += text.chars().count() as u32 * CELL_W;
-                        }
-                        HudToken::Pill { text, fg, bg, border, gap_before } => {
-                            *x_cur += u32::from(*gap_before);
-                            let pw = text.chars().count() as u32 * CELL_W + 14;
-                            if *x_cur + pw <= max_x + 2 {
-                                let bx0 = px(*x_cur);
-                                let bx1 = px(*x_cur + pw);
-                                let by0 = px(y + 6);
-                                let by1 = px(y + rh - 6);
-                                fill(pixels, bx0, by0, bx1, by1, *bg);
-                                fill(pixels, bx0, by0, bx1, by0 + one, *border);
-                                fill(pixels, bx0, by1.saturating_sub(one), bx1, by1, *border);
-                                fill(pixels, bx0, by0, bx0 + one, by1, *border);
-                                fill(pixels, bx1.saturating_sub(one), by0, bx1, by1, *border);
-                                texts.push((*x_cur + 7, ty, *x_cur + pw, 1, text.clone(), *fg));
-                            }
-                            *x_cur += pw;
-                        }
-                        HudToken::Spark { bars, slots, ref_line, gap_before } => {
-                            *x_cur += u32::from(*gap_before);
-                            let slots = (*slots).clamp(16, 48) as usize;
-                            // Symmetric 2px inner padding on left & right: 2 + (slots*3 - 1) + 2 = slots*3 + 3 (+2 borders = slots*3 + 5).
-                            let sw = slots as u32 * 3 + 5;
-                            if *x_cur + sw <= max_x + 2 {
-                                let gx0 = px(*x_cur);
-                                let gx1 = px(*x_cur + sw);
-                                // Unified framed height matching Pill badges (y + 6 .. y + rh - 6).
-                                let gy0 = px(y + 6);
-                                let gy1 = px(y + rh - 6);
-                                fill(pixels, gx0, gy0, gx1, gy1, GRAPH_BG);
-                                fill(pixels, gx0, gy0, gx1, gy0 + one, RULE);
-                                fill(pixels, gx0, gy1.saturating_sub(one), gx1, gy1, RULE);
-                                fill(pixels, gx0, gy0, gx0 + one, gy1, RULE);
-                                fill(pixels, gx1.saturating_sub(one), gy0, gx1, gy1, RULE);
-                                let base = y + rh - 7;
-                                let top_s = y + 7;
-                                let sh = base.saturating_sub(top_s).max(6);
-                                let shown = bars.len().min(slots);
-                                let mut bx = *x_cur + sw - 2 - shown as u32 * 3;
-                                for &(tall, t) in &bars[bars.len() - shown..] {
-                                    let bh = (u32::from(tall) * sh / 255).max(u32::from(tall > 0));
-                                    fill(pixels, px(bx), px(base - bh), px(bx + 2), px(base), tone(t));
-                                    bx += 3;
-                                }
-                                // Draw dashed 16.6ms reference hairline AFTER bars so it stays visible across them.
-                                if let Some(rl) = *ref_line {
-                                    let ry = px(base.saturating_sub(u32::from(rl) * sh / 255));
-                                    let dash = px(3).max(2);
-                                    let step = dash * 2;
-                                    let mut rx = gx0 + one;
-                                    while rx < gx1.saturating_sub(one) {
-                                        fill(pixels, rx, ry, (rx + dash).min(gx1.saturating_sub(one)), ry + one, GRAPH_REF);
-                                        rx += step;
-                                    }
-                                }
-                            }
-                            *x_cur += sw;
-                        }
-                    }
-                };
-
-                let mut x = look.margin;
-                for (gi, g) in groups.iter().enumerate() {
-                    if gi > 0 {
-                        x += HUD_GROUP_DIV_PAD;
-                        if x < right_limit {
-                            fill(&mut pixels, px(x), div_y0, px(x) + one, div_y1, DIVIDER);
-                        }
-                        x += 1 + HUD_GROUP_DIV_PAD;
-                    }
-                    for tok in &g.tokens {
-                        draw_tok(&mut pixels, &mut x, right_limit, tok);
-                    }
-                }
-                if !right.is_empty() {
-                    let div_x = w.saturating_sub(look.margin + right_w + HUD_GROUP_DIV_PAD + 1);
-                    fill(&mut pixels, px(div_x), div_y0, px(div_x) + one, div_y1, DIVIDER);
-                    let mut rx = w.saturating_sub(look.margin + right_w);
-                    for tok in right {
-                        draw_tok(&mut pixels, &mut rx, w - look.margin, tok);
-                    }
-                }
-                y += rh;
-                continue;
-            }
-            Band::Plain | Band::Head => {}
+            Band::Plain => {}
+            // Performance bands are rendered together by hud::raster above.
+            Band::DualMeter { .. } | Band::PoolRow { .. } | Band::HudBar { .. }
+            | Band::Columns(_) | Band::Load { .. } | Band::Graph { .. } | Band::Head
+            | Band::Cores(_) | Band::Section | Band::Hardware | Band::Percentiles => {}
         }
 
-        // Standard grid text placement for Plain, Selected, MenuRow, Inspector, Footer, Head.
-        let head = row.band == Band::Head;
-        let first = y + rh.saturating_sub(GLYPH_H * if head { 2 } else { 1 }) / 2;
-        for (n, span) in row.spans.iter().enumerate() {
-            let (big, at) = match (head, n) {
-                (true, 0) => (2, first),
-                (true, _) => (1, first + 14),
-                (false, _) => (1, first),
-            };
+        let at = y + rh.saturating_sub(GLYPH_H) / 2;
+        for span in &row.spans {
             texts.push((
                 look.margin + u32::from(span.column) * CELL_W,
                 at,
                 max_grid_x,
-                big,
+                1,
                 span.text.clone(),
                 tone(span.tone),
             ));
@@ -1234,7 +1045,10 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
         }
     };
     let codes = if texel == Texel::Pq10 { crate::hdr::panel_codes() } else { [0; 256] };
-    let mut coloured = (u32::MAX, 0u32);
+    // Antialiasing reuses many colours on nonadjacent pixels. Keep exact
+    // RGB matches for this upload only, so a change of UI white takes
+    // effect on the next picture. The sentinel is outside 24-bit RGB.
+    let mut coloured = if texel == Texel::Pq10 { vec![(u32::MAX, 0u32); 1024] } else { Vec::new() };
     for y in 0..picture.height as usize {
         let row = &picture.pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
         // SAFETY: inside the caller's rows.
@@ -1262,10 +1076,11 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
                             code | code << 10 | code << 20 | 3 << 30
                         } else {
                             let key = u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16;
-                            if coloured.0 != key {
-                                coloured = (key, crate::hdr::panel_colour(r, g, b));
+                            let slot = &mut coloured[(key.wrapping_mul(0x9E37_79B9) >> 22) as usize];
+                            if slot.0 != key {
+                                *slot = (key, crate::hdr::panel_colour(r, g, b));
                             }
-                            coloured.1
+                            slot.1
                         };
                         out.add(4 * x).cast::<u32>().write_unaligned(v);
                     }
@@ -1312,6 +1127,7 @@ mod copy {
     struct Drawn {
         output: (u32, u32, i32, Texel, u32, u32),
         buffer: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+        backgrounds: super::blend::Backgrounds,
         number: u64,
         inset: u32,
         /// For `Place::Bar`, which edge its accent rail was drawn for.
@@ -1329,6 +1145,23 @@ mod copy {
         let stretch = if client_height > 0 { back_height as f32 / client_height as f32 } else { 1.0 };
         let user_mult = user_scale_eighths() as f32 / 8.0;
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * user_mult * 8.0).round() / 8.0).clamp(0.375, 4.0)
+    }
+
+    fn fit_card(base: f32, w: u32, h: u32, width: u32, available: u32) -> Option<Look> {
+        // Keep the usual eighth steps. For a tall Combined card on a
+        // small output, allow one final exact fit below the normal floor.
+        let fit = (width as f32 / (w + 2 * CORNER_INSET) as f32)
+            .min(available as f32 / (h + 2 * CORNER_INSET) as f32);
+        let cap = if fit < 0.375 { fit } else { (fit * 8.).floor() / 8. };
+        (cap >= 0.125).then(|| Look::corner(base.min(cap)))
+    }
+
+    #[test]
+    fn tall_card_fits_above_the_bar_at_minimum_resolution() {
+        let look = fit_card(0.75, 960, 909, 640, 360 - 24);
+        let look = look.expect("combined card");
+        assert!(look.px(909 + 2 * CORNER_INSET) <= 336);
+        assert!(look.px(960 + 2 * CORNER_INSET) <= 640);
     }
 
     static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
@@ -1355,11 +1188,13 @@ mod copy {
         super::perf::set_output_size(width, height);
         let texel = texel(format)?;
         // Draw Bar before Corner so `BAR_PIXEL_H` is fresh for corner clearance.
-        let order = [Place::Middle, Place::Top, Place::Bar, Place::Corner];
+        let order = [Place::Top, Place::Bar, Place::Corner, Place::Middle];
+        // One preference per present, even while the menu is being edited.
+        let fade = super::perf::fade();
         let buffers: Vec<ID3D12Resource> = order
             .into_iter()
             .filter(|&place| SLOTS[place as usize].shown.load(Ordering::Acquire))
-            .filter_map(|place| record_one(host, list, back, format, texel, width, height, place))
+            .filter_map(|place| record_one(host, list, back, format, texel, width, height, place, fade))
             .collect();
         let _ = PLACES;
         (!buffers.is_empty()).then_some(buffers)
@@ -1375,6 +1210,7 @@ mod copy {
         width: u32,
         height: u32,
         place: Place,
+        fade: u8,
     ) -> Option<ID3D12Resource> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let edge_top = bar_edge() == BarEdge::Top;
@@ -1386,6 +1222,7 @@ mod copy {
         let d = drawn.get_or_insert_with(|| Drawn {
             output,
             buffer: None,
+            backgrounds: Default::default(),
             number: 0,
             inset: 0,
             bar_top: edge_top,
@@ -1403,9 +1240,9 @@ mod copy {
                     Some(Band::HudBar { groups, right }) => hud_bar_natural_width(groups, right),
                     _ => 1200,
                 };
-                let avail_px = width.max(320);
+                let avail_px = width;
                 let fit_s = ((avail_px as f32) / (nat_w.max(1) as f32)).min(base_s);
-                let s = fit_s.clamp(0.375, 4.0);
+                let s = fit_s.clamp(0.125, 4.0);
                 let look = Look::bar(s, edge_top);
                 let (_, h) = size(panel, &look);
                 (look.px(h) <= height).then_some(look)
@@ -1419,18 +1256,13 @@ mod copy {
                     let stretch = if client_height > 0 { height as f32 / client_height as f32 } else { 1.0 };
                     ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
                 };
-                let mut s = base;
-                loop {
-                    let look = Look::corner(s);
-                    let (w, h) = size(panel, &look);
-                    if look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height {
-                        return Some(look);
-                    }
-                    if s <= 0.375 {
-                        return None;
-                    }
-                    s = (s - 0.125).max(0.375);
-                }
+                let clearance = if place == Place::Corner {
+                    BAR_PIXEL_H.load(Ordering::Acquire) + 8
+                } else {
+                    0
+                };
+                let (w, h) = size(panel, &Look::corner(base));
+                fit_card(base, w, h, width, height.saturating_sub(clearance))
             }
         };
         if let Some((number, picture, look)) = picture(place, d.number, look_of) {
@@ -1450,6 +1282,7 @@ mod copy {
             // SAFETY: the new buffer, mapped, is `pitch` bytes a row for the
             // picture's rows, and nothing reads it yet.
             unsafe { encode(&picture, texel, data, pitch as usize) };
+            d.backgrounds = super::blend::backgrounds(texel);
             d.buffer = Some((resource, footprint));
             d.number = number;
             d.bar_top = edge_top;
@@ -1515,6 +1348,12 @@ mod copy {
             },
             Place::Top => ((width - f.Width) / 2, if bar_h > 0 && edge_top { bar_h + gap } else { inset }),
         };
+        if matches!(place, Place::Bar | Place::Corner) && fade > 0
+            && super::blend::record(host, list, back, buffer, &f, x, y, texel, d.backgrounds, fade,
+                if place == Place::Corner { inset } else { 0 })
+        {
+            return Some(buffer.clone());
+        }
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(buffer) },

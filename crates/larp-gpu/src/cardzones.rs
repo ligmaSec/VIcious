@@ -940,8 +940,8 @@ const DRAWS: &str = "draws: ";
 
 /// What a pipeline's work goes under: its programs, each by [`program`]
 /// and joined by " + ". Made once per pipeline and kept.
-pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, str> {
-    Cow::Borrowed(p.card_name.get_or_init(|| {
+pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline, second: bool) -> Cow<'static, str> {
+    Cow::Borrowed(p.card_name[usize::from(second)].get_or_init(|| {
         let programs: Vec<Cow<'static, str>> = p.stages.iter().map(|s| program(s.shader.stage, &s.shader.hash)).collect();
         let text = match (p.compute, programs.is_empty()) {
             (true, true) => "dispatches".to_owned(),
@@ -949,6 +949,7 @@ pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, 
             (false, true) => "draws".to_owned(),
             (false, false) => format!("{DRAWS}{}", programs.join(" + ")),
         };
+        let text = if second || p.is_alt { text + " [B]" } else { text };
         Box::leak(text.into_boxed_str())
     }))
 }

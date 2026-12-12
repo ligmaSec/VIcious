@@ -54,16 +54,21 @@ pub const SOURCES: &str = env!("LARP_SHADER_SOURCES");
 pub const SOURCE_FILES: &str = env!("LARP_SHADER_SOURCE_FILES");
 
 /// The switches the translation of a shader reads (`LARP_...`): part of
-/// what a kept translation was made with.
+/// what a kept translation was made with. (For `LARP_MESH_COUNTS`, each
+/// mesh program's own key takes whether it is exact, `emit::rules_for`.)
 pub const SWITCHES: &[&str] = &[
     "LARP_HEAP_FIRST_LANE",
     "LARP_HEAP_NONUNIFORM",
+    "LARP_LDS_ONE_THREAD",
     "LARP_LOOP_REPORT",
     "LARP_MESH_COUNTS",
     "LARP_MESH_EDGE_FLAGS",
+    "LARP_NATIVE_F16",
+    "LARP_PACKED_HALVES",
     "LARP_RCP_ROUNDED",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
+    "LARP_WAVE_PARTS",
 ];
 
 #[cfg(test)]
@@ -86,7 +91,11 @@ mod src_hash_tests {
                 if name != "src/emit/by_hash" {
                     keyed(root, &rel, out);
                 }
-            } else if name.ends_with(".rs") && name != "src/emit/sites/table.rs" && name != "src/emit/buffer_tests.rs" {
+            } else if name.ends_with(".rs")
+                && name != "src/emit/sites/table.rs"
+                && name != "src/emit/buffer_tests.rs"
+                && name != "src/emit/constant_tests.rs"
+            {
                 out.push(rel);
             }
         }

@@ -17,6 +17,8 @@
 
 mod submitzones;
 pub mod framewaits;
+mod hitch;
+pub mod phases;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
@@ -49,6 +51,11 @@ mod shows;
 #[cfg(feature = "diagnostics")]
 pub mod tableslots;
 pub mod bvh;
+/// Apex Neural Rendering's frame generation, through its own D3D12 provider.
+mod anrfg;
+/// Intel XeSS frame generation, through its SDK's own swap chain.
+mod xefg;
+pub mod xess;
 pub mod dlss;
 pub mod dlssfg;
 pub mod ffx;
@@ -75,6 +82,7 @@ mod fillclose;
 mod formatviews;
 mod halves;
 pub mod hdr;
+pub mod vignette;
 mod host;
 mod indirect;
 pub mod list;
@@ -122,6 +130,7 @@ pub mod streamed;
 pub mod tablefill;
 mod vmcalls;
 mod watch;
+pub mod vendor;
 pub mod wcheap;
 pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
@@ -129,6 +138,7 @@ mod writers;
 
 pub use host::{alt_enter, build_name, name_build, on_every_report, on_failure, on_frame_thread, on_report};
 pub use hostmem::title_wc_heap;
+pub use larp_shader::emit::set_reflection_stability;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,

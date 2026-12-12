@@ -4,7 +4,7 @@
 //! `#[cfg(test)]` items, but the data files of the rules by hash
 //! (`emit/by_hash/*.rs` and `emit/sites/table.rs`), which each program's
 //! key takes what applies to it of (`emit::rules_for`), and
-//! `emit/buffer_tests.rs` (tests only). With no
+//! `emit/buffer_tests.rs` and `emit/constant_tests.rs` (tests only). With no
 //! `rerun-if-changed` line this runs again whenever a file of the package
 //! changes.
 
@@ -28,7 +28,9 @@ fn sources(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
             if name != "src/emit/by_hash" {
                 sources(root, &rel, out);
             }
-        } else if name.ends_with(".rs") && name != "src/emit/sites/table.rs" && name != "src/emit/buffer_tests.rs" {
+        } else if name.ends_with(".rs") && name != "src/emit/sites/table.rs" && name != "src/emit/buffer_tests.rs"
+            && name != "src/emit/constant_tests.rs"
+        {
             out.push(rel);
         }
     }

@@ -27,4 +27,47 @@ class DxcTests(unittest.TestCase):
     def test_broken_compiler_is_rejected(self):self.assertNotEqual(self.run_check(code=1),0)
     def test_incomplete_install_is_rejected(self):self.assertNotEqual(self.run_check(library=False),0)
     def test_non_executable_compiler_is_rejected(self):self.assertNotEqual(self.run_check(executable=False),0)
+
+class PrecompiledTests(unittest.TestCase):
+    def test_only_current_replacements_can_build_without_dxc(self):
+        script = (ROOT / 'build.sh').read_text()
+        block = script[script.index('stale_replacement() {'):script.index("# The F10 menu's optional run-time pieces")]
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            out = root / 'target/shader-replace'
+            sources = root / 'shaders/replace'
+            hdr = root / 'crates/larp-gpu/src/hdr/renodx'
+            for directory in (out, sources, hdr):
+                directory.mkdir(parents=True)
+            source = sources / '1234567890abcdef.compute.hlsl'
+            replacement = out / '1234567890abcdef.compute.dxil'
+            def write(path, stamp):
+                path.write_bytes(b'fixture')
+                os.utime(path, (stamp, stamp))
+            def check(fails):
+                code = """
+dxc_usable() { return 1; }
+fetch_dxc() { return 1; }
+command() { return 1; }
+""" + block
+                env = {'HERE': folder, 'SHADER_OUT': str(out), 'DXC_FETCH': '0', 'PATH': os.environ['PATH']}
+                result = subprocess.run(['bash', '-euo', 'pipefail', '-c', code], env=env, text=True, capture_output=True)
+                self.assertEqual(result.returncode, int(fails), result.stderr)
+                self.assertIn('DXC_FETCH=0', result.stderr)
+                self.assertIn('DXC=/path/to/dxc' if fails else 'Building without HDR', result.stderr)
+            write(source, 100)
+            check(True)
+            write(replacement, 200)
+            check(False)
+            write(source, 300)
+            check(True)
+            write(replacement, 400)
+            write(root / 'shaders/shared.hlsli', 500)
+            check(True)
+            write(replacement, 600)
+            write(hdr / 'shared.hlsl', 700)
+            check(True)
+            write(replacement, 800)
+            check(False)
+
 if __name__=='__main__':unittest.main()

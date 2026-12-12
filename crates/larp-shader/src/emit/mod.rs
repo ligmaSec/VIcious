@@ -101,8 +101,11 @@ mod bitcode;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
 mod buffer_tests;
+/// Tables' constant views as constant buffers.
+#[cfg(test)]
+mod constant_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, rules_for};
+pub use by_hash::{code_key, rules_for, set_reflection_stability};
 pub mod sites;
 mod container;
 mod counted;
@@ -125,14 +128,14 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use sampler::StaticSampler;
 pub use lower::{
     heap_first_lane, heap_nonuniform_programs, host_min_wave, host_uses_wave32, rcp_rounded,
-    set_host_amd, set_host_max_wave, set_host_min_wave, set_host_rdna2, wave32_fallback,
-    with_forced_wave32,
+    native_f16, packed_halves, set_host_amd, set_host_barycentrics, set_host_max_wave, set_host_min_wave,
+    set_host_native16, set_host_nvidia, set_host_rdna2, wave32_fallback, with_forced_wave32,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_CONSTANT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
+    SLOT_STRIDES_COUNT, SLOT_TABLES, TABLE_CBVS_MOST, TABLE_CBV_SPACE, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_WAVE_PART, VIEW_CONSTANT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 
@@ -285,10 +288,19 @@ pub struct HostShader {
     /// the code computes. For the host's diagnostics: the reads past a
     /// view's size.
     pub constant_reads: Vec<(u8, u32, u32, u32)>,
+    /// The tables' constant views the program reads as constant buffers
+    /// ([`translate_constant_buffers`]; empty in every other translation):
+    /// (root parameter, dword of the view in its table), the view at
+    /// position n bound as `b<n>` in [`TABLE_CBV_SPACE`], a constant buffer
+    /// that begins at the view's constants. The host binds zeros where the
+    /// table holds no constants there.
+    pub table_cbvs: Vec<(u8, u32)>,
     /// The table entries (root parameter, entry) whose dword the program
     /// takes as a view's heap slot alone: it reads the view's descriptor as
-    /// numbers (its size), or reads or writes the view through a handle that
-    /// is no raw shader view's. With
+    /// numbers (its size), reads or writes the view through a handle that
+    /// is no raw shader view's, or (for the programs
+    /// `by_hash::BOUNDED_SCALAR_READS` names) needs its bounds for a scalar
+    /// buffer read at an offset the code computes. With
     /// [`EVERY_ENTRY`] for the entry: any entry of the table (it reaches
     /// the table for such a use at a place its code does not fix). At
     /// every other entry the host may name a buffer view's bytes where they
@@ -374,6 +386,16 @@ pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError
     lower::with_quad_mask(|| translate(container))
 }
 
+/// [`translate`] with the tables' constant views read as constant buffers
+/// ([`HostShader::table_cbvs`]) where the code loads the view from a fixed
+/// place in its table and reads it at fixed offsets: `cbufferLoadLegacy` on a
+/// binding the host sets, in place of a dword of the stage's lists, a handle
+/// from the view heap and a raw load. A variant like [`translate_quad_masked`]:
+/// the caller chooses it, no switch is read here.
+pub fn translate_constant_buffers(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_constant_buffers(|| translate(container))
+}
+
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
 /// stencil only): it reads the position the first stage writes (`first`, its
 /// translation's container, at the same row of its signature), kills the pixels
@@ -413,6 +435,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         half_views: Vec::new(),
         half_accesses: 0,
         constant_reads: Vec::new(),
+        table_cbvs: Vec::new(),
         slot_views: Vec::new(),
         lds_meetings: [0; 2],
     })
@@ -570,6 +593,22 @@ fn emit_forms(
     let _hash = by_hash::enter_hash(by_hash::hash(c));
     // and its lowering details by its own hash ([`by_hash::Lowering`])
     let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
+    // `LARP_WAVE_PARTS` on, a program named in [`by_hash::WAVE_PARTS`]: one console wave per
+    // host group, as the console runs it ([`widen`]).
+    if lower::wave_parts_on()
+        && by_hash::wave_parts(c)
+        && let Some((one, parts)) = wave_parts(native, p)
+    {
+        let r = lower::with_wave_parts(parts, || widen(c, &one, p, false));
+        // (only where the code reads the part: else the host would run one wave of each group)
+        let part = RootType::Other(USER_WAVE_PART);
+        if let Ok((shader, wave)) = r
+            && wave != Some(64)
+            && shader.user_data.iter().any(|u| u.root == part)
+        {
+            return Ok(shader);
+        }
+    }
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
     // values are the allocation idiom's ([`lower::wave_local`]), before the form that has the
     // two host waves exchange them.
@@ -781,6 +820,44 @@ fn emit_forms(
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
     emit_program(c, native, &p, &st, &io, &res).map(|(shader, _)| shader)
+}
+
+/// `native` as one console wave of its thread group, and how many console waves the group
+/// holds: for a console wave64 compute program on a host of 32-lane waves whose group of
+/// `[x, y, 1]` threads is several console waves of whole rows (`64 % x == 0`), whose waves
+/// share nothing (no LDS, no `s_barrier`), and whose user data leave room for the host's
+/// dword. The host group is then `[x, 64 / x, 1]`, one console wave, and the host runs each
+/// dispatch once per console wave of the group, with the wave's number in `USER_WAVE_PART`
+/// ([`lower::with_wave_parts`]): the console's thread ids, group ids and work, in other
+/// host groups. A console wave is two host waves that exchange through group memory, at
+/// group barriers which only that console wave's threads then wait at, so the per-lane
+/// branches around them can be taken by the console wave ([`widen`]) instead of every skip
+/// being left out.
+fn wave_parts(native: &NativeProgram, p: &ir::Program) -> Option<(NativeProgram, u32)> {
+    // (as `lower::Lower::one_dimensional`: the host's root signature holds 64 dwords)
+    const MOST: u32 = 20;
+    let crate::native::StageIo::Cs(cs) = native.io else { return None };
+    let [x, y, z] = cs.threads;
+    let group = x * y * z;
+    let words = native.layout.iter().map(|e| u32::from(e.user_data) + e.sgprs).max().unwrap_or(0);
+    // (an allow-list of programs read for this: one that grows must also leave out GDS / GWS,
+    // `ds_ordered_count` and wave ids read with `s_getreg`)
+    let shared = cs.lds_bytes() > 0 || p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_barrier");
+    if !(native.wave64 && host_uses_wave32())
+        || z != 1
+        || x == 0
+        || 64 % x != 0
+        || group <= 64
+        || group % 64 != 0
+        || shared
+        || words > MOST
+        || crate::spill::is_spilled(native)
+    {
+        return None;
+    }
+    let mut one = native.clone();
+    one.io = crate::native::StageIo::Cs(crate::native::ComputeIo { threads: [x, 64 / x, 1], ..cs });
+    Some((one, group / 64))
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
@@ -1028,6 +1105,7 @@ fn emit_program(
         half_accesses: l.half_accesses,
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
+        table_cbvs: l.table_cbvs,
         slot_views: l.slot_views,
     };
     Ok((shader, wave_size))

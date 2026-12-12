@@ -31,7 +31,8 @@
 //!
 //! **Heaps go back.** A piece is taken from the fullest heap that has room
 //! for it, so that pieces gather in few heaps and the others empty. A heap
-//! with every piece free is released, but for one spare of each kind kept
+//! with every piece free is released, but for one spare of each kind (more
+//! for the system-memory kinds with `LARP_HEAP_SPARES`, [`spares`]) kept
 //! empty for the next buffers: made and let go every frame, they would
 //! otherwise make and release a heap at the boundary, also while the card's
 //! use is past the layer's target, where it stays on a small card. So
@@ -406,6 +407,21 @@ pub(crate) fn trim_empty_card() -> usize {
     count
 }
 
+/// The empty heaps of a kind that are kept (`LARP_HEAP_SPARES`, 1 by
+/// default; system-memory kinds only, the card's kinds always keep 1). A
+/// burst of streamed textures otherwise makes several 128 MiB upload heaps
+/// and releases them a second later, on the path the title waits on
+/// (larpcity #2971, #2556 candidate 9).
+fn spares(kind: Kind) -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    match kind {
+        Kind::Upload | Kind::ReadBack | Kind::Shared => {
+            *N.get_or_init(|| std::env::var("LARP_HEAP_SPARES").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1))
+        }
+        _ => 1,
+    }
+}
+
 /// A piece free again: joined with the free pieces beside it. A heap it
 /// leaves empty is released unless it is its kind's spare (module comment,
 /// "Heaps go back").
@@ -427,8 +443,15 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
-        let other_empty =
-            || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
+        let keep = spares(kind);
+        let other_empty = || {
+            pool.heaps
+                .iter()
+                .enumerate()
+                .filter(|(i, h)| *i != heap && h.as_ref().is_some_and(Heap::empty))
+                .take(keep)
+                .count() == keep
+        };
         if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
             pool.heaps[heap].take()
         } else {

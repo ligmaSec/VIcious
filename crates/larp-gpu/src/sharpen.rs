@@ -437,7 +437,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     };
     let [output_there, output_back] = crate::barriers::around(output, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_COPY_SOURCE);
     let [copy_there, copy_back] = crate::barriers::around(&copy, FIRST, LAYOUT_COMMON, ACCESS_COPY_DEST);
-    crate::cardzones::own(list, "layer: NIS sharpening of DLSS's picture");
+    crate::cardzones::own(list, "layer: NIS sharpening after upscaling");
     #[cfg(feature = "diagnostics")]
     list.note_op(|| "NIS sharpening (ours): DLSS's output copied, sharpened back into it".to_owned());
     let l = &list.list;
@@ -479,6 +479,7 @@ pub fn status() -> String {
         }
         crate::dlss::DLSS => "NVIDIA Image Scaling on DLSS's picture.".to_owned(),
         crate::dlss::FSR => "FSR's own sharpening (RCAS).".to_owned(),
+        crate::dlss::XESS => "NVIDIA Image Scaling on XeSS's picture.".to_owned(),
         _ => "The title's own upscaler is not sharpened.".to_owned(),
     }
 }
