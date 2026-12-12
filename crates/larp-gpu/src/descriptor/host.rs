@@ -1863,7 +1863,7 @@ impl HostHeap {
         // SAFETY: a live buffer (the slot holds it).
         let (start, len) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
         (gpu != 0 && start != 0 && (start..start + len).contains(&gpu))
-            .then_some((gpu, (gpu - start).is_multiple_of(256) && gpu + end <= (start + len).min(view_end)))
+            .then(|| (gpu, (gpu - start).is_multiple_of(256) && gpu + end <= (start + len).min(view_end)))
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
