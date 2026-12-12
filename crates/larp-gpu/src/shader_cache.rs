@@ -180,6 +180,11 @@ fn build() -> &'static [u8; 32] {
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
         for name in larp_shader::SWITCHES {
+            // Keyed per mesh in emit::rules_for. A list edit need only
+            // invalidate the programs whose effective setting changed.
+            if *name == "LARP_MESH_COUNTS" {
+                continue;
+            }
             hash.update(name.as_bytes());
             hash.update(b"=");
             if let Some(value) = std::env::var_os(name) {

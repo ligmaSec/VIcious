@@ -2833,14 +2833,40 @@ pub(super) fn wave_parts_on() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_WAVE_PARTS").map_or(true, |v| v.trim() != "0"))
 }
 
+// Pool workers recover from failed translations. Restore every nested
+// override before the next shader, including during panic unwinding.
+fn with_variant<T: Copy + 'static, R>(
+    key: &'static std::thread::LocalKey<std::cell::Cell<T>>,
+    value: T,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore<T: Copy + 'static>(&'static std::thread::LocalKey<std::cell::Cell<T>>, T);
+    impl<T: Copy> Drop for Restore<T> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+    let _restore = Restore(key, key.replace(value));
+    f()
+}
+
+#[test]
+fn translation_variants_unwind_on_a_reused_worker() {
+    with_wave_parts(2, || {
+        assert!(std::panic::catch_unwind(|| {
+            with_wave_parts(4, || with_constant_buffers(|| panic!("translation failed")));
+        }).is_err());
+        assert_eq!(WAVE_PARTS.get(), 2);
+        assert!(!CONSTANT_BUFFERS.get());
+    });
+    assert_eq!(WAVE_PARTS.get(), 0);
+}
+
 /// Runs `f` with a compute program lowered as one console wave of a console group of `parts`
 /// waves, the group's rows split between them (`super::wave_parts`): the thread id's y is
 /// the host group's plus its rows times the part the host sets (`USER_WAVE_PART`).
 pub(super) fn with_wave_parts<R>(parts: u32, f: impl FnOnce() -> R) -> R {
-    let was = WAVE_PARTS.replace(parts);
-    let r = f();
-    WAVE_PARTS.set(was);
-    r
+    with_variant(&WAVE_PARTS, parts, f)
 }
 
 /// Runs `f` with console wave64 programs on 32-lane hosts lowered with their first-lane
@@ -2848,10 +2874,7 @@ pub(super) fn with_wave_parts<R>(parts: u32, f: impl FnOnce() -> R) -> R {
 /// no wave operation and no exchange between the two host waves for those. Exact; asked for
 /// per program (`super::by_hash`), so that every other program's translation stays as it is.
 pub(super) fn with_made<R>(f: impl FnOnce() -> R) -> R {
-    let was = MADE.replace(true);
-    let r = f();
-    MADE.set(was);
-    r
+    with_variant(&MADE, true, f)
 }
 
 /// Whether [`with_made`] holds on this thread.
@@ -2865,10 +2888,7 @@ pub(super) fn made_on() -> bool {
 /// depend on the other half. Those rules are only on here, so every other program is lowered
 /// as before.
 pub(super) fn with_console_branches<R>(f: impl FnOnce() -> R) -> R {
-    let was = CONSOLE_BRANCHES.replace(true);
-    let r = f();
-    CONSOLE_BRANCHES.set(was);
-    r
+    with_variant(&CONSOLE_BRANCHES, true, f)
 }
 
 /// As [`with_local_waves`], with every other use of a lane mask as a number
@@ -2879,10 +2899,7 @@ pub(super) fn with_console_branches<R>(f: impl FnOnce() -> R) -> R {
 /// thread group gets per-half results. The last resort for programs that
 /// do not translate otherwise.
 pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
-    let was = LOCAL_ANY.replace(true);
-    let r = with_local_waves(f);
-    LOCAL_ANY.set(was);
-    r
+    with_variant(&LOCAL_ANY, true, || with_local_waves(f))
 }
 
 /// Runs `f` with (`on`) the LDS reads of lanes outside EXEC kept inside the group's memory:
@@ -2891,10 +2908,7 @@ pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
 /// [`super::by_hash::idle_lds_reads`] names, so that every other program is lowered as
 /// before.
 pub(super) fn with_idle_lds_reads<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let was = IDLE_LDS_READS.replace(on);
-    let r = f();
-    IDLE_LDS_READS.set(was);
-    r
+    with_variant(&IDLE_LDS_READS, on, f)
 }
 
 /// Runs `f` with console wave64 programs on 32-lane hosts lowered with each
@@ -2914,10 +2928,7 @@ pub(super) fn with_idle_lds_reads<R>(on: bool, f: impl FnOnce() -> R) -> R {
 /// say, with one wave per thread group) gets its half's result. It is used
 /// only for programs that do not translate otherwise.
 pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
-    let was = LOCAL_WAVES.replace(true);
-    let r = f();
-    LOCAL_WAVES.set(was);
-    r
+    with_variant(&LOCAL_WAVES, true, f)
 }
 
 /// The refusal of a descriptor load that no instruction uses.
@@ -2934,10 +2945,7 @@ thread_local! {
 /// harmless where nothing needs its dwords, and those programs must keep translating as
 /// they did.
 pub(super) fn with_measured_descriptors<R>(f: impl FnOnce() -> R) -> R {
-    let was = MEASURED.replace(true);
-    let r = f();
-    MEASURED.set(was);
-    r
+    with_variant(&MEASURED, true, f)
 }
 
 thread_local! {
@@ -2953,10 +2961,7 @@ thread_local! {
 /// ([`super::translate_constant_buffers`], [`Lower::table_constants`]). Every
 /// other translation is as before.
 pub(super) fn with_constant_buffers<R>(f: impl FnOnce() -> R) -> R {
-    let was = CONSTANT_BUFFERS.replace(true);
-    let r = f();
-    CONSTANT_BUFFERS.set(was);
-    r
+    with_variant(&CONSTANT_BUFFERS, true, f)
 }
 
 /// Runs `f` with pixel programs lowered as their quad mask variant
@@ -2966,10 +2971,7 @@ pub(super) fn with_constant_buffers<R>(f: impl FnOnce() -> R) -> R {
 /// depth-tested before it runs (a killed pixel must not write depth or
 /// stencil). Every other translation is as before.
 pub(super) fn with_quad_mask<R>(f: impl FnOnce() -> R) -> R {
-    let was = QUAD_MASK.replace(true);
-    let r = f();
-    QUAD_MASK.set(was);
-    r
+    with_variant(&QUAD_MASK, true, f)
 }
 
 /// Runs `f` with console wave64 compute programs lowered as for a host of 64-lane waves and
@@ -2978,10 +2980,7 @@ pub(super) fn with_quad_mask<R>(f: impl FnOnce() -> R) -> R {
 /// For the program as the console runs it (every branch on a lane mask taken by the wave,
 /// [`crate::structure::structure_wide`]); other programs are refused by the rewrite.
 pub(super) fn with_lane_pairs<R>(f: impl FnOnce() -> R) -> R {
-    let was = LANE_PAIRS.replace(true);
-    let r = f();
-    LANE_PAIRS.set(was);
-    r
+    with_variant(&LANE_PAIRS, true, f)
 }
 
 /// Whether an instruction of this name samples with implicit derivatives, which the console
@@ -3059,14 +3058,7 @@ pub fn wave32_fallback(native: &NativeProgram) -> bool {
 /// not translate for 64 lanes. The flag is put back on unwind too, for the pipeline
 /// workers catch a translation's panic and go on to the next program.
 pub fn with_forced_wave32<R>(f: impl FnOnce() -> R) -> R {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            FORCED_WAVE32.set(self.0);
-        }
-    }
-    let _restore = Restore(FORCED_WAVE32.replace(true));
-    f()
+    with_variant(&FORCED_WAVE32, true, f)
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
