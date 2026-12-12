@@ -470,6 +470,10 @@ struct Lanes {
     clock: [u64; 3],
     now: u64,
     lane_now: [u64; 3],
+    /// Concurrent reads currently executing across workers.
+    running_jobs: usize,
+    /// Spawned workers, for `LARP_DSTORAGE_BUDGET`.
+    max_workers: usize,
 }
 
 /// A queue's requests in the scheduler.
@@ -526,10 +530,12 @@ impl Job {
     }
 }
 
+/// The process-wide DirectStorage scheduler, initialized on first use by [`scheduler`].
+static SCHEDULER: OnceLock<Option<Scheduler>> = OnceLock::new();
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
-    static SCHEDULER: OnceLock<Option<Scheduler>> = OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
     let scheduler = SCHEDULER
         .get_or_init(|| {
@@ -545,6 +551,8 @@ fn scheduler() -> Option<&'static Scheduler> {
                     clock: [0; 3],
                     now: 0,
                     lane_now: [0; 3],
+                    running_jobs: 0,
+                    max_workers: 1,
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -552,6 +560,9 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
+        if budget_floor().is_some() {
+            larp_gpu::on_frame_thread_idle(wake_throttled);
+        }
         let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
         let started = (0..workers)
             .filter(|i| {
@@ -561,7 +572,12 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
-        tracing::debug!(workers = started, "dstorage: workers");
+        {
+            let mut lanes = scheduler.lock();
+            lanes.max_workers = started.max(1);
+            scheduler.work.notify_all();
+        }
+        tracing::debug!(workers = started, budget_floor = ?budget_floor(), "dstorage: workers");
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -593,13 +609,116 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
+fn parse_budget_floor(raw: Option<&str>) -> Option<usize> {
+    let n: usize = raw?.trim().parse().ok()?;
+    (n > 0).then_some(n)
+}
+
+/// Minimum concurrent DirectStorage workers while the GPU submitting thread
+/// is actively preparing a submission (`LARP_DSTORAGE_BUDGET=<floor>`; `0` or
+/// unset disables dynamic throttling).
+fn budget_floor() -> Option<usize> {
+    static FLOOR: OnceLock<Option<usize>> = OnceLock::new();
+    *FLOOR.get_or_init(|| parse_budget_floor(std::env::var("LARP_DSTORAGE_BUDGET").ok().as_deref()))
+}
+
+/// How many DirectStorage workers may run at once given `max_workers` spawned,
+/// whether the GPU submitting thread is currently busy (`submit_busy`), and
+/// `floor` (minimum concurrent workers while submitting).
+fn decode_budget(max_workers: usize, submit_busy: bool, floor: usize) -> usize {
+    let max_workers = max_workers.max(1);
+    if !submit_busy {
+        return max_workers;
+    }
+    floor.min(max_workers).max(1)
+}
+
+/// Whether a finishing worker should wake parked siblings for the dynamic
+/// worker budget: the finishing worker itself will take one slot on its next
+/// loop iteration, so siblings only need waking when the current cap leaves
+/// room for at least one additional worker.
+fn should_wake_for_budget(
+    throttled: u32,
+    running_jobs: usize,
+    max_workers: usize,
+    submit_busy: bool,
+    floor: Option<usize>,
+) -> bool {
+    throttled > 0 && floor.is_some_and(|f| running_jobs + 1 < decode_budget(max_workers, submit_busy, f))
+}
+
+/// Workers parked by the frame budget and waiting for the submitting thread to
+/// go idle: [`wake_throttled`] checks this first so an idle transition with no
+/// parked worker is a single atomic load.
+static THROTTLED: AtomicU32 = AtomicU32::new(0);
+
+/// Fallback recheck interval for a parked worker (20 ms = one 50 fps frame)
+/// guarding only against a missed notification; primary wake is
+/// [`wake_throttled`] on `working(false)` and sibling job completion.
+const THROTTLE_RECHECK: std::time::Duration = std::time::Duration::from_millis(20);
+
+fn park_throttled<'a, T>(
+    waiting: &AtomicU32,
+    work: &Condvar,
+    guard: MutexGuard<'a, T>,
+    still_throttled: impl Fn(&T) -> bool,
+    recheck: std::time::Duration,
+) -> MutexGuard<'a, T> {
+    waiting.fetch_add(1, Ordering::SeqCst);
+    let guard = if still_throttled(&guard) {
+        work.wait_timeout(guard, recheck).unwrap_or_else(|e| e.into_inner()).0
+    } else {
+        guard
+    };
+    waiting.fetch_sub(1, Ordering::SeqCst);
+    guard
+}
+
+fn wake_parked<T>(waiting: &AtomicU32, lock: &Mutex<T>, work: &Condvar) {
+    if waiting.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    work.notify_all();
+}
+
+fn wake_throttled() {
+    if THROTTLED.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    if let Some(scheduler) = SCHEDULER.get().and_then(Option::as_ref) {
+        wake_parked(&THROTTLED, &scheduler.lanes, &scheduler.work);
+    }
+}
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    let floor = budget_floor();
     let mut lanes = scheduler.lock();
     loop {
-        let Some(mut job) = lanes.start() else {
-            lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
-            continue;
+        let next = if let Some(floor) = floor {
+            let cap = decode_budget(lanes.max_workers, larp_gpu::submit_working(), floor);
+            lanes.start_within(cap)
+        } else {
+            Ok(lanes.start())
+        };
+        let mut job = match next {
+            Ok(Some(job)) => job,
+            Ok(None) => {
+                lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            Err(()) => {
+                let floor = floor.unwrap_or(1);
+                lanes = park_throttled(
+                    &THROTTLED,
+                    &scheduler.work,
+                    lanes,
+                    |lanes| lanes.running_jobs >= decode_budget(lanes.max_workers, larp_gpu::submit_working(), floor),
+                    THROTTLE_RECHECK,
+                );
+                continue;
+            }
         };
         drop(lanes);
         stats::started(job.queued);
@@ -622,7 +741,14 @@ fn work(scheduler: &'static Scheduler) {
         drop(job);
         lanes = scheduler.lock();
         lanes.finish(done, result.map(drop));
-        if std::mem::take(&mut lanes.starved) {
+        let wake_for_budget = should_wake_for_budget(
+            THROTTLED.load(Ordering::SeqCst),
+            lanes.running_jobs,
+            lanes.max_workers,
+            larp_gpu::submit_working(),
+            floor,
+        );
+        if std::mem::take(&mut lanes.starved) || wake_for_budget {
             scheduler.work.notify_all();
         }
         scheduler.finished.notify_all();
@@ -630,6 +756,17 @@ fn work(scheduler: &'static Scheduler) {
 }
 
 impl Lanes {
+    /// Starts the next read only if fewer than `cap` jobs are already running.
+    /// Returns `Err(())` when work is waiting but the frame budget caps concurrency.
+    fn start_within(&mut self, cap: usize) -> Result<Option<Job>, ()> {
+        if self.running_jobs >= cap {
+            if self.lanes.values().any(|l| !l.reads.is_empty()) {
+                return Err(());
+            }
+            return Ok(None);
+        }
+        Ok(self.start())
+    }
     /// Starts the next read of the class with the least virtual time, from
     /// its lane that has started the fewest bytes, if the staging buffer
     /// has room for it (or nothing else holds any).
@@ -650,6 +787,7 @@ impl Lanes {
         let (seq, request, queued, into) = lane.reads.pop_front()?;
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
+        self.running_jobs += 1;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
         self.now = self.clock[class];
         self.clock[class] += size * COST[class];
@@ -667,6 +805,7 @@ impl Lanes {
 
     fn finish(&mut self, job: Done, result: Result<(), HRESULT>) {
         self.staged -= job.staging;
+        self.running_jobs = self.running_jobs.saturating_sub(1);
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             if let Some(dest) = lane.running.remove(&job.seq) { self.destinations.remove(dest); }
             if let Err(hr) = result {
@@ -1949,5 +2088,138 @@ mod queue_tests {
         assert_eq!(file_name("plain.bin"), "plain.bin");
         assert_eq!(file_name(r"C:\"), "");
         assert_eq!(file_name(""), "");
+    }
+
+    #[test]
+    fn parse_budget_floor_and_decode_budget_clamp_cleanly() {
+        assert_eq!(parse_budget_floor(None), None);
+        assert_eq!(parse_budget_floor(Some("")), None);
+        assert_eq!(parse_budget_floor(Some("0")), None);
+        assert_eq!(parse_budget_floor(Some("abc")), None);
+        assert_eq!(parse_budget_floor(Some(" 2 ")), Some(2));
+
+        assert_eq!(decode_budget(8, false, 2), 8);
+        assert_eq!(decode_budget(8, true, 2), 2);
+        assert_eq!(decode_budget(8, true, 1), 1);
+        assert_eq!(decode_budget(4, true, 6), 4);
+        assert_eq!(decode_budget(0, false, 2), 1);
+        assert_eq!(decode_budget(0, true, 0), 1);
+
+        // Finishing worker takes one slot itself; only wake parked siblings when cap leaves more.
+        assert!(!should_wake_for_budget(0, 0, 8, false, Some(2)));
+        assert!(!should_wake_for_budget(2, 1, 8, true, Some(2)));
+        assert!(!should_wake_for_budget(2, 0, 8, true, Some(1)));
+        assert!(should_wake_for_budget(2, 0, 8, true, Some(2)));
+        assert!(should_wake_for_budget(2, 1, 8, false, Some(2)));
+        assert!(!should_wake_for_budget(2, 0, 8, false, None));
+    }
+
+    #[test]
+    fn lanes_start_within_enforces_worker_budget_cap() {
+        let mut lanes = Lanes {
+            lanes: HashMap::new(),
+            destinations: Default::default(),
+            next_id: 1,
+            next_seq: 0,
+            staged: 0,
+            staging: STAGING,
+            starved: false,
+            clock: [0; 3],
+            now: 0,
+            lane_now: [0; 3],
+            running_jobs: 0,
+            max_workers: 8,
+        };
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        let mut dst = [0u8; 16];
+        let src = [1u8; 16];
+        let req = Request {
+            options: MEMORY_SOURCE,
+            destination: dst.as_mut_ptr().cast(),
+            _page_offset: 0,
+            destination_size: 16,
+            source: src.as_ptr().cast(),
+            offset: 0,
+            source_size: 16,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        for seq in 0..2u64 {
+            lanes
+                .lanes
+                .get_mut(&1)
+                .unwrap()
+                .reads
+                .push_back((seq, QueuedRead::new(req), Stamp::now(), None));
+        }
+
+        let first = lanes.start_within(1).expect("first starts").expect("job");
+        assert_eq!(lanes.running_jobs, 1);
+        assert!(lanes.start_within(1).is_err(), "second throttled at cap=1");
+
+        let second = lanes.start_within(2).expect("second starts").expect("job");
+        assert_eq!(lanes.running_jobs, 2);
+        assert!(
+            lanes.start_within(1).expect("empty queue is idle, not throttled").is_none()
+        );
+
+        lanes.finish(first.done(), Ok(()));
+        lanes.finish(second.done(), Ok(()));
+        assert_eq!(lanes.running_jobs, 0);
+    }
+
+    #[test]
+    fn a_parked_worker_wakes_when_a_frame_thread_goes_idle() {
+        let lock = Mutex::new(());
+        let work = Condvar::new();
+        let waiting = AtomicU32::new(0);
+        let busy = AtomicBool::new(true);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let started = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            let parked = scope.spawn(|| {
+                let guard = lock.lock().unwrap();
+                drop(park_throttled(
+                    &waiting,
+                    &work,
+                    guard,
+                    |_| {
+                        let is_busy = busy.load(Ordering::SeqCst);
+                        if is_busy {
+                            assert_eq!(waiting.load(Ordering::SeqCst), 1);
+                            let _ = ready_tx.send(());
+                        }
+                        is_busy
+                    },
+                    std::time::Duration::from_secs(30),
+                ));
+            });
+            ready_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("worker observed busy under mutex before entering wait");
+            busy.store(false, Ordering::SeqCst);
+            wake_parked(&waiting, &lock, &work);
+            parked.join().unwrap();
+        });
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "wake ended the wait");
+        assert_eq!(waiting.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_worker_that_finds_the_frame_idle_does_not_park() {
+        let lock = Mutex::new(());
+        let work = Condvar::new();
+        let waiting = AtomicU32::new(0);
+        let started = std::time::Instant::now();
+        drop(park_throttled(
+            &waiting,
+            &work,
+            lock.lock().unwrap(),
+            |_| false,
+            std::time::Duration::from_secs(30),
+        ));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(waiting.load(Ordering::SeqCst), 0);
     }
 }

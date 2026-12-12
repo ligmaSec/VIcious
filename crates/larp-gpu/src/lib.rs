@@ -205,3 +205,34 @@ pub use watch::{
     title_memory_remapping,
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
+
+/// Whether the GPU submitting thread is actively preparing a submission (not
+/// waiting for the card). Used by DirectStorage's dynamic worker budget
+/// (`LARP_DSTORAGE_BUDGET`).
+pub fn submit_working() -> bool {
+    #[cfg(windows)]
+    {
+        host::submit_working()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Callback invoked when the submitting thread transitions to idle, used to
+/// wake DirectStorage workers parked by the dynamic worker budget.
+static FRAME_IDLE: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Registers the function [`frame_thread_idle`] calls. The first registration stays.
+pub fn on_frame_thread_idle(f: fn()) {
+    let _ = FRAME_IDLE.set(f);
+}
+
+/// Notifies whoever registered with [`on_frame_thread_idle`] (one atomic load
+/// when nobody registered).
+pub(crate) fn frame_thread_idle() {
+    if let Some(f) = FRAME_IDLE.get() {
+        f();
+    }
+}

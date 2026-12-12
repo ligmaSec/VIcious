@@ -1386,11 +1386,19 @@ static WORKING: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::
 /// working; whether it worked until now.
 fn working(on: bool) -> bool {
     let now = now_us() + 1;
-    let since = WORKING[1].swap(if on { now } else { 0 }, Ordering::Relaxed);
+    let since = WORKING[1].swap(if on { now } else { 0 }, Ordering::SeqCst);
     if since != 0 {
         WORKING[0].fetch_add(now.saturating_sub(since), Ordering::Relaxed);
     }
+    if !on {
+        crate::frame_thread_idle();
+    }
     since != 0
+}
+
+/// Whether the submitting thread is currently working (not waiting for the card).
+pub(crate) fn submit_working() -> bool {
+    WORKING[1].load(Ordering::SeqCst) != 0
 }
 
 /// [`WORKING`] as of now: microseconds worked so far.
@@ -10430,10 +10438,12 @@ impl Host {
         // What waited for this submission goes once the submission lock is
         // let go (the drops need no lock of ours, and no other submission
         // need wait for them), and still before the caller hears that the
-        // submission is done.
+        // submission is done. Restore `WORKING` before dropping `submitted` so
+        // the next submitter cannot inherit `true` and leave `submit_working()`
+        // permanently stuck on.
+        working(was_working);
         drop(submitted);
         bury(this_submission);
-        working(was_working);
         None
     }
 
