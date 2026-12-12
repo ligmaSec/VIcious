@@ -1,7 +1,7 @@
 //! Optional A/B for the two seasonal rain entries that share the
 //! scattered-clouds sky. Leave the precipitation path entirely alone.
 
-use super::{At, Catalog, Snapshot, get, in_table, snapshot};
+use super::{At, Catalog, Snapshot, get, in_table, snapshot, trial_clock, weather_tables_ready};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualQuery};
@@ -84,11 +84,14 @@ unsafe fn change(c: Catalog) -> Option<bool> {
 }
 
 /// # Safety
-/// Only on the update thread after the clock and schedule have loaded.
+/// Only on the update thread with the exact title image loaded.
 pub(super) unsafe fn step(t: &At) {
     let addr = t.g(t.w.globals.catalog);
     let types = unsafe { get::<Catalog>(addr).types };
     if types == 0 || CHECKED.load(Ordering::Relaxed) == types {
+        return;
+    }
+    if !trial_clock(&unsafe { get(t.g(t.w.globals.clock)) }) || !unsafe { weather_tables_ready(t) } {
         return;
     }
     unsafe { t.lock_mutex() };
@@ -104,7 +107,10 @@ pub(super) unsafe fn step(t: &At) {
     match result {
         Some(Some(changed)) => tracing::info!(changed, "weather: sky trial #60 Drizzle 995c7f44, #61 Shower e72679d5, precipitation unchanged"),
         Some(None) => tracing::warn!("weather: sky trial skipped, catalog did not match or was not writable"),
-        None => {}
+        None => {
+            static NOTE: std::sync::Once = std::sync::Once::new();
+            NOTE.call_once(|| tracing::info!("weather: sky trial pending until free roam with both rain types inactive"));
+        }
     }
 }
 

@@ -2,7 +2,7 @@
 //! Intercept only the schedule's own evaluation. Keep its day, offsets and
 //! clock intact and ask the same evaluator for the alternate blend.
 
-use super::{At, DateTime, SeasonDayState, SetEntry, WeatherEvalOut, at, clock_is_valid, get, snapshot, weather_tables_ready};
+use super::{At, DateTime, SeasonDayState, SetEntry, WeatherEvalOut, at, trial_clock, get, snapshot, weather_tables_ready};
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -40,6 +40,7 @@ struct Clock {
     cycle: (u32, u32),
     previous: i64,
     extra: i64,
+    held: bool,
 }
 
 impl Config {
@@ -48,14 +49,20 @@ impl Config {
             *clock = None;
             return None;
         }
-        let c = clock.get_or_insert(Clock { cycle, previous: current, extra: self.start.unwrap_or(current) - current });
+        let c = clock.get_or_insert(Clock {
+            cycle, previous: current, extra: self.start.unwrap_or(current) - current, held: false,
+        });
         let delta = (current - c.previous).rem_euclid(period);
-        if c.cycle != cycle || delta > 120 {
+        if c.held && c.cycle == cycle {
+            // Resume at the exact weather position before the interruption.
+            c.extra += c.previous - current;
+        } else if c.cycle != cycle || delta > 120 {
             c.extra = self.start.unwrap_or(current) - current;
         } else {
             c.extra += delta * (self.speed - 1);
         }
         c.cycle = cycle;
+        c.held = false;
         c.previous = current;
         c.extra = c.extra.rem_euclid(period);
         Some(c.extra)
@@ -103,6 +110,13 @@ pub(super) fn begin() {
     OFFSET.set(None);
 }
 
+// A script, preset or freeze may skip the evaluator entirely.
+pub(super) fn end() {
+    if OFFSET.get().is_none() && let Ok(mut clock) = CLOCK.lock() && let Some(c) = clock.as_mut() {
+        c.held = true;
+    }
+}
+
 pub(super) fn offset() -> Option<(i64, i64)> {
     Some((OFFSET.get()?, CONFIG.get()?.speed))
 }
@@ -129,8 +143,7 @@ extern "system" fn evaluate(hours: f32, state: *mut SeasonDayState, out: *mut We
     // together. The original just populated them from the loaded tables.
     unsafe {
         let mut date = get::<DateTime>(t.g(g.clock));
-        if !clock_is_valid(&date) || !weather_tables_ready(t) || !snapshot(t).free_roam() || !hours.is_finite() {
-            reset();
+        if !trial_clock(&date) || !weather_tables_ready(t) || !snapshot(t).free_roam() || !hours.is_finite() {
             return result;
         }
         let sd = get::<SeasonDayState>(state as usize);
@@ -173,6 +186,22 @@ mod tests {
         assert_eq!(at(0), start + 12);
         assert_eq!(at(10), start + 132);
         assert_eq!(at(500), start);
+    }
+
+    #[test]
+    fn wet_start_and_short_presets_do_not_rewind_the_preview() {
+        let cfg = parse("10", Some("33@06:30")).unwrap();
+        let mut clock = None;
+        let start = 33 * DAY + 23_400;
+        let period = 54 * DAY;
+        let at = |c: &mut Option<Clock>, now| (now + cfg.advance(c, (0, 1), period, now).unwrap()) % period;
+        assert_eq!(at(&mut clock, 0), start);
+        assert_eq!(at(&mut clock, 6), start + 60);
+        for now in [8, 16, 200] {
+            clock.as_mut().unwrap().held = true;
+            assert_eq!(at(&mut clock, now), start + 60);
+        }
+        assert_eq!(at(&mut clock, 202), start + 80);
     }
 
     #[test]

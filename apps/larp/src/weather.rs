@@ -362,6 +362,11 @@ fn clock_is_valid(c: &DateTime) -> bool {
         && (0..60).contains(&c.second)
 }
 
+// A complete but temporary schedule exists before the saved calendar loads.
+fn trial_clock(c: &DateTime) -> bool {
+    clock_is_valid(c) && (c.year, c.month, c.day) != (1970, 0, 1)
+}
+
 unsafe fn weather_tables_ready(t: &At) -> bool {
     let g = &t.w.globals;
     let set_count = unsafe { get::<u16>(t.g(g.weather_set_count)) };
@@ -970,6 +975,11 @@ extern "system" fn hook_update_dynamic() {
     let fix = FIX_ON.load(Ordering::Relaxed);
     if fix {
         unsafe { clear_stale_hold(t) };
+        // Inspect the previously displayed blend before the preview can
+        // select a wet slot on its very first evaluation.
+        if sky::enabled() {
+            unsafe { sky::step(t) };
+        }
     }
 
     if preview::enabled() {
@@ -978,6 +988,9 @@ extern "system" fn hook_update_dynamic() {
     let orig: extern "system" fn() =
         unsafe { std::mem::transmute(original(&ORIG_UPDATE_DYNAMIC, at().w.update_dynamic)) };
     orig();
+    if preview::enabled() {
+        preview::end();
+    }
 
     if fix {
         unsafe { after_update_dynamic(t) };
@@ -1050,10 +1063,6 @@ unsafe fn after_update_dynamic(t: &At) {
         let clk = get::<DateTime>(t.g(g.clock));
         if !clock_is_valid(&clk) {
             return;
-        }
-
-        if sky::enabled() {
-            sky::step(t);
         }
 
         // Prime the runtime `DayPattern` map once tables are populated.
@@ -1521,7 +1530,7 @@ unsafe fn schedule_text(t: &At) -> String {
         let label = if let Some((extra, factor)) = preview::offset() {
             preview::shift(t, &mut probe, extra);
             speed = factor;
-            format!("preview x{factor} ")
+            format!(" [weather preview x{factor}]")
         } else {
             String::new()
         };
@@ -1551,7 +1560,7 @@ unsafe fn schedule_text(t: &At) -> String {
         };
         format!(
             "game time {:04}-{:02}-{:02} {:02}:{:02}, {} effective ms per game minute, time-of-day scale x{scale:.2}; \
-             {label}schedule day {} at {}: {} -> {} at {:.0}%, slot {}-{} blending until {}, slot ends in {:.0} game min{real}",
+             schedule day {} at {}: {} -> {} at {:.0}%, slot {}-{} blending until {}, slot ends in {:.0} game min{real}{label}",
             clk.year,
             clk.month + 1,
             clk.day,
@@ -1831,6 +1840,15 @@ mod log_text_tests {
             wet_override_bits: (-0.01f32).to_bits(),
             wet_b_override_bits: (-0.01f32).to_bits(),
         }
+    }
+
+    #[test]
+    fn pre_load_placeholder_is_not_a_weather_test_session() {
+        let mut clock = DateTime { year: 1970, day: 1, hour: 12, ..DateTime::default() };
+        assert!(clock_is_valid(&clock));
+        assert!(!trial_clock(&clock));
+        clock.year = 2019;
+        assert!(trial_clock(&clock));
     }
 
     #[test]
