@@ -988,10 +988,10 @@ mod sampler {
     const PRESENT_SAMPLES: usize = 5;
 
     // Event Horizon semantic RGB colours.
-    const CYAN: [u8; 3] = [103, 232, 249];
-    const RUBY_SPIKE: [u8; 3] = [239, 68, 68];
+    const ROSE: [u8; 3] = [255, 171, 177];
+    const RUBY_SPIKE: [u8; 3] = [255, 48, 62];
     const WARM_SPIKE: [u8; 3] = [245, 158, 11];
-    const BAR_NORM: [u8; 3] = [102, 102, 118];
+    const BAR_NORM: [u8; 3] = [255, 111, 121];
     const HDR_IVORY: [u8; 3] = [232, 226, 206];
     const CONSOLE_BG: [u8; 3] = [20, 12, 17];
     const CONSOLE_BORDER: [u8; 3] = [60, 32, 44];
@@ -1609,13 +1609,13 @@ mod sampler {
             let mut hw_toks = Vec::new();
             let sensors = super::hardware::read();
             let power = |tokens: &mut Vec<HudToken>, d: super::hardware::Device| {
-                let mut value = String::new();
-                if let Some(mhz) = d.mhz { value.push_str(&format!("{mhz:4}MHz")); }
-                if let Some(w) = d.watts { value.push_str(&format!(" {w:3}W")); }
-                if let Some(p) = d.percent { value.push_str(&format!("({p:3}%)")); }
-                if !value.is_empty() {
-                    tokens.push(HudToken::Text { text: value, tone: Tone::Rgb(CYAN), gap_before: 8 });
-                }
+                // Right-align each reading independently with proportional type.
+                let mut add = |text, gap_before| {
+                    tokens.push(HudToken::Text { text, tone: Tone::Rgb(ROSE), gap_before });
+                };
+                if let Some(mhz) = d.mhz { add(format!("{mhz:4}MHz"), 8); }
+                if let Some(w) = d.watts { add(format!("{w:3}W"), 8); }
+                if let Some(p) = d.percent { add(format!("({p:3}%)"), 0); }
             };
             // CPU: `9800X3D  49%` (`%` dimmed)
             hw_toks.push(HudToken::Text { text: ascii_clean(&s.cpu_short), tone: Tone::Dim, gap_before: 0 });
@@ -1651,7 +1651,7 @@ mod sampler {
                 hw_toks.push(HudToken::Text { text: "PCIe".to_owned(), tone: Tone::Dim, gap_before: 12 });
                 hw_toks.push(HudToken::Text {
                     text: l.format(),
-                    tone: if deg { Tone::Fixed } else { Tone::Rgb(CYAN) },
+                    tone: if deg { Tone::Fixed } else { Tone::Rgb(ROSE) },
                     gap_before: 6,
                 });
             }
@@ -1661,7 +1661,7 @@ mod sampler {
             if !bus_gb.is_nan() {
                 let (val, unit) = format_bus_rate_parts(bus_gb);
                 hw_toks.push(HudToken::Text { text: "BUS".to_owned(), tone: Tone::Dim, gap_before: 12 });
-                hw_toks.push(HudToken::Text { text: val, tone: Tone::Rgb(CYAN), gap_before: 6 });
+                hw_toks.push(HudToken::Text { text: val, tone: Tone::Rgb(ROSE), gap_before: 6 });
                 hw_toks.push(HudToken::Text { text: unit.to_owned(), tone: Tone::Dim, gap_before: 0 });
             }
             // RAM: `· DDR5-6400  7.6/64G`
@@ -1742,7 +1742,7 @@ mod sampler {
                 hw_toks.push(HudToken::Text { text: "PCIe".to_owned(), tone: Tone::Dim, gap_before: 12 });
                 hw_toks.push(HudToken::Text {
                     text,
-                    tone: if deg { Tone::Fixed } else { Tone::Rgb(CYAN) },
+                    tone: if deg { Tone::Fixed } else { Tone::Rgb(ROSE) },
                     gap_before: 6,
                 });
             }
@@ -1868,7 +1868,7 @@ mod sampler {
                     } else {
                         format!("{rate_s} {mpf_s}")
                     };
-                    rows.push(line(cols, "PCIe up", up_val, Tone::Rgb(CYAN)));
+                    rows.push(line(cols, "PCIe up", up_val, Tone::Rgb(ROSE)));
                 }
                 let link_s = link_opt.map_or_else(|| "-".to_owned(), specs::PcieLink::format);
                 let rb_s = match s.rebar {
@@ -1906,7 +1906,7 @@ mod sampler {
                     cols,
                     &fit(&pcie_lbl, 18),
                     bus_val,
-                    if link_deg { Tone::Fixed } else { Tone::Rgb(CYAN) },
+                    if link_deg { Tone::Fixed } else { Tone::Rgb(ROSE) },
                 ));
             }
 
@@ -1934,22 +1934,36 @@ mod sampler {
             // 7. RAM (and shared memory in Full mode) [CPU > GPU > RAM order].
             let ram_used = crate::host::private_resident();
             let ram_lbl = s.ram_spec.as_deref().unwrap_or("RAM");
+            let capacity = physical_ram_gb(s.ram_total);
             if full && let Some(g) = vmem && g[1][1] >= 64 << 20 {
-                let ram_val = if s.ram_total > 0 {
-                    format!("{:.1}/{}G  {:.1}G sh", gb(ram_used), physical_ram_gb(s.ram_total), gb(g[1][1]))
+                let ram_val = if capacity > 0 {
+                    format!("{:.1}/{capacity}G  {:.1}G sh", gb(ram_used), gb(g[1][1]))
                 } else {
                     format!("{:.1}G  {:.1}G sh", gb(ram_used), gb(g[1][1]))
                 };
                 rows.push(line(cols, &format!("{ram_lbl} / Sh"), ram_val, Tone::Text));
             } else {
-                let ram_val = if s.ram_total > 0 {
-                    format!("{:.1} / {} GB", gb(ram_used), physical_ram_gb(s.ram_total))
+                let ram_val = if capacity > 0 {
+                    format!("{:.1} / {capacity} GB", gb(ram_used))
                 } else {
                     format!("{:.1} GB", gb(ram_used))
                 };
                 rows.push(line(cols, ram_lbl, ram_val, Tone::Text));
             }
 
+            if capacity > 0 {
+                let fraction = (u128::from(ram_used) * u128::from(u16::MAX) / (u128::from(capacity) << 30))
+                    .min(u128::from(u16::MAX)) as u16;
+                rows.push(Row {
+                    band: Band::DualMeter {
+                        parts: vec![(fraction, [246, 78, 91])],
+                        target: None,
+                        budget: None,
+                        thick: 6,
+                    },
+                    spans: Vec::new(),
+                });
+            }
             rows.push(rule());
 
             // 8. Pipelines + live compile queue.

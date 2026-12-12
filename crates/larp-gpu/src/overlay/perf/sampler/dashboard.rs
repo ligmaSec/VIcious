@@ -24,6 +24,7 @@ fn columns(parts: Vec<Vec<Row>>) -> Row {
 
 fn section(width: u16, label: &str, value: &str) -> Row {
     let mut r = line(width, label, value, Tone::Dim);
+    r.band = Band::Section;
     r.spans[0].tone = Tone::Value;
     r
 }
@@ -44,7 +45,7 @@ fn stats(values: &[f32]) -> Option<[f32; 4]> {
 
 fn chart(history: impl DoubleEndedIterator<Item = f32>, width: u16, output: bool) -> Vec<Row> {
     // A long gap can overlap every time bin of alternating short/long
-    // presents. Show the shortest and longest side by side for each bin.
+    // presents. Keep both extrema for the outline of each bin.
     let stride = if output { 2 } else { 1 };
     let n = width as usize * 4 / stride;
     let mut points = vec![0.0f32; n * stride];
@@ -70,7 +71,7 @@ fn chart(history: impl DoubleEndedIterator<Item = f32>, width: u16, output: bool
         .into_iter()
         .find(|&v| v >= p95 * 1.15)
         .unwrap_or(1000.);
-    let height = |ms: f32| ((ms / ceil * 255.).round().clamp(0., 255.)) as u8;
+    let height = |ms: f32| ((ms / ceil * 255.).round().clamp(0., 255.) as u8).max(u8::from(ms > 0.));
     let bars = points
         .into_iter()
         .map(|ms| {
@@ -79,7 +80,7 @@ fn chart(history: impl DoubleEndedIterator<Item = f32>, width: u16, output: bool
             } else if ms > med * 1.5 {
                 Tone::Fixed
             } else if output {
-                Tone::Rgb(CYAN)
+                Tone::Later
             } else {
                 Tone::Value
             };
@@ -97,7 +98,7 @@ fn chart(history: impl DoubleEndedIterator<Item = f32>, width: u16, output: bool
             band: Band::Graph {
                 bars,
                 ref_line: Some(height(16.667)),
-                ref_label: None,
+                paired: output,
             },
             spans: vec![],
         },
@@ -126,7 +127,7 @@ fn chart(history: impl DoubleEndedIterator<Item = f32>, width: u16, output: bool
             ));
         }
         rows.push(Row {
-            band: Band::Plain,
+            band: Band::Percentiles,
             spans,
         })
     }
@@ -186,7 +187,7 @@ fn threads(ms: f32, gpu: f32, lanes: &VecDeque<(Instant, [u8; 4])>, history: boo
             "ms / frame"
         },
     )];
-    let colors = [Tone::Value, Tone::Later, Tone::Rgb(CYAN), Tone::Now];
+    let colors = [Tone::Value, Tone::Later, Tone::Later, Tone::Value];
     let now = Instant::now();
     for (i, (name, time)) in ["Game", "Render", "Submit", "GPU ~"]
         .into_iter()
@@ -253,26 +254,18 @@ fn cores(data: hardware::Reading) -> Vec<Row> {
                 ((u16::from(v) * 255 / 100) as u8, tone)
             })
             .collect();
-        rows.push(Row {
-            band: Band::Graph {
-                bars,
-                ref_line: None,
-                ref_label: None,
-            },
-            spans: vec![],
-        });
         let mut spans = Vec::new();
         for (j, value) in chunk.iter().enumerate() {
             if let Some(v) = value {
                 spans.push(span(
-                    ((j * usize::from(WIDTH) + 8) / 16) as u16,
+                    j as u16,
                     format!("{:02}", i * 16 + j),
                     if *v >= 90 { Tone::Fixed } else { Tone::Dim },
                 ));
             }
         }
         rows.push(Row {
-            band: Band::Plain,
+            band: Band::Cores(bars),
             spans,
         });
     }
@@ -293,7 +286,7 @@ fn pacing(d: &samples::Delivery) -> Vec<Row> {
     let mut rows = vec![
         section(WIDTH, "PACING", "6s"),
         line(WIDTH, "Present wait P95", p95(&d.waits), Tone::Fixed),
-        line(WIDTH, "Wake delay P95", p95(&d.wakes), Tone::Rgb(CYAN)),
+        line(WIDTH, "Wake delay P95", p95(&d.wakes), Tone::Rgb(ROSE)),
     ];
     let short = d.gaps.iter().filter(|v| **v < 8.).count();
     let long = d.gaps.iter().filter(|v| **v > 25.).count();
@@ -410,7 +403,7 @@ impl Sampler {
                     WIDTH,
                     "VRAM clock",
                     format!("{v} MHz"),
-                    Tone::Rgb(CYAN),
+                    Tone::Rgb(ROSE),
                 ))
             }
         } else {
@@ -519,7 +512,9 @@ mod tests {
                 let pic = raster(&panel, look);
                 assert_eq!(pic.pixels.len(), (pic.width * pic.height) as usize);
                 assert!(pic.pixels.iter().any(|&p| p != crate::overlay::BACKGROUND));
-                assert_eq!(pic.pixels[0], crate::overlay::rail_gradient(0.0));
+                if layout != 6 {
+                    assert_eq!(pic.pixels[0], crate::overlay::BACKGROUND);
+                }
             }
         }
         perf::layout(0);

@@ -13,7 +13,7 @@ ByteAddressBuffer pixels : register(t0);
 cbuffer Params : register(b0) {
     uint2 origin; uint pitch; uint kind;
     uint2 bg; uint2 plot;
-    uint fade;
+    uint fade; uint radius; uint2 extent;
 };
 float4 corner(uint i : SV_VertexID) : SV_Position {
     return float4(float(i & 1) * 4 - 1, 1 - float(i >> 1) * 4, 0, 1);
@@ -33,6 +33,12 @@ float4 texel(float4 pos : SV_Position) : SV_Target {
         if (kind == 1) colour = colour.bgr;
     }
     float alpha = (all(packed == bg) || all(packed == plot)) ? 1 - 0.01 * fade : 1;
+    // The compact bar stays flush against the edge. Only the corner card
+    // has a radius, in physical pixels at the selected HUD scale.
+    if (radius > 0) {
+        float2 edge = min(float2(p) + 0.5, float2(extent - p) - 0.5);
+        alpha *= saturate(radius + 0.5 - length(max(float(radius) - edge, 0.0)));
+    }
     return float4(colour * alpha, alpha);
 }
 "#;
@@ -75,7 +81,7 @@ impl Pass {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
                 Anonymous: D3D12_ROOT_PARAMETER_0 {
                     Constants: D3D12_ROOT_CONSTANTS {
-                        Num32BitValues: 9,
+                        Num32BitValues: 12,
                         ..Default::default()
                     },
                 },
@@ -119,6 +125,7 @@ pub(super) fn record(
     texel: Texel,
     colors: [u32; 4],
     fade: u8,
+    radius: u32,
 ) -> bool {
     static PASSES: Mutex<Vec<(i32, Option<Pass>)>> = Mutex::new(Vec::new());
     let mut passes = PASSES.lock().unwrap_or_else(|e| e.into_inner());
@@ -151,6 +158,9 @@ pub(super) fn record(
         colors[2],
         colors[3],
         u32::from(fade),
+        radius,
+        f.Width,
+        f.Height,
     ];
     let target = host.rtv(0, Some(back), None);
     let copy = D3D12_RESOURCE_STATE_COPY_DEST;
@@ -279,7 +289,8 @@ mod tests {
                 1,
                 texel,
                 backgrounds(texel),
-                50
+                50,
+                0
             ));
             crate::barriers::resource_barrier(
                 list,
