@@ -358,6 +358,12 @@ const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 /// start but not its end. What the program reads past its view: with the entries.
 const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
 
+/// Programs whose point samples through an immediate sampler that rounds (truncation bit clear)
+/// move their coordinates up by half the console's grid step, so the host reads the texel the
+/// console rounds to at an edge (`lower`, `point_rounds`). Each entry's comment says which
+/// samples read at texel edges and what reading the texel before them breaks.
+const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -381,6 +387,8 @@ pub(super) struct Lowering {
     pub bounded_scalar_reads: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
+    /// [`ROUNDED_POINT_SAMPLES`].
+    pub rounded_points: bool,
 }
 
 /// The lowering details of the program in `c`.
@@ -402,6 +410,7 @@ fn lowering_of(h: u64) -> Lowering {
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
+        rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
     }
 }
 
@@ -419,6 +428,7 @@ thread_local! {
             exchanged_adds: false,
             bounded_scalar_reads: false,
             uint_buffer: None,
+            rounded_points: false,
         }) };
 }
 
@@ -570,7 +580,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, uint_buffer,
+            bounded_scalar_reads, uint_buffer, rounded_points,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -594,6 +604,9 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         // as it was.
         if bounded_scalar_reads {
             f.u64(9);
+        }
+        if rounded_points {
+            f.u64(12);
         }
         any = true;
     }
@@ -694,7 +707,7 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 14] = [
+        let tables = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -707,6 +720,7 @@ mod tests {
             ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
             ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
+            ("ROUNDED_POINT_SAMPLES", ROUNDED_POINT_SAMPLES.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
             ("WAVE_PARTS", WAVE_PARTS.to_vec()),
         ];

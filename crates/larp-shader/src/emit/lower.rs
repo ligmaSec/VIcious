@@ -15801,6 +15801,76 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
+            // A point sampler of the console with its truncation bit clear (word 0, bit 27) rounds
+            // the scaled coordinate to nearest-even on a grid of a texel, then drops the fraction
+            // (Mesa's RADV reads the bit so, commit 58f25098); the host's (D3D's) truncates. PC
+            // RDNA2 (gfx1036) point samples read back a grid of 1/256 of a texel, D3D's 8 subtexel
+            // bits: (5 - 1/128) / 32 reads texel 4 there, which a 1/64 grid would round to 5. On
+            // NVIDIA, u = n * (1 / w) a few ULPs above an edge reads the texel before it, where the
+            // console rounds to the one after.
+            //
+            // For the programs `by_hash::ROUNDED_POINT_SAMPLES` names (each entry says which of its
+            // samples read at edges and what the texel before breaks), the coordinates move up by
+            // 1/512 of a texel of the level the host reads, half that grid step. That moves only
+            // coordinates within 1/512 of a texel below an edge, which a rounding grid of 1/256 or
+            // coarser sends to the texel after it; a coordinate further below reads what it read
+            // before. Every other program truncates as the host does. Unnormalised coordinates,
+            // implicit levels, gathers, and samplers from the heap or chosen by control flow are
+            // left alone.
+            if op == 62
+                && super::by_hash::current_lowering().rounded_points
+                && !*unorm
+                && kind != 5
+                && let Source::Constant(w) = ss
+                && let [w0, w1, w2, w3, ..] = w[..]
+                && point_rounds(w0, w2)
+            {
+                let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+                let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+                let zero = self.s.m.i32(0);
+                let sampler = super::StaticSampler::from_words([w0, w1, w2, w3]);
+                // The level the host's sampler reads: the named one (0 for `_lz`) plus the
+                // sampler's bias, within the sampler's levels, rounded half up (D3D's point mip
+                // filter), within the view's. It is level 0, with nothing to compute, when the
+                // sampler's levels are 0 to 0 (as without a mip filter) or for `_lz` with no
+                // bias up and no least level above 0.
+                let named_level = name == "image_sample_l";
+                let mip = if sampler.max_lod == 0.0 && sampler.min_lod == 0.0
+                    || !named_level && sampler.mip_lod_bias <= 0.0 && sampler.min_lod == 0.0
+                {
+                    zero
+                } else {
+                    let bias = self.s.m.f32(sampler.mip_lod_bias.to_bits());
+                    let biased = if named_level {
+                        let lod = addr_packed(self, coord_base, coords)?;
+                        let lod = to_float(self, lod);
+                        self.s.m.bin(c, Bin::Add, lod, bias)
+                    } else {
+                        bias
+                    };
+                    let hi = self.s.m.f32(sampler.max_lod.to_bits());
+                    let lo = self.s.m.f32(sampler.min_lod.to_bits());
+                    let lod = self.binary(36, biased, hi); // min
+                    let lod = self.binary(35, lod, lo); // max
+                    let half = self.s.m.f32(0.5f32.to_bits());
+                    let lod = self.s.m.bin(c, Bin::Add, lod, half);
+                    // The sampler's bounds are nonnegative, so conversion floors the level.
+                    let mip = self.s.m.cast(c, Cast::FpToUi, lod, i32t);
+                    let base = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, zero]);
+                    let levels = self.s.m.extract(c, base, 3);
+                    let one = self.s.m.i32(1);
+                    let last = self.s.m.bin(c, Bin::Sub, levels, one);
+                    self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[mip, last]) // UMin
+                };
+                let d = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+                let step = self.s.m.f32((1.0f32 / 512.0).to_bits());
+                for (k, slot) in cs.iter_mut().enumerate().take(spatial) {
+                    let n = self.s.m.extract(c, d, k as u32);
+                    let n = self.s.m.cast(c, Cast::UiToFp, n, f32t);
+                    let by = self.s.m.bin(c, Bin::SDiv, step, n);
+                    *slot = self.s.m.bin(c, Bin::Add, *slot, by);
+                }
+            }
             let mut args = vec![h, sh];
             args.extend(&cs);
             let clamp = if has_cl {
@@ -21565,5 +21635,177 @@ mod wave64_exchange_batching_tests {
             3,
             "f64 wave sum (both words) must emit 1 wave_base + 2 batched barriers (down from 9)"
         );
+    }
+}
+
+/// Whether the console's immediate sampler with words 0 and 2 (`SQ_IMG_SAMP_WORD0-3`) takes a
+/// point sample by rounding its scaled coordinate, from one level: its truncation bit (word 0,
+/// bit 27) clear, point magnification and minification (word 2, bits 20-23), and a point mip
+/// filter or none (word 2, bits 26-27): a linear one blends two levels, and the move is sized
+/// for one.
+fn point_rounds(word0: u32, word2: u32) -> bool {
+    word0 & (1 << 27) == 0 && word2 >> 20 & 0xF == 0 && word2 >> 26 & 3 <= 1
+}
+
+#[cfg(test)]
+mod rounded_point_sample_tests {
+    use super::super::by_hash::{Lowering, enter_lowering};
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo,
+        UsedResource,
+    };
+    use crate::{io, ir, resource, structure};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    fn s_mov_b32(dst: u8, src: u8) -> u32 {
+        0xBE80_0300 | (u32::from(dst) << 16) | u32::from(src)
+    }
+
+    fn vop1(op: u32, dst: u8, src: u16) -> u32 {
+        0x7E00_0000 | (u32::from(dst) << 17) | (op << 9) | u32::from(src)
+    }
+
+    fn s_load_dwordx(op: u32, dst: u8, base: u8, offset: u32) -> [u32; 2] {
+        [
+            0xF400_0000 | (op << 18) | (u32::from(dst) << 6) | u32::from(base >> 1),
+            0xFA00_0000 | offset,
+        ]
+    }
+
+    fn buffer_store_dword(vdata: u8, srsrc: u8, offset: u32) -> [u32; 2] {
+        [
+            0xE070_0000 | (offset & 0xFFF),
+            (u32::from(srsrc >> 2) << 16) | (u32::from(vdata) << 8) | 0x8000_0000,
+        ]
+    }
+
+    fn lower_sample_cs(listed: bool, words: [u32; 4], sample_op: u32) -> super::Lowered {
+        let _lowering = enter_lowering(Lowering { rounded_points: listed, ..Lowering::default() });
+        let mut code = Vec::new();
+        // s4: UAV table -> s[8:11], s6: SRV table -> s[16:23] (high address halves = 0)
+        code.push(s_mov_b32(5, 0x80));
+        code.push(s_mov_b32(7, 0x80));
+        code.extend_from_slice(&s_load_dwordx(2, 8, 4, 0));
+        code.extend_from_slice(&s_load_dwordx(3, 16, 6, 0));
+        code.push(0xBF8C_007F); // s_waitcnt lgkmcnt(0)
+        // v1..v3 <- s0..s2 (u, v, lod)
+        for i in 0..3u8 {
+            code.push(vop1(0x001, i + 1, i as u16));
+        }
+        // Immediate sampler in s[24:27].
+        for (reg, word) in [(24, words[0]), (25, words[1]), (26, words[2]), (27, words[3])] {
+            code.extend([s_mov_b32(reg, 0xFF), word]);
+        }
+        // MIMG 2D: srsrc=s[16:23] (4), ssamp=s[24:27] (6), vdata=v5, vaddr=v1, dmask=0x1, dim=1 (2D).
+        code.extend_from_slice(&[
+            (0x3C << 26) | (sample_op << 18) | (1 << 8) | (1 << 3),
+            (6 << 21) | (4 << 16) | (5 << 8) | 1,
+        ]);
+        code.push(vop1(0x001, 0, 256 + 5));
+        code.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        code.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 4,
+                    user_data: 4,
+                    slot: 1,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 6,
+                    user_data: 6,
+                    slot: 2,
+                },
+            ],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                },
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 8,
+                    user_data: 6,
+                    slot: 2,
+                },
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 8 << 1,
+                threads: [64, 1, 1],
+            }),
+            code: code.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower")
+    }
+
+    fn count_fdivs(dxil: &[u8]) -> usize {
+        let mut count = 0;
+        super::dxil_records(dxil, |block, code, operands| {
+            // LLVM function block (12), BINOP record (2), opcode 4 (FDiv).
+            if block == Some(12) && code == 2 && operands.get(2) == Some(&4) {
+                count += 1;
+            }
+        });
+        count
+    }
+
+    #[test]
+    fn only_rounding_point_samplers_move_both_coordinates() {
+        let clamp = 2 | (2 << 3) | (2 << 6);
+        // image_sample_lz (op 0x27) with max_lod == 0 (level 0 fast path).
+        assert_eq!(count_fdivs(&lower_sample_cs(true, [clamp, 0, 0, 0], 0x27).dxil), 2);
+        assert_eq!(count_fdivs(&lower_sample_cs(false, [clamp, 0, 0, 0], 0x27).dxil), 0, "program not listed");
+        assert_eq!(count_fdivs(&lower_sample_cs(true, [clamp | (1 << 27), 0, 0, 0], 0x27).dxil), 0, "truncating sampler");
+        assert_eq!(count_fdivs(&lower_sample_cs(true, [clamp, 0, 1 << 20, 0], 0x27).dxil), 0, "linear magnification");
+        assert_eq!(count_fdivs(&lower_sample_cs(true, [clamp, 0, 1 << 22, 0], 0x27).dxil), 0, "linear minification");
+        assert_eq!(count_fdivs(&lower_sample_cs(true, [clamp, 0, 2 << 26, 0], 0x27).dxil), 0, "linear mip filter");
+        // image_sample_l (op 0x24) with non-zero max_lod (word1 bits 12..23) exercises named-level mip clamp.
+        let max_lod_7 = (7u32 << 8) << 12;
+        assert_eq!(count_fdivs(&lower_sample_cs(true, [clamp, max_lod_7, 1 << 26, 0], 0x24).dxil), 2);
+        assert_eq!(count_fdivs(&lower_sample_cs(false, [clamp, max_lod_7, 1 << 26, 0], 0x24).dxil), 0);
     }
 }
