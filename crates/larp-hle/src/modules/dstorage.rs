@@ -1038,19 +1038,53 @@ extern "system" fn close(this: QueueRef) {
     close_lane(unsafe { &*this }.state.id);
 }
 
-/// Says why a request failed; its result.
-fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
-    tracing::warn!(
-        options = format_args!("{:#x}", request.options),
-        offset = request.offset,
-        source_size = request.source_size,
-        destination_size = request.destination_size,
-        intermediate_size = request.intermediate_size,
-        tag = request.tag,
-        name = text(request.name),
-        hr = format_args!("{:#010x}", hr as u32),
-        "dstorage: request failed: {why}"
-    );
+/// A file's name for a log line: its last path component, with both `/` and
+/// `\` taken as separators, trailing separators dropped, and a drive-relative
+/// `X:` prefix removed (adapted from `larpcity/larp` `#4955`, GPL-3.0-or-later).
+/// Logged with `?` so control characters in title-supplied names are escaped.
+fn file_name(path: &str) -> &str {
+    // Strip a leading drive prefix (`X:`) before splitting on separators so
+    // drive-relative paths (`X:archive.rpf`) drop the drive while NTFS stream
+    // colons later in the basename (`C:\dir\a:stream`) are preserved.
+    let path = match path.split_once(':') {
+        Some((drive, rest)) if drive.len() == 1 && drive.as_bytes()[0].is_ascii_alphabetic() => rest,
+        _ => path,
+    };
+    let path = path.trim_end_matches(['\\', '/']);
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
+}
+
+/// Says why a request failed; its result. `file` is the identity of the file
+/// the request reads when its source is a verified file object (never logging
+/// parent directories). Memory sources, plain copies, and early validation
+/// errors pass `None`.
+fn fail(request: &Request, file: Option<&store::FileId>, hr: HRESULT, why: &str) -> HRESULT {
+    match file {
+        Some(file) => tracing::warn!(
+            options = format_args!("{:#x}", request.options),
+            offset = request.offset,
+            source_size = request.source_size,
+            destination_size = request.destination_size,
+            intermediate_size = request.intermediate_size,
+            tag = request.tag,
+            name = text(request.name),
+            file = ?file_name(file.path()),
+            file_size = file.size(),
+            hr = format_args!("{:#010x}", hr as u32),
+            "dstorage: request failed: {why}"
+        ),
+        None => tracing::warn!(
+            options = format_args!("{:#x}", request.options),
+            offset = request.offset,
+            source_size = request.source_size,
+            destination_size = request.destination_size,
+            intermediate_size = request.intermediate_size,
+            tag = request.tag,
+            name = text(request.name),
+            hr = format_args!("{:#010x}", hr as u32),
+            "dstorage: request failed: {why}"
+        ),
+    }
     hr
 }
 
@@ -1193,7 +1227,7 @@ impl std::ops::Deref for Source {
 fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: request", "{} B", request.destination_size);
     let options = request.options;
-    let fail = |hr: HRESULT, why: &str| fail(request, hr, why);
+    let fail = |hr: HRESULT, why: &str| fail(request, None, hr, why);
     if options & PAGE_DESTINATION != 0 {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -1251,14 +1285,15 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
-    let wanted = store::wanted(request, file_id(request));
+    let file = file_id(request);
+    let wanted = store::wanted(request, file);
     let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
     if let (Some(wanted), Some(stored)) = (&wanted, stored) {
         let bytes = stored.bytes();
         if store::check() {
             let mut decoded = vec![0; size];
-            let n = unpacked_source(request, bc)
-                .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
+            let n = unpacked_source(request, bc, file)
+                .and_then(|source| unpack(request, bc, tables, &source, &mut decoded, file))
                 .ok();
             wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
         }
@@ -1271,11 +1306,11 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         })?;
         return Ok(Served::Stored);
     }
-    let source = unpacked_source(request, bc)?;
+    let source = unpacked_source(request, bc, file)?;
     let mut kept = None;
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
-            let n = unpack(request, bc, tables, &source, out)?;
+            let n = unpack(request, bc, tables, &source, out, file)?;
             if let Some(wanted) = &wanted {
                 kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
             }
@@ -1308,11 +1343,11 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Source, HRESULT> {
-    let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
+fn unpacked_source(request: &Request, bc: u8, file: Option<&store::FileId>) -> Result<Source, HRESULT> {
+    let source = read_source(request).map_err(|hr| fail(request, file, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
         let mut packed = Scratch::take(ScratchKind::Intermediate, request.intermediate_size as usize);
-        let n = inflate(&source, packed.as_mut_slice()).map_err(|hr| fail(request, hr, "zlib"))?;
+        let n = inflate(&source, packed.as_mut_slice()).map_err(|hr| fail(request, file, hr, "zlib"))?;
         packed.truncate(n);
         return Ok(Source::Scratch(packed));
     }
@@ -1321,14 +1356,21 @@ fn unpacked_source(request: &Request, bc: u8) -> Result<Source, HRESULT> {
 
 /// The last stage into `out` (the destination's size): BCPack with
 /// `tables`, else zlib. Returns the bytes it produced.
-fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+fn unpack(
+    request: &Request,
+    bc: u8,
+    tables: Option<&Tables>,
+    source: &[u8],
+    out: &mut [u8],
+    file: Option<&store::FileId>,
+) -> Result<usize, HRESULT> {
     match tables {
         Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
             .map(|()| out.len())
-            .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
+            .map_err(|e| fail(request, file, INVALID_DATA, &e.to_string())),
         None => inflate(source, out)
             .map(|n| super::prompts::on_dstorage_inflate(out, n))
-            .map_err(|hr| fail(request, hr, "zlib")),
+            .map_err(|hr| fail(request, file, hr, "zlib")),
     }
 }
 
@@ -1895,5 +1937,17 @@ mod queue_tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn file_name_strips_directories_and_drive_prefix() {
+        assert_eq!(file_name(r"C:\Games\data\pack0.bin"), "pack0.bin");
+        assert_eq!(file_name("/mnt/drive/data/pack0.bin"), "pack0.bin");
+        assert_eq!(file_name(r"X:pack0.bin"), "pack0.bin");
+        assert_eq!(file_name(r"C:\dir\pack0.bin\\\"), "pack0.bin");
+        assert_eq!(file_name(r"C:\dir\a:stream"), "a:stream");
+        assert_eq!(file_name("plain.bin"), "plain.bin");
+        assert_eq!(file_name(r"C:\"), "");
+        assert_eq!(file_name(""), "");
     }
 }
