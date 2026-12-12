@@ -306,6 +306,58 @@ pub(crate) struct CopyUp {
 struct Spans(std::collections::BTreeMap<u64, u64>);
 
 impl Spans {
+    /// Add `[from, to)` only if later writes do not already cover all of it.
+    /// Reuses the predecessor found by the coverage check so a touching range
+    /// on the left grows in place.
+    fn add_if_uncovered(&mut self, from: u64, mut to: u64, scratch: &mut Vec<u64>) -> bool {
+        use std::ops::Bound::{Excluded, Included};
+
+        let mut extended = None;
+        if let Some((&left, end)) = self.0.range_mut(..=from).next_back() {
+            if *end >= to {
+                return false;
+            }
+            if *end >= from {
+                *end = to;
+                extended = Some(left);
+            }
+        }
+        // The predecessor already accounts for a key at `from`. Existing
+        // spans never touch, so absorbing a successor cannot reach another.
+        // Skip the successor scan for empty (`from == to`) spans.
+        scratch.clear();
+        if from < to {
+            scratch.extend(self.0.range((Excluded(from), Included(to))).map(|(&a, _)| a));
+        }
+        if extended.is_some() && scratch.is_empty() {
+            return true;
+        }
+        for &a in scratch.iter() {
+            to = to.max(self.0.remove(&a).unwrap());
+        }
+        self.0.insert(extended.unwrap_or(from), to);
+        true
+    }
+
+    /// A conflicting write starts a new run. Leaves this run untouched on
+    /// failure. Otherwise only the two immediate neighbours can touch.
+    fn try_add_disjoint(&mut self, from: u64, mut to: u64) -> bool {
+        let start = match self.0.range(..to).next_back() {
+            Some((_, &end)) if end > from => return false,
+            Some((&left, &end)) if end == from => left,
+            _ => from,
+        };
+        if let Some(right) = self.0.remove(&to) {
+            to = right;
+        }
+        self.0.insert(start, to);
+        true
+    }
+}
+
+// Keep the straightforward, independent operations for the reference planner.
+#[cfg(test)]
+impl Spans {
     /// Whether one range holds all of `[from, to)`.
     fn covers(&self, from: u64, to: u64) -> bool {
         self.0.range(..=from).next_back().is_some_and(|(_, &end)| end >= to)
@@ -353,6 +405,33 @@ struct GenSpans {
     spans: Spans,
 }
 
+// Adapted from upstream larpcity/larp (72dadfb / ee00106). Prove that each
+// destination is written in ascending, disjoint spans. Different buffers may
+// be interleaved. Bound the scan's per-item work and keep the existing planner
+// for all other cases, including empty and overflowing spans.
+fn ordered_copies(items: &[(usize, u64, u64, u32)]) -> bool {
+    let mut ends = [(0usize, 0u64); 8];
+    let mut used = 0;
+    for &(id, at, end, _) in items {
+        if end <= at || end == u64::MAX {
+            return false;
+        }
+        if let Some((_, last)) = ends[..used].iter_mut().find(|(key, _)| *key == id) {
+            if at < *last {
+                return false;
+            }
+            *last = end;
+        } else {
+            if used == ends.len() {
+                return false;
+            }
+            ends[used] = (id, end);
+            used += 1;
+        }
+    }
+    true
+}
+
 fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec<usize>> {
     if n == 0 {
         return Vec::new();
@@ -384,10 +463,14 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
         let mut any_zero = false;
         for i in 0..n {
             let (to, at, len) = get(i);
-            if len == 0 {
+            let end = at.saturating_add(len);
+            if end == at {
                 any_zero = true;
             }
-            items.push((to, at, at.saturating_add(len), i as u32));
+            items.push((to, at, end, i as u32));
+        }
+        if n >= 16 && ordered_copies(items) {
+            return vec![(0..n).collect()];
         }
         // Sort by (buffer, start offset) so overlapping intervals on the same
         // buffer are contiguous connected components.
@@ -434,6 +517,21 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
                     state[b.3 as usize] = 2;
                     any_clustered = true;
                 }
+            } else if !any_zero
+                && items[start].1 == items[end - 1].1
+                && max_end != u64::MAX
+                && items[start..end].iter().all(|item| item.2 == max_end)
+            {
+                // Sorted starts agree at both ends, and every write ends at
+                // max_end. Only the last input write survives. The sort is
+                // unstable, so take the greatest original index explicitly.
+                let mut last = 0;
+                for &(_, _, _, idx) in &items[start..end] {
+                    state[idx as usize] = 0;
+                    last = last.max(idx as usize);
+                }
+                state[last] = 1;
+                kept_count -= clen - 1;
             } else {
                 let cluster = &mut items[start..end];
                 cluster.sort_unstable_by(|a, b| b.3.cmp(&a.3));
@@ -441,8 +539,7 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
                 let mut survivors = 0usize;
                 let mut last_survivor = 0usize;
                 for &(_, at, end_at, idx) in cluster.iter() {
-                    if !cluster_spans.covers(at, end_at) {
-                        cluster_spans.add(at, end_at, scratch);
+                    if cluster_spans.add_if_uncovered(at, end_at, scratch) {
                         survivors += 1;
                         last_survivor = idx as usize;
                     } else {
@@ -485,41 +582,34 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
             run_map.clear();
             *gen_ctr = 1;
         }
-        let mut cur_gen = *gen_ctr;
-        let mut runs: Vec<Vec<usize>> = Vec::new();
+        // At least one copy survived pass 1.
+        let mut runs = vec![Vec::new()];
         for i in 0..n {
             let st = state[i];
             if st == 0 {
                 continue;
             }
-            if st == 1 {
-                if runs.is_empty() {
+            if st == 2 {
+                let (to, at, len) = get(i);
+                let end_at = at.saturating_add(len);
+                let entry = run_map.entry(to).or_default();
+                if entry.gen_id != *gen_ctr {
+                    entry.spans.0.clear();
+                    entry.gen_id = *gen_ctr;
+                }
+                if !entry.spans.try_add_disjoint(at, end_at) {
                     runs.push(Vec::new());
+                    *gen_ctr = gen_ctr.wrapping_add(1);
+                    if *gen_ctr == 0 {
+                        run_map.clear();
+                        *gen_ctr = 1;
+                    }
+                    let first = run_map.entry(to).or_default();
+                    first.gen_id = *gen_ctr;
+                    first.spans.0.clear();
+                    first.spans.0.insert(at, end_at);
                 }
-                runs.last_mut().unwrap().push(i);
-                continue;
             }
-            let (to, at, len) = get(i);
-            let end_at = at + len;
-            let conflict = runs.is_empty()
-                || run_map
-                    .get(&to)
-                    .is_some_and(|g| g.gen_id == cur_gen && g.spans.meets(at, end_at));
-            if conflict {
-                runs.push(Vec::new());
-                *gen_ctr = gen_ctr.wrapping_add(1);
-                if *gen_ctr == 0 {
-                    run_map.clear();
-                    *gen_ctr = 1;
-                }
-                cur_gen = *gen_ctr;
-            }
-            let entry = run_map.entry(to).or_default();
-            if entry.gen_id != cur_gen {
-                entry.spans.0.clear();
-                entry.gen_id = cur_gen;
-            }
-            entry.spans.add(at, end_at, scratch);
             runs.last_mut().unwrap().push(i);
         }
         if run_map.capacity().saturating_mul(std::mem::size_of::<(usize, GenSpans)>()) > KEEP_BYTES {
@@ -545,20 +635,22 @@ mod copy_runs_tests {
         let mut kept = vec![false; copies.len()];
         let mut scratch = Vec::new();
         for (i, &(to, at, len)) in copies.iter().enumerate().rev() {
+            let end = at.saturating_add(len);
             let later = later.entry(to).or_default();
-            if !later.covers(at, at + len) {
+            if !later.covers(at, end) {
                 kept[i] = true;
-                later.add(at, at + len, &mut scratch);
+                later.add(at, end, &mut scratch);
             }
         }
         let mut runs: Vec<Vec<usize>> = Vec::new();
         let mut run: std::collections::HashMap<usize, Spans> = std::collections::HashMap::new();
         for (i, &(to, at, len)) in copies.iter().enumerate().filter(|(i, _)| kept[*i]) {
-            if runs.is_empty() || run.get(&to).is_some_and(|s| s.meets(at, at + len)) {
+            let end = at.saturating_add(len);
+            if runs.is_empty() || run.get(&to).is_some_and(|s| s.meets(at, end)) {
                 runs.push(Vec::new());
                 run.clear();
             }
-            run.entry(to).or_default().add(at, at + len, &mut scratch);
+            run.entry(to).or_default().add(at, end, &mut scratch);
             if let Some(last) = runs.last_mut() {
                 last.push(i);
             }
@@ -641,6 +733,33 @@ mod copy_runs_tests {
             let actual = copy_runs_core(case.len(), |i| case[i]);
             assert_eq!(actual, expected, "fuzz case failed: {case:?}");
         }
+    }
+
+    #[test]
+    fn copy_runs_edge_cases_match_reference() {
+        let cases: Vec<Vec<(usize, u64, u64)>> = vec![
+            // Repeated and mixed zero-length copies (exercises add_if_uncovered with from == to).
+            vec![(1, 10, 0), (1, 10, 0)],
+            vec![(1, 10, 0), (1, 10, 0), (1, 10, 0)],
+            vec![(1, 10, 0), (1, 10, 10)],
+            vec![(1, 10, 10), (1, 10, 0)],
+            vec![(1, 0, 10), (1, 10, 0), (1, 10, 0), (1, 10, 5)],
+            // Identical-interval cluster >= 3.
+            vec![(1, 16, 32), (1, 16, 32), (1, 16, 32), (1, 16, 32)],
+            // Ordered interleaved fast path (n >= 16, <= 8 buffers).
+            (0..24u64).map(|i| ((i % 4) as usize + 1, (i / 4) * 64, 64)).collect(),
+            // Ordered interleaved (> 8 buffers, falls back cleanly).
+            (0..24u64).map(|i| ((i % 10) as usize + 1, (i / 10) * 64, 64)).collect(),
+        ];
+        for case in &cases {
+            assert_eq!(copy_runs_core(case.len(), |i| case[i]), copy_runs_ref(case), "case: {case:?}");
+        }
+        // Saturating u64::MAX ends (including saturated empty spans at u64::MAX)
+        // must match the saturated reference planner exactly.
+        let sat_empty = vec![(1, u64::MAX, 1), (1, u64::MAX, 1)];
+        assert_eq!(copy_runs_core(sat_empty.len(), |i| sat_empty[i]), copy_runs_ref(&sat_empty));
+        let sat: Vec<(usize, u64, u64)> = (0..18).map(|i| (1, u64::MAX - 4, if i % 2 == 0 { 8 } else { 4 })).collect();
+        assert_eq!(copy_runs_core(sat.len(), |i| sat[i]), copy_runs_ref(&sat));
     }
 }
 
