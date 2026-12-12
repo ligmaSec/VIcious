@@ -2389,6 +2389,12 @@ const HOOKS: &[Hooks] = &[Hooks {
             entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40],
             rip_relative: &[],
         },
+        // push rsi, rdi, rbx; sub rsp, 40h.
+        eval_schedule: Function {
+            rva: 0x158_1280,
+            entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40],
+            rip_relative: &[],
+        },
         // sub rsp, 38h; mov r8, rdx.
         eval_offset_hours: Function {
             rva: 0x237_0E40,
@@ -2522,6 +2528,9 @@ pub struct Weather {
     /// dynamic weather instead of leaving `force_type_idx` set when lookup
     /// fails with `allow_fallback == 0`.
     pub handoff_to_dynamic: Function,
+    /// `EvalSchedule(hours, state, out)`: shared by the forecast wrapper
+    /// and the live schedule, which passes the two global output records.
+    pub eval_schedule: Function,
     /// `EvalOffsetHoursWrapper(hours_ahead, out)`: includes `time_offset`
     /// (in hours) so forecast queries align with the shifted weather clock.
     pub eval_offset_hours: Function,

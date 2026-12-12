@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use larp_game::hooks::{Function, Weather};
 
+mod preview;
 mod sky;
 
 const MAX_WEATHER_TYPES: usize = 256;
@@ -25,7 +26,9 @@ const POST_SAVE_GRACE_SEC: f32 = 30.0;
 const FREEROAM_TIMEOUT_SEC: f32 = 120.0;
 const RECENT_WINDOW: Duration = Duration::from_secs(600);
 const LOG_GAP: Duration = Duration::from_secs(5);
-const LOG_REPORT_EVERY: Duration = Duration::from_secs(60);
+fn report_every() -> Duration {
+    Duration::from_secs(if preview::enabled() { 2 } else { 60 })
+}
 
 /// Whether the fixes are installed; when only the state log is on, the
 /// schedule update hook passes straight through to the title.
@@ -895,6 +898,7 @@ extern "system" fn hook_weather_clock_load(save_buf: usize) -> u64 {
         unsafe { std::mem::transmute(original(&ORIG_WEATHER_CLOCK_LOAD, at().w.weather_clock_load)) };
     let ret = orig(save_buf);
     sky::reset();
+    preview::reset();
     PENDING_SEASON_SYNC.store(true, Ordering::Release);
     if let Ok(mut wd) = watchdog().lock() {
         wd.clock_sample = None;
@@ -968,6 +972,9 @@ extern "system" fn hook_update_dynamic() {
         unsafe { clear_stale_hold(t) };
     }
 
+    if preview::enabled() {
+        preview::begin();
+    }
     let orig: extern "system" fn() =
         unsafe { std::mem::transmute(original(&ORIG_UPDATE_DYNAMIC, at().w.update_dynamic)) };
     orig();
@@ -1509,7 +1516,15 @@ unsafe fn schedule_text(t: &At) -> String {
         let type_name = |idx| catalog.describe(idx);
         let time_off = get::<f32>(t.g(g.time_offset));
         let mut probe = clk;
-        t.add_seconds(&mut probe, (time_off * 86_400.0) as i32);
+        t.add_seconds(&mut probe, (time_off * 24.0 * 3600.0) as i32);
+        let mut speed = 1;
+        let label = if let Some((extra, factor)) = preview::offset() {
+            preview::shift(t, &mut probe, extra);
+            speed = factor;
+            format!("preview x{factor} ")
+        } else {
+            String::new()
+        };
         let mut sd = SeasonDayState::default();
         let mut out = WeatherEvalOut::default();
         t.eval_dynamic_at_date(&mut probe, &mut sd, &mut out);
@@ -1530,13 +1545,13 @@ unsafe fn schedule_text(t: &At) -> String {
         let ms_per_min = t.effective_ms_per_game_min();
         let scale = get::<f32>(t.g(g.clock_time_scale));
         let real = if ms_per_min > 0 {
-            format!(" (about {:.1} min real)", left_game_min * ms_per_min as f32 / 60_000.0)
+            format!(" (about {:.1} min real)", left_game_min * ms_per_min as f32 / 60_000.0 / speed as f32)
         } else {
             String::new()
         };
         format!(
             "game time {:04}-{:02}-{:02} {:02}:{:02}, {} effective ms per game minute, time-of-day scale x{scale:.2}; \
-             schedule day {} at {}: {} -> {} at {:.0}%, slot {}-{} blending until {}, slot ends in {:.0} game min{real}",
+             {label}schedule day {} at {}: {} -> {} at {:.0}%, slot {}-{} blending until {}, slot ends in {:.0} game min{real}",
             clk.year,
             clk.month + 1,
             clk.day,
@@ -1557,7 +1572,7 @@ unsafe fn schedule_text(t: &At) -> String {
 }
 
 /// Logs the weather state when it changes, and a report with the schedule
-/// and wetness every `LOG_REPORT_EVERY`. Runs on the game thread after the
+/// and wetness every `report_every()`. Runs on the game thread after the
 /// schedule update.
 unsafe fn log_state(t: &At) {
     let Ok(mut st) = LOG_STATE.lock() else { return };
@@ -1587,7 +1602,7 @@ unsafe fn log_state(t: &At) {
     }
     st.last = Some(snap);
 
-    if st.last_report.is_some_and(|t0| now.saturating_duration_since(t0) < LOG_REPORT_EVERY) {
+    if st.last_report.is_some_and(|t0| now.saturating_duration_since(t0) < report_every()) {
         return;
     }
     st.last_report = Some(now);
@@ -1603,7 +1618,7 @@ unsafe fn log_state(t: &At) {
     };
     tracing::info!(
         "weather: report every {} s: {}\n  rain level {rain:.2}, wetness {wet:.2}/{wet_b:.2}{skipped}\n  {}",
-        LOG_REPORT_EVERY.as_secs(),
+        report_every().as_secs(),
         unsafe { schedule_text(t) },
         unsafe { state_text(t, &snap) },
     );
@@ -1626,6 +1641,9 @@ fn env_disabled() -> bool {
 
 /// `LARP_WEATHER_LOG=1`: log the weather state (`log_state`).
 fn log_enabled() -> bool {
+    if preview::enabled() {
+        return true;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         matches!(
@@ -1681,7 +1699,7 @@ pub fn install(blake3_hex: &str, base: usize) {
         let hook = hook_update_dynamic as *const () as usize;
         // SAFETY: as below.
         match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &ORIG_UPDATE_DYNAMIC) } {
-            Ok(()) => tracing::info!("weather: state log on, report every {} s", LOG_REPORT_EVERY.as_secs()),
+            Ok(()) => tracing::info!("weather: state log on, report every {} s", report_every().as_secs()),
             Err(e) => tracing::warn!("weather: update_dynamic at title+{:#x} not detoured, no state log: {e}", f.rva),
         }
         return;
@@ -1773,11 +1791,14 @@ pub fn install(blake3_hex: &str, base: usize) {
         }
     }
 
+    if schedule_installed {
+        preview::install(at());
+    }
     tracing::info!("weather: dynamic weather & season fixes installed ({placed}/11 hooks)");
     // The state log runs from the schedule update's detour.
     if log_enabled() {
         if schedule_installed {
-            tracing::info!("weather: state log on, report every {} s", LOG_REPORT_EVERY.as_secs());
+            tracing::info!("weather: state log on, report every {} s", report_every().as_secs());
         } else {
             tracing::warn!("weather: update_dynamic not detoured, no state log");
         }
