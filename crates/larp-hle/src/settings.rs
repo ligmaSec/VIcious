@@ -1533,6 +1533,13 @@ pub unsafe fn asking(manager: usize) {
             gate(s);
         }
     }
+    // A runtime refusal can switch to the title's own upscaler without
+    // an F10 edit. Restore the title's TAA through the usual update path.
+    if taa_default_off() && !larp_gpu::dlss::external_active()
+        && let Some(s) = state().as_mut()
+    {
+        taa_back_on(&mut s.opts);
+    }
     if !QUEUED.load(Ordering::Acquire) {
         return;
     }

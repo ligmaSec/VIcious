@@ -712,7 +712,7 @@ fn once_failed(what: &str) {
     if !SAID.swap(true, Relaxed) {
         tracing::error!(
             what,
-            "XeSS upscaler: a call failed; the title's upscaled picture is not written, and FSR takes XeSS's place at \
+            "XeSS upscaler: a call failed; the title's upscaled picture is not written, and a fallback is selected at \
              the title's next frame reset (said once; counted)"
         );
     }
@@ -874,15 +874,14 @@ pub(crate) fn dispatch(ctx: &Context, ffx_flags: u32, inputs: &Inputs, title_lis
                 if succeeded(velocity) && succeeded(exposure) {
                     *set = Some(now);
                 } else {
-                    // Tried again at the next dispatch.
-                    static SAID: AtomicBool = AtomicBool::new(false);
-                    if !SAID.swap(true, Relaxed) {
-                        tracing::warn!(
-                            velocity_scale = %describe("xessSetVelocityScale", velocity),
-                            exposure_multiplier = %describe("xessSetExposureMultiplier", exposure),
-                            "XeSS upscaler: a scale was not set; asked again at the next dispatch (said once)"
-                        );
-                    }
+                    // Either call can have changed the context. Never execute
+                    // with a partially updated pair or cache its old values.
+                    *set = None;
+                    return Err(if !succeeded(velocity) {
+                        describe("xessSetVelocityScale", velocity)
+                    } else {
+                        describe("xessSetExposureMultiplier", exposure)
+                    });
                 }
             }
             // SAFETY: a live context, the caller's open host list (it waits
@@ -890,41 +889,44 @@ pub(crate) fn dispatch(ctx: &Context, ffx_flags: u32, inputs: &Inputs, title_lis
             Ok(unsafe { (api.execute)(on.handle.0, recording.get(), &params.get()) })
         })
         .and_then(|r| r);
-        for &(i, from, to) in &moved {
-            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
-        }
         // XeSS left its own heaps, root signature and pipeline on the list.
         state.after_foreign(list);
         // The list's run needs the context: destroyed only after it.
         list.hold(Box::new(feature));
         match result {
-            Ok(result) if succeeded(result) => {}
-            Ok(result) => return once_failed(&describe("xessD3D12Execute", result)),
-            Err(why) => return once_failed(&why),
+            Ok(result) if succeeded(result) => {
+                EXECUTED.fetch_add(1, Relaxed);
+                code = crate::dlss::FFX_OK;
+                crate::sharpen::record(list, state, out.as_raw(), ffx_flags & crate::dlss::FFX_HDR != 0);
+                // The frame's depth, motion vectors and camera, for the frame
+                // generated at its present.
+                crate::dlssfg::dispatched(
+                    list,
+                    title_list,
+                    &crate::dlssfg::Dispatched {
+                        depth: inputs.depth,
+                        vectors: inputs.vectors,
+                        render: inputs.render,
+                        upscale: inputs.upscale,
+                        vectors_scale: inputs.vectors_scale,
+                        jitter: inputs.jitter,
+                        reset: inputs.reset,
+                        planes: inputs.planes,
+                        fov: inputs.fov,
+                        depth_inverted: ffx_flags & crate::dlss::FFX_DEPTH_INVERTED != 0,
+                        vectors_jittered: ffx_flags & crate::dlss::FFX_MV_JITTERED != 0,
+                        vectors_at_output: ffx_flags & crate::dlss::FFX_DISPLAY_RESOLUTION_MV != 0,
+                    },
+                );
+            }
+            Ok(result) => once_failed(&describe("xessD3D12Execute", result)),
+            Err(why) => once_failed(&why),
         }
-        EXECUTED.fetch_add(1, Relaxed);
-        code = crate::dlss::FFX_OK;
-        crate::sharpen::record(list, state, out.as_raw(), ffx_flags & crate::dlss::FFX_HDR != 0);
-        // The frame's depth, motion vectors and camera, for the frame
-        // generated at its present.
-        crate::dlssfg::dispatched(
-            list,
-            title_list,
-            &crate::dlssfg::Dispatched {
-                depth: inputs.depth,
-                vectors: inputs.vectors,
-                render: inputs.render,
-                upscale: inputs.upscale,
-                vectors_scale: inputs.vectors_scale,
-                jitter: inputs.jitter,
-                reset: inputs.reset,
-                planes: inputs.planes,
-                fov: inputs.fov,
-                depth_inverted: ffx_flags & crate::dlss::FFX_DEPTH_INVERTED != 0,
-                vectors_jittered: ffx_flags & crate::dlss::FFX_MV_JITTERED != 0,
-                vectors_at_output: ffx_flags & crate::dlss::FFX_DISPLAY_RESOLUTION_MV != 0,
-            },
-        );
+        // Sharpening expects a UAV and FG copies expect read layouts.
+        // Restore the title states once, including on an SDK error.
+        for &(i, from, to) in &moved {
+            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
+        }
     });
     if !ran {
         SKIPPED.fetch_add(1, Relaxed);

@@ -105,7 +105,7 @@ const GRID: i32 = 16;
 /// Whether `upscaler` can answer in this run.
 fn ready(upscaler: u32) -> bool {
     match upscaler {
-        DLSS => NGX.get().is_some(),
+        DLSS => NGX.get().is_some() && MISSING[DLSS as usize - 1].get().is_none(),
         FSR => crate::fsr::ready(),
         // Until a context of its own is refused ([`create_context`]).
         XESS => crate::xess::ready() && MISSING[XESS as usize - 1].get().is_none(),
@@ -129,12 +129,13 @@ fn upscaler_of(taken: u64) -> u32 {
 
 /// The upscaler asked for, as it can answer: the default is DLSS where it
 /// is ready, else FSR where it is, else the title's own; XeSS asked but not
-/// ready leaves FSR where it is ready, and any other one asked that is not
-/// ready the title's own ([`status`] says why).
+/// ready follows the same fallback order as a refused context. A DLSS
+/// feature that failed after NGX started can also fall back to FSR.
 fn asked_upscaler() -> u32 {
     match ASKED_UPSCALER.load(Relaxed) {
         DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
-        XESS if !ready(XESS) => if ready(FSR) { FSR } else { OWN },
+        XESS if !ready(XESS) => xess_fallback(ready(FSR), ready(DLSS)),
+        DLSS if NGX.get().is_some() && !ready(DLSS) && ready(FSR) => FSR,
         u if ready(u) => u,
         _ => OWN,
     }
@@ -842,6 +843,17 @@ struct Context {
     none: bool,
 }
 
+// The title divides by the returned count. Intel specifies a minimum
+// sequence length, so a rounded render grid must not shorten it.
+fn phase_count(render: u32, display: u32, xess: bool) -> i32 {
+    if xess {
+        let count = 8.0 * (f64::from(display) / f64::from(render)).powi(2);
+        (count.ceil() as i32).max(1)
+    } else {
+        ((8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32).max(1)
+    }
+}
+
 /// What answers a context XeSS refused, by whether FSR and DLSS are ready:
 /// FSR, where it is (XeSS was asked for on a card of any maker), else DLSS,
 /// else none ([`OWN`]), and the title's own takes over at its next frame
@@ -1089,8 +1101,7 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            // As FSR: 8 times the ratio of pixel areas.
-            let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+            let count = phase_count(render, display, upscaler() == XESS);
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -1465,6 +1476,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 // A failed creation may have set heaps, a root signature or
                 // a pipeline of NGX's: the title's next draw sets its own.
                 state.after_foreign(list);
+                // No output can be produced for this configuration. Let
+                // render_frame_begins request the normal title reset.
+                missing(DLSS, "NGX refused the upscaling feature");
+                tracing::warn!(fallback = name(asked_upscaler()), "DLSS: feature creation failed, switching at frame reset");
             }
             return;
         };
@@ -1584,6 +1599,15 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jitter_period_respects_xess_minimum_on_the_render_grid() {
+        assert_eq!(phase_count(864, 2560, true), 71);
+        assert_eq!(phase_count(864, 2560, false), 70);
+        assert_eq!(phase_count(2560, 3840, true), 18);
+        assert_eq!(phase_count(3840, 3840, true), 8);
+        assert_eq!(phase_count(3840, 0, true), 1);
+    }
 
     #[test]
     fn xess_render_sizes_stay_in_its_presets_range() {
