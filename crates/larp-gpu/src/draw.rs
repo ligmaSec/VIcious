@@ -5290,6 +5290,7 @@ impl State {
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
+            let count = built.count;
             let viewed: Vec<(u32, ResourceType)> = built
                 .bytes
                 .iter()
@@ -5356,6 +5357,13 @@ impl State {
                         Source::Table(at) => self.built_ref(compute, at).words.get(k).copied(),
                         Source::Own(start) => words[start..start + placed.len].get(k).copied(),
                     };
+                    // A padded list word has no corresponding title record.
+                    // Keep the zero CBV installed at the start of this stage.
+                    if k >= count as usize || k >= entries_in(heap, table) as usize
+                        || word.is_none_or(|w| w == host.title_null())
+                    {
+                        continue;
+                    }
                     let view = crate::descriptor::view(table + k as u64 * 32);
                     let constant = match view {
                         Some(View::Constant(address, size)) => Some((address, size)),
@@ -5378,8 +5386,10 @@ impl State {
                                 // ([`table_constants`]: on the card where shaders write it,
                                 // else title memory). What the program reads past the
                                 // view's size reads zeros, as on the console.
+                                // Only copy through the last proven shader read.
+                                let size = size.min(end);
                                 let len = u64::from(size);
-                                let zeros_to = if end <= size { len } else { u64::from(end.next_multiple_of(16)) };
+                                let zeros_to = u64::from(end.next_multiple_of(16));
                                 let fed = if crate::heapfeed::holds(address, len) {
                                     self.memo.find(address, len, Asker::Constants).filter(|s| s.fed())
                                 } else {

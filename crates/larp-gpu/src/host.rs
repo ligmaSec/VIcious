@@ -11432,14 +11432,9 @@ impl HostList {
                     &[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)],
                 );
             }
-            // What shaders of this list wrote to the copy before, first.
-            crate::barriers::resource_barrier_host(
-                self,
-                &[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }],
-            );
+            // The source may have been written by a shader or by another
+            // copy. Order both producers before the transfer read.
+            crate::barriers::wait(self, crate::barriers::Wait::CopyBefore);
             self.list.CopyBufferRegion(buffer, at, source, offset, len);
             if let Some(z) = &zero_source {
                 self.list.CopyBufferRegion(buffer, at + len, z, 0, zeros);

@@ -495,6 +495,8 @@ impl HostHeap {
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
+        // The raw view address tables are only used by table CBVs.
+        let raw_slots = if crate::pipeline::uses_constant_buffers() { dynamic } else { 0 };
         let h = HostHeap {
             heap,
             cpu,
@@ -507,8 +509,8 @@ impl HostHeap {
             lists_written: Default::default(),
             heap_view: Default::default(),
             heap_view_gpu: Default::default(),
-            raw_gpu: (0..dynamic).map(|_| Default::default()).collect(),
-            raw_end: (0..dynamic).map(|_| Default::default()).collect(),
+            raw_gpu: (0..raw_slots).map(|_| Default::default()).collect(),
+            raw_end: (0..raw_slots).map(|_| Default::default()).collect(),
             made: Mutex::new(vec![0; count as usize]),
             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
             slot_kind: (0..if sampler { 0 } else { dynamic_base + SINGLES })

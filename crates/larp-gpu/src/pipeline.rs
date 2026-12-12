@@ -60,7 +60,7 @@ pub(crate) struct ComputeHead {
 /// (or `1`, `all`): every one; `off` (or `0`, `none`): none; 16-digit hashes separated by commas:
 /// those alone. Read by the layer, which asks the translator for that variant (an entry of
 /// its own in the shader cache): the translator reads no switch.
-pub(crate) fn constant_buffers(hash: &str) -> bool {
+fn constant_programs() -> Option<&'static [String]> {
     // None: every program.
     static PROGRAMS: OnceLock<Option<Vec<String>>> = OnceLock::new();
     let programs = PROGRAMS.get_or_init(|| {
@@ -79,7 +79,15 @@ pub(crate) fn constant_buffers(hash: &str) -> bool {
         }
         programs
     });
-    programs.as_ref().is_none_or(|p| p.iter().any(|h| h == hash))
+    programs.as_deref()
+}
+
+pub(crate) fn uses_constant_buffers() -> bool {
+    constant_programs().is_none_or(|p| !p.is_empty())
+}
+
+fn constant_buffers(hash: &str) -> bool {
+    constant_programs().is_none_or(|p| p.iter().any(|h| h == hash))
 }
 
 /// Whether a stage of `s`'s runs its translation with constant buffers where it has one: a
