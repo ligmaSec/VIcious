@@ -867,6 +867,7 @@ fn sweep() {
     {
         return;
     }
+    let start = crate::hitch::enabled().then(std::time::Instant::now);
     crate::pipeline::save_lists_soon();
     sweep_lists();
     crate::descriptor::sweep();
@@ -880,6 +881,9 @@ fn sweep() {
     if crate::cardmem::figures().is_some_and(|f| f.used > f.target()) {
         crate::heaps::trim_empty_card();
         trim_spare_scratch();
+    }
+    if let Some(start) = start {
+        crate::hitch::sweep(start.elapsed().as_micros() as u64, None);
     }
 }
 
@@ -9743,6 +9747,9 @@ impl Host {
                     let waiting = std::time::Instant::now();
                     self.settle(&mut submitted, WHY_SYNC);
                     let wait_us = waiting.elapsed().as_micros() as u64;
+                    if crate::hitch::enabled() {
+                        crate::hitch::sweep(0, Some(wait_us));
+                    }
                     #[cfg(feature = "diagnostics")]
                     {
                         READ_SETTLES[6].fetch_add(1, Ordering::Relaxed);
@@ -13325,7 +13332,7 @@ struct Presenter {
 /// Each is read at every present and the difference plotted; a counter
 /// taken by a line counts from 0 again.
 struct Plots {
-    at: Option<std::time::Instant>,
+    hitch: crate::hitch::Meter,
     last: [u64; PLOTTED],
 }
 
@@ -13337,12 +13344,12 @@ const TAKEN_BY_LINES: [usize; 7] = [10, 11, 12, 13, 14, 15, 16];
 
 impl Plots {
     fn new() -> Plots {
-        Plots { at: None, last: Plots::read() }
+        Plots { hitch: crate::hitch::Meter::default(), last: Plots::read() }
     }
 
     fn read() -> [u64; PLOTTED] {
         let mut v = [0; PLOTTED];
-        if !larp_tracy::ON {
+        if !larp_tracy::ON && !crate::hitch::enabled() {
             return v;
         }
         v[0] = crate::draw::drawn();
@@ -13370,16 +13377,21 @@ impl Plots {
     }
 
     /// A frame was presented: its plots.
-    fn frame(&mut self) {
-        if !larp_tracy::ON {
+    fn frame(&mut self, frame: u64, at: std::time::Instant, interval: Option<std::time::Duration>) {
+        if !larp_tracy::ON && !crate::hitch::enabled() {
             return;
         }
         let now = Plots::read();
         let d: [f64; PLOTTED] = std::array::from_fn(|i| now[i].saturating_sub(self.last[i]) as f64);
         self.last = now;
-        let at = std::time::Instant::now();
-        if let Some(before) = self.at.replace(at) {
-            larp_tracy::plot!("frame ms", (at - before).as_secs_f64() * 1e3);
+        if crate::hitch::enabled() {
+            self.hitch.frame(at, interval, frame, &d);
+        }
+        if !larp_tracy::ON {
+            return;
+        }
+        if let Some(_interval) = interval {
+            larp_tracy::plot!("frame ms", _interval.as_secs_f64() * 1e3);
         }
         larp_tracy::plot!("draws", d[0]);
         larp_tracy::plot!("dispatches", d[1]);
@@ -13495,10 +13507,11 @@ impl Meter {
     }
 
     /// Counts a presented frame.
-    fn frame(&mut self, hwnd: HWND) {
+    fn frame(&mut self, hwnd: HWND, frame: u64) {
         let now = std::time::Instant::now();
-        if let Some(before) = self.presented.replace(now) {
-            self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+        let interval = self.presented.replace(now).map(|before| now - before);
+        if let Some(dt) = interval {
+            self.intervals.push(dt.as_micros().min(u128::from(u32::MAX)) as u32);
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -13509,7 +13522,7 @@ impl Meter {
         {
             self.copy_stats_frames += 1;
         }
-        self.plots.frame();
+        self.plots.frame(frame, now, interval);
         crate::overlay::perf::frame();
         crate::cardzones::frame();
         let elapsed = self.since.elapsed();
@@ -14021,7 +14034,7 @@ impl Host {
             format,
             read_now,
         ) {
-            p.meter.frame(p.hwnd);
+            p.meter.frame(p.hwnd, frame);
             return Some(false);
         }
         // SAFETY: our swap chain, list and a live source texture.
@@ -14255,7 +14268,7 @@ impl Host {
                     present_ahead(flown, air, called.elapsed());
                 }
             }
-            p.meter.frame(p.hwnd);
+            p.meter.frame(p.hwnd, frame);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
