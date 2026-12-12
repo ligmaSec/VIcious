@@ -1418,7 +1418,7 @@ mod sampler {
             let xess = crate::xefg::generated_each();
             let each = crate::dlssfg::generated_each().max(xess);
             let shown = match (self.presents.front(), self.presents.back()) {
-                (Some(&(t0, c0)), Some(&(t1, c1))) if t1 > t0 && (each > 0 || crate::dlssfg::xess_active()) => {
+                (Some(&(t0, c0)), Some(&(t1, c1))) if t1 > t0 && (each > 0 || (crate::dlssfg::xess_active() && crate::dlss::on())) => {
                     let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
                     // Only the AMD proxy still needs a multiplier estimate.
                     let amd = crate::fsrfg::proxy() && crate::dlssfg::running() == Some(Generator::Fsr);

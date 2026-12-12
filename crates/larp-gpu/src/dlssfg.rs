@@ -1135,7 +1135,9 @@ pub(crate) fn tag_xess(
     hudless: Option<Hudless<'_>>,
 ) {
     let inputs = held(&SUBMITTED).take();
-    let fitting = inputs.filter(|_| xess_active() && !plain).and_then(|input| {
+    // F10 can change the count while the inputs are being prepared.
+    let generated = asked();
+    let fitting = inputs.filter(|_| xess_generates() && generated > 0 && !plain).and_then(|input| {
         if !input.depth_inverted
             || input.vectors_jittered
             || input.vectors_size != input.render
@@ -1193,7 +1195,7 @@ pub(crate) fn tag_xess(
             jitter: inputs.jitter.map(|v| v.clamp(-0.5, 0.5)),
             motion_scale: inputs.vectors_scale,
             reset: inputs.reset,
-            generated: asked(),
+            generated,
         }),
     );
     if let Some(h) = &hudless {
