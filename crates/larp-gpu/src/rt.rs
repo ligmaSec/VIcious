@@ -3081,9 +3081,20 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
         };
-        // SAFETY: an open list; both structures live while the list holds them.
+        // Scoped UAV barriers for `CopyRaytracingAccelerationStructure` and the
+        // optional positions-pool copy so unrelated graphics/compute UAVs are
+        // not serialized across the GPU: always `from`, `dest` when distinct
+        // from `from` (ordering against prior reads/writes to a reused
+        // destination buffer on the same list), and `pool` when the positions
+        // copy dispatch runs (RAW/WAR on `ready.copies._pool`).
+        let copy_positions = from_range.is_some() && range.is_some();
+        let pool = copy_positions.then_some(&ready.copies._pool);
+        let (pre_targets, pre_len) = pre_copy_uav_targets(&from_resource, &resource, pool);
+        let pre_barriers = pre_targets.map(resource_uav_barrier);
+        // SAFETY: an open list; both structures (and the process-lifetime
+        // positions pool) live while the list holds them.
         unsafe {
-            crate::barriers::resource_barrier_host(l, &[uav_barrier()]);
+            crate::barriers::resource_barrier_host(l, &pre_barriers[..pre_len]);
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
         }
         if let (Some(f), Some(r)) = (&from_range, &range) {
@@ -3108,8 +3119,11 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             state.host_compute_lost();
             POS[X_COPIED].fetch_add(1, Ordering::Relaxed);
         }
-        // SAFETY: an open list.
-        unsafe { crate::barriers::resource_barrier_host(l, &[uav_barrier()]) };
+        let (post_targets, post_len) = post_copy_uav_targets(&resource, pool);
+        let post_barriers = post_targets.map(resource_uav_barrier);
+        // SAFETY: an open list; destination AS (and positions pool if copied)
+        // finish before later reads.
+        unsafe { crate::barriers::resource_barrier_host(l, &post_barriers[..post_len]) };
         l.keep(&from_resource);
         l.keep(&resource);
         keep_span(l, &from_span);
@@ -4597,6 +4611,87 @@ fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
             UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
         },
+    }
+}
+
+/// Resource-scoped UAV barrier borrowing `resource` without refcount traffic.
+fn resource_uav_barrier(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: a borrowed COM pointer; `ManuallyDrop` never calls
+                // `Release`, and the caller keeps `resource` alive past `ResourceBarrier`.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+            }),
+        },
+    }
+}
+
+/// Deduplicated resources that need a UAV barrier ahead of
+/// `CopyRaytracingAccelerationStructure` and its optional positions-pool copy
+/// dispatch in [`copied`] (adapted from `larpcity/larp` `#5484` /
+/// `skuza-oss/vodka` `05788f5`, GPL-3.0-or-later).
+fn pre_copy_uav_targets<T: Copy + Eq>(from: T, dest: T, pool: Option<T>) -> ([T; 3], usize) {
+    let mut out = [from; 3];
+    let mut len = 1;
+    if dest != from {
+        out[len] = dest;
+        len += 1;
+    }
+    if let Some(p) = pool
+        && !out[..len].contains(&p)
+    {
+        out[len] = p;
+        len += 1;
+    }
+    (out, len)
+}
+
+/// Deduplicated resources written by [`copied`] that need a post-copy UAV
+/// barrier (`dest`, plus `pool` when the positions-pool copy dispatch ran).
+fn post_copy_uav_targets<T: Copy + Eq>(dest: T, pool: Option<T>) -> ([T; 2], usize) {
+    let mut out = [dest; 2];
+    let mut len = 1;
+    if let Some(p) = pool
+        && p != dest
+    {
+        out[len] = p;
+        len += 1;
+    }
+    (out, len)
+}
+
+#[cfg(test)]
+mod copy_uav_targets_tests {
+    use super::{post_copy_uav_targets, pre_copy_uav_targets};
+
+    #[test]
+    fn pre_and_post_copy_uav_targets_deduplicate_without_omissions() {
+        let (targets, len) = pre_copy_uav_targets(1u32, 2, Some(3));
+        assert_eq!(&targets[..len], &[1, 2, 3]);
+
+        let (targets, len) = pre_copy_uav_targets(1u32, 2, None);
+        assert_eq!(&targets[..len], &[1, 2]);
+
+        let (targets, len) = pre_copy_uav_targets(1u32, 1, Some(3));
+        assert_eq!(&targets[..len], &[1, 3]);
+
+        let (targets, len) = pre_copy_uav_targets(1u32, 1, None);
+        assert_eq!(&targets[..len], &[1]);
+
+        let (targets, len) = pre_copy_uav_targets(1u32, 2, Some(2));
+        assert_eq!(&targets[..len], &[1, 2]);
+
+        let (post, len) = post_copy_uav_targets(2u32, Some(3));
+        assert_eq!(&post[..len], &[2, 3]);
+
+        let (post, len) = post_copy_uav_targets(2u32, None);
+        assert_eq!(&post[..len], &[2]);
+
+        let (post, len) = post_copy_uav_targets(2u32, Some(2));
+        assert_eq!(&post[..len], &[2]);
     }
 }
 
