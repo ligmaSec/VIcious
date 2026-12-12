@@ -30,8 +30,8 @@ const KERNEL_PAGE: usize = 4096;
 struct Journal {
     /// Numbers the askings; 0 is "never".
     asked: u64,
-    /// Page number → the asking that last found it written.
-    written: BTreeMap<usize, u64>,
+    /// Page number → the asking that last found it written, with per-2 MiB chunk marks.
+    written: crate::shadow::cold_skip::Written,
     /// Room for the kernel's answer.
     found: Vec<usize>,
     /// Page ranges asked ahead for a submission's refreshes ([`ask_ahead`])
@@ -71,7 +71,7 @@ impl Journal {
 
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     asked: 0,
-    written: BTreeMap::new(),
+    written: crate::shadow::cold_skip::Written::new(),
     found: Vec::new(),
     ahead: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -306,6 +306,9 @@ fn ahead_insert(ahead: &mut Vec<(usize, usize)>, first: usize, last: usize) {
 /// among all candidates, so `[first, last)` is covered iff that interval
 /// covers it.
 fn ahead_covers(ahead: &[(usize, usize)], first: usize, last: usize) -> bool {
+    if first > last {
+        return false;
+    }
     let idx = ahead.partition_point(|&(a, _)| a <= first);
     idx.checked_sub(1).is_some_and(|i| last <= ahead[i].1)
 }
@@ -385,6 +388,9 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
 /// written, with the number of the asking that stands (as [`writes`] gives
 /// it). `None` if the kernel would have to be asked.
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+    if start > end {
+        return None;
+    }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal_read();
     ahead_covers(&j.ahead, first, last)
@@ -397,35 +403,44 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is neither write-watched nor
 /// view memory, which is guarded.
 pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+    writes_with_marks(start, end, false).map(|(now, written, _)| (now, written))
+}
+
+/// As [`writes`], also returning per-2 MiB chunk write marks from the same
+/// journal snapshot when `want_marks` is true (`LARP_COLD_SKIP`).
+pub(crate) fn writes_with_marks(
+    start: usize,
+    end: usize,
+    want_marks: bool,
+) -> Option<(u64, Vec<(usize, u64)>, Vec<(usize, u64)>)> {
+    if start > end || end.div_ceil(PAGE).checked_mul(PAGE).is_none() {
+        return None;
+    }
     let _zone = larp_tracy::zone_fine!("write watch: writes in a range");
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let collect = |written: &crate::shadow::cold_skip::Written| {
+        let mut noted = Vec::new();
+        let mut marks = Vec::new();
+        written.extend_noted(first, last, want_marks.then_some(&mut marks), &mut noted);
+        (noted, marks)
+    };
     // Fast read-only path: when asked ahead for the submission, parallel
     // refresh threads share the journal without serializing on a mutex.
     {
         let j = journal_read();
         if ahead_covers(&j.ahead, first, last) {
-            return Some((
-                j.ahead_asked,
-                j.written
-                    .range(first..last)
-                    .map(|(&p, &w)| (p, w))
-                    .collect(),
-            ));
+            let (noted, marks) = collect(&j.written);
+            return Some((j.ahead_asked, noted, marks));
         }
     }
     let mut j = journal_write();
     let j = &mut *j;
     // Re-check after acquiring the write lock.
     if ahead_covers(&j.ahead, first, last) {
-        return Some((
-            j.ahead_asked,
-            j.written
-                .range(first..last)
-                .map(|(&p, &w)| (p, w))
-                .collect(),
-        ));
+        let (noted, marks) = collect(&j.written);
+        return Some((j.ahead_asked, noted, marks));
     }
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
     j.found.resize(count.max(j.found.len()), 0);
@@ -488,13 +503,8 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     for page in guarded {
         written.insert(page, now);
     }
-    Some((
-        now,
-        written
-            .range(first..last)
-            .map(|(&p, &w)| (p, w))
-            .collect(),
-    ))
+    let (noted, marks) = collect(written);
+    Some((now, noted, marks))
 }
 
 /// Guarded blocks of view memory.
@@ -1873,7 +1883,7 @@ mod tests {
         // Check all (first, last) pairs including empty (first == last) and reversed (first > last).
         for first in 0..=max_page {
             for last in 0..=max_page {
-                let expected = non_empty_raw.iter().any(|&(a, b)| a <= first && last <= b);
+                let expected = first <= last && non_empty_raw.iter().any(|&(a, b)| a <= first && last <= b);
                 assert_eq!(
                     ahead_covers(&ahead, first, last),
                     expected,
@@ -1907,7 +1917,8 @@ mod tests {
         assert!(ahead_covers(&extreme, usize::MAX - 4, usize::MAX));
         assert!(ahead_covers(&extreme, usize::MAX - 1, usize::MAX));
         assert!(ahead_covers(&extreme, usize::MAX, usize::MAX));
-        assert!(ahead_covers(&extreme, usize::MAX, usize::MAX - 2));
+        assert!(!ahead_covers(&extreme, usize::MAX, usize::MAX - 2));
+        assert!(!ahead_covers(&extreme, usize::MAX - 1, 1));
         assert!(ahead_covers(&extreme, 0, 1));
         assert!(!ahead_covers(&extreme, 1, 2));
     }
@@ -1936,13 +1947,11 @@ mod tests {
     #[cfg(feature = "diagnostics")]
     #[test]
     fn diagnostics_attribution_preserves_first_match_for_nested_and_overlapping() {
-        use std::collections::BTreeMap;
-
         use super::{Journal, PAGE};
 
         let mut j = Journal {
             asked: 0,
-            written: BTreeMap::new(),
+            written: crate::shadow::cold_skip::Written::new(),
             found: Vec::new(),
             ahead: Vec::new(),
             ahead_raw: Vec::new(),
