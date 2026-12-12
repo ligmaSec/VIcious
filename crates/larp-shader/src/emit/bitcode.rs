@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 
+mod fnz;
 pub mod opt;
 mod pairs;
 #[cfg(test)]

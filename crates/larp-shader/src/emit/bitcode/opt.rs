@@ -43,8 +43,8 @@
 use std::collections::HashMap;
 
 use super::{
-    Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
-    successors,
+    Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Term, Ty, TypeDef, V, fnz, for_each_operand,
+    pred, successors,
 };
 use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
 
@@ -405,7 +405,7 @@ impl Module {
     }
 
     /// An integer constant's width and value (the bits of that width).
-    fn int_k(&self, v: V) -> Option<(u32, u64)> {
+    pub(super) fn int_k(&self, v: V) -> Option<(u32, u64)> {
         let V::Const(i) = v else { return None };
         let (ty, Const::Int(x)) = &self.consts[i as usize] else {
             return None;
@@ -494,7 +494,7 @@ impl Module {
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
-    fn simplify(&mut self, i: u32, changed: &mut bool) -> Option<V> {
+    fn simplify(&mut self, i: u32, float_facts: Option<&fnz::FloatFacts>, changed: &mut bool) -> Option<V> {
         let ty = self.insts[i as usize].ty;
         match &self.insts[i as usize].op {
             &Op::Bin(op, a, b) => {
@@ -608,24 +608,36 @@ impl Module {
             &Op::Cmp(p, a, b) if p <= pred::TRUE => {
                 // Two float constants compare one way (`v_mul_legacy` asks
                 // whether its constant factor is zero).
-                let (V::Const(x), V::Const(y)) = (a, b) else {
-                    return None;
-                };
-                let (Const::Float(x), Const::Float(y)) =
-                    (&self.consts[x as usize].1, &self.consts[y as usize].1)
-                else {
-                    return None;
-                };
-                let (x, y) = (f32::from_bits(*x), f32::from_bits(*y));
-                let unordered = x.is_nan() || y.is_nan();
-                // Bits 0-2 of a predicate: equal, greater, less; bit 3:
-                // or unordered.
-                let holds = if unordered {
-                    p & 8 != 0
-                } else {
-                    (p & 1 != 0 && x == y) || (p & 2 != 0 && x > y) || (p & 4 != 0 && x < y)
-                };
-                Some(self.bool(holds))
+                if let (V::Const(x), V::Const(y)) = (a, b)
+                    && let (Const::Float(x), Const::Float(y)) =
+                        (&self.consts[x as usize].1, &self.consts[y as usize].1)
+                {
+                    let (x, y) = (f32::from_bits(*x), f32::from_bits(*y));
+                    // Do not fold comparisons involving subnormals: under FTZ a
+                    // subnormal compares equal to zero, whereas IEEE preserves it.
+                    if x.is_subnormal() || y.is_subnormal() {
+                        return None;
+                    }
+                    let unordered = x.is_nan() || y.is_nan();
+                    // Bits 0-2 of a predicate: equal, greater, less; bit 3:
+                    // or unordered.
+                    let holds = if unordered {
+                        p & 8 != 0
+                    } else {
+                        (p & 1 != 0 && x == y) || (p & 2 != 0 && x > y) || (p & 4 != 0 && x < y)
+                    };
+                    return Some(self.bool(holds));
+                }
+                // `OEQ(x, ±0.0)` is unconditionally false when `x` is provably
+                // neither zero nor subnormal (even under FTZ).
+                if p == pred::OEQ
+                    && let Some(ff) = float_facts
+                    && ((fnz::is_any_zero(self, b) && ff.of(self, a).no_zero())
+                        || (fnz::is_any_zero(self, a) && ff.of(self, b).no_zero()))
+                {
+                    return Some(self.bool(false));
+                }
+                None
             }
             &Op::Cmp(p, a, b) => {
                 if !(pred::EQ..=pred::SLE).contains(&p) {
@@ -699,6 +711,11 @@ impl Module {
                 }
                 if t == f {
                     return Some(t);
+                }
+                if let Some(ff) = float_facts
+                    && let Some(folded) = fnz::fold_finite_non_neg_legacy_mul(self, ff, c, t, f)
+                {
+                    return Some(folded);
                 }
                 if self.int_bits(ty) == Some(1) {
                     if self.int_k(t).is_some_and(|k| k.1 == 1)
@@ -954,6 +971,7 @@ impl Module {
         let effects = self.effects();
         let tree = self.dominator_tree();
         let fixed = (passes & FIXED != 0).then(|| !self.stores_to_buffers());
+        let float_facts = (passes & FOLD != 0).then(|| fnz::analyze(self, &tree.order));
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
@@ -1084,7 +1102,7 @@ impl Module {
                     continue;
                 }
                 if passes & FOLD != 0
-                    && let Some(v) = self.simplify(i, &mut changed)
+                    && let Some(v) = self.simplify(i, float_facts.as_ref(), &mut changed)
                 {
                     repl[i as usize] = Some(v);
                     changed = true;

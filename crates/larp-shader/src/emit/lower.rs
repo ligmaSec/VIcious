@@ -19722,6 +19722,96 @@ mod float_fold_tests {
     }
 
     #[test]
+    fn legacy_mul_folds_dynamic_fnz_and_finite_non_neg_producers() {
+        // 1. Two dynamic FiniteNonZero producers:
+        //    v2 = v_max_f32(1.0, v0)   (NO_ZERO, >= 1.0)
+        //    v3 = v_max_f32(2.0, v1)   (NO_ZERO, >= 2.0)
+        //    v2 = v_mul_legacy_f32(v2, v3) -> plain fmul, 0 cmp, 0 select, 0 Or!
+        let both_nz = lower_float_ps(&[
+            vop2(0x10, 2, 0, 242), // v_max_f32 v2, 1.0, v0
+            vop2(0x10, 3, 1, 244), // v_max_f32 v3, 2.0, v1
+            vop2(0x07, 2, 3, 258), // v_mul_legacy_f32 v2, v2, v3
+        ]);
+        assert_eq!(fn_binops(&both_nz), vec![2], "both FNZ dynamic operands must emit plain fmul only");
+        assert_eq!(count_fn_records(&both_nz, 28), 0);
+        assert_eq!(count_fn_records(&both_nz, 29), 0);
+
+        // 2. One dynamic FiniteNonZero producer + one unknown dynamic operand:
+        //    v2 = v_max_f32(1.0, v0)
+        //    v2 = v_mul_legacy_f32(v2, v1) -> single OEQ(v1, 0.0) + select, NO Or!
+        let one_nz = lower_float_ps(&[
+            vop2(0x10, 2, 0, 242), // v_max_f32 v2, 1.0, v0
+            vop2(0x07, 2, 1, 258), // v_mul_legacy_f32 v2, v2, v1
+        ]);
+        assert_eq!(fn_binops(&one_nz), vec![2], "one FNZ operand must emit fmul without Or");
+        assert_eq!(count_fn_records(&one_nz, 28), 1);
+        assert_eq!(count_fn_records(&one_nz, 29), 1);
+
+        // 3. Two finite non-negative producers (`v_cvt_f32_u32` = VOP1 op 0x06):
+        //    v2 = v_cvt_f32_u32(v0), v3 = v_cvt_f32_u32(v1)
+        //    v2 = v_mul_legacy_f32(v2, v3) -> plain fmul, 0 cmp, 0 select!
+        let vop1 = |op: u32, dst: u32, src0: u32| 0x7E00_0000 | (dst << 17) | (op << 9) | src0;
+        let both_u32 = lower_float_ps(&[
+            vop1(0x06, 2, 256), // v_cvt_f32_u32 v2, v0
+            vop1(0x06, 3, 257), // v_cvt_f32_u32 v3, v1
+            vop2(0x07, 2, 3, 258),
+        ]);
+        assert_eq!(fn_binops(&both_u32), vec![2], "two uitofp operands must fold to plain fmul");
+        assert_eq!(count_fn_records(&both_u32, 28), 0);
+        assert_eq!(count_fn_records(&both_u32, 29), 0);
+
+        // 4. Signed `v_cvt_f32_i32` (VOP1 op 0x05) can be negative or zero:
+        //    must stay 2-OEQ + Or + select to preserve `+0.0` vs `-0.0`!
+        let both_i32 = lower_float_ps(&[
+            vop1(0x05, 2, 256), // v_cvt_f32_i32 v2, v0
+            vop1(0x05, 3, 257), // v_cvt_f32_i32 v3, v1
+            vop2(0x07, 2, 3, 258),
+        ]);
+        assert_eq!(fn_binops(&both_i32), vec![2, 11], "signed sitofp must keep full 2-OEQ + Or guard");
+        assert_eq!(count_fn_records(&both_i32, 28), 2);
+        assert_eq!(count_fn_records(&both_i32, 29), 1);
+
+        // 5. Regression: `max(|v0|, -1.0) + 1.0` equals `0.0` when `v0` is `NaN`
+        //    (DXIL `FMax` returns the numeric operand `-1.0`). Must keep BOTH OEQs + Or + Select!
+        let fmax_abs_nan = lower_float_ps(&[
+            0xD510_0102,           // VOP3 v_max_f32 v2, |v0|, -1.0 (op=0x110, abs=bit0, vdst=2)
+            (243 << 9) | 256,      // src0 = v0 (256), src1 = -1.0 (243)
+            vop2(0x03, 2, 2, 242), // v_add_f32 v2, 1.0, v2
+            vop2(0x07, 2, 1, 258), // v_mul_legacy_f32 v2, v2, v1
+        ]);
+        assert_eq!(
+            fn_binops(&fmax_abs_nan),
+            vec![0, 2, 11],
+            "max(|v0|, -1.0) + 1.0 must keep full 2-OEQ + Or guard for NaN safety"
+        );
+        assert_eq!(count_fn_records(&fmax_abs_nan, 28), 2);
+        assert_eq!(count_fn_records(&fmax_abs_nan, 29), 1);
+
+        // 6. Regression (Round 2): dynamic `max(v0, 1.0) == 0.0` collapses a select to a
+        //    positive subnormal literal (`0x0040_0000`), then multiplies by `+Inf` (`v_mul_legacy_f32`).
+        //    Constant `OEQ(subnormal, 0.0)` must NOT fold under IEEE semantics (under FTZ it is true,
+        //    so `0 * +Inf` must remain `+0.0`, not `NaN`): 1 cmp and 1 select must survive!
+        let sub_const_inf = lower_float_ps(&[
+            0x2004_00f2, // v_max_f32 v2, 1.0, v0
+            0x7c04_0480, // v_cmp_eq_f32 vcc_lo, 0.0, v2
+            0x0204_02ff, // v_cndmask_b32 v2, 0x0040_0000, v1, vcc_lo
+            0x0040_0000,
+            0x0e04_04ff, // v_mul_legacy_f32 v2, +Inf, v2
+            0x7f80_0000,
+        ]);
+        assert_eq!(
+            count_fn_records(&sub_const_inf, 28),
+            1,
+            "subnormal constant OEQ must not fold away under FTZ"
+        );
+        assert_eq!(
+            count_fn_records(&sub_const_inf, 29),
+            1,
+            "legacy_mul(subnormal_const, +Inf) must keep its zero-guard select"
+        );
+    }
+
+    #[test]
     fn f32_bits_rejects_non_float_results() {
         use super::super::bitcode::{Bin, Cast, Module};
         let mut m = Module::default();
