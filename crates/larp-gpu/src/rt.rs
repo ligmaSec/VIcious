@@ -6,7 +6,7 @@
 //! title's list as host D3D12 work in its place:
 //!
 //! - **prebuild** ([`prebuild`]): the host's sizes of the same inputs, translated as the build
-//!   translates them ([`header`], [`describe`]: levels, counts, formats, flags, which buffers
+//!   translates them ([`header`], [`describe_from_bytes`]: levels, counts, formats, flags, which buffers
 //!   are present; no buffer is read, as D3D12's prebuild reads none). Every size the title has
 //!   for a structure and its scratch comes from this call, so its arena, budget and caps count
 //!   the host's bytes. Inputs the layer does not build by their description (procedural, a
@@ -979,7 +979,7 @@ fn count(hash: &str, what: usize) {
 /// Bytes of the layer's own scratch (a rehydrate call's builds) of one call, the most.
 static SCRATCH_MOST: AtomicU64 = AtomicU64::new(0);
 
-/// Why a structure gets no host structure. Those [`header`] and [`describe`] find (a format, a
+/// Why a structure gets no host structure. Those [`header`] and [`describe_from_bytes`] find (a format, a
 /// stride, procedural, the layout, a description that cannot be read) are of the description
 /// alone, and the prebuild answers 0 for them; the others only a build's buffers show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2597,15 +2597,94 @@ static UNBUILT: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 
 // ---- the hooks ----
 
-/// Reads a `T` of title memory.
+/// Reads a `T` of title memory (`None` if null, unreadable, or the range
+/// overflows `u64`).
 fn read<T: Copy + Default>(at: u64) -> Option<T> {
-    if at == 0 {
+    if at == 0 || at.checked_add(size_of::<T>() as u64).is_none() {
         return None;
     }
     let mut v = T::default();
     // SAFETY: `v` is plain data of that many bytes.
     let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
     crate::host::read_into(at as *const u8, bytes).then_some(v)
+}
+
+/// Reads `N` raw bytes of title memory at `at` through `host::read_into`
+/// (`None` if null, unreadable, or `[at, at + N)` overflows `u64`).
+fn read_array<const N: usize>(at: u64) -> Option<[u8; N]> {
+    if at == 0 || at.checked_add(N as u64).is_none() {
+        return None;
+    }
+    let mut bytes = [0u8; N];
+    crate::host::read_into(at as *const u8, &mut bytes).then_some(bytes)
+}
+
+/// Preserves refusal ordering when a 56-byte geometry read fails: if the
+/// leading 4-byte geometry type is readable and nonzero, classify it as
+/// `Refusal::Procedural` rather than `Refusal::Unreadable`.
+fn unreadable_geometry(addr: Option<u64>) -> Refusal {
+    if addr.and_then(read::<u32>).is_some_and(|kind| kind != 0) {
+        Refusal::Procedural
+    } else {
+        Refusal::Unreadable
+    }
+}
+
+#[inline]
+fn le_u32(raw: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]])
+}
+
+#[inline]
+fn le_u64(raw: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        raw[off],
+        raw[off + 1],
+        raw[off + 2],
+        raw[off + 3],
+        raw[off + 4],
+        raw[off + 5],
+        raw[off + 6],
+        raw[off + 7],
+    ])
+}
+
+/// Visits each `N`-byte descriptor in `[base, base + count * N)` through
+/// `host::read_into` in stack-allocated chunks of `CHUNK` descriptors, falling
+/// back element-by-element on a partial chunk failure so earlier valid entries
+/// and exact refusal ordering are preserved without bypassing `safecopy::read`
+/// or `vmcalls` diagnostics.
+fn for_each_desc<const N: usize, const CHUNK: usize, E>(
+    base: u64,
+    count: u64,
+    mut f: impl FnMut(u64, Option<u64>, Option<&[u8; N]>) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut buf = [[0u8; N]; CHUNK];
+    let mut i = 0u64;
+    while i < count {
+        let take = (count - i).min(CHUNK as u64) as usize;
+        let chunk_addr = i.checked_mul(N as u64).and_then(|off| base.checked_add(off));
+        let chunk_ok = chunk_addr.is_some_and(|at| {
+            at != 0
+                && at.checked_add((take * N) as u64).is_some()
+                && crate::host::read_into(at as *const u8, buf[..take].as_flattened_mut())
+        });
+        if chunk_ok {
+            let start = chunk_addr.unwrap();
+            for (k, raw) in buf[..take].iter().enumerate() {
+                f(i + k as u64, Some(start + (k * N) as u64), Some(raw))?;
+            }
+        } else {
+            for k in 0..take {
+                let idx = i + k as u64;
+                let addr = idx.checked_mul(N as u64).and_then(|off| base.checked_add(off));
+                let single = addr.and_then(read_array::<N>);
+                f(idx, addr, single.as_ref())?;
+            }
+        }
+        i += take as u64;
+    }
+    Ok(())
 }
 
 /// One structure of a call, as the host builds it.
@@ -2667,15 +2746,42 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let Some(ready) = ready() else { return };
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
     let count = u64::from(count.min(4096));
-    // Every description's scratch address (+0x28): each build's range ends where the next of
-    // the call begins.
-    let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
+    // Read the 80-byte build descriptions in batches via `host::read_into` so
+    // `dest`, `inputs`, `scratch`, and post-build ask headers share one read
+    // per chunk instead of nine separate calls per build.
+    let mut raw_descs: Vec<(Option<u64>, Option<[u8; 64]>)> = Vec::with_capacity(count as usize);
+    let mut scratches: Vec<u64> = Vec::with_capacity(count as usize);
+    let _ = for_each_desc::<80, 32, ()>(descs as u64, count, |_, addr, raw| {
+        if let Some(raw) = raw {
+            let mut head = [0u8; 64];
+            head.copy_from_slice(&raw[..64]);
+            scratches.push(le_u64(&head, 0x28));
+            raw_descs.push((addr, Some(head)));
+        } else {
+            let scratch = addr.and_then(|d| d.checked_add(0x28)).and_then(read::<u64>).unwrap_or(0);
+            scratches.push(scratch);
+            raw_descs.push((addr, None));
+        }
+        Ok(())
+    });
     let mut jobs = Vec::new();
-    for i in 0..count {
-        let d = descs as u64 + i * 80;
-        let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
-        let posts = post_asks(d);
-        if let Some(mut job) = job(dest, d + 8) {
+    for (i, (addr, head)) in raw_descs.into_iter().enumerate() {
+        let (dest, posts, built_job) = if let Some(head) = head {
+            let dest = le_u64(&head, 0);
+            if dest == 0 {
+                continue;
+            }
+            let posts = post_asks_from(le_u32(&head, 0x30), le_u64(&head, 0x38));
+            let inputs: &[u8; 24] = head[8..32].try_into().unwrap();
+            (dest, posts, job_from_header(dest, header_from_bytes(inputs)))
+        } else {
+            let Some(d) = addr else { continue };
+            let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
+            let posts = post_asks(d);
+            let inputs = d.checked_add(8).map_or(Err(Refusal::Unreadable), header);
+            (dest, posts, job_from_header(dest, inputs))
+        };
+        if let Some(mut job) = built_job {
             job.posts = posts;
             size_job(ready, &mut job);
             // An update writes where its source stands and needs the source's bytes (D3D12: "the
@@ -2692,7 +2798,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
             let Some((block, span)) = placed(dest, need, what) else { continue };
-            let Some(scratch) = title_scratch(dest, scratches[i as usize], &scratches) else { continue };
+            let Some(scratch) = title_scratch(dest, scratches[i], &scratches) else { continue };
             job.block = Some(block);
             job.span = span.map(|s| (s, need));
             job.scratch = Some(scratch);
@@ -2752,17 +2858,37 @@ fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
 /// then the info type). Asks of another type are counted and not answered (the first of each
 /// type said once).
 fn post_asks(d: u64) -> Vec<u64> {
-    let (Some(n), Some(at)) = (read::<u32>(d + 0x30), read::<u64>(d + 0x38)) else { return Vec::new() };
+    let (Some(n), Some(at)) = (
+        d.checked_add(0x30).and_then(read::<u32>),
+        d.checked_add(0x38).and_then(read::<u64>),
+    ) else {
+        return Vec::new();
+    };
+    post_asks_from(n, at)
+}
+
+fn post_asks_from(n: u32, at: u64) -> Vec<u64> {
+    let n = u64::from(n.min(16));
+    if n == 0 || at == 0 {
+        return Vec::new();
+    }
     let mut asks = Vec::new();
-    for p in 0..u64::from(n.min(16)) {
-        let (Some(dest), Some(kind)) = (read::<u64>(at + p * 16), read::<u32>(at + p * 16 + 8)) else { continue };
+    let _ = for_each_desc::<16, 16, ()>(at, n, |_, addr, raw| {
+        let (dest, kind) = if let Some(raw) = raw {
+            (le_u64(raw, 0), le_u32(raw, 8))
+        } else {
+            // Tail padding bytes (+12..+16) are unused; fall back to reading
+            // just the 12 live bytes before giving up on this entry.
+            let Some(head) = addr.and_then(read_array::<12>) else { return Ok(()) };
+            (le_u64(&head, 0), le_u32(&head, 8))
+        };
         if dest == 0 {
-            continue;
+            return Ok(());
         }
         if kind == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE.0 as u32 {
             C[C_POST_ASKED].fetch_add(1, Ordering::Relaxed);
             asks.push(dest);
-            continue;
+            return Ok(());
         }
         C[C_POST_OTHER_TYPE].fetch_add(1, Ordering::Relaxed);
         static SAID: Mutex<Vec<u32>> = Mutex::new(Vec::new());
@@ -2776,7 +2902,8 @@ fn post_asks(d: u64) -> Vec<u64> {
                  than the compacted size; not answered"
             );
         }
-    }
+        Ok(())
+    });
     asks
 }
 
@@ -2789,21 +2916,33 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     #[cfg(not(feature = "diagnostics"))]
     let _ = cpu;
     let mut jobs = Vec::new();
-    // (the description's index, its address, its destination)
-    let dests: Vec<(u64, u64, u64)> = (0..u64::from(count.min(4096)))
-        .filter_map(|i| {
-            let d = descs as u64 + i * 48;
-            read::<u64>(d).filter(|&a| a != 0).map(|dest| (i, d, dest))
-        })
-        .collect();
+    // (the description's index, its address, its destination, optional cached inputs)
+    let mut dests: Vec<(u64, u64, u64, Option<[u8; 24]>)> = Vec::new();
+    let _ = for_each_desc::<48, 32, ()>(descs as u64, u64::from(count.min(4096)), |i, addr, raw| {
+        let Some(d) = addr else { return Ok(()) };
+        if let Some(raw) = raw {
+            let dest = le_u64(raw, 0);
+            if dest != 0 {
+                let inputs: [u8; 24] = raw[8..32].try_into().unwrap();
+                dests.push((i, d, dest, Some(inputs)));
+            }
+        } else if let Some(dest) = read::<u64>(d).filter(|&a| a != 0) {
+            dests.push((i, d, dest, None));
+        }
+        Ok(())
+    });
     // A rehydrate where a structure stands: the title rehydrates a blob again while its
     // resource is loaded (or names one where its memory was not seen taken back).
     let over = map().as_ref().map_or(0, |m| dests.iter().filter(|e| m.contains_key(&e.2)).count());
     C[C_REHYDRATE_OVER].fetch_add(over as u64, Ordering::Relaxed);
-    for (i, d, dest) in dests {
+    for (i, d, dest, inputs) in dests {
         #[cfg(not(feature = "diagnostics"))]
         let _ = i;
-        if let Some(mut job) = job(dest, d + 8) {
+        let parsed = match inputs {
+            Some(raw) => header_from_bytes(&raw),
+            None => d.checked_add(8).map_or(Err(Refusal::Unreadable), header),
+        };
+        if let Some(mut job) = job_from_header(dest, parsed) {
             job.flags &= !0x20;
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
@@ -3025,15 +3164,15 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     }
 }
 
-/// The host form of the D3D12 inputs at `inputs` (type, flags, count, layout, pointer) for a
-/// structure at `dest`; `None` (the structure loses any host structure it had) when refused.
-fn job(dest: u64, inputs: u64) -> Option<Job> {
+/// The host form of a parsed [`Header`] for a structure at `dest`; `None` (the
+/// structure loses any host structure it had) when refused.
+fn job_from_header(dest: u64, parsed: Result<Header, Refusal>) -> Option<Job> {
     let refuse = |r: Refusal| -> Option<Job> {
         r.count();
         map().as_mut().and_then(|m| gone(m, dest));
         None
     };
-    let Header { top, flags, count, descs: at } = match header(inputs) {
+    let Header { top, flags, count, descs: at } = match parsed {
         Ok(h) => h,
         Err(r) => return refuse(r),
     };
@@ -3088,28 +3227,30 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         return Some(job);
     }
     let mut copies = Vec::new();
-    for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
-        match geometry(at + i * 56, &mut copies) {
-            Ok((g, decode, positions, transform, seen)) => {
-                if let Some((source, triangles, swap, bytes)) = decode {
-                    job.decodes.push((job.geometries.len(), source, triangles, swap, bytes));
-                }
-                if let Some((source, stride)) = positions {
-                    // SAFETY: triangle descriptions (`geometry` makes only those).
-                    let vertices = unsafe { g.Anonymous.Triangles.VertexCount };
-                    job.positions.push((job.geometries.len(), source, vertices, stride));
-                }
-                if let Some((at, bytes)) = transform {
-                    job.transforms.push((job.geometries.len(), at, bytes));
-                }
-                job.geometries.push(g);
-                #[cfg(feature = "diagnostics")]
-                job.sources.push(seen);
-                #[cfg(not(feature = "diagnostics"))]
-                let () = seen;
-            }
-            Err(r) => return refuse(r),
+    let geom_count = u64::from(count.min(MOST_GEOMETRIES));
+    let built_geoms = for_each_desc::<56, 64, Refusal>(at, geom_count, |_, addr, raw| {
+        let raw = raw.ok_or_else(|| unreadable_geometry(addr))?;
+        let (g, decode, positions, transform, seen) = geometry(raw, &mut copies)?;
+        if let Some((source, triangles, swap, bytes)) = decode {
+            job.decodes.push((job.geometries.len(), source, triangles, swap, bytes));
         }
+        if let Some((source, stride)) = positions {
+            // SAFETY: triangle descriptions (`geometry` makes only those).
+            let vertices = unsafe { g.Anonymous.Triangles.VertexCount };
+            job.positions.push((job.geometries.len(), source, vertices, stride));
+        }
+        if let Some((at, bytes)) = transform {
+            job.transforms.push((job.geometries.len(), at, bytes));
+        }
+        job.geometries.push(g);
+        #[cfg(feature = "diagnostics")]
+        job.sources.push(seen);
+        #[cfg(not(feature = "diagnostics"))]
+        let () = seen;
+        Ok(())
+    });
+    if let Err(r) = built_geoms {
+        return refuse(r);
     }
     COPIES.with(|c| c.borrow_mut().extend(copies));
     Some(job)
@@ -3187,19 +3328,24 @@ struct Header {
     descs: u64,
 }
 
-fn header(at: u64) -> Result<Header, Refusal> {
-    let (Some(kind), Some(flags), Some(count), Some(layout), Some(descs)) =
-        (read::<u32>(at), read::<u32>(at + 4), read::<u32>(at + 8), read::<u32>(at + 12), read::<u64>(at + 16))
-    else {
-        return Err(Refusal::Unreadable);
-    };
+fn header_from_bytes(raw: &[u8; 24]) -> Result<Header, Refusal> {
+    let kind = le_u32(raw, 0);
+    let flags = le_u32(raw, 4);
+    let count = le_u32(raw, 8);
+    let layout = le_u32(raw, 12);
+    let descs = le_u64(raw, 16);
     if count > 0 && layout != 0 {
         return Err(Refusal::Layout);
     }
     Ok(Header { top: kind == 0, flags: flags & 0x3F, count, descs })
 }
 
-/// A geometry description as the host builds it, from its 56 bytes alone ([`describe`]), and
+fn header(at: u64) -> Result<Header, Refusal> {
+    let raw = read_array::<24>(at).ok_or(Refusal::Unreadable)?;
+    header_from_bytes(&raw)
+}
+
+/// A geometry description as the host builds it, from its 56 bytes alone ([`describe_from_bytes`]), and
 /// the title's side of it that the build reads buffers by.
 struct Described {
     desc: D3D12_RAYTRACING_GEOMETRY_DESC,
@@ -3227,18 +3373,16 @@ struct Described {
 /// null and at nothing behind it: each address the build will have (a transform where the
 /// field is not 0, an index buffer where there is an index format, a vertex buffer where there
 /// are vertices) is `stand_in` here, the others 0.
-fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
-    let r = |at: u64| read::<u32>(at).ok_or(Refusal::Unreadable);
-    let r64 = |at: u64| read::<u64>(at).ok_or(Refusal::Unreadable);
-    if r(g)? != 0 {
+fn describe_from_bytes(raw: &[u8; 56], stand_in: u64) -> Result<Described, Refusal> {
+    if le_u32(raw, 0) != 0 {
         return Err(Refusal::Procedural);
     }
-    let flags = r(g + 4)?;
-    let transform = r64(g + 8)?;
-    let (index_format, vertex_format) = (r(g + 16)?, r(g + 20)?);
-    let (indices, vertices) = (r(g + 24)?, r(g + 28)?);
-    let (ib, vb) = (r64(g + 32)?, r64(g + 40)?);
-    let stride_word = r64(g + 48)?;
+    let flags = le_u32(raw, 4);
+    let transform = le_u64(raw, 8);
+    let (index_format, vertex_format) = (le_u32(raw, 16), le_u32(raw, 20));
+    let (indices, vertices) = (le_u32(raw, 24), le_u32(raw, 28));
+    let (ib, vb) = (le_u64(raw, 32), le_u64(raw, 40));
+    let stride_word = le_u64(raw, 48);
     // The console's stride is the low 15 bits; bit 15 swaps corners 0 and 2 of a packed
     // index buffer's triangles.
     let stride = stride_word & 0x7FFF;
@@ -3306,7 +3450,7 @@ fn host_inputs(
 
 /// In place of the DLL's `GetRaytracingAccelerationStructurePrebuildInfo(inputs, stream,
 /// info)`: the sizes (result, scratch, update scratch) the title is told for a structure of the
-/// 24-byte D3D12 inputs at `inputs` (descriptions as the build's, [`header`] and [`describe`]),
+/// 24-byte D3D12 inputs at `inputs` (descriptions as the build's, [`header`] and [`describe_from_bytes`]),
 /// the host device's prebuild of them; 0 for inputs the layer does not build by their
 /// description (counted by why), which the title takes as no structure. `None` without host
 /// ray tracing ([`ready`]): the console library answers ([`crate::bvh`]). The stream
@@ -3333,9 +3477,13 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
     let sized = header(inputs).and_then(|h| {
         let mut geometries = Vec::new();
         if !h.top {
-            for i in 0..u64::from(h.count.min(MOST_GEOMETRIES)) {
-                geometries.push(describe(h.descs + i * 56, stand_in)?.desc);
-            }
+            let geom_count = u64::from(h.count.min(MOST_GEOMETRIES));
+            geometries.reserve(geom_count as usize);
+            for_each_desc::<56, 64, Refusal>(h.descs, geom_count, |_, addr, raw| {
+                let raw = raw.ok_or_else(|| unreadable_geometry(addr))?;
+                geometries.push(describe_from_bytes(raw, stand_in)?.desc);
+                Ok(())
+            })?;
         }
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
         let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
@@ -3366,14 +3514,14 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
     }
 }
 
-/// A geometry description (56 bytes) at `g` in host form ([`describe`], with the build's
+/// A geometry description (56 bytes) in `raw` in host form ([`describe_from_bytes`], with the build's
 /// addresses), the packed index buffer to decode for it: (host address and bias, triangles,
 /// corner swap), the quantised positions to decode for it: (host address and bias of the
 /// header, stride), its transform (title address, the 48 bytes there now; the description's
 /// `Transform3x4` is set by [`place_transforms`]), and its title side.
 #[allow(clippy::type_complexity)]
 fn geometry(
-    g: u64,
+    raw: &[u8; 56],
     copies: &mut Vec<(Arc<crate::shadow::Shadow>, u64, u64)>,
 ) -> Result<
     (
@@ -3386,7 +3534,7 @@ fn geometry(
     Refusal,
 > {
     let Described { mut desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap } =
-        describe(g, 0)?;
+        describe_from_bytes(raw, 0)?;
     let comp = component(vertex_format).ok_or(Refusal::VertexFormat)?;
     let mut copy_of = |at: u64, len: u64| -> Result<u64, Refusal> {
         let c = crate::shadow::find(at, len).ok_or(Refusal::NoCopy)?;
@@ -3446,7 +3594,7 @@ fn geometry(
             }
             (gpu, None)
         }
-        // 53 ([`describe`] takes no other)
+        // 53 ([`describe_from_bytes`] takes no other)
         _ => {
             let len = crate::bvh::packed_indices(ib);
             if len == 0 {
@@ -4947,8 +5095,8 @@ fn leaf_flags(job: &Job, desc: u64, cpu: u64, i: u64) {
     };
     let taken = |at: u64, len: usize| crate::regions::touches_taken(at as usize, len);
     let geometry_opaque: Vec<bool> = job.geometries.iter().map(|g| g.Flags.0 & 1 != 0).collect();
-    let source = peek::<u64>(desc + 0x20).unwrap_or(0);
-    let header = if cpu != 0 { peek::<u64>(cpu + 8 * i).unwrap_or(0) } else { source };
+    let source = desc.checked_add(0x20).and_then(peek::<u64>).unwrap_or(0);
+    let header = if cpu != 0 { cpu.checked_add(8 * i).and_then(peek::<u64>).unwrap_or(0) } else { source };
     if header != 0 && taken(header, 0x38) {
         add(L_TAKEN, 1);
         return;
@@ -4966,7 +5114,12 @@ fn leaf_flags(job: &Job, desc: u64, cpu: u64, i: u64) {
     let (mut opaque, mut leaf_only, mut geometry_only, mut none) = (0u64, 0u64, 0u64, 0u64);
     for g in 0..leaves.div_ceil(2048) {
         let n = (leaves - g * 2048).min(2048) as usize;
-        let at = source + u64::from(base) + u64::from(g) * 0x20000;
+        let Some(at) = source.checked_add(u64::from(base) + u64::from(g) * 0x20000)
+            .filter(|at| at.checked_add((4 * n) as u64).is_some())
+        else {
+            add(L_UNREADABLE, 1);
+            return;
+        };
         if taken(at, 4 * n) {
             add(L_TAKEN, 1);
             return;
@@ -5254,7 +5407,7 @@ fn check(found: &Found, w: &[u32]) -> String {
 /// card owns: the count is of the layer's reads, and this one is the report's.
 #[cfg(feature = "diagnostics")]
 fn peek<T: Copy + Default>(at: u64) -> Option<T> {
-    if at == 0 {
+    if at == 0 || at.checked_add(size_of::<T>() as u64).is_none() {
         return None;
     }
     let mut v = T::default();
@@ -6159,6 +6312,59 @@ mod live_parts_tests {
         let (stale, unmade) = super::classify_heap_slots(&entries, |h| h == 0x140 && waiting, view_at);
         assert_eq!(stale, [key(0x120), key(0x140), key(0x180)]);
         assert_eq!(unmade, [0x160]);
+    }
+
+    #[test]
+    fn header_and_geometry_byte_parsers_match_d3d12_layout() {
+        use super::{Refusal, describe_from_bytes, header_from_bytes};
+
+        let mut hdr = [0u8; 24];
+        hdr[0..4].copy_from_slice(&1u32.to_le_bytes()); // bottom-level
+        hdr[4..8].copy_from_slice(&0xFFu32.to_le_bytes()); // masked to 0x3F
+        hdr[8..12].copy_from_slice(&3u32.to_le_bytes()); // count
+        hdr[12..16].copy_from_slice(&0u32.to_le_bytes()); // array layout
+        hdr[16..24].copy_from_slice(&0x1234_5678u64.to_le_bytes());
+        let parsed = header_from_bytes(&hdr).expect("valid bottom-level header");
+        assert!(!parsed.top);
+        assert_eq!(parsed.flags, 0x3F);
+        assert_eq!(parsed.count, 3);
+        assert_eq!(parsed.descs, 0x1234_5678);
+
+        // Non-array layout refused when count > 0, accepted when count == 0.
+        hdr[12..16].copy_from_slice(&1u32.to_le_bytes());
+        assert!(matches!(header_from_bytes(&hdr), Err(Refusal::Layout)));
+        hdr[8..12].copy_from_slice(&0u32.to_le_bytes());
+        assert!(header_from_bytes(&hdr).is_ok());
+
+        // Valid triangle geometry with stride + swap bit 15.
+        let mut geom = [0u8; 56];
+        geom[0..4].copy_from_slice(&0u32.to_le_bytes()); // triangles
+        geom[4..8].copy_from_slice(&1u32.to_le_bytes()); // opaque flag
+        geom[8..16].copy_from_slice(&0x1000u64.to_le_bytes()); // transform
+        geom[16..20].copy_from_slice(&57u32.to_le_bytes()); // R16_UINT
+        geom[20..24].copy_from_slice(&6u32.to_le_bytes()); // R32G32B32_FLOAT
+        geom[24..28].copy_from_slice(&9u32.to_le_bytes()); // indices
+        geom[28..32].copy_from_slice(&3u32.to_le_bytes()); // vertices
+        geom[32..40].copy_from_slice(&0x2000u64.to_le_bytes()); // ib
+        geom[40..48].copy_from_slice(&0x3000u64.to_le_bytes()); // vb
+        geom[48..56].copy_from_slice(&(12u64 | 0x8000).to_le_bytes()); // stride=12, swap=true
+        let d = describe_from_bytes(&geom, 0xDEAD_BEEF).expect("valid triangle geometry");
+        assert_eq!(d.transform, 0x1000);
+        assert_eq!(d.indices, 9);
+        assert_eq!(d.vertices, 3);
+        assert_eq!(d.ib, 0x2000);
+        assert_eq!(d.vb, 0x3000);
+        assert_eq!(d.stride, 12);
+        assert!(d.swap);
+        // SAFETY: triangle geometry description.
+        let tri = unsafe { d.desc.Anonymous.Triangles };
+        assert_eq!(tri.Transform3x4, 0xDEAD_BEEF);
+        assert_eq!(tri.IndexBuffer, 0xDEAD_BEEF);
+        assert_eq!(tri.VertexBuffer.StartAddress, 0xDEAD_BEEF);
+
+        // Procedural geometry refused.
+        geom[0..4].copy_from_slice(&1u32.to_le_bytes());
+        assert!(matches!(describe_from_bytes(&geom, 0), Err(Refusal::Procedural)));
     }
 }
 

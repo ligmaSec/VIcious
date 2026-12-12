@@ -17,6 +17,7 @@
 
 #[cfg(feature = "diagnostics")]
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Set once the four are in place (see [`hooked`]).
@@ -31,9 +32,9 @@ pub(crate) fn hooked() -> bool {
 }
 
 /// Reads a `T` of title memory at `at` (any title address); None if it is
-/// not readable.
+/// not readable or the range overflows `u64`.
 fn read<T: Copy + Default>(at: u64) -> Option<T> {
-    if at == 0 {
+    if at == 0 || at.checked_add(size_of::<T>() as u64).is_none() {
         return None;
     }
     let mut v = T::default();
@@ -56,12 +57,15 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
     // A piece's address is not memory: its system copy is read
     // (`crate::pieces`).
     let ib = crate::pieces::readable(ib, 12, crate::pieces::Reader::PackedIndices);
-    let (Some(d0), Some(d1)) = (read::<u32>(ib), read::<u32>(ib + 4)) else {
+    let Some([d0, d1]) = read::<[u32; 2]>(ib) else {
         return 0;
     };
     let blocks = u64::from(d0 & 0x1FFFF);
+    let Some(start) = ib.checked_add(12).filter(|at| at.checked_add(blocks * 16).is_some()) else {
+        return 0;
+    };
     let mut records = vec![0u8; (blocks * 16) as usize];
-    if records.is_empty() || crate::host::read_into((ib + 12) as *const u8, &mut records) {
+    if records.is_empty() || crate::host::read_into(start as *const u8, &mut records) {
         packed_indices_len(d0, d1, &records)
     } else {
         // The records could not be read: the furthest placement falls back
@@ -198,12 +202,69 @@ pub fn arena_at(global: usize, failures: Option<usize>) {
     FAILURES.store(failures.unwrap_or(0), Ordering::Release);
 }
 
+/// Write-once cache of the arena's vtable slots (`+0x48` size, `+0xC0` owns),
+/// keyed by the live vtable pointer read from the current arena object.
+/// Steady-state lookups via `OnceLock::get` are non-blocking; competing
+/// first-time initializers calling `OnceLock::set` may block briefly while
+/// publishing the initial tuple.
+///
+/// Safety contract (matching existing `handed_out` / `in_arena` calls): the
+/// title's `.rdata` vtable at a given address is immutable for the loaded
+/// image's lifetime and the title keeps the arena object alive across the
+/// detoured calls; this cache does not pin the arena object itself, and still
+/// reads `*global` and `*arena` on every lookup so device shutdown
+/// (`*global == 0`) and replacement with a different vtable address are
+/// observed immediately.
+struct ArenaVtableCache(OnceLock<(u64, u64, u64)>);
+
+impl ArenaVtableCache {
+    const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+
+    #[inline]
+    fn resolve(&self, vtable: u64, slot: u64, read_slot: impl Fn(u64) -> Option<u64>) -> Option<u64> {
+        if let Some(&(cached_vt, e48, ec0)) = self.0.get()
+            && cached_vt == vtable
+        {
+            let cached = match slot {
+                0x48 => e48,
+                0xC0 => ec0,
+                _ => 0,
+            };
+            if cached != 0 {
+                return Some(cached);
+            }
+        }
+        let entry = read_slot(vtable.checked_add(slot)?).filter(|&f| f != 0)?;
+        if (slot == 0x48 || slot == 0xC0) && self.0.get().is_none() {
+            let e48 = if slot == 0x48 {
+                entry
+            } else {
+                vtable.checked_add(0x48).and_then(&read_slot).unwrap_or(0)
+            };
+            let ec0 = if slot == 0xC0 {
+                entry
+            } else {
+                vtable.checked_add(0xC0).and_then(&read_slot).unwrap_or(0)
+            };
+            if e48 != 0 && ec0 != 0 {
+                let _ = self.0.set((vtable, e48, ec0));
+            }
+        }
+        Some(entry)
+    }
+}
+
 /// The title's arena object and its vtable entry at `slot`; `None` without one (not known for
 /// this build, none made yet, or after the device's end).
+#[inline]
 fn arena_entry(slot: u64) -> Option<(u64, u64)> {
+    static VTABLE_CACHE: ArenaVtableCache = ArenaVtableCache::new();
     let global = ARENA.load(Ordering::Acquire) as u64;
     let arena = read::<u64>(global).filter(|&a| a != 0)?;
-    let entry = read::<u64>(read::<u64>(arena)? + slot).filter(|&f| f != 0)?;
+    let vtable = read::<u64>(arena).filter(|&v| v != 0)?;
+    let entry = VTABLE_CACHE.resolve(vtable, slot, read::<u64>)?;
     Some((arena, entry))
 }
 
@@ -237,7 +298,8 @@ pub(crate) fn alloc_failures() -> Option<u64> {
     if at == 0 {
         return None;
     }
-    Some(read::<u64>(at)?.max(read::<u64>(at + 8)?))
+    let [a, b] = read::<[u64; 2]>(at)?;
+    Some(a.max(b))
 }
 
 /// Binds since the last report of each program that walks structures ([`walker_bound`]).
@@ -333,7 +395,8 @@ pub(crate) fn timing_line(by: &[(String, (u64, u64, u64))], frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::packed_indices_len;
+    use super::{ArenaVtableCache, packed_indices_len};
+    use std::cell::Cell;
 
     /// A 16-byte block record: `x` and `y` as the loaders read them.
     fn record(x: u32, y: u32) -> [u8; 16] {
@@ -375,5 +438,53 @@ mod tests {
         let expected = 12 + 16 * u64::from(blocks) + 4 * u64::from(d1) + 2 * 0xFFFF + 256 + 4;
         assert_eq!(expected, 251342);
         assert_eq!(packed_indices_len(blocks, d1, &records), expected);
+    }
+
+    #[test]
+    fn arena_vtable_cache_hits_same_vtable_and_falls_back_on_mismatch() {
+        let cache = ArenaVtableCache::new();
+        let reads = Cell::new(0u32);
+        let reader = |addr: u64| -> Option<u64> {
+            reads.set(reads.get() + 1);
+            match addr {
+                0x1048 => Some(0xAAA1),
+                0x10C0 => Some(0xBBB2),
+                0x2048 => Some(0xCCC3),
+                0x1080 => Some(0xDDD4),
+                _ => None,
+            }
+        };
+        // First lookup populates both 0x48 and 0xC0 for vtable 0x1000.
+        assert_eq!(cache.resolve(0x1000, 0x48, reader), Some(0xAAA1));
+        assert_eq!(reads.get(), 2);
+        // Subsequent lookups on the same vtable hit the cache with zero reads.
+        assert_eq!(cache.resolve(0x1000, 0x48, reader), Some(0xAAA1));
+        assert_eq!(cache.resolve(0x1000, 0xC0, reader), Some(0xBBB2));
+        assert_eq!(reads.get(), 2);
+        // A different vtable or uncached slot bypasses the cache cleanly.
+        assert_eq!(cache.resolve(0x2000, 0x48, reader), Some(0xCCC3));
+        assert_eq!(cache.resolve(0x1000, 0x80, reader), Some(0xDDD4));
+        assert_eq!(reads.get(), 4);
+        // Overflowing address arithmetic fails cleanly without panicking.
+        assert_eq!(cache.resolve(u64::MAX - 0x10, 0x48, reader), None);
+    }
+
+    #[test]
+    fn arena_vtable_cache_does_not_poison_on_missing_sibling() {
+        let cache = ArenaVtableCache::new();
+        let reads = Cell::new(0u32);
+        let reader = |addr: u64| -> Option<u64> {
+            reads.set(reads.get() + 1);
+            match addr {
+                0x1048 => Some(0xAAA1),
+                0x10C0 => Some(0),
+                _ => None,
+            }
+        };
+        assert_eq!(cache.resolve(0x1000, 0x48, reader), Some(0xAAA1));
+        assert_eq!(reads.get(), 2);
+        // Sibling was zero so cache stayed empty; next call re-reads.
+        assert_eq!(cache.resolve(0x1000, 0x48, reader), Some(0xAAA1));
+        assert_eq!(reads.get(), 4);
     }
 }
