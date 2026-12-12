@@ -1392,7 +1392,7 @@ fn ended(at: u64, gone: Option<Structure>) {
         let ended_slots: Vec<(u64, u64)> = s
             .by_handle
             .iter()
-            .filter_map(|(&h, (title, now))| {
+            .filter_map(|(&h, (title, now, _))| {
                 (*title == at).then(|| now.as_ref().map(|n| (h, n.gpu))).flatten()
             })
             .collect();
@@ -2026,7 +2026,9 @@ struct PendingEnded {
 /// and what it shows (`None`: a null view, made before [`Ready`]).
 #[derive(Default)]
 struct Slots {
-    by_handle: HashMap<u64, (u64, Option<Shown>)>,
+    by_handle: HashMap<u64, (u64, Option<Shown>, u64)>,
+    // A handle, title address and GPU address can all be reused.
+    serial: u64,
     /// By title address, the newest top level whose build has finished: what a slot shows.
     built: HashMap<u64, Shown>,
     /// Slots whose top level ended and are waiting for `REUSE_FRAMES` + GPU
@@ -2037,6 +2039,28 @@ struct Slots {
 
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Slots {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SlotKey {
+    handle: u64,
+    serial: u64,
+}
+
+impl Slots {
+    fn replace(&mut self, handle: u64, title: u64, now: Option<Shown>) -> Option<Shown> {
+        self.serial = self.serial.wrapping_add(1);
+        self.by_handle.insert(handle, (title, now, self.serial)).and_then(|(_, old, _)| old)
+    }
+
+    fn remove(&mut self, handle: u64, expected: Option<u64>) -> Option<Shown> {
+        if let std::collections::hash_map::Entry::Occupied(slot) = self.by_handle.entry(handle)
+            && expected.is_none_or(|serial| serial == slot.get().2)
+        {
+            return slot.remove().1;
+        }
+        None
+    }
+}
 
 static HEAP_SLOTS: Mutex<Option<Slots>> = Mutex::new(None);
 /// Current number of entries in `Slots::pending_ended` (O(1) fast-path check).
@@ -2062,13 +2086,27 @@ static HEAP_SLOTS_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::Ato
 /// Title slot `handle` no longer holds a structure view: removes it from
 /// `HEAP_SLOTS.by_handle` and retires any `Shown` (and its `Arc<Holds>`) it kept.
 pub(crate) fn unshow(handle: u64) {
+    unshow_if(handle, None);
+}
+
+// Remaking the descriptor may call show or unshow. Never hold HEAP_SLOTS
+// across it. If the heap is gone, retire only the exact slot we inspected.
+fn remake_stale(key: SlotKey) {
+    if !crate::slotfree::waits(key.handle)
+        && !crate::descriptor::remake(key.handle, crate::descriptor::host::By::Write)
+    {
+        unshow_if(key.handle, Some(key.serial));
+    }
+}
+
+fn unshow_if(handle: u64, expected: Option<u64>) {
     if HEAP_SLOTS_COUNT.load(Ordering::Relaxed) == 0 {
         return;
     }
     let old = {
         let mut s = heap_slots();
         let Some(s) = s.as_mut() else { return };
-        let old = s.by_handle.remove(&handle).and_then(|(_, now)| now);
+        let old = s.remove(handle, expected);
         HEAP_SLOTS_COUNT.store(s.by_handle.len(), Ordering::Relaxed);
         old
     };
@@ -2088,7 +2126,7 @@ pub(crate) fn reclaim_ended() {
     }
     let frame = crate::frame::current();
     let (started, finished) = crate::host::submissions();
-    let to_remake: Vec<u64> = {
+    let to_remake: Vec<SlotKey> = {
         let mut s = heap_slots();
         let Some(s) = s.as_mut() else {
             PENDING_ENDED_COUNT.store(0, Ordering::Release);
@@ -2108,26 +2146,18 @@ pub(crate) fn reclaim_ended() {
                 break;
             }
             let p = s.pending_ended.pop_front().unwrap();
-            let still_ended = s
-                .by_handle
-                .get(&p.handle)
-                .is_some_and(|(t, now)| *t == p.title && now.as_ref().is_some_and(|n| n.gpu == p.gpu))
-                && s.built.get(&p.title).is_none_or(|b| b.gpu != p.gpu);
-            if still_ended {
-                ready.push(p.handle);
+            if let Some((title, Some(now), serial)) = s.by_handle.get(&p.handle)
+                && *title == p.title && now.gpu == p.gpu
+                && s.built.get(&p.title).is_none_or(|b| b.gpu != p.gpu)
+            {
+                ready.push(SlotKey { handle: p.handle, serial: *serial });
             }
         }
         PENDING_ENDED_COUNT.store(s.pending_ended.len(), Ordering::Release);
         ready
     };
-    for handle in to_remake {
-        // Keep descriptor and `Shown` together while `slotfree` holds the slot.
-        if crate::slotfree::waits(handle) {
-            continue;
-        }
-        if !crate::descriptor::remake(handle, crate::descriptor::host::By::Write) {
-            unshow(handle);
-        }
+    for key in to_remake {
+        remake_stale(key);
     }
 }
 
@@ -2175,7 +2205,7 @@ pub(crate) fn sweep() {
                 let ended_slots: Vec<(u64, u64, u64)> = s
                     .by_handle
                     .iter()
-                    .filter_map(|(&h, (title, now))| {
+                    .filter_map(|(&h, (title, now, _))| {
                         dead.contains(title).then(|| now.as_ref().map(|n| (h, *title, n.gpu))).flatten()
                     })
                     .filter(|e| !waiting.contains(e))
@@ -2193,22 +2223,13 @@ pub(crate) fn sweep() {
     }
     reclaim_ended();
     if HEAP_SLOTS_COUNT.load(Ordering::Relaxed) != 0 {
-        let entries: Vec<(u64, u64)> = heap_slots()
+        let entries: Vec<(SlotKey, u64)> = heap_slots()
             .as_ref()
-            .map(|s| s.by_handle.iter().map(|(&h, &(t, _))| (h, t)).collect())
+            .map(|s| s.by_handle.iter().map(|(&handle, &(title, _, serial))| (SlotKey { handle, serial }, title)).collect())
             .unwrap_or_default();
-        let stale: Vec<u64> = entries
-            .into_iter()
-            .filter(|&(h, t)| !crate::slotfree::waits(h) && crate::descriptor::structure_view_at(h) != Some(t))
-            .map(|(h, _)| h)
-            .collect();
-        for h in stale {
-            // Rewrite/null the host descriptor slot before retiring its `Shown`
-            // (`make_from` calls `rt::unshow(h)` once the slot no longer holds
-            // a structure view of `t`). If the descriptor heap itself is gone,
-            // retire and remove `Shown` directly.
-            if !crate::descriptor::remake(h, crate::descriptor::host::By::Write) {
-                unshow(h);
+        for (key, title) in entries {
+            if !crate::slotfree::waits(key.handle) && crate::descriptor::structure_view_at(key.handle) != Some(title) {
+                remake_stale(key);
             }
         }
     }
@@ -2241,7 +2262,9 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     });
     let Some(shown) = shown else {
         H[H_UNREADY].fetch_add(1, Ordering::Relaxed);
-        s.by_handle.insert(handle, (title, None));
+        if let Some(old) = s.replace(handle, title, None) {
+            crate::host::retire(old);
+        }
         HEAP_SLOTS_COUNT.store(s.by_handle.len(), Ordering::Relaxed);
         return None;
     };
@@ -2259,7 +2282,7 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     crate::shows::wrote(at, None, "as a structure's view");
     let resource = shown.resource.clone();
     // What it showed before goes once the submissions running now have finished.
-    if let Some((_, Some(old))) = s.by_handle.insert(handle, (title, Some(shown))) {
+    if let Some(old) = s.replace(handle, title, Some(shown)) {
         crate::host::retire(old);
     }
     HEAP_SLOTS_COUNT.store(s.by_handle.len(), Ordering::Relaxed);
@@ -2287,7 +2310,7 @@ fn shown_built(
             // (the bottom levels of before go once the submissions running now have finished;
             // a list that binds the slots keeps them too, `heap_structures`).
             let shown = s.built.get_mut(&dest).into_iter().chain(
-                s.by_handle.values_mut().filter(|(t, _)| *t == dest).filter_map(|(_, now)| now.as_mut()),
+                s.by_handle.values_mut().filter(|(t, _, _)| *t == dest).filter_map(|(_, now, _)| now.as_mut()),
             );
             for now in shown.filter(|n| n.gpu == gpu) {
                 if let Some(old) = std::mem::replace(&mut now.holds, holds.clone()) {
@@ -2317,7 +2340,7 @@ impl Drop for Remake {
     fn drop(&mut self) {
         let Some(shown) = self.shown.take() else { return };
         H[H_RUN].fetch_add(1, Ordering::Relaxed);
-        let handles: Vec<u64> = {
+        let handles: Vec<SlotKey> = {
             // Lock order matches `released` (`MAP`, then `HEAP_SLOTS`): do not
             // resurrect a top level in `s.built` if `ended` already removed it
             // while this build submission was in flight.
@@ -2336,8 +2359,8 @@ impl Drop for Remake {
             }
             s.by_handle
                 .iter()
-                .filter(|(_, (title, now))| *title == self.dest && now.as_ref().is_none_or(|n| n.gpu != gpu))
-                .map(|(&h, _)| h)
+                .filter(|(_, (title, now, _))| *title == self.dest && now.as_ref().is_none_or(|n| n.gpu != gpu))
+                .map(|(&handle, &(_, _, serial))| SlotKey { handle, serial })
                 .collect()
         };
         // Only a slot that still holds a view of this top level is remade to
@@ -2346,17 +2369,18 @@ impl Drop for Remake {
         // remade/nulled before its `Shown` is retired.
         let mut now = Vec::new();
         let mut stale = Vec::new();
-        for h in handles {
-            if crate::descriptor::structure_view_at(h) == Some(self.dest) {
-                now.push(h);
-            } else if !crate::slotfree::waits(h) {
-                stale.push(h);
+        for key in handles {
+            if crate::slotfree::waits(key.handle) {
+                continue;
+            }
+            if crate::descriptor::structure_view_at(key.handle) == Some(self.dest) {
+                now.push(key.handle);
+            } else {
+                stale.push(key);
             }
         }
-        for handle in stale {
-            if !crate::descriptor::remake(handle, crate::descriptor::host::By::Write) {
-                unshow(handle);
-            }
+        for key in stale {
+            remake_stale(key);
         }
         for handle in now {
             crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
@@ -2364,22 +2388,25 @@ impl Drop for Remake {
     }
 }
 
-/// Classifies snapshotted `(handle, title, is_unmade)` heap slots into
+/// Classifies snapshotted `(slot key, title, is_unmade)` heap slots into
 /// `stale` (descriptor no longer names `title` and not held by `slotfree`)
 /// and `unmade` (needs initial host descriptor creation; excludes handles
 /// already classified as `stale` so they are not remade twice).
 fn classify_heap_slots(
-    entries: &[(u64, u64, bool)],
+    entries: &[(SlotKey, u64, bool)],
     mut waits: impl FnMut(u64) -> bool,
     mut view_at: impl FnMut(u64) -> Option<u64>,
-) -> (Vec<u64>, Vec<u64>) {
+) -> (Vec<SlotKey>, Vec<u64>) {
     let mut stale = Vec::new();
     let mut unmade = Vec::new();
-    for &(h, t, is_unmade) in entries {
-        if !waits(h) && view_at(h) != Some(t) {
-            stale.push(h);
+    for &(key, t, is_unmade) in entries {
+        if waits(key.handle) {
+            continue;
+        }
+        if view_at(key.handle) != Some(t) {
+            stale.push(key);
         } else if is_unmade {
-            unmade.push(h);
+            unmade.push(key.handle);
         }
     }
     (stale, unmade)
@@ -2397,17 +2424,17 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
     }
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
     // Single `HEAP_SLOTS` lock on the common path (no stale or unmade slots):
-    // keep every shown slot now and snapshot `(handle, title, is_unmade)` for
+    // keep every shown slot now and snapshot `(slot key, title, is_unmade)` for
     // outside-the-lock validation against title descriptor memory and `slotfree`.
-    let mut entries: Vec<(u64, u64, bool)> = Vec::new();
+    let mut entries: Vec<(SlotKey, u64, bool)> = Vec::new();
     let mut titles: BTreeSet<u64> = BTreeSet::new();
     let mut shown = 0usize;
     {
         let s = heap_slots();
         if let Some(s) = s.as_ref() {
             entries.reserve(s.by_handle.len());
-            for (&h, (title, now)) in &s.by_handle {
-                entries.push((h, *title, now.is_none()));
+            for (&handle, (title, now, serial)) in &s.by_handle {
+                entries.push((SlotKey { handle, serial: *serial }, *title, now.is_none()));
                 if let Some(now) = now {
                     shown += 1;
                     list.keep(&now.resource);
@@ -2426,10 +2453,8 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
     let (stale, unmade) =
         classify_heap_slots(&entries, crate::slotfree::waits, crate::descriptor::structure_view_at);
     if !stale.is_empty() || !unmade.is_empty() {
-        for handle in stale {
-            if !crate::descriptor::remake(handle, crate::descriptor::host::By::Write) {
-                unshow(handle);
-            }
+        for key in stale {
+            remake_stale(key);
         }
         for handle in unmade {
             crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
@@ -2437,7 +2462,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         titles.clear();
         shown = 0;
         if let Some(s) = heap_slots().as_ref() {
-            for (title, now) in s.by_handle.values() {
+            for (title, now, _) in s.by_handle.values() {
                 if let Some(now) = now {
                     shown += 1;
                     list.keep(&now.resource);
@@ -2486,7 +2511,7 @@ fn heap_counts() -> [u64; 7] {
         unsafe { r.empty.GetGPUVirtualAddress() }
     });
     if let Some(s) = heap_slots().as_ref() {
-        for (_, now) in s.by_handle.values() {
+        for (_, now, _) in s.by_handle.values() {
             match now {
                 Some(n) if Some(n.gpu) == empty_gpu => empty += 1,
                 Some(_) => host += 1,
@@ -6013,18 +6038,31 @@ mod live_parts_tests {
     }
 
     #[test]
+    fn stale_cleanup_cannot_remove_a_replacement_at_the_same_handle_and_address() {
+        let mut slots = super::Slots::default();
+        slots.replace(1, 42, None);
+        let before = slots.serial;
+        slots.replace(1, 42, None);
+        slots.remove(1, Some(before));
+        assert!(slots.by_handle.contains_key(&1));
+        slots.remove(1, Some(slots.serial));
+        assert!(slots.by_handle.is_empty());
+    }
+
+    #[test]
     fn classify_heap_slots_detects_stale_unmade_and_slotfree_holds() {
+        let key = |handle| super::SlotKey { handle, serial: 1 };
         let entries = [
             // Steady-state matching slot.
-            (0x100, 0xA000, false),
+            (key(0x100), 0xA000, false),
             // Title overwrote descriptor memory to another view (not held by slotfree).
-            (0x120, 0xA000, false),
+            (key(0x120), 0xA000, false),
             // Freed slot still held back by slotfree: must stay coupled (not stale).
-            (0x140, 0xB000, false),
+            (key(0x140), 0xB000, false),
             // Unmade slot still naming its top level: needs initial remake.
-            (0x160, 0xC000, true),
+            (key(0x160), 0xC000, true),
             // Unmade slot overwritten by title before remake: stale only (not double-remade).
-            (0x180, 0xD000, true),
+            (key(0x180), 0xD000, true),
         ];
         let mut waiting = true;
         let view_at = |h| match h {
@@ -6036,13 +6074,13 @@ mod live_parts_tests {
             _ => None,
         };
         let (stale, unmade) = super::classify_heap_slots(&entries, |h| h == 0x140 && waiting, view_at);
-        assert_eq!(stale, [0x120, 0x180]);
+        assert_eq!(stale, [key(0x120), key(0x180)]);
         assert_eq!(unmade, [0x160]);
 
         // Once `slotfree::send()` releases 0x140, the next validation detects it as stale.
         waiting = false;
         let (stale, unmade) = super::classify_heap_slots(&entries, |h| h == 0x140 && waiting, view_at);
-        assert_eq!(stale, [0x120, 0x140, 0x180]);
+        assert_eq!(stale, [key(0x120), key(0x140), key(0x180)]);
         assert_eq!(unmade, [0x160]);
     }
 }
