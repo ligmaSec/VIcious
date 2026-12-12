@@ -1211,10 +1211,13 @@ fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
 }
 
 /// Appends bottom-level entries and their optional holds. The table and offsets have one
-/// item per bottom level; the hold lists and ranges contain only present values.
+/// item per bottom level; `buffers` deduplicates by `buffer_key` before cloning so shared
+/// slab/arena resources are cloned once instead of once per BLAS; the other hold lists and
+/// ranges contain only present values.
 fn live_parts<'a, I, B, L, S, R>(
     items: I,
     count: usize,
+    mut buffer_key: impl FnMut(&B) -> usize,
 ) -> (Vec<u64>, Vec<u32>, Vec<B>, Vec<L>, Vec<S>, Vec<R>)
 where
     I: IntoIterator<
@@ -1236,7 +1239,8 @@ where
 {
     let mut table = Vec::with_capacity(count * 2);
     let mut offsets = Vec::with_capacity(count);
-    let mut buffers = Vec::with_capacity(count);
+    let mut seen_buffers = std::collections::HashSet::with_capacity(count.min(32));
+    let mut buffers = Vec::with_capacity(count.min(32));
     let mut leases = Vec::with_capacity(count);
     let mut spans = Vec::with_capacity(count);
     let mut ranges = Vec::with_capacity(count);
@@ -1246,7 +1250,9 @@ where
         }
         table.extend_from_slice(&[address, gpu]);
         offsets.push(offset);
-        buffers.push(buffer.clone());
+        if seen_buffers.insert(buffer_key(buffer)) {
+            buffers.push(buffer.clone());
+        }
         if let Some(lease) = lease {
             leases.push(lease.clone());
         }
@@ -1286,7 +1292,7 @@ static LIVE: Mutex<Option<(u64, Arc<Live>)>> = Mutex::new(None);
 /// since, else made here (the map is locked for the reading of its entries only).
 fn live() -> Arc<Live> {
     let mut kept = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-    let (at, table, offsets, mut buffers, leases, spans, ranges) = {
+    let (at, table, offsets, buffers, leases, spans, ranges) = {
         let m = map();
         let at = BOTTOMS.load(Ordering::Relaxed);
         if let Some((made_at, live)) = kept.as_ref()
@@ -1294,9 +1300,8 @@ fn live() -> Arc<Live> {
         {
             return live.clone();
         }
-        // Build the persistent arrays directly from the map. The old
-        // intermediate tuple Vec cloned every resource and Arc, then
-        // cloned the Arcs again into the arrays below.
+        // Build the persistent arrays directly from the map, deduplicating
+        // slab/arena resources by raw COM pointer before cloning.
         let count = m.as_ref().map_or(0, |m| m.values().filter(|s| !s.top).count());
         let items = m
             .as_ref()
@@ -1314,12 +1319,9 @@ fn live() -> Arc<Live> {
                     s.range.as_ref(),
                 )
             });
-        let (table, offsets, buffers, leases, spans, ranges) = live_parts(items, count);
+        let (table, offsets, buffers, leases, spans, ranges) = live_parts(items, count, |r| r.as_raw() as usize);
         (at, table, offsets, buffers, leases, spans, ranges)
     };
-    // (in the order of the title addresses: the map's)
-    buffers.sort_unstable_by_key(|r| r.as_raw() as usize);
-    buffers.dedup_by_key(|r| r.as_raw() as usize);
     let live = Arc::new(Live {
         table,
         offsets,
@@ -6064,13 +6066,47 @@ mod live_parts_tests {
                 Some(&ranges[1]),
             ),
         ];
-        let (table, offsets, buffers, leases, spans, ranges) = live_parts(items, 3);
+        let (table, offsets, buffers, leases, spans, ranges) = live_parts(items, 3, |&b| usize::from(b));
         assert_eq!(table, [0x10, 0x110, 0x20, 0x220, 0x30, 0x330]);
         assert_eq!(offsets, [1, 2, 3]);
         assert_eq!(buffers, [2, 3, 4]);
         assert_eq!(leases, [10]);
         assert_eq!(spans, [20]);
         assert_eq!(ranges, [30, 40]);
+    }
+
+    #[test]
+    fn live_parts_deduplicates_shared_buffers_before_cloning() {
+        use std::cell::Cell;
+
+        struct CountedBuf<'a> {
+            id: usize,
+            clones: &'a Cell<usize>,
+        }
+        impl Clone for CountedBuf<'_> {
+            fn clone(&self) -> Self {
+                self.clones.set(self.clones.get() + 1);
+                Self { id: self.id, clones: self.clones }
+            }
+        }
+
+        let clones = Cell::new(0);
+        let slab_a = CountedBuf { id: 0xA000, clones: &clones };
+        let slab_b = CountedBuf { id: 0xB000, clones: &clones };
+        let top_buf = CountedBuf { id: 0xC000, clones: &clones };
+        let items = [
+            (true, 0x01, 0x101, 0, &top_buf, None::<&u8>, None::<&u8>, None::<&u8>),
+            (false, 0x10, 0x110, 1, &slab_a, None, None, None),
+            (false, 0x20, 0x220, 2, &slab_a, None, None, None),
+            (false, 0x30, 0x330, 3, &slab_b, None, None, None),
+            (false, 0x40, 0x440, 4, &slab_a, None, None, None),
+            (false, 0x50, 0x550, 5, &slab_b, None, None, None),
+        ];
+        let (table, offsets, buffers, _, _, _) = live_parts(items, 5, |b| b.id);
+        assert_eq!(table.len(), 10);
+        assert_eq!(offsets, [1, 2, 3, 4, 5]);
+        assert_eq!(buffers.iter().map(|b| b.id).collect::<Vec<_>>(), [0xA000, 0xB000]);
+        assert_eq!(clones.get(), 2, "each unique slab buffer must be cloned exactly once");
     }
 
     #[test]
