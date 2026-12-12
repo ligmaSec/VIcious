@@ -734,7 +734,8 @@ streamline_present() {
     && is_pe64 "$STREAMLINE_DIR/sl.dlss_g.dll" \
     && is_pe64 "$STREAMLINE_DIR/sl.reflex.dll" \
     && is_pe64 "$STREAMLINE_DIR/sl.pcl.dll" \
-    && is_pe64 "$STREAMLINE_DIR/nvngx_dlssg.dll"
+    && is_pe64 "$STREAMLINE_DIR/nvngx_dlssg.dll" \
+    && is_pe64 "$STREAMLINE_DIR/nvngx_dlssd.dll"
 }
 streamline_ready() {
   installed "$STREAMLINE_DIR" "$STREAMLINE_STAMP" && streamline_present
@@ -762,7 +763,7 @@ fetch_streamline() {
   mkdir "$tmp" || return 1
   for f in sl.interposer.dll sl.common.dll sl.dlss.dll sl.dlss_d.dll sl.dlss_g.dll \
       sl.deepdvc.dll sl.directsr.dll sl.nis.dll sl.nvperf.dll sl.pcl.dll sl.reflex.dll \
-      nvngx_dlssg.dll NvLowLatencyVk.dll; do
+      nvngx_dlssd.dll nvngx_dlssg.dll NvLowLatencyVk.dll; do
     extract_zip_member "$archive" "bin/x64/$f" "$tmp/$f" || return 1
     if ! is_pe64 "$tmp/$f"; then
       echo "error: bin/x64/$f in $archive is not a 64-bit Windows DLL" >&2
@@ -774,7 +775,7 @@ fetch_streamline() {
   rm -f "$STREAMLINE_DIR/$STAMP"
   for f in sl.interposer.dll sl.common.dll sl.dlss.dll sl.dlss_d.dll sl.dlss_g.dll \
       sl.deepdvc.dll sl.directsr.dll sl.nis.dll sl.nvperf.dll sl.pcl.dll sl.reflex.dll \
-      nvngx_dlssg.dll NvLowLatencyVk.dll; do
+      nvngx_dlssd.dll nvngx_dlssg.dll NvLowLatencyVk.dll; do
     install -m 0644 "$tmp/$f" "$STREAMLINE_DIR/$f" || return 1
   done
   printf '%s\n' "$STREAMLINE_STAMP" > "$STREAMLINE_DIR/$STAMP" || return 1

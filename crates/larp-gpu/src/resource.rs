@@ -1338,10 +1338,11 @@ pub(crate) static COPIES_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic:
 /// Every title texture alive (not buffers), by address: for the statements
 /// that find a texture by address after the fact ([`host_copy_stated`]) and
 /// the memory line. A texture leaves the table before it is freed.
-static TEXTURES: std::sync::Mutex<std::collections::BTreeSet<usize>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
+static TEXTURES: std::sync::Mutex<std::collections::BTreeMap<usize, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static NEXT_TEXTURE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>> {
+fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<usize, u64>> {
     TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -1640,7 +1641,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
 /// under the table's lock, which a texture leaves before it is freed.
 pub(crate) fn host_copy_stated(resource: This) -> bool {
     let all = textures();
-    all.contains(&(resource as usize))
+    all.contains_key(&(resource as usize))
         && crate::descriptor::waits(resource as usize)
         && host_waits(resource)
         && hosted(resource, true).is_some()
@@ -1737,7 +1738,7 @@ pub(crate) fn census() -> Census {
     let pool = crate::regions::pool_ranges();
     let mut sizes: Vec<(u64, usize)> = Vec::new();
     let all = textures();
-    for &at in all.iter() {
+    for &at in all.keys() {
         // SAFETY: a texture leaves the table before it is freed, under the
         // lock held here (`Drop for Resource`).
         let r = unsafe { &*(at as *const Resource) };
@@ -2165,6 +2166,41 @@ pub(crate) fn host_copy_made(this: This) -> Option<std::sync::Arc<HostTexture>> 
     hosted(this, false).map(|made| made.0)
 }
 
+/// Keeps a title texture referenced until dropped.
+pub(crate) struct Held(This);
+
+// SAFETY: `This` is a synchronized refcounted title resource address.
+unsafe impl Send for Held {}
+
+impl Held {
+    pub(crate) fn get(&self) -> This {
+        self.0
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        resource_release(self.0);
+    }
+}
+
+/// Pins a live title texture at `address` if it is still registered in [`TEXTURES`]
+/// (and matches `expected_gen` when provided), returning the pin and its generation.
+pub(crate) fn held_texture(address: usize, expected_gen: Option<u64>) -> Option<(Held, u64)> {
+    if address == 0 {
+        return None;
+    }
+    let all = textures();
+    let &generation = all.get(&address)?;
+    if expected_gen.is_some_and(|want| want != generation) {
+        return None;
+    }
+    let this = address as This;
+    // SAFETY: `resource_release` removes `address` from `TEXTURES` before constructing the
+    // final `Box<Resource>`, so `this` stays allocated with no `&mut self` while `all` is held.
+    (unsafe { object::add_ref_alive(this) }).then(|| (Held(this), generation))
+}
+
 /// Whether `this` is one of our resources (a pointer the title hands back).
 pub(crate) fn is_resource(this: This) -> bool {
     // SAFETY: the caller's pointer is an object of ours or null.
@@ -2471,21 +2507,18 @@ fn hand_out_resource(
 ) -> HRESULT {
     let resource = new_resource(desc, heap, heap_flags, backing, state, clear, casts);
     // The host copy waits for the texture's first use ([`Hosted`]).
-    if desc.dimension != BUFFER {
+    if desc.dimension != BUFFER && !fills(&desc) {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
-        textures().insert(at);
-        if !fills(&desc) {
-            TARGETS_AT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .entry(resource.data() as u64)
-                .and_modify(|t| {
-                    t.all.push(at);
-                    t.answers = Some(at);
-                })
-                .or_insert_with(|| Targets { all: vec![at], answers: Some(at) });
-            object_changed(resource.data() as u64);
-        }
+        TARGETS_AT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(resource.data() as u64)
+            .and_modify(|t| {
+                t.all.push(at);
+                t.answers = Some(at);
+            })
+            .or_insert_with(|| Targets { all: vec![at], answers: Some(at) });
+        object_changed(resource.data() as u64);
     }
     // A buffer at a piece's address (`crate::pieces`) is no title buffer:
     // binds there are the piece's buffer's.
@@ -2493,7 +2526,16 @@ fn hand_out_resource(
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         crate::shadow::register(at, resource.data() as u64, desc.width);
     }
-    object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
+    let hr = object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out);
+    // Register live textures in `TEXTURES` only after `hand_out` succeeds so a failed
+    // creation or null-out probe never exposes a dropping resource to `held_texture`.
+    if desc.dimension != BUFFER && hr == S_OK && !out.is_null() {
+        // SAFETY: `hand_out` wrote the live `This` pointer to `out`.
+        let at = unsafe { *out } as usize;
+        let generation = NEXT_TEXTURE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        textures().insert(at, generation);
+    }
+    hr
 }
 
 /// A resource of the layer's, not yet in any table and not handed out.
@@ -3082,7 +3124,7 @@ pub(crate) fn describe_at(address: u64, viewed: Option<This>) -> String {
     // views are kept for the run.
     if let Some(v) = viewed {
         let all = textures();
-        if all.contains(&(v as usize)) {
+        if all.contains_key(&(v as usize)) {
             let _ = write!(out, "; the slot's view names {}", one(v));
         }
     }
@@ -3394,7 +3436,11 @@ extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -
     )
 }
 extern "system" fn resource_release(this: This) -> u32 {
-    object::release_boxed::<Resource>(this)
+    object::release_boxed_held::<Resource, _>(this, || {
+        // Remove before `Box::from_raw` / `Drop::drop(&mut self)` so `held_texture`
+        // cannot access `Object::refs` concurrently with exclusive destruction.
+        textures().remove(&(this as usize));
+    })
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.

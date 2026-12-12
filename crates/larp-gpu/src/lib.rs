@@ -102,6 +102,7 @@ pub mod regions;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
+pub mod rr;
 mod rt;
 mod sampler;
 pub mod shader_cache;
@@ -235,4 +236,11 @@ pub(crate) fn frame_thread_idle() {
     if let Some(f) = FRAME_IDLE.get() {
         f();
     }
+}
+
+pub(crate) fn enabled_by_default(name: &str) -> bool {
+    !std::env::var(name).is_ok_and(|value| {
+        let value = value.trim();
+        value == "0" || value.eq_ignore_ascii_case("off") || value.eq_ignore_ascii_case("false")
+    })
 }

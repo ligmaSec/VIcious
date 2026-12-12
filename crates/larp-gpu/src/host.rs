@@ -11021,7 +11021,7 @@ impl HostList {
     /// written where the entry says so.
     pub(crate) fn stated_batch<'a>(
         &self,
-        items: impl ExactSizeIterator<Item = (&'a std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32, bool)>
+        items: impl ExactSizeIterator<Item = (&'a std::sync::Arc<crate::resource::HostTexture>, [u32; 6], Option<u32>, bool)>
             + Clone,
     ) {
         if items.len() == 0 {
@@ -11036,8 +11036,25 @@ impl HostList {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         entries.reserve(items.len());
         for (copy, sub, layout, _) in items {
-            entries.push((copy.clone(), sub, layout));
+            if let Some(layout) = layout {
+                entries.push((copy.clone(), sub, layout));
+            }
         }
+    }
+
+    /// The last host layout recorded on `self` for `subresource` of `copy`,
+    /// if `self` has already recorded a covering barrier for that subresource.
+    pub(crate) fn recorded_layout(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        subresource: u32,
+    ) -> Option<u32> {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let own = entries
+            .iter()
+            .filter(|(held, ..)| std::sync::Arc::ptr_eq(held, copy))
+            .map(|(_, sub, stated)| (*sub, *stated));
+        crate::barriers::resolve_covering_layout(copy.shape(), own, subresource)
     }
 
     /// The host layout subresource `subresource` (by its index) of title

@@ -157,7 +157,7 @@ const LAYOUT_RENDER_TARGET: u32 = 2;
 pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
 const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
 const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
-const LAYOUT_SHADER_RESOURCE: u32 = 6;
+pub(crate) const LAYOUT_SHADER_RESOURCE: u32 = 6;
 pub(crate) const LAYOUT_COPY_SOURCE: u32 = 7;
 pub(crate) const LAYOUT_COPY_DEST: u32 = 8;
 const LAYOUT_RESOLVE_SOURCE: u32 = 9;
@@ -260,16 +260,45 @@ fn written_layout(layout: u32) -> bool {
     matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23)
 }
 
+/// Whether a title texture barrier on a depth-with-UAV texture schedules a
+/// depth<->twin copy: `Some(true)` for `twin_in` (after the barrier, entering
+/// `LAYOUT_UNORDERED_ACCESS`, skipped on split-BEGIN where the transition has
+/// not yet completed), `Some(false)` for `twin_out` (before the barrier,
+/// leaving `LAYOUT_UNORDERED_ACCESS`, skipped on split-END where the
+/// transition is already split), or `None`.
+fn twin_copy_direction(from: u32, to: u32, sync: [u32; 2]) -> Option<bool> {
+    if to == LAYOUT_UNORDERED_ACCESS
+        && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)
+        && sync[1] != SYNC_SPLIT
+    {
+        Some(true)
+    } else if from == LAYOUT_UNORDERED_ACCESS
+        && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)
+        && sync[0] != SYNC_SPLIT
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// One side of a title texture entry on the host: the layout, access and
 /// sync of the title's `(layout, access, sync)` (the module's notes say why
 /// each). `depth_unordered`: the texture is a depth texture the title also
 /// asks unordered access for.
 fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
     // (ALL names every stage: no other bit goes with it. NONE goes with no
-    // access.)
-    let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
+    // access. SPLIT is a sentinel marker that must not be combined with other
+    // sync bits.)
+    let with_copy = |sync: u32| {
+        if sync & SYNC_ALL != 0 || sync == SYNC_NONE || sync == SYNC_SPLIT {
+            sync
+        } else {
+            sync | SYNC_COPY
+        }
+    };
     match layout {
-        LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
+        LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, if sync == SYNC_SPLIT { SYNC_SPLIT } else { SYNC_ALL }),
         LAYOUT_UNORDERED_ACCESS if depth_unordered => {
             if access == ACCESS_NO_ACCESS {
                 (LAYOUT_COMMON, access, sync)
@@ -340,8 +369,14 @@ pub(crate) fn holds(layout: u32, access: u32) -> bool {
 /// one subresource by its index, or mips, slices and planes) covers
 /// subresource `subresource` (by its index) of a texture of `shape`
 /// (`[mips, slices, planes]`).
-fn subresource_in_range(shape: [u32; 3], sub: [u32; 6], subresource: u32) -> bool {
-    let [mips, slices, _] = shape;
+pub(crate) fn subresource_in_range(shape: [u32; 3], sub: [u32; 6], subresource: u32) -> bool {
+    let [mips, slices, planes] = shape;
+    let Some(total) = mips.checked_mul(slices).and_then(|n| n.checked_mul(planes)) else {
+        return false;
+    };
+    if subresource >= total {
+        return false;
+    }
     if sub[1] == 0 {
         return sub[0] == ALL_SUBRESOURCES || sub[0] == subresource;
     }
@@ -366,6 +401,23 @@ pub(crate) fn resolve_subresource_layout(
     Some(entries.into_iter().fold(initial, |layout, (sub, stated)| {
         if subresource_in_range(shape, sub, subresource) { stated } else { layout }
     }))
+}
+
+/// The last layout written to `subresource` by any covering entry in `entries`,
+/// or `None` if no entry in `entries` covers `subresource` (or `subresource` is
+/// out of range).
+pub(crate) fn resolve_covering_layout(
+    shape: [u32; 3],
+    entries: impl IntoIterator<Item = ([u32; 6], u32)>,
+    subresource: u32,
+) -> Option<u32> {
+    let [mips, slices, planes] = shape;
+    if subresource >= mips.checked_mul(slices)?.checked_mul(planes)? {
+        return None;
+    }
+    entries.into_iter().fold(None, |layout, (sub, stated)| {
+        if subresource_in_range(shape, sub, subresource) { Some(stated) } else { layout }
+    })
 }
 
 /// The texture barriers that take host texture `texture` of a title
@@ -409,6 +461,32 @@ pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, acces
     [
         Texture { sync: [sync, used], access: [held, access], layout: [layout, to], resource, sub, flags: 0 },
         Texture { sync: [used, sync], access: [access, held], layout: [to, layout], resource, sub, flags: 0 },
+    ]
+}
+
+/// Transitions all subresources of a `LAYOUT_SHADER_RESOURCE` texture into
+/// `LAYOUT_UNORDERED_ACCESS` for compute writes and back to `LAYOUT_SHADER_RESOURCE`.
+pub(crate) fn srv_to_uav_around(texture: &ID3D12Resource) -> [Texture; 2] {
+    use windows::core::Interface;
+    let resource = texture.as_raw();
+    let sub = [u32::MAX, 0, 0, 0, 0, 0];
+    [
+        Texture {
+            sync: [SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS],
+            layout: [LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS],
+            resource,
+            sub,
+            flags: 0,
+        },
+        Texture {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            layout: [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
+            resource,
+            sub,
+            flags: 0,
+        },
     ]
 }
 
@@ -848,10 +926,8 @@ impl Read {
             // entry orders the depth texture's.
             self.take(Global { sync: r.sync, access: r.access });
             let [from, to] = r.layout;
-            if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((true, at, twin, r.sub));
-            } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((false, at, twin, r.sub));
+            if let Some(into_twin) = twin_copy_direction(from, to, r.sync) {
+                self.twins.push((into_twin, at, twin, r.sub));
             }
         }
         self.textures.push(Texture {
@@ -1402,10 +1478,13 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         #[cfg(feature = "diagnostics")]
         stated(list, read);
         list.stated_batch(
-            read.textures
-                .iter()
-                .zip(&read.says)
-                .map(|(texture, &(at, says))| (&read.copies[at], texture.sub, texture.layout[1], says)),
+            read.textures.iter().zip(&read.says).map(|(texture, &(at, says))| {
+                // Split-BEGIN (`sync[1] == SYNC_SPLIT`) defers the actual layout
+                // transition until the matching split-END, so keep the texture
+                // named on the list without publishing `layout[1]` yet.
+                let stated = (texture.sync[1] != SYNC_SPLIT).then_some(texture.layout[1]);
+                (&read.copies[at], texture.sub, stated, says)
+            }),
         );
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
@@ -1520,6 +1599,19 @@ pub(crate) fn copy_after_on(list: &ID3D12GraphicsCommandList) {
     if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
         record(&list7, &mut [Wait::CopyAfter.global()], &[]);
     }
+}
+
+/// Orders all preceding GPU writes on the queue before subsequent shading or
+/// copy reads (for injected compute/NGX passes that sample title textures
+/// already in an SRV-compatible layout without emitting a layout barrier).
+pub(crate) fn sync_before_shader_read_on(list: &ID3D12GraphicsCommandList) {
+    global_on(
+        list,
+        Global {
+            sync: [SYNC_ALL, SYNC_ALL_SHADING | SYNC_COPY],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+        },
+    );
 }
 
 /// What `crate::barriers` keeps of a host list's draws and barrier calls
@@ -2313,5 +2405,39 @@ mod layout_tests {
         assert_eq!(at(3), Some(LAYOUT_SHADER_RESOURCE));
         assert_eq!(at(12), None);
         assert_eq!(resolve_subresource_layout(shape, LAYOUT_COPY_DEST, [], 5), Some(LAYOUT_COPY_DEST));
+        assert!(!subresource_in_range(shape, WHOLE, 12));
+        assert!(!subresource_in_range([0, 1, 1], WHOLE, 0));
+    }
+
+    #[test]
+    fn split_sync_sentinel_is_preserved_and_skips_incomplete_twin_copies() {
+        assert_eq!(
+            side(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_SPLIT, false).2,
+            SYNC_SPLIT
+        );
+        assert_eq!(
+            side(LAYOUT_UNORDERED_ACCESS, ACCESS_COMMON, SYNC_SPLIT, true).2,
+            SYNC_SPLIT
+        );
+        assert_eq!(
+            side(LAYOUT_DISPLAYED, ACCESS_COMMON, SYNC_SPLIT, false).2,
+            SYNC_SPLIT
+        );
+        assert_eq!(
+            twin_copy_direction(LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_UNORDERED_ACCESS, [SYNC_ALL, SYNC_SPLIT]),
+            None
+        );
+        assert_eq!(
+            twin_copy_direction(LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_UNORDERED_ACCESS, [SYNC_SPLIT, SYNC_ALL]),
+            Some(true)
+        );
+        assert_eq!(
+            twin_copy_direction(LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE, [SYNC_SPLIT, SYNC_ALL]),
+            None
+        );
+        assert_eq!(
+            twin_copy_direction(LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE, [SYNC_ALL, SYNC_SPLIT]),
+            Some(false)
+        );
     }
 }

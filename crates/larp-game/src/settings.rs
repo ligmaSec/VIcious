@@ -42,6 +42,8 @@ pub enum Target {
     /// FSR 3.1's tuning (`larp_gpu::fsr` `ask_tuning`): 0 off, 1
     /// stability, 2 motion.
     Fsr3Tuning,
+    /// DLSS Ray Reconstruction (`larp_gpu::rr`): 0 off, 1 on.
+    RayReconstruction,
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
     FrameGeneration,
@@ -122,6 +124,7 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
             Target::Fsr3Tuning => Some("off"),
+            Target::RayReconstruction => Some("off"),
             Target::Reflex => Some("on"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
@@ -158,9 +161,8 @@ impl Target {
     /// option can be one maker's too ([`Choice::only`]).
     pub const fn only(self) -> Option<Vendor> {
         match self {
-            // NVAPI's low latency mode: NVIDIA's driver (under Proton,
-            // dxvk-nvapi over vkd3d-proton's VK_NV_low_latency2).
-            Target::Reflex => Some(Vendor::Nvidia),
+            // NVAPI low latency and NGX Ray Reconstruction both require NVIDIA's driver.
+            Target::Reflex | Target::RayReconstruction => Some(Vendor::Nvidia),
             _ => None,
         }
     }
@@ -194,6 +196,7 @@ impl Target {
             | Target::Upscaler
             | Target::Sharpening
             | Target::Fsr3Tuning
+            | Target::RayReconstruction
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -598,6 +601,16 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Reset,
         env: Some("LARP_UPSCALER_SCALE"),
+    },
+    Setting {
+        key: "ray_reconstruction",
+        page: Page::Picture,
+        label: "Ray Reconstruction",
+        about: "Denoise ray-traced reflections and shadows with DLSS Ray Reconstruction. Requires DLSS upscaling, an NVIDIA RTX card and nvngx_dlssd.dll in bin/dlss or bin/streamline.",
+        target: Target::RayReconstruction,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_RR"),
     },
     Setting {
         key: "upscaler_sharpening",
@@ -1171,6 +1184,7 @@ mod tests {
             assert_eq!(offered_texts("upscaler", host, show_all), upscalers, "{at}");
             assert_eq!(offered_texts("frame_generator", host, show_all), generators, "{at}");
             assert_eq!(setting("reflex").offered(host, show_all).is_ok(), reflex, "{at}");
+            assert_eq!(setting("ray_reconstruction").offered(host, show_all).is_ok(), reflex, "{at}");
             // Whole options of no maker's stay on every card.
             assert!(setting("frame_generation").offered(host, show_all).is_ok(), "{at}");
         }
