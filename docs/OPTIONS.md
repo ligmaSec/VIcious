@@ -65,7 +65,7 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 
 ### `update.sh`
 
-`./update.sh` fetches the checked-out branch from Radicle (falling back to git over HTTPS from a seed when `rad` cannot reach it), fast-forwards it, checks that the updated files match the new commit, and runs `build.sh` when `larp.exe` is not a build of that commit (deploying into `bin/` when `bin/larp.exe` exists). It never rebases, resets or stashes: a diverged branch, or a local or ignored file in the way of the update, stops it with nothing changed. Without arguments it shows a menu (arrow keys and Enter); started from a file manager, it opens a terminal for that menu.
+`./update.sh` fetches the checked-out branch from Radicle (falling back to git over HTTPS from a seed when `rad` cannot reach it), fast-forwards it, checks that the updated files match the new commit, and runs `build.sh` when `larp.exe` is not a build of that commit (deploying into `bin/` when `bin/larp.exe` exists). It never rebases, resets or stashes: a diverged branch, or a local or ignored file in the way of the update, stops it with nothing changed. Without arguments it shows a menu (arrow keys and Enter) that comes back after each action: its second row switches between `main` and the `experimental` test branch in one step, and **Branches** lists every branch with what it holds and switches to the one chosen. Started from a file manager, it opens a terminal for that menu.
 
 | Flag / Variable | Purpose |
 |---|---|

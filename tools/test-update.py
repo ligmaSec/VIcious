@@ -797,7 +797,7 @@ class TerminalTest(BranchHarness):
         self.assertGreater(out.rfind("\x1b[J"), max(out.rfind("Enter choose"), out.rfind("Enter switch")), out)
 
     def test_menu_runs_the_chosen_action(self):
-        code, out = self.run_terminal((), [("Enter choose", DOWN + ENTER), ("Press Enter to close", ENTER)])
+        code, out = self.run_terminal((), [("Enter choose", DOWN * 3 + ENTER), ("Enter menu", "q")])
         self.assertEqual(code, 0, out)
         self.assertIn("mythical - larp updater", out)
         self.assertIn("\x1b[36mmain\x1b[0m", out)
@@ -809,19 +809,19 @@ class TerminalTest(BranchHarness):
     def test_menu_keys(self):
         # j and k move too, a key that means nothing and an unknown escape sequence are ignored,
         # and the list stops at its ends: three ups from the top still leave Update and build.
-        keys = "jjkx\x1b[5~" + UP * 3 + DOWN
-        code, out = self.run_terminal((), [("Enter choose", keys + ENTER), ("Press Enter to close", ENTER)])
+        keys = "jjkx\x1b[5~" + UP * 3 + DOWN * 3
+        code, out = self.run_terminal((), [("Enter choose", keys + ENTER), ("Enter menu", "q")])
         self.assertEqual(code, 0, out)
         self.assertIn("\x1b[1mCheck for updates", out.split("\x1b[J")[-1])
         code, out = self.run_terminal((), [("Enter choose", "q")])
         self.assertEqual(code, 0, out)
-        self.assertNotIn("Press Enter to close", out)
+        self.assertNotIn("Enter menu", out)
         self.assert_terminal_left_tidy(out)
 
     def test_check_from_the_menu_offers_the_update(self):
         self.commits["R2"] = self.commit("R", {"build.sh": FAKE_BUILD})
         self.publish_all("main", "R2")
-        steps = [("Enter choose", DOWN + ENTER), ("Update and build now?", "n" + ENTER), ("Press Enter to close", ENTER)]
+        steps = [("Enter choose", DOWN * 3 + ENTER), ("Update and build now?", "n" + ENTER), ("Enter menu", "q")]
         code, out = self.run_terminal((), steps)
         self.assertEqual(code, 10, out)
         self.assertEqual(self.head(), self.commits["R"])
@@ -853,7 +853,49 @@ class TerminalTest(BranchHarness):
         code, out = self.run_terminal((), steps)
         self.assertEqual(code, 0, out)
         self.assertEqual(self.current(), "main")
-        self.assertNotIn("Press Enter to close", out)
+        self.assertNotIn("Enter menu", out)
+
+    def test_menu_comes_back_after_an_action(self):
+        # An Enter pressed while the action ran is not taken for the answer, and a second Enter
+        # right behind the answer does not choose Update and build from the menu that comes back.
+        steps = [("Enter choose", DOWN * 3 + ENTER + ENTER), ("Enter menu", ENTER + ENTER), ("Enter choose", DOWN * 2 + ENTER),
+                 ("Enter switch", DOWN + ENTER), ("Enter menu", "x" + ENTER), ("Enter choose", "q")]
+        code, out = self.run_terminal((), steps)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out.count("Up to date"), 1)
+        self.assertNotIn("Update and build\x1b[0m\n", out)
+        self.assertEqual(self.current(), "fix/test-x")
+        # The line above the menu is shown again, with the branch as it is now.
+        self.assertEqual(out.count("mythical - larp updater"), 3)
+        self.assertIn("\x1b[35mfix/test-x\x1b[0m", out.split("mythical - larp updater")[-1])
+        self.assert_terminal_left_tidy(out)
+
+    def test_menu_swaps_between_main_and_the_test_branch(self):
+        registry = "main | stable | | Released.\nexperimental | active | | Patches under test.\nfix/a | active | | A.\n"
+        self.commits["R2"] = self.commit("R", {"update.sh": script(registry), "build.sh": FAKE_BUILD})
+        self.commits["E1"] = self.commit("R2", {"more": "y"})
+        self.publish_all("main", "R2")
+        self.publish_all("experimental", "E1")
+        self.publish_all("fix/a", "E1")
+        steps = [("Switch to experimental", DOWN + ENTER), ("Enter menu", ENTER), ("Switch to main", DOWN + ENTER), ("Enter menu", "q")]
+        code, out = self.run_terminal((), steps[:2] + [("Enter choose", "q")])
+        self.assertEqual(code, 0, out)
+        self.assertEqual((self.current(), self.head()), ("experimental", self.commits["E1"]))
+        self.assertIn("Switch to main", out.split("Enter menu")[-1])
+        code, out = self.run_terminal((), steps[2:])
+        self.assertEqual(code, 0, out)
+        self.assertEqual((self.current(), self.head()), ("main", self.commits["R2"]))
+        # From any other test branch that row goes back to main as well.
+        self.switch("fix/a")
+        code, out = self.run_terminal((), steps[2:])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.current(), "main")
+
+    def test_menu_fits_an_80_column_terminal(self):
+        code, out = self.run_terminal((), [("Enter choose", "q")], rows=24, cols=80)
+        self.assertEqual(code, 0, out)
+        self.assertIn("Switch to experimental", out)
+        self.assertNotIn("Which number?", out)
 
     def test_card_colours(self):
         registry = "main | stable | | Released.\nfix/a | active | | [AMD] A.\nfix/n | active | | [NVIDIA] N.\nfix/i | active | | [Intel] I.\n"
@@ -867,7 +909,7 @@ class TerminalTest(BranchHarness):
         self.assertNotRegex(out, r"\x1b\[1m\x1b\[3[12]m(AMD|NVIDIA)")
 
     def test_no_color(self):
-        steps = [("Enter choose", DOWN * 2 + ENTER), ("Enter switch", DOWN + ENTER), ("Press Enter to close", ENTER)]
+        steps = [("Enter choose", DOWN * 2 + ENTER), ("Enter switch", DOWN + ENTER), ("Enter menu", "q")]
         code, out = self.run_terminal((), steps, NO_COLOR="1")
         self.assertNotRegex(out, r"\x1b\[[0-9;]*m")
         self.assertIn("▸ fix/test-x", out)
@@ -896,9 +938,21 @@ class TerminalTest(BranchHarness):
             self.assertEqual(code, 0, out)
             self.assertEqual(self.current(), "fix/test-x", out)
             self.assertNotIn("\x1b[?25l", out)
-        code, out = self.run_terminal((), [("Which number?", "9" + ENTER), ("Which number?", "7" + ENTER)], TERM="dumb")
+        code, out = self.run_terminal((), [("Which number?", "9" + ENTER), ("Enter or q quits", "q" + ENTER)], TERM="dumb")
         self.assertEqual(code, 0, out)
+        self.assertNotIn("there is no number q", out)
         self.assertNotIn("\x1b", out)
+        # After an action the numbered menu comes back too, and q leaves. A terminal too small for
+        # the arrow-key menu asks the same way as one that cannot move its cursor.
+        for env, size in (({"TERM": "dumb"}, (30, 100)), ({}, (6, 100))):
+            steps = [("Which number?", "4" + ENTER), ("q and Enter to quit", ENTER), ("Which number?", "4" + ENTER),
+                     ("q and Enter to quit", "q" + ENTER)]
+            code, out = self.run_terminal((), steps, *size, **env)
+            self.assertEqual(code, 0, out)
+            self.assertEqual(out.count("Up to date"), 2)
+            self.assertNotIn("Enter menu", out)
+            if env:
+                self.assertNotIn("\x1b", out)
 
     def test_numbered_list_when_a_line_of_the_list_would_wrap(self):
         # The rows fit 40 columns; the heading above them does not.
