@@ -215,6 +215,13 @@ fn mesh_counts_values() {
 /// A mesh group's shared memory, its outputs' included (D3D12: 28 KiB).
 const MESH_GROUP_DWORDS: u32 = 28 * 1024 / 4;
 
+/// A compute thread group's shared memory limit (D3D12: 32 KiB).
+const COMPUTE_GROUP_DWORDS: u32 = 32 * 1024 / 4;
+
+/// Maximum number of independent 32-bit half-wave values exchanged together in
+/// one `exchange_halves_batch` round (`2 * N` LDS dwords per console wave).
+const MAX_EXCHANGE_BATCH: u32 = 8;
+
 /// The f16 bits of inline float constant `c` (240..=248: 0.5, -0.5, 1.0,
 /// -1.0, 2.0, -2.0, 4.0, -4.0, 1/(2 pi)).
 fn inline_f16(c: u8) -> u32 {
@@ -436,8 +443,9 @@ struct Lower<'a> {
     /// by the one thread that made the write before them ([`lds_one_thread`]).
     lds_one: HashSet<(usize, usize)>,
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
-    /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
-    /// IR block whether every lane runs it (exchanges need both halves there).
+    /// of `2 * exchange_width` exchange dwords per console wave, whether the group has no upper
+    /// half (32 threads or fewer), and per IR block whether every lane runs it (exchanges need
+    /// both halves there).
     exchange: Option<(u32, bool, Vec<bool>)>,
     /// With `exchange`: per IR block whether it is the test of a loop each lane leaves on its
     /// own ([`own_loop_tests`]) that every lane reaches ([`all_lane_blocks`]), where a lane
@@ -445,6 +453,14 @@ struct Lower<'a> {
     /// test is taken wave-wide ([`own_latches`]). (A test inside a region only some lanes
     /// run keeps the shortcut it took before: its lane reads never met.)
     own_tests: Vec<bool>,
+    /// Number of 32-bit half-wave values each console wave can exchange in one
+    /// pair of group barriers (`1..=MAX_EXCHANGE_BATCH`). Defaults to `1` so
+    /// shaders without multi-word exchanges keep identical LDS layout.
+    exchange_width: u32,
+    /// Per IR block: whether multi-word `exchange_halves_batch` is safe without
+    /// introducing unequal group-barrier counts across console waves or touching
+    /// partial final waves ([`batch_safe_blocks`]).
+    batch_blocks: Vec<bool>,
     /// With `exchange`: nothing is exchanged, each host wave acts as a wave
     /// of its own ([`with_local_waves`]).
     local: bool,
@@ -3584,6 +3600,152 @@ pub(super) fn early_depth(io: &StageIo, outputs: &[SigElement]) -> bool {
         && !outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
 }
 
+/// Finds the whole-wave sections of `p` and the SSA values they leave.
+fn find_sections(
+    p: &Program,
+) -> (HashMap<usize, HashMap<usize, super::wave::Section>>, HashSet<Value>) {
+    let mut sections: HashMap<usize, HashMap<usize, super::wave::Section>> = HashMap::new();
+    let mut section_out: HashSet<Value> = HashSet::new();
+    let mut inside: HashMap<Value, (usize, usize, usize)> = HashMap::new();
+    for b in 0..p.blocks.len() {
+        let found = super::wave::sections(p, b);
+        for (&start, sec) in &found {
+            for i in start + 1..sec.end {
+                for &(_, w) in &p.blocks[b].insts[i].writes {
+                    inside.insert(w, (b, start, sec.end));
+                }
+            }
+        }
+        if !found.is_empty() {
+            sections.insert(b, found);
+        }
+    }
+    if inside.is_empty() {
+        return (sections, section_out);
+    }
+    for (b, block) in p.blocks.iter().enumerate() {
+        for phi in &block.phis {
+            section_out.extend(phi.args.iter().filter(|a| inside.contains_key(a)));
+        }
+        for (i, inst) in block.insts.iter().enumerate() {
+            for &(_, r) in &inst.reads {
+                if let Some(&(sb, start, end)) = inside.get(&r)
+                    && !(sb == b && i > start && i < end)
+                {
+                    section_out.insert(r);
+                }
+            }
+        }
+    }
+    (sections, section_out)
+}
+
+/// Per IR block: whether multi-word `exchange_halves_batch` is safe in block
+/// `b` without introducing unequal group-barrier counts across host waves or
+/// touching partial final waves.
+///
+/// Requires `group > 32` and `group.is_multiple_of(64)` (every console wave in
+/// the group has both 32-lane host halves), at least one `LaneExit::End`, and
+/// `all[b] && every_thread_blocks[b] && once_per_thread[b]` so neither
+/// multi-wave scalar branches/loops nor single-wave divergent scalar phis can
+/// emit different barrier counts on different host waves.
+fn batch_safe_blocks(st: &Structured, all: &[bool], group: u32) -> Vec<bool> {
+    let n = st.exits.len();
+    if group <= 32 || !group.is_multiple_of(64) {
+        return vec![false; n];
+    }
+    if !st.exits.iter().any(|e| matches!(e, LaneExit::End)) {
+        return vec![false; n];
+    }
+    let (Some(every), Some(once)) = (every_thread_blocks(st), once_per_thread(st)) else {
+        return vec![false; n];
+    };
+    (0..n)
+        .map(|b| {
+            all.get(b).copied().unwrap_or(false)
+                && every.get(b).copied().unwrap_or(false)
+                && once.get(b).copied().unwrap_or(false)
+        })
+        .collect()
+}
+
+/// Maximum number of 32-bit half-wave exchange words needed simultaneously by
+/// any whole-wave section in a batch-safe block of `p` (`>= 1`).
+fn needed_exchange_width(
+    p: &Program,
+    sections: &HashMap<usize, HashMap<usize, super::wave::Section>>,
+    section_out: &HashSet<Value>,
+    batch_safe: &[bool],
+    group: u32,
+) -> u32 {
+    use super::wave::{Op, Shape};
+    let mut max_words: u32 = 1;
+    for (&b, block_sections) in sections {
+        if !batch_safe.get(b).copied().unwrap_or(false) {
+            continue;
+        }
+        for (&start, sec) in block_sections {
+            let mut words: u32 = 0;
+            let mut f64_seen: HashSet<(Value, Value, Value)> = HashSet::new();
+            for j in start + 1..sec.end {
+                for &(_, w) in &p.blocks[b].insts[j].writes {
+                    if !section_out.contains(&w) {
+                        continue;
+                    }
+                    match sec.shapes.get(&w).copied() {
+                        Some(Shape::Active(Op::AddH, ..)) => {
+                            if group.is_multiple_of(64) {
+                                words = words.saturating_add(1);
+                            }
+                        }
+                        Some(Shape::Active(..)) => {
+                            words = words.saturating_add(1);
+                        }
+                        Some(Shape::Prefix(Op::AddU | Op::AddF, ..)) => {
+                            words = words.saturating_add(1);
+                        }
+                        Some(Shape::ActiveF64(lo, hi, mask, _)) => {
+                            if f64_seen.insert((lo, hi, mask)) {
+                                words = words.saturating_add(2);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            max_words = max_words.max(words);
+        }
+    }
+    max_words
+}
+
+/// Chooses the per-console-wave exchange batch width (`1..=MAX_EXCHANGE_BATCH`)
+/// without pushing compute TGSM (`base_lds_dwords + 2 * width * waves +
+/// tail_lds_dwords`) past D3D12's 32 KiB limit ([`COMPUTE_GROUP_DWORDS`]).
+/// Falls back to `1` when unbatched (`needed <= 1`) or when LDS headroom is
+/// tight, keeping existing LDS layout untouched.
+fn choose_exchange_width(
+    needed: u32,
+    base_lds_dwords: u32,
+    tail_lds_dwords: u32,
+    waves: u32,
+) -> u32 {
+    let wanted = needed.clamp(1, MAX_EXCHANGE_BATCH);
+    if wanted == 1 || waves == 0 {
+        return 1;
+    }
+    let fixed = base_lds_dwords.saturating_add(tail_lds_dwords);
+    if fixed >= COMPUTE_GROUP_DWORDS {
+        return 1;
+    }
+    let avail = COMPUTE_GROUP_DWORDS - fixed;
+    let per_wave = 2u32.saturating_mul(waves);
+    if per_wave == 0 {
+        return 1;
+    }
+    wanted.min(avail / per_wave).max(1)
+}
+
 impl<'a> Lower<'a> {
     fn new(
         x: &'a Parts<'a>,
@@ -3682,9 +3844,14 @@ impl<'a> Lower<'a> {
         let mut lds_meet: Option<(Vec<bool>, Vec<Meetings>)> = None;
         // with `split_lds`, the meetings left out (`lds_left_out`)
         let mut lds_left = LdsLeft::default();
+        // Whole-wave sections and the values they leave (pure IR analysis, needed
+        // before LDS sizing so multi-word `exchange_halves_batch` reserves exact slots).
+        let (sections, section_out) = find_sections(p);
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
         let mut own_tests: Vec<bool> = Vec::new();
+        let mut exchange_width: u32 = 1;
+        let mut batch_blocks: Vec<bool> = Vec::new();
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
         // by hash: the blocks every lane runs are those the whole console wave reaches together
@@ -3848,27 +4015,50 @@ impl<'a> Lower<'a> {
                                 lds_left = lds_left_out(x.native, x.io, p, x.st, blocks, meet);
                             }
                             if crosses {
-                                // lanes 32..63 are the other host wave: masks, lane reads and lane
-                                // numbers go through two exchange dwords past the program's LDS
-                                // (none for host waves on their own, which exchange nothing)
-                                exchange = Some((s.lds_dwords, group <= 32, once));
-                                own_tests = tests.iter().zip(&all).map(|(&t, &a)| t && a).collect();
-                                if !own_barriers {
-                                    s.lds_dwords += 2 * group.div_ceil(64);
-                                }
-                                // by hash: a dword for each lane read of the block that has
-                                // the most, per console wave
-                                if super::by_hash::current_lowering().batch && group > 32 {
+                                let waves = group.div_ceil(64);
+                                let batch_most = if super::by_hash::current_lowering().batch && group > 32 {
                                     let most = p
                                         .blocks
                                         .iter()
                                         .map(|blk| blk.insts.iter().filter(|i| i.name() == "v_readlane_b32").count())
                                         .max()
                                         .unwrap_or(0) as u32;
-                                    if most > 1 {
-                                        batch_slots = Some((s.lds_dwords, most));
-                                        s.lds_dwords += most * group.div_ceil(64);
-                                    }
+                                    if most > 1 { most } else { 0 }
+                                } else {
+                                    0
+                                };
+                                let max_wave = HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed);
+                                let gone_wave_ok = max_wave == 0 || wave <= max_wave;
+                                let tail_lds_dwords = batch_most.saturating_mul(waves)
+                                    + u32::from(wave == 32 && x.native.wave64)
+                                    + if needs_gone {
+                                        if group.is_multiple_of(wave) && gone_wave_ok {
+                                            group / wave
+                                        } else {
+                                            1
+                                        }
+                                    } else {
+                                        0
+                                    };
+                                if !own_barriers && group > 32 && !LOCAL_WAVES.get() {
+                                    batch_blocks = batch_safe_blocks(x.st, &once, group);
+                                    let needed = needed_exchange_width(p, &sections, &section_out, &batch_blocks, group);
+                                    exchange_width =
+                                        choose_exchange_width(needed, s.lds_dwords, tail_lds_dwords, waves);
+                                }
+                                // lanes 32..63 are the other host wave: masks, lane reads and lane
+                                // numbers go through `2 * exchange_width` exchange dwords past the
+                                // program's LDS (none for host waves on their own, which exchange nothing)
+                                exchange = Some((s.lds_dwords, group <= 32, once));
+                                own_tests = tests.iter().zip(&all).map(|(&t, &a)| t && a).collect();
+                                if !own_barriers {
+                                    s.lds_dwords += 2 * exchange_width * waves;
+                                }
+                                // by hash: a dword for each lane read of the block that has
+                                // the most, per console wave
+                                if batch_most > 0 {
+                                    batch_slots = Some((s.lds_dwords, batch_most));
+                                    s.lds_dwords += batch_most * waves;
                                 }
                             }
                         }
@@ -4129,6 +4319,8 @@ impl<'a> Lower<'a> {
             own_bits,
             exchange,
             own_tests,
+            exchange_width,
+            batch_blocks,
             clane: None,
             pair: None,
             halves,
@@ -4175,8 +4367,8 @@ impl<'a> Lower<'a> {
             free_on: false,
             free_phis: Vec::new(),
             free_bits: HashSet::new(),
-            sections: HashMap::new(),
-            section_out: HashSet::new(),
+            sections,
+            section_out,
             active_reds: HashMap::new(),
             active_skip: HashSet::new(),
             code_table: None,
@@ -4386,41 +4578,276 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// Finds the whole-wave sections and the values they leave.
-    fn find_sections(&mut self) {
-        let p = self.x.p;
-        let mut inside: HashMap<Value, (usize, usize, usize)> = HashMap::new();
-        for b in 0..p.blocks.len() {
-            let found = super::wave::sections(p, b);
-            for (&start, sec) in &found {
-                for i in start + 1..sec.end {
-                    for &(_, w) in &p.blocks[b].insts[i].writes {
-                        inside.insert(w, (b, start, sec.end));
+    /// Whether block `b` may batch multiple half-wave exchanges into a single
+    /// `exchange_halves_batch` round without risking unequal group barriers
+    /// across console waves.
+    fn can_batch_block(&self, b: usize) -> bool {
+        self.exchange_width > 1
+            && !self.local
+            && self.exchange.as_ref().is_some_and(|e| !e.1)
+            && self.batch_blocks.get(b).copied().unwrap_or(false)
+    }
+
+    /// Whether evaluating any `Value` in `seeds` can read a `Value` still queued
+    /// in `pending_defs`, recursively following `st.highs` and `st.masks` BDD
+    /// atoms (`Lower::get` -> `mask_dword` -> `boolean`) with cycle protection.
+    fn values_depend_on_pending(
+        &self,
+        seeds: impl IntoIterator<Item = Value>,
+        pending_defs: &HashSet<Value>,
+    ) -> bool {
+        if pending_defs.is_empty() {
+            return false;
+        }
+        let mut stack: Vec<Value> = seeds.into_iter().collect();
+        let mut visited: HashSet<Value> = HashSet::new();
+        while let Some(v) = stack.pop() {
+            if pending_defs.contains(&v) {
+                return true;
+            }
+            if !visited.insert(v) {
+                continue;
+            }
+            if let Some(&lo) = self.x.st.highs.get(&v)
+                && !visited.contains(&lo)
+            {
+                stack.push(lo);
+            }
+            if let Some(&m) = self.x.st.masks.get(&v) {
+                for atom in self.x.st.bools.support(m) {
+                    for dep in atom.values() {
+                        if !visited.contains(&dep) {
+                            stack.push(dep);
+                        }
                     }
                 }
             }
-            if !found.is_empty() {
-                self.sections.insert(b, found);
+        }
+        false
+    }
+
+    /// Whether lowering `sh` reads any `Value` still queued in `pending_defs`
+    /// (directly as an operand or recursively through tracked mask/high dwords).
+    fn shape_depends_on_pending(&self, sh: super::wave::Shape, pending_defs: &HashSet<Value>) -> bool {
+        use super::wave::Shape;
+        match sh {
+            Shape::K(_) => false,
+            Shape::Value(v) => self.values_depend_on_pending([v], pending_defs),
+            Shape::Masked(src, mask, _)
+            | Shape::Active(_, src, mask, _)
+            | Shape::Prefix(_, src, mask, _, _) => self.values_depend_on_pending([src, mask], pending_defs),
+            Shape::ActiveF64(lo, hi, mask, _) => {
+                self.values_depend_on_pending([lo, hi, mask], pending_defs)
             }
         }
-        if inside.is_empty() {
+    }
+
+    /// Lowers a whole-wave section (`start + 1..end`) in block `b`. When
+    /// running a console wave64 shader as two 32-lane host waves with
+    /// `can_batch_block(b)`, batches independent half-wave exchanges across the
+    /// section into `exchange_halves_batch` rounds (`2` group barriers per
+    /// round instead of `2K`), flushing early whenever a later output depends
+    /// on a queued reduction's result.
+    fn lower_section(&mut self, b: usize, start: usize, end: usize) {
+        if !self.can_batch_block(b) {
+            for j in start + 1..end {
+                self.section_inst(b, j, start);
+                self.mode16 = round16_after(&self.x.p.blocks[b].insts[j], self.mode16);
+            }
             return;
         }
-        for (b, block) in p.blocks.iter().enumerate() {
-            for phi in &block.phis {
-                self.section_out
-                    .extend(phi.args.iter().filter(|a| inside.contains_key(a)));
+        const UNKNOWN: Why = "a whole-wave section step the simulation does not follow";
+        enum Combine {
+            Active {
+                w: Value,
+                op: super::wave::Op,
+                float: bool,
+                slot: usize,
+            },
+            Prefix {
+                w: Value,
+                float: bool,
+                local_prefix: V,
+                slot: usize,
+            },
+            HalfSum {
+                w: Value,
+                mode16: Option<u8>,
+                slot: usize,
+            },
+            ActiveF64 {
+                w: Value,
+                high: bool,
+                slot_lo: usize,
+                slot_hi: usize,
+            },
+        }
+        let mut batch_words: Vec<V> = Vec::new();
+        let mut combines: Vec<Combine> = Vec::new();
+        let mut f64_seen: HashMap<(Value, Value, Value), (usize, usize)> = HashMap::new();
+        let mut pending_defs: HashSet<Value> = HashSet::new();
+        let flush = |this: &mut Self,
+                     batch_words: &mut Vec<V>,
+                     combines: &mut Vec<Combine>,
+                     f64_seen: &mut HashMap<(Value, Value, Value), (usize, usize)>,
+                     pending_defs: &mut HashSet<Value>,
+                     restore_mode16: Option<u8>| {
+            if combines.is_empty() {
+                return;
             }
-            for (i, inst) in block.insts.iter().enumerate() {
-                for &(_, r) in &inst.reads {
-                    if let Some(&(sb, start, end)) = inside.get(&r)
-                        && !(sb == b && i > start && i < end)
-                    {
-                        self.section_out.insert(r);
+            let exchanged = this.exchange_halves_batch(this.cur, batch_words);
+            let mut f64_combined: HashMap<(usize, usize), (V, V)> = HashMap::new();
+            for item in combines.drain(..) {
+                match item {
+                    Combine::Active { w, op, float, slot } => {
+                        let (lo, hi) = exchanged[slot];
+                        let r = this.combine_active_halves(op, float, lo, hi);
+                        let r = if float { this.as_int(r) } else { r };
+                        this.vals.insert(w, Val::I32(r));
+                    }
+                    Combine::Prefix { w, float, local_prefix, slot } => {
+                        let (lo, _) = exchanged[slot];
+                        let r = this.combine_prefix_halves(float, local_prefix, lo);
+                        let r = if float { this.as_int(r) } else { r };
+                        this.vals.insert(w, Val::I32(r));
+                    }
+                    Combine::HalfSum { w, mode16, slot } => {
+                        this.mode16 = mode16;
+                        let (lo, hi) = exchanged[slot];
+                        let r = this.half_sum_combine(lo, hi);
+                        this.vals.insert(w, Val::I32(r));
+                    }
+                    Combine::ActiveF64 { w, high, slot_lo, slot_hi } => {
+                        let (r_lo, r_hi) = *f64_combined.entry((slot_lo, slot_hi)).or_insert_with(|| {
+                            let (lo0, lo1) = exchanged[slot_lo];
+                            let (hi0, hi1) = exchanged[slot_hi];
+                            this.active_f64_sum_combine(lo0, lo1, hi0, hi1)
+                        });
+                        this.vals.insert(w, Val::I32(if high { r_hi } else { r_lo }));
+                    }
+                }
+            }
+            batch_words.clear();
+            f64_seen.clear();
+            pending_defs.clear();
+            this.mode16 = restore_mode16;
+        };
+        let mut cur_mode16 = self.mode16;
+        for j in start + 1..end {
+            let mode_at_j = cur_mode16;
+            let inst = &self.x.p.blocks[b].insts[j];
+            cur_mode16 = round16_after(inst, cur_mode16);
+            for &(_, w) in &inst.writes {
+                if !self.section_out.contains(&w) {
+                    self.vals.insert(w, Val::Missing(UNKNOWN));
+                    continue;
+                }
+                let Some(sh) = self.sections[&b][&start].shapes.get(&w).copied() else {
+                    self.vals.insert(w, Val::Missing(UNKNOWN));
+                    continue;
+                };
+                if self.shape_depends_on_pending(sh, &pending_defs) {
+                    flush(
+                        self,
+                        &mut batch_words,
+                        &mut combines,
+                        &mut f64_seen,
+                        &mut pending_defs,
+                        mode_at_j,
+                    );
+                }
+                use super::wave::{Op, Shape};
+                match sh {
+                    Shape::K(_) | Shape::Value(_) | Shape::Masked(..) => {
+                        let own = self.own_bits.totals.contains(&w);
+                        let val = match self.shape(sh, own) {
+                            Ok(x) => Val::I32(x),
+                            Err(why) => Val::Missing(why),
+                        };
+                        self.vals.insert(w, val);
+                    }
+                    Shape::ActiveF64(lo, hi, mask, high) => {
+                        if let Some(&(slot_lo, slot_hi)) = f64_seen.get(&(lo, hi, mask)) {
+                            combines.push(Combine::ActiveF64 { w, high, slot_lo, slot_hi });
+                            pending_defs.insert(w);
+                        } else {
+                            match self.active_f64_sum_local(lo, hi, mask) {
+                                Ok((r_lo, r_hi)) => {
+                                    let slot_lo = batch_words.len();
+                                    batch_words.push(r_lo);
+                                    let slot_hi = batch_words.len();
+                                    batch_words.push(r_hi);
+                                    f64_seen.insert((lo, hi, mask), (slot_lo, slot_hi));
+                                    combines.push(Combine::ActiveF64 { w, high, slot_lo, slot_hi });
+                                    pending_defs.insert(w);
+                                }
+                                Err(why) => {
+                                    self.vals.insert(w, Val::Missing(why));
+                                }
+                            }
+                        }
+                    }
+                    Shape::Active(Op::AddH, src, mask, ident) => {
+                        self.mode16 = mode_at_j;
+                        match self.prepare_wave_input(Op::AddH, src, mask, ident, None).and_then(|x| self.half_sum_local(x)) {
+                            Ok(mine) => {
+                                let slot = batch_words.len();
+                                batch_words.push(mine);
+                                combines.push(Combine::HalfSum { w, mode16: mode_at_j, slot });
+                                pending_defs.insert(w);
+                            }
+                            Err(why) => {
+                                self.vals.insert(w, Val::Missing(why));
+                            }
+                        }
+                    }
+                    Shape::Active(op, src, mask, ident) => {
+                        match self.prepare_wave_input(op, src, mask, ident, None) {
+                            Ok(x) => {
+                                let float = matches!(op, Op::AddF | Op::MinF | Op::MaxF);
+                                let r = self.wave_active_local(op, x, float);
+                                let rb = if float { self.as_int(r) } else { r };
+                                let slot = batch_words.len();
+                                batch_words.push(rb);
+                                combines.push(Combine::Active { w, op, float, slot });
+                                pending_defs.insert(w);
+                            }
+                            Err(why) => {
+                                self.vals.insert(w, Val::Missing(why));
+                            }
+                        }
+                    }
+                    Shape::Prefix(op, src, mask, ident, inclusive) => {
+                        match self.prepare_wave_input(op, src, mask, ident, Some(inclusive)) {
+                            Ok(x) => {
+                                if !matches!(op, Op::AddU | Op::AddF) {
+                                    self.vals.insert(w, Val::Missing("a wave prefix of an operation other than a sum"));
+                                    continue;
+                                }
+                                let float = op == Op::AddF;
+                                let (local_prefix, total_bits) = self.wave_prefix_local(x, float, inclusive);
+                                let slot = batch_words.len();
+                                batch_words.push(total_bits);
+                                combines.push(Combine::Prefix { w, float, local_prefix, slot });
+                                pending_defs.insert(w);
+                            }
+                            Err(why) => {
+                                self.vals.insert(w, Val::Missing(why));
+                            }
+                        }
                     }
                 }
             }
         }
+        flush(
+            self,
+            &mut batch_words,
+            &mut combines,
+            &mut f64_seen,
+            &mut pending_defs,
+            cur_mode16,
+        );
+        self.mode16 = cur_mode16;
     }
 
     /// Whether an unwrapped active-EXEC butterfly reduction can be lifted to
@@ -4678,6 +5105,167 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Validates preconditions for a wave reduction/prefix input and returns
+    /// the masked lane value `mask ? src : ident`.
+    fn prepare_wave_input(
+        &mut self,
+        op: super::wave::Op,
+        src: Value,
+        mask: Value,
+        ident: u32,
+        prefix: Option<bool>,
+    ) -> Result<V, Why> {
+        use super::wave::Op;
+        // Mesh: no host wave size can be declared, so a reduction is over this host wave
+        // only. A minimum or maximum is taken that way: the compiler's "next distinct
+        // value" loop (the wave's minimum, then the lanes that hold it) serves every
+        // lane however the lanes are divided into waves. A sum, a bit reduction or a
+        // prefix would be of part of a console wave: still refused.
+        if self.mask_data == MaskData::None
+            && (prefix.is_some()
+                || !matches!(
+                    op,
+                    Op::MinU | Op::MaxU | Op::MinI | Op::MaxI | Op::MinF | Op::MaxF
+                ))
+        {
+            return Err("a wave reduction in a mesh shader");
+        }
+        let c = self.cur;
+        let &m = self
+            .x
+            .st
+            .masks
+            .get(&mask)
+            .ok_or("a wave reduction's untracked mask")?;
+        let on = self.boolean(m, c)?;
+        let x = self.i32_of(src)?;
+        let id = self.s.m.i32(ident);
+        let x = self.s.m.select(c, on, x, id);
+        self.s.flags |= flags::WAVE_OPS;
+        Ok(x)
+    }
+
+    /// Local (single host wave) active reduction for `op` over masked input `x`.
+    fn wave_active_local(&mut self, op: super::wave::Op, x: V, float: bool) -> V {
+        use super::wave::Op;
+        let c = self.cur;
+        let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+        let arg = if float { self.as_float(x) } else { x };
+        let ty = if float { f32t } else { i32t };
+        let sfx = if float { "f32" } else { "i32" };
+        match op {
+            Op::Or | Op::And | Op::Xor => {
+                let k = self.s.m.i8(match op {
+                    Op::And => 0,
+                    Op::Or => 1,
+                    _ => 2,
+                });
+                self.s
+                    .op(c, "waveActiveBit.i32", Attr::NoUnwind, i32t, 120, &[arg, k])
+            }
+            _ => {
+                let (code, unsigned) = match op {
+                    Op::AddU => (0, 1),
+                    Op::AddF => (0, 0),
+                    Op::MinU => (2, 1),
+                    Op::MaxU => (3, 1),
+                    Op::MinI | Op::MinF => (2, 0),
+                    _ => (3, 0),
+                };
+                let (k, u) = (self.s.m.i8(code), self.s.m.i8(unsigned));
+                self.s.op(
+                    c,
+                    &format!("waveActiveOp.{sfx}"),
+                    Attr::NoUnwind,
+                    ty,
+                    119,
+                    &[arg, k, u],
+                )
+            }
+        }
+    }
+
+    /// Local (single host wave) prefix sum plus half-wave total (as i32 bits)
+    /// for combining across two 32-lane halves.
+    fn wave_prefix_local(&mut self, x: V, float: bool, inclusive: bool) -> (V, V) {
+        let c = self.cur;
+        let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+        let arg = if float { self.as_float(x) } else { x };
+        let ty = if float { f32t } else { i32t };
+        let sfx = if float { "f32" } else { "i32" };
+        let (k0, k1) = (self.s.m.i8(0), self.s.m.i8(1));
+        let r = self.s.op(
+            c,
+            &format!("wavePrefixOp.{sfx}"),
+            Attr::NoUnwind,
+            ty,
+            121,
+            &[arg, k0, k1],
+        );
+        let local_prefix = if inclusive {
+            self.s.m.bin(c, Bin::Add, r, arg)
+        } else {
+            r
+        };
+        let (k0, ku) = (self.s.m.i8(0), self.s.m.i8(u8::from(!float)));
+        let total = self.s.op(
+            c,
+            &format!("waveActiveOp.{sfx}"),
+            Attr::NoUnwind,
+            ty,
+            119,
+            &[arg, k0, ku],
+        );
+        let tb = if float { self.as_int(total) } else { total };
+        (local_prefix, tb)
+    }
+
+    /// Combines the two exchanged half-wave reductions (`lo`, `hi` as i32 bits)
+    /// into the whole-wave reduction (in `f32` if `float`, else `i32`).
+    fn combine_active_halves(&mut self, op: super::wave::Op, float: bool, lo: V, hi: V) -> V {
+        use super::wave::Op;
+        let c = self.cur;
+        let ty = if float { self.s.t.f32 } else { self.s.t.i32 };
+        let sfx = if float { "f32" } else { "i32" };
+        let (lo, hi) = if float {
+            (self.as_float(lo), self.as_float(hi))
+        } else {
+            (lo, hi)
+        };
+        match op {
+            Op::AddU | Op::AddF => self.s.m.bin(c, Bin::Add, lo, hi),
+            Op::Or => self.s.m.bin(c, Bin::Or, lo, hi),
+            Op::And => self.s.m.bin(c, Bin::And, lo, hi),
+            Op::Xor => self.s.m.bin(c, Bin::Xor, lo, hi),
+            _ => {
+                // FMax 35, FMin 36, IMax 37, IMin 38, UMax 39, UMin 40
+                let code = match op {
+                    Op::MaxF => 35,
+                    Op::MinF => 36,
+                    Op::MinU => 40,
+                    Op::MaxU => 39,
+                    Op::MinI => 38,
+                    _ => 37,
+                };
+                self.s
+                    .op(c, &format!("binary.{sfx}"), Attr::ReadNone, ty, code, &[lo, hi])
+            }
+        }
+    }
+
+    /// Adds the lower half's total (`lo` as i32 bits) to the upper half's
+    /// `local_prefix`.
+    fn combine_prefix_halves(&mut self, float: bool, local_prefix: V, lo: V) -> V {
+        let c = self.cur;
+        let lo = if float { self.as_float(lo) } else { lo };
+        let cl = self.console_lane();
+        let k32 = self.s.m.i32(32);
+        let upper = self.s.m.cmp(c, pred::IUGE, cl, k32);
+        let zero = if float { self.s.m.f32(0) } else { self.s.m.i32(0) };
+        let add = self.s.m.select(c, upper, lo, zero);
+        self.s.m.bin(c, Bin::Add, local_prefix, add)
+    }
+
     /// A value a whole-wave section leaves, as DXIL wave operations over the
     /// host's active lanes: the console's result with console lanes; on
     /// another wave size, what the HLSL wave operation the console compiler
@@ -4712,32 +5300,7 @@ impl<'a> Lower<'a> {
                 (op, src, mask, ident, Some(inclusive))
             }
         };
-        // Mesh: no host wave size can be declared, so a reduction is over this host wave
-        // only. A minimum or maximum is taken that way: the compiler's "next distinct
-        // value" loop (the wave's minimum, then the lanes that hold it) serves every
-        // lane however the lanes are divided into waves. A sum, a bit reduction or a
-        // prefix would be of part of a console wave: still refused.
-        if self.mask_data == MaskData::None
-            && (prefix.is_some()
-                || !matches!(
-                    op,
-                    Op::MinU | Op::MaxU | Op::MinI | Op::MaxI | Op::MinF | Op::MaxF
-                ))
-        {
-            return Err("a wave reduction in a mesh shader");
-        }
-        let c = self.cur;
-        let &m = self
-            .x
-            .st
-            .masks
-            .get(&mask)
-            .ok_or("a wave reduction's untracked mask")?;
-        let on = self.boolean(m, c)?;
-        let x = self.i32_of(src)?;
-        let id = self.s.m.i32(ident);
-        let x = self.s.m.select(c, on, x, id);
-        self.s.flags |= flags::WAVE_OPS;
+        let x = self.prepare_wave_input(op, src, mask, ident, prefix)?;
         if op == Op::AddH {
             return match prefix {
                 Some(_) => Err("a wave prefix of an operation other than a sum"),
@@ -4745,6 +5308,7 @@ impl<'a> Lower<'a> {
             };
         }
         let float = matches!(op, Op::AddF | Op::MinF | Op::MaxF);
+        let c = self.cur;
         let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
         let arg = if float { self.as_float(x) } else { x };
         let ty = if float { f32t } else { i32t };
@@ -4767,34 +5331,7 @@ impl<'a> Lower<'a> {
                 }
             }
             (_, Some(_)) => return Err("a wave prefix of an operation other than a sum"),
-            (Op::Or | Op::And | Op::Xor, None) => {
-                let k = self.s.m.i8(match op {
-                    Op::And => 0,
-                    Op::Or => 1,
-                    _ => 2,
-                });
-                self.s
-                    .op(c, "waveActiveBit.i32", Attr::NoUnwind, i32t, 120, &[arg, k])
-            }
-            (_, None) => {
-                let (code, unsigned) = match op {
-                    Op::AddU => (0, 1),
-                    Op::AddF => (0, 0),
-                    Op::MinU => (2, 1),
-                    Op::MaxU => (3, 1),
-                    Op::MinI | Op::MinF => (2, 0),
-                    _ => (3, 0),
-                };
-                let (k, u) = (self.s.m.i8(code), self.s.m.i8(unsigned));
-                self.s.op(
-                    c,
-                    &format!("waveActiveOp.{sfx}"),
-                    Attr::NoUnwind,
-                    ty,
-                    119,
-                    &[arg, k, u],
-                )
-            }
+            (_, None) => self.wave_active_local(op, x, float),
         };
         // two host waves of 32 hold the console's 64 lanes: their results combine
         let r = if self.local || self.exchange.as_ref().is_some_and(|e| e.1) {
@@ -4811,47 +5348,19 @@ impl<'a> Lower<'a> {
                 need(self.cur_ir);
                 return Err("a wave reduction where not every lane runs");
             }
-            let bits = |l: &mut Self, v: V| if float { l.as_int(v) } else { v };
-            let back = |l: &mut Self, v: V| if float { l.as_float(v) } else { v };
             match prefix {
                 Some(_) => {
                     // the upper half adds the lower half's total to its prefix
                     let (k0, ku) = (self.s.m.i8(0), self.s.m.i8(u8::from(!float)));
                     let total = self.s.op(c, &format!("waveActiveOp.{sfx}"), Attr::NoUnwind, ty, 119, &[arg, k0, ku]);
-                    let tb = bits(self, total);
-                    let c = self.cur;
-                    let (lo, _) = self.exchange_halves(c, tb);
-                    let lo = back(self, lo);
-                    let cl = self.console_lane();
-                    let k32 = self.s.m.i32(32);
-                    let upper = self.s.m.cmp(c, pred::IUGE, cl, k32);
-                    let zero = if float { self.s.m.f32(0) } else { self.s.m.i32(0) };
-                    let add = self.s.m.select(c, upper, lo, zero);
-                    self.s.m.bin(c, Bin::Add, r, add)
+                    let tb = if float { self.as_int(total) } else { total };
+                    let (lo, _) = self.exchange_halves(self.cur, tb);
+                    self.combine_prefix_halves(float, r, lo)
                 }
                 None => {
-                    let rb = bits(self, r);
-                    let c = self.cur;
-                    let (lo, hi) = self.exchange_halves(c, rb);
-                    let (lo, hi) = (back(self, lo), back(self, hi));
-                    match op {
-                        Op::AddU | Op::AddF => self.s.m.bin(c, Bin::Add, lo, hi),
-                        Op::Or => self.s.m.bin(c, Bin::Or, lo, hi),
-                        Op::And => self.s.m.bin(c, Bin::And, lo, hi),
-                        Op::Xor => self.s.m.bin(c, Bin::Xor, lo, hi),
-                        _ => {
-                            // FMax 35, FMin 36, IMax 37, IMin 38, UMax 39, UMin 40
-                            let code = match op {
-                                Op::MaxF => 35,
-                                Op::MinF => 36,
-                                Op::MinU => 40,
-                                Op::MaxU => 39,
-                                Op::MinI => 38,
-                                _ => 37,
-                            };
-                            self.s.op(c, &format!("binary.{sfx}"), Attr::ReadNone, ty, code, &[lo, hi])
-                        }
-                    }
+                    let rb = if float { self.as_int(r) } else { r };
+                    let (lo, hi) = self.exchange_halves(self.cur, rb);
+                    self.combine_active_halves(op, float, lo, hi)
                 }
             }
         } else {
@@ -4860,15 +5369,13 @@ impl<'a> Lower<'a> {
         Ok(if float { self.as_int(r) } else { r })
     }
 
-    /// `WaveActiveSum` of 64-bit floats (`f64(lo, hi)` in active lanes, `+0.0` elsewhere),
-    /// returning the low (`!high`) or high (`high`) 32-bit word.
-    fn active_f64_sum(
+    /// Local (single host wave) 64-bit float `WaveActiveSum` returning `(r_lo, r_hi)`.
+    fn active_f64_sum_local(
         &mut self,
         lo: Value,
         hi: Value,
         mask: Value,
-        high: bool,
-    ) -> Result<V, Why> {
+    ) -> Result<(V, V), Why> {
         if self.mask_data == MaskData::None {
             return Err("a wave reduction in a mesh shader");
         }
@@ -4902,28 +5409,60 @@ impl<'a> Lower<'a> {
         let split = self
             .s
             .op(c, "splitDouble.f64", Attr::ReadNone, split_ty, 102, &[sum]);
-        let mut r_lo = self.s.m.extract(c, split, 0);
-        let mut r_hi = self.s.m.extract(c, split, 1);
+        let r_lo = self.s.m.extract(c, split, 0);
+        let r_hi = self.s.m.extract(c, split, 1);
+        Ok((r_lo, r_hi))
+    }
+
+    /// Combines two exchanged 64-bit float half-sums `(lo0, hi0)` and `(lo1, hi1)`.
+    fn active_f64_sum_combine(&mut self, lo0: V, lo1: V, hi0: V, hi1: V) -> (V, V) {
+        let c = self.cur;
+        let f64t = self.s.m.double();
+        let i32t = self.s.t.i32;
+        let split_ty = self
+            .s
+            .m
+            .named_struct("dx.types.splitdouble", vec![i32t, i32t]);
+        let d0 = self
+            .s
+            .op(c, "makeDouble.f64", Attr::ReadNone, f64t, 101, &[lo0, hi0]);
+        let d1 = self
+            .s
+            .op(c, "makeDouble.f64", Attr::ReadNone, f64t, 101, &[lo1, hi1]);
+        let total = self.s.m.bin(c, Bin::Add, d0, d1);
+        let split = self
+            .s
+            .op(c, "splitDouble.f64", Attr::ReadNone, split_ty, 102, &[total]);
+        let r_lo = self.s.m.extract(c, split, 0);
+        let r_hi = self.s.m.extract(c, split, 1);
+        (r_lo, r_hi)
+    }
+
+    /// `WaveActiveSum` of 64-bit floats (`f64(lo, hi)` in active lanes, `+0.0` elsewhere),
+    /// returning the low (`!high`) or high (`high`) 32-bit word.
+    fn active_f64_sum(
+        &mut self,
+        lo: Value,
+        hi: Value,
+        mask: Value,
+        high: bool,
+    ) -> Result<V, Why> {
+        let (mut r_lo, mut r_hi) = self.active_f64_sum_local(lo, hi, mask)?;
         if self.exchange.is_some() {
             if !self.all_lanes(self.cur_ir) {
                 need(self.cur_ir);
                 return Err("a wave reduction where not every lane runs");
             }
-            let (lo0, lo1) = self.exchange_halves(self.cur, r_lo);
-            let (hi0, hi1) = self.exchange_halves(self.cur, r_hi);
-            let c = self.cur;
-            let d0 = self
-                .s
-                .op(c, "makeDouble.f64", Attr::ReadNone, f64t, 101, &[lo0, hi0]);
-            let d1 = self
-                .s
-                .op(c, "makeDouble.f64", Attr::ReadNone, f64t, 101, &[lo1, hi1]);
-            let total = self.s.m.bin(c, Bin::Add, d0, d1);
-            let split = self
-                .s
-                .op(c, "splitDouble.f64", Attr::ReadNone, split_ty, 102, &[total]);
-            r_lo = self.s.m.extract(c, split, 0);
-            r_hi = self.s.m.extract(c, split, 1);
+            let ((lo0, lo1), (hi0, hi1)) = if self.can_batch_block(self.cur_ir) {
+                let exchanged = self.exchange_halves_batch(self.cur, &[r_lo, r_hi]);
+                (exchanged[0], exchanged[1])
+            } else {
+                (
+                    self.exchange_halves(self.cur, r_lo),
+                    self.exchange_halves(self.cur, r_hi),
+                )
+            };
+            (r_lo, r_hi) = self.active_f64_sum_combine(lo0, lo1, hi0, hi1);
         }
         Ok(if high { r_hi } else { r_lo })
     }
@@ -4955,8 +5494,52 @@ impl<'a> Lower<'a> {
     /// the others as their identity ([`Self::half_sum_active`]); two host waves of 32 must
     /// meet, so a thread group that does not fill its waves, a half-wave on its own, is
     /// refused (half a sum is no sum).
+    /// Local 32-lane half-wave butterfly for [`Self::half_sum`] when `exchange`
+    /// splits a console wave64 across two 32-lane host waves.
+    fn half_sum_local(&mut self, x: V) -> Result<V, Why> {
+        let threads = self.s.threads.ok_or("a wave sum of 16-bit floats outside compute")?;
+        if threads.iter().product::<u32>() % 64 != 0 {
+            return Err("a wave sum of 16-bit floats in a wave that is not full");
+        }
+        if self.local {
+            return Err("a wave sum of 16-bit floats in a half-wave");
+        }
+        if !matches!(self.exchange, Some((_, false, _))) {
+            return Err("a wave sum of 16-bit floats on these waves");
+        }
+        if !self.all_lanes(self.cur_ir) {
+            need(self.cur_ir);
+            return Err("a wave sum of 16-bit floats where not every lane runs");
+        }
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let lane = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let mut sum = x;
+        for step in 0..5 {
+            let bit = self.s.m.i32(1 << step);
+            let partner = self.s.m.bin(c, Bin::Xor, lane, bit);
+            let theirs = self.read_lane(sum, partner);
+            sum = self.add_halves(sum, theirs);
+        }
+        let (high, low, zero) = (self.s.m.i32(0xFFFF_0000), self.s.m.i32(0xFFFF), self.s.m.i32(0));
+        let first = self.read_lane(x, zero);
+        let first = self.s.m.bin(c, Bin::And, first, high);
+        let sum = self.s.m.bin(c, Bin::And, sum, low);
+        Ok(self.s.m.bin(c, Bin::Or, first, sum))
+    }
+
+    /// Combines the two exchanged 16-bit float half-sums (`lo`, `hi`) while
+    /// keeping lane 0's high 16 bits from `lo`.
+    fn half_sum_combine(&mut self, lo: V, hi: V) -> V {
+        let c = self.cur;
+        let (high, low) = (self.s.m.i32(0xFFFF_0000), self.s.m.i32(0xFFFF));
+        let total = self.add_halves(lo, hi);
+        let total = self.s.m.bin(c, Bin::And, total, low);
+        let first = self.s.m.bin(c, Bin::And, lo, high);
+        self.s.m.bin(c, Bin::Or, first, total)
+    }
+
     fn half_sum(&mut self, x: V) -> Result<V, Why> {
-        const WHERE: Why = "a wave sum of 16-bit floats where not every lane runs";
         let threads = self.s.threads.ok_or("a wave sum of 16-bit floats outside compute")?;
         if threads.iter().product::<u32>() % 64 != 0 {
             return Err("a wave sum of 16-bit floats in a wave that is not full");
@@ -4970,23 +5553,20 @@ impl<'a> Lower<'a> {
             (None, Some(64)) if self.x.p.wave64 => false,
             _ => return Err("a wave sum of 16-bit floats on these waves"),
         };
-        let every = if halves {
-            self.all_lanes(self.cur_ir)
-        } else {
-            all_lane_blocks(self.x.st).is_some_and(|all| all.get(self.cur_ir).copied().unwrap_or(false))
-        };
+        if halves {
+            let mine = self.half_sum_local(x)?;
+            let (lo, hi) = self.exchange_halves(self.cur, mine);
+            return Ok(self.half_sum_combine(lo, hi));
+        }
+        let every = all_lane_blocks(self.x.st).is_some_and(|all| all.get(self.cur_ir).copied().unwrap_or(false));
         if !every {
-            if halves {
-                need(self.cur_ir);
-                return Err(WHERE);
-            }
             return Ok(self.half_sum_active(x));
         }
         let c = self.cur;
         let i32t = self.s.t.i32;
         let lane = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         let mut sum = x;
-        for step in 0..if halves { 5 } else { 6 } {
+        for step in 0..6 {
             let bit = self.s.m.i32(1 << step);
             let partner = self.s.m.bin(c, Bin::Xor, lane, bit);
             let theirs = self.read_lane(sum, partner);
@@ -4996,16 +5576,7 @@ impl<'a> Lower<'a> {
         let first = self.read_lane(x, zero);
         let first = self.s.m.bin(c, Bin::And, first, high);
         let sum = self.s.m.bin(c, Bin::And, sum, low);
-        let mine = self.s.m.bin(c, Bin::Or, first, sum);
-        if !halves {
-            return Ok(mine);
-        }
-        let (lo, hi) = self.exchange_halves(c, mine);
-        let c = self.cur;
-        let total = self.add_halves(lo, hi);
-        let total = self.s.m.bin(c, Bin::And, total, low);
-        let first = self.s.m.bin(c, Bin::And, lo, high);
-        Ok(self.s.m.bin(c, Bin::Or, first, total))
+        Ok(self.s.m.bin(c, Bin::Or, first, sum))
     }
 
     /// [`Self::half_sum`] where not every lane reaches the section, on one host wave of 64
@@ -5072,6 +5643,11 @@ impl<'a> Lower<'a> {
     }
 
     fn run(mut self) -> Result<Lowered, Stop> {
+        // Even a single exchange word per half can exceed the remaining
+        // space. Refuse that layout before emitting an oversized LDS array.
+        if self.x.native.stage == HwStage::Cs && self.s.lds_dwords > COMPUTE_GROUP_DWORDS {
+            return Err(unsupported(0, "compute group shared memory exceeds 32 KiB"));
+        }
         if let Some(what) = self.packed_refused {
             return Err(Stop::Fail(ShaderError::Unsupported { offset: 0, what }));
         }
@@ -5116,7 +5692,6 @@ impl<'a> Lower<'a> {
             self.ways = crate::ir::ways(p);
         }
         self.cur = self.s.entry;
-        self.find_sections();
         self.find_active_reds();
         self.inputs()?;
         if self.s.pixel && QUAD_MASK.get() {
@@ -5214,10 +5789,7 @@ impl<'a> Lower<'a> {
                 self.mode16 = round16_after(&p.blocks[b].insts[i], self.mode16);
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     self.close_span();
-                    for j in i + 1..end {
-                        self.section_inst(b, j, i);
-                        self.mode16 = round16_after(&p.blocks[b].insts[j], self.mode16);
-                    }
+                    self.lower_section(b, i, end);
                     i = end;
                     continue;
                 }
@@ -7163,46 +7735,84 @@ impl<'a> Lower<'a> {
     /// `exchange`: each host wave gives `mine` (the same in all its lanes) for its half; both get
     /// (lower half's, upper half's). A group with no upper half gets 0 for it.
     fn exchange_halves(&mut self, at: usize, mine: V) -> (V, V) {
-        let Some((slot, small, _)) = self.exchange.as_ref().map(|(a, b, _)| (*a, *b, ())) else {
+        self.exchange_halves_batch(at, &[mine])[0]
+    }
+
+    /// `exchange`: batched version of [`Self::exchange_halves`]. Exchanges all
+    /// `mines` (each uniform across the 32-lane host wave) in chunks of up to
+    /// `self.exchange_width`, reducing `2N` group barriers to
+    /// `2 * ceil(N / self.exchange_width)`.
+    fn exchange_halves_batch(&mut self, at: usize, mines: &[V]) -> Vec<(V, V)> {
+        if mines.is_empty() {
+            return Vec::new();
+        }
+        let Some((slot, small)) = self.exchange.as_ref().map(|(a, b, _)| (*a, *b)) else {
             let z = self.s.m.i32(0);
-            return (mine, z);
+            return mines.iter().map(|&m| (m, z)).collect();
         };
         if small {
             let z = self.s.m.i32(0);
-            return (mine, z);
+            return mines.iter().map(|&m| (m, z)).collect();
         }
         if self.local {
             // each host wave on its own: its half holds `mine`, the other nothing
             let cl = self.console_lane();
             let (k32, z) = (self.s.m.i32(32), self.s.m.i32(0));
             let upper = self.s.m.cmp(at, pred::IUGE, cl, k32);
-            let lo = self.s.m.select(at, upper, z, mine);
-            let hi = self.s.m.select(at, upper, mine, z);
-            return (lo, hi);
+            return mines
+                .iter()
+                .map(|&mine| {
+                    let lo = self.s.m.select(at, upper, z, mine);
+                    let hi = self.s.m.select(at, upper, mine, z);
+                    (lo, hi)
+                })
+                .collect();
         }
-        // the pair of dwords of this thread's console wave: its half's, then both
+        // the `2 * exchange_width` dwords of this thread's console wave
         let pair = self.exchange_pair(slot);
         let cl = self.console_lane();
         let five = self.s.m.i32(5);
         let half = self.s.m.bin(at, Bin::LShr, cl, five);
-        let index = self.s.m.bin(at, Bin::Add, pair, half);
+        let store_base = self.s.m.bin(at, Bin::Add, pair, half);
         let lds = self.s.lds();
-        let ptr = self.s.m.element(at, lds, index);
-        self.s.m.store(at, ptr, mine);
-        self.group_sync(at);
-        let one = self.s.m.i32(1);
-        let k1 = self.s.m.bin(at, Bin::Add, pair, one);
-        let p0 = self.s.m.element(at, lds, pair);
-        let p1 = self.s.m.element(at, lds, k1);
-        let lo = self.s.m.load(at, p0);
-        let hi = self.s.m.load(at, p1);
-        // the slots are written again only after every thread read them
-        self.group_sync(at);
-        (lo, hi)
+        let width = self.exchange_width.max(1) as usize;
+        let mut out = Vec::with_capacity(mines.len());
+        for chunk in mines.chunks(width) {
+            for (k, &mine) in chunk.iter().enumerate() {
+                let index = if k == 0 {
+                    store_base
+                } else {
+                    let off = self.s.m.i32((2 * k) as u32);
+                    self.s.m.bin(at, Bin::Add, store_base, off)
+                };
+                let ptr = self.s.m.element(at, lds, index);
+                self.s.m.store(at, ptr, mine);
+            }
+            self.group_sync(at);
+            for k in 0..chunk.len() {
+                let base_k = if k == 0 {
+                    pair
+                } else {
+                    let off = self.s.m.i32((2 * k) as u32);
+                    self.s.m.bin(at, Bin::Add, pair, off)
+                };
+                let one = self.s.m.i32(1);
+                let k1 = self.s.m.bin(at, Bin::Add, base_k, one);
+                let p0 = self.s.m.element(at, lds, base_k);
+                let p1 = self.s.m.element(at, lds, k1);
+                let lo = self.s.m.load(at, p0);
+                let hi = self.s.m.load(at, p1);
+                out.push((lo, hi));
+            }
+            // the slots are written again only after every thread read them
+            self.group_sync(at);
+        }
+        out
     }
 
-    /// The first of the two exchange dwords of this thread's console wave (made in the entry
-    /// block): a group of several console waves has a pair for each.
+    /// The first of the `2 * exchange_width` exchange dwords of this thread's
+    /// console wave (made in the entry block): a group of several console waves
+    /// has a slice for each.
     fn exchange_pair(&mut self, slot: u32) -> V {
         if let Some(v) = self.pair {
             return v;
@@ -7211,10 +7821,15 @@ impl<'a> Lower<'a> {
         let thread = self.console_thread();
         let six = self.s.m.i32(6);
         let wave = self.s.m.bin(e, Bin::LShr, thread, six);
-        let one = self.s.m.i32(1);
-        let twice = self.s.m.bin(e, Bin::Shl, wave, one);
+        let offset = if self.exchange_width <= 1 {
+            let one = self.s.m.i32(1);
+            self.s.m.bin(e, Bin::Shl, wave, one)
+        } else {
+            let stride = self.s.m.i32(2 * self.exchange_width);
+            self.s.m.bin(e, Bin::Mul, wave, stride)
+        };
         let base = self.s.m.i32(slot);
-        let v = self.s.m.bin(e, Bin::Add, base, twice);
+        let v = self.s.m.bin(e, Bin::Add, base, offset);
         self.pair = Some(v);
         v
     }
@@ -18244,7 +18859,7 @@ mod image_lod_clamp_tests {
     }
 
     /// Returns the `dx.op` opcode argument (first arg) for every call to `target` in `dxil`.
-    fn call_opcodes(dxil: &[u8], target: &str) -> Vec<i64> {
+    pub(super) fn call_opcodes(dxil: &[u8], target: &str) -> Vec<i64> {
         let mut types: Vec<(u64, Vec<u64>)> = Vec::new();
         let mut globals = 0u64;
         let mut func_tys: Vec<u64> = Vec::new();
@@ -18729,7 +19344,7 @@ mod float_fold_tests {
         n
     }
 
-    fn call_opcodes(dxil: &[u8], target: &str) -> Vec<i64> {
+    pub(super) fn call_opcodes(dxil: &[u8], target: &str) -> Vec<i64> {
         let mut globals = 0u64;
         let mut funcs = 0u64;
         let mut types: Vec<(u64, Vec<u64>)> = Vec::new();
@@ -19876,7 +20491,6 @@ mod active_butterfly_tests {
             let together = std::collections::HashSet::new();
             let wavewise = std::collections::HashSet::new();
             let mut l = super::Lower::new(&parts, &bad, &ask, &together, &wavewise);
-            l.find_sections();
             l.find_active_reds();
             assert!(
                 !l.active_reds.values().any(|&(_, a)| matches!(
@@ -20164,6 +20778,483 @@ mod active_butterfly_tests {
             })
             .is_err(),
             "VS unwrapped butterfly must not lift without full-wave and width proof"
+        );
+    }
+}
+
+#[cfg(test)]
+mod wave64_exchange_batching_tests {
+    use super::image_lod_clamp_tests::call_opcodes;
+    use crate::native::{ComputeIo, StageIo};
+    use crate::{HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource, io, ir, resource, structure};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    #[test]
+    fn choose_exchange_width_respects_lds_cap_and_defaults() {
+        // Default unbatched case stays at 1.
+        assert_eq!(super::choose_exchange_width(0, 0, 1, 1), 1);
+        assert_eq!(super::choose_exchange_width(1, 0, 1, 1), 1);
+        // Normal headroom grants up to MAX_EXCHANGE_BATCH.
+        assert_eq!(super::choose_exchange_width(2, 0, 1, 1), 2);
+        assert_eq!(super::choose_exchange_width(3, 0, 1, 4), 3);
+        assert_eq!(
+            super::choose_exchange_width(12, 0, 1, 1),
+            super::MAX_EXCHANGE_BATCH
+        );
+        // Tight LDS headroom shrinks width to fit within COMPUTE_GROUP_DWORDS (8192).
+        // 4 waves => 8 dwords per batch slot; 25 dwords remaining => 3 slots fit (24 <= 25).
+        assert_eq!(
+            super::choose_exchange_width(8, super::COMPUTE_GROUP_DWORDS - 26, 1, 4),
+            3
+        );
+        // Only 7 dwords remaining for 4 waves => falls back to serial width 1.
+        assert_eq!(
+            super::choose_exchange_width(4, super::COMPUTE_GROUP_DWORDS - 8, 1, 4),
+            1
+        );
+        // Already at or above cap => falls back to 1 safely (no underflow).
+        assert_eq!(
+            super::choose_exchange_width(4, super::COMPUTE_GROUP_DWORDS, 1, 1),
+            1
+        );
+    }
+
+    /// Helper for wave64-as-2x32 exchange-batching tests: lowers a Wave64 CS
+    /// with one UAV buffer (`s[8:11]`, loaded from `s0`), custom `lds_blocks`
+    /// (`512B` each in `rsrc2`), and `threads`, returning `Lowered`.
+    fn lower_wave64_batch_cs(body: &[u32], threads: [u32; 3], lds_blocks: u32) -> super::Lowered {
+        try_lower_wave64_batch_cs(body, threads, lds_blocks).expect("lower")
+    }
+
+    fn try_lower_wave64_batch_cs(
+        body: &[u32],
+        threads: [u32; 3],
+        lds_blocks: u32,
+    ) -> Result<super::Lowered, crate::ShaderError> {
+        let mut words = vec![
+            0xBE85_0380u32, // s_mov_b32 s5, 0
+            0xBE84_0300,    // s_mov_b32 s4, s0
+            0xF408_0202,
+            0xFA00_0000,    // s_load_dwordx4 s[8:11], s[4:5], 0
+        ];
+        words.extend_from_slice(body);
+        words.push(S_ENDPGM);
+        let rsrc2 = (lds_blocks << 15) | (1 << 1);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 24,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo { rsrc2, threads }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        super::with_forced_wave32(|| {
+            super::lower(&super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+        })
+    }
+
+    fn emit_vop3(op: u32, vdst: u32, src0: u32, src1: u32, src2: u32) -> [u32; 2] {
+        [
+            0xD400_0000 | (op << 16) | vdst,
+            (src2 << 18) | (src1 << 9) | src0,
+        ]
+    }
+
+    fn emit_vop2_dpp(op: u32, vdst: u32, vsrc1: u32, vsrc0: u32, ctrl: u32) -> [u32; 2] {
+        [
+            (op << 25) | (vdst << 17) | (vsrc1 << 9) | 250,
+            (0xF << 28) | (0xF << 24) | (ctrl << 8) | vsrc0,
+        ]
+    }
+
+    fn emit_vop1_dpp(op: u32, vdst: u32, vsrc0: u32, ctrl: u32) -> [u32; 2] {
+        [
+            0x7E00_0000 | (vdst << 17) | (op << 9) | 250,
+            (0xF << 28) | (0xF << 24) | (ctrl << 8) | vsrc0,
+        ]
+    }
+
+    fn emit_readlane(sdst: u32, vsrc: u32, lane_inline: u32) -> [u32; 2] {
+        // VOP3 v_readlane_b32 (op 0x360)
+        emit_vop3(0x360, sdst, 256 + vsrc, 128 + lane_inline, 0)
+    }
+
+    fn emit_permlanex16(vdst: u32, vsrc: u32) -> [u32; 2] {
+        // VOP3 v_permlanex16_b32 (op 0x378), fi=0, bc=0, src1=0, src2=0
+        emit_vop3(0x378, vdst, 256 + vsrc, 128, 128)
+    }
+
+    fn emit_buffer_store(vdata: u32, offset: u32) -> [u32; 2] {
+        // MUBUF buffer_store_dword vdata, off, s[8:11], 0 offset:offset
+        [0xE070_0000 | (offset & 0xFFF), (128 << 24) | (2 << 16) | (vdata << 8)]
+    }
+
+    /// Emits a full 64-lane reduction inside an open whole-wave section
+    /// (`saved = s[6:7]`) for VOP2 opcode `vop2_op` (e.g. `0x25` add_nc_u32,
+    /// `0x1c` or_b32, `0x16` max_u32) from `v_in` into `v_out`, using `v_tmp`.
+    fn emit_wave64_reduce_32(
+        out: &mut Vec<u32>,
+        vop2_op: u32,
+        v_in: u32,
+        v_out: u32,
+        v_tmp: u32,
+    ) {
+        // v_cndmask_b32 v_out, 0, v_in, s[6:7] (VOP3 op 0x101 = VOP2 0x01)
+        out.extend_from_slice(&emit_vop3(0x101, v_out, 128, 256 + v_in, 6));
+        for ctrl in [0x161u32, 0x162, 0x164, 0x168] {
+            out.extend_from_slice(&emit_vop2_dpp(vop2_op, v_out, v_out, v_out, ctrl));
+        }
+        out.extend_from_slice(&emit_permlanex16(v_tmp, v_out));
+        // v_<op> v_out, v_tmp, v_out
+        out.push((vop2_op << 25) | (v_out << 17) | (v_out << 9) | (256 + v_tmp));
+        // Cross-half combine via readlane 0 and 32
+        out.extend_from_slice(&emit_readlane(12, v_out, 0));
+        out.extend_from_slice(&emit_readlane(13, v_out, 32));
+        // v_mov_b32 v_tmp, s13
+        out.push(0x7E00_0200 | (v_tmp << 17) | 13);
+        // v_<op> v_out, s12, v_tmp
+        out.push((vop2_op << 25) | (v_out << 17) | (v_tmp << 9) | 12);
+    }
+
+    /// Decodes the element count of the address-space-3 (`lds`) `[N x i32]`
+    /// global array from the emitted DXIL bitcode.
+    fn lds_array_dwords(dxil: &[u8]) -> Option<u64> {
+        let mut array_lens: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+        let mut type_id: u64 = 0;
+        let mut lds_ty: Option<u64> = None;
+        super::dxil_records(dxil, |blk, rc, ops| match (blk, rc) {
+            (Some(17), 1 | 19) => {}
+            (Some(17), 11) => {
+                array_lens.insert(type_id, ops[0]);
+                type_id += 1;
+            }
+            (Some(17), _) => {
+                type_id += 1;
+            }
+            (Some(8), 7) => {
+                let space = ops[1] >> 2;
+                if space == 3 {
+                    lds_ty = Some(ops[0]);
+                }
+            }
+            _ => {}
+        });
+        lds_ty.and_then(|ty| array_lens.get(&ty).copied())
+    }
+
+    #[test]
+    fn wave64_exchange_batching_reduces_multi_output_section_barriers() {
+        let mut body = Vec::new();
+        // Seed 3 distinct inputs derived from thread ID v0
+        body.push((0x25 << 25) | (1 << 17) | 129); // v_add_nc_u32 v1, 1, v0
+        body.push((0x25 << 25) | (2 << 17) | 130); // v_add_nc_u32 v2, 2, v0
+        // s_or_saveexec_b64 s[6:7], -1 (SOP1 op 0x25, src=193)
+        body.push(0xBE80_0000 | (6 << 16) | (0x25 << 8) | 193);
+        // 3 independent whole-wave reductions in one section: AddU, Or, MaxU
+        emit_wave64_reduce_32(&mut body, 0x25, 0, 3, 7); // AddU -> v3
+        emit_wave64_reduce_32(&mut body, 0x1C, 1, 4, 7); // Or   -> v4
+        emit_wave64_reduce_32(&mut body, 0x14, 2, 5, 7); // MaxU -> v5
+        // s_mov_b64 exec, s[6:7] (SOP1 op 0x04, dst=126, src=6)
+        body.push(0xBE80_0000 | (126 << 16) | (0x04 << 8) | 6);
+        // Export all 3 outputs so all 3 are in `section_out`
+        body.extend_from_slice(&emit_buffer_store(3, 0));
+        body.extend_from_slice(&emit_buffer_store(4, 4));
+        body.extend_from_slice(&emit_buffer_store(5, 8));
+
+        // Normal LDS (0 blocks): 3 reductions share 1 batched exchange ->
+        // 1 (wave_base) + 2 (batched exchange) = 3 barriers (down from 7).
+        let batched = lower_wave64_batch_cs(&body, [64, 1, 1], 0);
+        assert_eq!(batched.wave_size, Some(32));
+        assert_eq!(
+            call_opcodes(&batched.dxil, "dx.op.barrier").len(),
+            3,
+            "3-output wave::Section must emit 1 wave_base + 2 batched barriers (down from 7)"
+        );
+        assert_eq!(call_opcodes(&batched.dxil, "dx.op.waveActiveOp.i32").len(), 2);
+        assert_eq!(call_opcodes(&batched.dxil, "dx.op.waveActiveBit.i32").len(), 1);
+        assert_eq!(lds_array_dwords(&batched.dxil), Some(7));
+
+        // Tight 32 KiB TGSM cap: 5 outputs with 16 waves (1024 threads) and
+        // 63 LDS blocks (8,064 dwords + 1 halves = 8,065 fixed) leaves 127
+        // dwords free; 32 dwords/slot => width shrinks from 5 to 3, emitting
+        // 1 (wave_base) + 4 (2 chunks: 3 + 2) = 5 barriers while total TGSM
+        // stays strictly within 8,192 dwords (8,064 + 96 + 1 = 8,161).
+        let mut five = Vec::new();
+        for r in 1..=4u32 {
+            five.push((0x25 << 25) | (r << 17) | (128 + r));
+        }
+        five.push(0xBE80_0000 | (6 << 16) | (0x25 << 8) | 193);
+        for k in 0..5u32 {
+            emit_wave64_reduce_32(&mut five, 0x25, k, 5 + k, 12);
+        }
+        five.push(0xBE80_0000 | (126 << 16) | (0x04 << 8) | 6);
+        for k in 0..5u32 {
+            five.extend_from_slice(&emit_buffer_store(5 + k, k * 4));
+        }
+        let capped = lower_wave64_batch_cs(&five, [1024, 1, 1], 63);
+        assert_eq!(
+            call_opcodes(&capped.dxil, "dx.op.barrier").len(),
+            5,
+            "tight 32 KiB TGSM cap must shrink width to 3 (2 chunks => 1 + 4 = 5 barriers)"
+        );
+        let capped_lds = lds_array_dwords(&capped.dxil).expect("emitted DXIL must have LDS global");
+        assert!(
+            capped_lds <= u64::from(super::COMPUTE_GROUP_DWORDS),
+            "total TGSM ({capped_lds} dwords) must not exceed 32 KiB cap ({})",
+            super::COMPUTE_GROUP_DWORDS
+        );
+        assert_eq!(capped_lds, 8_161);
+        assert!(matches!(
+            try_lower_wave64_batch_cs(&five, [1024, 1, 1], 64),
+            Err(crate::ShaderError::Unsupported { what: "compute group shared memory exceeds 32 KiB", .. })
+        ));
+
+        // Multi-chunk batching: 9 independent outputs exceed MAX_EXCHANGE_BATCH (8),
+        // splitting cleanly into 2 chunks (8 + 1) => 1 (wave_base) + 4 = 5 barriers
+        // (down from 19).
+        let mut wide = Vec::new();
+        for r in 1..=8u32 {
+            wide.push((0x25 << 25) | (r << 17) | (128 + r));
+        }
+        wide.push(0xBE80_0000 | (6 << 16) | (0x25 << 8) | 193);
+        for k in 0..9u32 {
+            emit_wave64_reduce_32(&mut wide, 0x25, k, 9 + k, 18);
+        }
+        wide.push(0xBE80_0000 | (126 << 16) | (0x04 << 8) | 6);
+        for k in 0..9u32 {
+            wide.extend_from_slice(&emit_buffer_store(9 + k, k * 4));
+        }
+        let chunked = lower_wave64_batch_cs(&wide, [64, 1, 1], 0);
+        assert_eq!(
+            call_opcodes(&chunked.dxil, "dx.op.barrier").len(),
+            5,
+            "9-output section (> MAX_EXCHANGE_BATCH=8) must emit 1 wave_base + 4 barriers (2 chunks)"
+        );
+    }
+
+    #[test]
+    fn wave64_exchange_batching_flushes_before_dependent_masked_reduction() {
+        let mut body = Vec::new();
+        // v1 = v0 + 1
+        body.push((0x25 << 25) | (1 << 17) | 129);
+        // s_or_saveexec_b64 s[6:7], -1
+        body.push(0xBE80_0000 | (6 << 16) | (0x25 << 8) | 193);
+        // First reduction: wave OR of v0 -> v3, then two escaping v_readlane_b32 into s[14:15]
+        emit_wave64_reduce_32(&mut body, 0x1C, 0, 3, 7);
+        body.extend_from_slice(&emit_readlane(14, 3, 0));
+        body.extend_from_slice(&emit_readlane(15, 3, 0));
+        // s_and_b64 s[16:17], s[6:7], s[14:15] (SOP2 op 0x0F)
+        body.push(0x8000_0000 | (0x0F << 23) | (16 << 16) | (14 << 8) | 6);
+        // Second reduction masked by s[16:17] (depends on s14/s15 via Atom::Opaque):
+        // v_cndmask_b32 v4, 0, v1, s[16:17]
+        body.extend_from_slice(&emit_vop3(0x101, 4, 128, 257, 16));
+        for ctrl in [0x161u32, 0x162, 0x164, 0x168] {
+            body.extend_from_slice(&emit_vop2_dpp(0x1C, 4, 4, 4, ctrl));
+        }
+        body.extend_from_slice(&emit_permlanex16(7, 4));
+        body.push((0x1C << 25) | (4 << 17) | (4 << 9) | (256 + 7));
+        body.extend_from_slice(&emit_readlane(12, 4, 0));
+        body.extend_from_slice(&emit_readlane(13, 4, 32));
+        body.push(0x7E00_0200 | (7 << 17) | 13);
+        body.push((0x1C << 25) | (4 << 17) | (7 << 9) | 12);
+        // s_mov_b64 exec, s[6:7]
+        body.push(0xBE80_0000 | (126 << 16) | (0x04 << 8) | 6);
+        // Export s14, s15 (so both scalar results escape the section) and v4.
+        body.push(0x7E00_0200 | (5 << 17) | 14); // v_mov_b32 v5, s14
+        body.push(0x7E00_0200 | (6 << 17) | 15); // v_mov_b32 v6, s15
+        body.extend_from_slice(&emit_buffer_store(5, 0));
+        body.extend_from_slice(&emit_buffer_store(6, 4));
+        body.extend_from_slice(&emit_buffer_store(4, 8));
+
+        let lowered = lower_wave64_batch_cs(&body, [64, 1, 1], 0);
+        assert_eq!(lowered.wave_size, Some(32));
+        // s14 & s15 batch in Round 1 (2 barriers), flushed before v4's mask
+        // evaluates Atom::Opaque(s14, s15), then v4 exchanges in Round 2 (2 barriers):
+        // 1 (wave_base) + 2 + 2 = 5 barriers.
+        assert_eq!(call_opcodes(&lowered.dxil, "dx.op.barrier").len(), 5);
+        assert_eq!(call_opcodes(&lowered.dxil, "dx.op.waveActiveBit.i32").len(), 2);
+    }
+
+    #[test]
+    fn wave64_exchange_batching_keeps_equal_barriers_in_divergent_multiwave_branches() {
+        // 128-thread group (2 console waves) taking different scalar branches:
+        // console wave 0 (lane 0's thread id < 64) enters branch A (one 2-output section),
+        // console wave 1 enters branch B (two 1-output sections).
+        // Batching must NOT shrink branch A to 2 barriers while branch B emits 4.
+        let mut branch_a = Vec::new();
+        branch_a.push(0xBE80_0000 | (6 << 16) | (0x25 << 8) | 193);
+        emit_wave64_reduce_32(&mut branch_a, 0x25, 0, 3, 7);
+        emit_wave64_reduce_32(&mut branch_a, 0x1C, 1, 4, 7);
+        branch_a.push(0xBE80_0000 | (126 << 16) | (0x04 << 8) | 6);
+
+        let mut branch_b = Vec::new();
+        branch_b.push(0xBE80_0000 | (6 << 16) | (0x25 << 8) | 193);
+        emit_wave64_reduce_32(&mut branch_b, 0x25, 0, 3, 7);
+        branch_b.push(0xBE80_0000 | (126 << 16) | (0x04 << 8) | 6);
+        branch_b.push(0xBE80_0000 | (6 << 16) | (0x25 << 8) | 193);
+        emit_wave64_reduce_32(&mut branch_b, 0x1C, 1, 4, 7);
+        branch_b.push(0xBE80_0000 | (126 << 16) | (0x04 << 8) | 6);
+
+        let mut body = Vec::new();
+        body.push((0x25 << 25) | (1 << 17) | 129); // v_add_nc_u32 v1, 1, v0
+        body.extend_from_slice(&emit_readlane(14, 0, 0)); // s14 = lane0's thread id (0 or 64)
+        // s_cmp_lt_u32 s14, 64 (SOPC op 0x0A, src0=14, src1=192 -> inline 64)
+        body.push(0xBF00_0000 | (0x0A << 16) | (192 << 8) | 14);
+        // s_cbranch_scc0 -> branch_b (skip branch_a + s_branch)
+        let skip_a = (branch_a.len() + 1) as u32;
+        body.push(0xBF84_0000 | (skip_a & 0xFFFF));
+        body.extend_from_slice(&branch_a);
+        // s_branch -> join (skip branch_b)
+        let skip_b = branch_b.len() as u32;
+        body.push(0xBF82_0000 | (skip_b & 0xFFFF));
+        body.extend_from_slice(&branch_b);
+        body.extend_from_slice(&emit_buffer_store(3, 0));
+        body.extend_from_slice(&emit_buffer_store(4, 4));
+
+        let lowered = lower_wave64_batch_cs(&body, [128, 1, 1], 0);
+        assert_eq!(lowered.wave_size, Some(32));
+        // 1 (wave_base) + 2 (initial readlane 0) + 4 (branch A, unbatched) + 4 (branch B, unbatched) = 11 barriers.
+        assert_eq!(
+            call_opcodes(&lowered.dxil, "dx.op.barrier").len(),
+            11,
+            "multi-wave divergent scalar branches must stay unbatched (4 == 4 barriers per branch)"
+        );
+        // No extra exchange width allocated (2 waves * 2 dwords + 1 halves = 5).
+        assert_eq!(lds_array_dwords(&lowered.dxil), Some(5));
+
+        // 64-thread groups also apply the same conservative branch/loop gate so
+        // divergent scalar phis across host halves cannot misalign barriers.
+        let lowered64 = lower_wave64_batch_cs(&body, [64, 1, 1], 0);
+        assert_eq!(lowered64.wave_size, Some(32));
+        assert_eq!(
+            call_opcodes(&lowered64.dxil, "dx.op.barrier").len(),
+            11,
+            "64-thread conditional branch arms must also stay unbatched (4 == 4 barriers)"
+        );
+        assert_eq!(lds_array_dwords(&lowered64.dxil), Some(3));
+    }
+
+    #[test]
+    fn wave64_exchange_batching_flushes_on_nested_high_dword_mask_dependency() {
+        let mut body = Vec::new();
+        body.push((0x25 << 25) | (1 << 17) | 129); // v_add_nc_u32 v1, 1, v0
+        // s_or_saveexec_b64 s[6:7], -1
+        body.push(0xBE80_0000 | (6 << 16) | (0x25 << 8) | 193);
+        // First reduction -> v3, read into escaping s14 and s15
+        emit_wave64_reduce_32(&mut body, 0x1C, 0, 3, 7);
+        body.extend_from_slice(&emit_readlane(14, 3, 0));
+        body.extend_from_slice(&emit_readlane(15, 3, 0));
+        // s_and_b64 s[16:17], s[6:7], s[14:15]
+        body.push(0x8000_0000 | (0x0F << 23) | (16 << 16) | (14 << 8) | 6);
+        // Overwrite s16 while retaining high dword s17 (forces nested mask_dword lookup on s17):
+        // s_mov_b32 s16, 0 (SOP1 op 0x03, dst=16, src=128)
+        body.push(0xBE80_0000 | (16 << 16) | (0x03 << 8) | 128);
+        // Derive a second mask s[18:19] from s[16:17] (Opaque(s16, s17) -> highs[s17] -> s[14:15])
+        // s_and_b64 s[18:19], s[6:7], s[16:17]
+        body.push(0x8000_0000 | (0x0F << 23) | (18 << 16) | (16 << 8) | 6);
+        // Second masked reduction using s[18:19]
+        body.extend_from_slice(&emit_vop3(0x101, 4, 128, 257, 18));
+        for ctrl in [0x161u32, 0x162, 0x164, 0x168] {
+            body.extend_from_slice(&emit_vop2_dpp(0x1C, 4, 4, 4, ctrl));
+        }
+        body.extend_from_slice(&emit_permlanex16(7, 4));
+        body.push((0x1C << 25) | (4 << 17) | (4 << 9) | (256 + 7));
+        body.extend_from_slice(&emit_readlane(12, 4, 0));
+        body.extend_from_slice(&emit_readlane(13, 4, 32));
+        body.push(0x7E00_0200 | (7 << 17) | 13);
+        body.push((0x1C << 25) | (4 << 17) | (7 << 9) | 12);
+        // s_mov_b64 exec, s[6:7]
+        body.push(0xBE80_0000 | (126 << 16) | (0x04 << 8) | 6);
+        body.push(0x7E00_0200 | (5 << 17) | 14);
+        body.push(0x7E00_0200 | (6 << 17) | 15);
+        body.push(0x7E00_0200 | (7 << 17) | 16);
+        body.extend_from_slice(&emit_buffer_store(5, 0));
+        body.extend_from_slice(&emit_buffer_store(6, 4));
+        body.extend_from_slice(&emit_buffer_store(4, 8));
+        body.extend_from_slice(&emit_buffer_store(7, 12));
+
+        let lowered = lower_wave64_batch_cs(&body, [64, 1, 1], 0);
+        assert_eq!(lowered.wave_size, Some(32));
+        assert_eq!(call_opcodes(&lowered.dxil, "dx.op.waveActiveBit.i32").len(), 2);
+    }
+
+    #[test]
+    fn wave64_exchange_batching_reduces_active_f64_sum_barriers() {
+        let mut body = Vec::new();
+        // v1 = v0 + 1 (high dword seed)
+        body.push((0x25 << 25) | (1 << 17) | 129);
+        // s_or_saveexec_b64 s[6:7], -1
+        body.push(0xBE80_0000 | (6 << 16) | (0x25 << 8) | 193);
+        // Mask active lanes for (v0, v1) -> (v2, v3)
+        body.extend_from_slice(&emit_vop3(0x101, 2, 128, 256, 6));
+        body.extend_from_slice(&emit_vop3(0x101, 3, 128, 257, 6));
+        // Butterfly over 16 lanes using v_mov_b32_dpp + v_add_f64 (VOP3 op 0x164)
+        for ctrl in [0x161u32, 0x162, 0x164, 0x168] {
+            body.extend_from_slice(&emit_vop1_dpp(0x01, 4, 2, ctrl));
+            body.extend_from_slice(&emit_vop1_dpp(0x01, 5, 3, ctrl));
+            body.extend_from_slice(&emit_vop3(0x164, 2, 256 + 2, 256 + 4, 0));
+        }
+        // Across 16-lane halves via v_permlanex16_b32 + v_add_f64
+        body.extend_from_slice(&emit_permlanex16(4, 2));
+        body.extend_from_slice(&emit_permlanex16(5, 3));
+        body.extend_from_slice(&emit_vop3(0x164, 2, 256 + 2, 256 + 4, 0));
+        // Across 32-lane halves via readlane 0 and 32 + v_add_f64
+        body.extend_from_slice(&emit_readlane(12, 2, 0));
+        body.extend_from_slice(&emit_readlane(13, 3, 0));
+        body.extend_from_slice(&emit_readlane(14, 2, 32));
+        body.extend_from_slice(&emit_readlane(15, 3, 32));
+        body.push(0x7E00_0200 | (4 << 17) | 14); // v_mov_b32 v4, s14
+        body.push(0x7E00_0200 | (5 << 17) | 15); // v_mov_b32 v5, s15
+        body.extend_from_slice(&emit_vop3(0x164, 2, 12, 256 + 4, 0));
+        // s_mov_b64 exec, s[6:7]
+        body.push(0xBE80_0000 | (126 << 16) | (0x04 << 8) | 6);
+        // Export both low (v2) and high (v3) dwords of the f64 sum
+        body.extend_from_slice(&emit_buffer_store(2, 0));
+        body.extend_from_slice(&emit_buffer_store(3, 4));
+
+        let lowered = lower_wave64_batch_cs(&body, [64, 1, 1], 0);
+        assert_eq!(lowered.wave_size, Some(32));
+        assert_eq!(
+            call_opcodes(&lowered.dxil, "dx.op.waveActiveOp.f64").len(),
+            1,
+            "deduplicated ActiveF64 pair should emit 1 waveActiveOp.f64"
+        );
+        assert_eq!(
+            call_opcodes(&lowered.dxil, "dx.op.barrier").len(),
+            3,
+            "f64 wave sum (both words) must emit 1 wave_base + 2 batched barriers (down from 9)"
         );
     }
 }
