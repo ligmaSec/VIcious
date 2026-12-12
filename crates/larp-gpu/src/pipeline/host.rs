@@ -535,6 +535,18 @@ impl Plan {
 }
 
 impl Stage {
+    fn dxil_bytes(&self) -> Option<Arc<[u8]>> {
+        use super::DxilVariant::*;
+        let variant = match (self.fallback, self.quad, self.constant) {
+            (true, true, _) => OriginalQuad,
+            (true, false, _) => Original,
+            (false, true, _) => Quad,
+            (false, false, true) => Constant,
+            _ => Plain,
+        };
+        self.shader.dxil_bytes(variant)
+    }
+
     pub(crate) fn translated(&self) -> &Translated {
         if self.fallback {
             return self
@@ -562,6 +574,7 @@ enum BuildOutcome {
     Refused,
     RootSignatureRefused,
     NoRoom,
+    MissingDxil,
 }
 
 // A stage runs its translation with constant buffers where `constant` is asked, its
@@ -763,7 +776,7 @@ impl HostPipeline {
         };
         match try_build(&stages, None) {
             Ok(pso) => Some(pso),
-            Err(BuildOutcome::PassedOver | BuildOutcome::NoRoom) => None,
+            Err(BuildOutcome::PassedOver | BuildOutcome::NoRoom | BuildOutcome::MissingDxil) => None,
             Err(first_err) => {
                 let any_replaced = stages
                     .iter()
@@ -811,7 +824,7 @@ impl HostPipeline {
                         }
                         None
                     }
-                    Err(BuildOutcome::PassedOver | BuildOutcome::Refused | BuildOutcome::NoRoom) => None,
+                    Err(BuildOutcome::PassedOver | BuildOutcome::Refused | BuildOutcome::NoRoom | BuildOutcome::MissingDxil) => None,
                 }
             }
         }
@@ -1052,14 +1065,20 @@ impl HostPipeline {
                 return Err(BuildOutcome::RootSignatureRefused);
             }
         };
+        // Own the exact variants selected above through all driver calls,
+        // including both rectangle attempts and cached-blob retries.
+        let Some(dxils) = bound.iter().map(Stage::dxil_bytes).collect::<Option<Vec<_>>>() else {
+            tracing::warn!(?shaders, "host pipeline: shader DXIL unavailable");
+            return Err(BuildOutcome::MissingDxil);
+        };
         let code = |i: usize| {
-            bound.get(i).map_or(D3D12_SHADER_BYTECODE::default(), |s| {
-                let t = s.translated();
-                D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
-                }
-            })
+            dxils.get(i).map_or(
+                D3D12_SHADER_BYTECODE::default(),
+                |bytes| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: bytes.as_ptr().cast(),
+                    BytecodeLength: bytes.len(),
+                },
+            )
         };
         if is_compute {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -1212,9 +1231,8 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = bound.get(1).map(Stage::translated);
-            let vs = &bound[0].translated().host.dxil;
-            match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            let vs = &dxils[0];
+            match larp_shader::emit::rect_list_gs(vs, dxils.get(1).map(AsRef::as_ref)) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }
@@ -1694,7 +1712,8 @@ mod replacement_fallback_tests {
 
     fn translated(stage: HwStage, dxil: Vec<u8>, user_data_count: u32, replaced: bool) -> Translated {
         Translated {
-            host: host_shader(stage, dxil, user_data_count),
+            host: host_shader(stage, Vec::new(), user_data_count),
+            dxil: std::sync::Mutex::new(super::super::DxilSlot::Pinned(dxil.into())),
             used: Vec::new(),
             stores: false,
             stores_by_address: false,
@@ -1715,11 +1734,11 @@ mod replacement_fallback_tests {
             Some(translated(HwStage::Vs, fallback_dxil.clone(), 0, false)),
         );
         assert_eq!(
-            super::super::quad_mask_source(&vertex, false).unwrap().host.dxil,
+            super::super::quad_mask_source(&vertex, false).unwrap().as_ref(),
             replaced_dxil
         );
         assert_eq!(
-            super::super::quad_mask_source(&vertex, true).unwrap().host.dxil,
+            super::super::quad_mask_source(&vertex, true).unwrap().as_ref(),
             fallback_dxil
         );
         assert!(!should_retry_without_replacement(false, true));
@@ -1791,7 +1810,7 @@ mod replacement_fallback_tests {
         let fallback_blob = super::super::blobs::take_last_name().expect("fallback blob name");
 
         assert!(!fallback_pso.stages[1].translated().replaced);
-        assert_eq!(fallback_pso.stages[1].translated().host.dxil, ps_original);
+        assert_eq!(fallback_pso.stages[1].dxil_bytes().unwrap().as_ref(), ps_original);
         assert_eq!(fallback_pso.stages[1].user_data, Some((0, 4)));
         assert!(!fallback_pso.stages[1].heap_structures);
         let cached_fallback = ps.translate_unreplaced(false).expect("fallback translation cached on Shader");

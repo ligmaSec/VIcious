@@ -1129,6 +1129,7 @@ pub fn wait_until_all_made() {
     // on the blobs writer thread that publishes the world-reached marker only
     // after the save succeeds (no synchronous disk I/O on the title thread).
     super::blobs::mark_world_reached();
+    super::shed_dxil_async();
     tracing::info!(
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
@@ -1188,6 +1189,7 @@ fn progress() {
                         kept_drawn_before = KEPT_DRAWN.load(Ordering::Relaxed),
                         "pipelines: every queued one is made, the title gets its input"
                     );
+                    super::shed_dxil_async();
                 }
                 if !HOLD.load(Ordering::Relaxed) {
                     batch_from = FINISHED.load(Ordering::Relaxed);
@@ -1549,6 +1551,9 @@ static PEAK: AtomicU64 = AtomicU64::new(0);
 fn say_drained() {
     use super::blobs::{LOADED, MADE};
     if PEAK.swap(0, Ordering::Relaxed) >= 10 {
+        if !HOLD.load(Ordering::Acquire) {
+            super::shed_dxil_async();
+        }
         tracing::debug!(
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
