@@ -437,7 +437,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     };
     let [output_there, output_back] = crate::barriers::around(output, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_COPY_SOURCE);
     let [copy_there, copy_back] = crate::barriers::around(&copy, FIRST, LAYOUT_COMMON, ACCESS_COPY_DEST);
-    crate::cardzones::own(list, "layer: NIS sharpening of DLSS's picture");
+    crate::cardzones::own(list, "layer: NIS sharpening after upscaling");
     #[cfg(feature = "diagnostics")]
     list.note_op(|| "NIS sharpening (ours): DLSS's output copied, sharpened back into it".to_owned());
     let l = &list.list;

@@ -93,6 +93,7 @@ static RESET_REQUEST: AtomicUsize = AtomicUsize::new(0);
 /// The title's render thread tells its frames' begins
 /// ([`render_frame_begins`]); without them the request is not raised.
 static RENDER_THREAD: AtomicBool = AtomicBool::new(false);
+static AFTER_RESET: AtomicBool = AtomicBool::new(false);
 
 /// Why neither DLSS nor FSR answers in this run, where neither can.
 static NOT_USED: OnceLock<String> = OnceLock::new();
@@ -241,6 +242,9 @@ fn taken() -> u64 {
 /// first test (module comment), and at every frame until the reset has
 /// taken it.
 pub fn render_frame_begins() {
+    if AFTER_RESET.load(Relaxed) && AFTER_RESET.swap(false, Relaxed) {
+        crate::hostmem::upscaler_event("first render frame after reset");
+    }
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
     if request != 0 && taken != NOT_TAKEN && taken != asked_for() {
@@ -295,6 +299,10 @@ pub(crate) fn on() -> bool {
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
+    if crate::hostmem::vram_log() {
+        crate::hostmem::upscaler_event("reset sizes");
+        AFTER_RESET.store(true, Relaxed);
+    }
     crate::slotfree::frame_reset();
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
@@ -975,6 +983,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         once_unknown("create", header_type(desc));
         return FFX_UNKNOWN_DESCTYPE;
     }
+    crate::hostmem::upscaler_event("before context creation");
     let mut upscaler = match upscaler_of(taken()) {
         OWN => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
         u => u,
@@ -1036,6 +1045,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
     );
     // SAFETY: the title's slot for the context.
     unsafe { context.write(Box::into_raw(Box::new(ctx)).cast()) };
+    crate::hostmem::upscaler_event("after context creation");
     code
 }
 
@@ -1049,10 +1059,14 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
     if ctx.is_null() {
         return FFX_PARAMETER;
     }
+    // The logical context can release its share while submitted lists
+    // still own SDK resources. These samples do not imply GPU retirement.
+    crate::hostmem::upscaler_event("before context drop");
     // SAFETY: made by `create_context`; the title destroys it once.
     drop(unsafe { Box::from_raw(ctx.cast::<Context>()) });
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
+    crate::hostmem::upscaler_event("after context drop");
     tracing::debug!("upscaler: the title destroyed its FidelityFX context");
     FFX_OK
 }
@@ -1504,9 +1518,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_f32(c"DLSS.Pre.Exposure", if pre_exposure == 0.0 { 1.0 } else { pre_exposure });
             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
             map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
+            crate::cardzones::own(list, "layer: DLSS upscaling");
             // SAFETY: an open host list, a live feature and its map.
             unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
         };
+        crate::cardzones::own(list, "layer: after upscaling");
         // NGX left the list in a state of its own.
         state.after_foreign(list);
         // The list's run needs the feature: released only after it.

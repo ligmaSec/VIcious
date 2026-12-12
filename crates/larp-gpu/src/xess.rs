@@ -861,6 +861,7 @@ pub(crate) fn dispatch(ctx: &Context, ffx_flags: u32, inputs: &Inputs, title_lis
         }
         let scales = scales(inputs);
         let (on, params, recording) = (feature.clone(), Sent(params), Sent(list.list.as_raw()));
+        crate::cardzones::own(list, "layer: XeSS upscaling");
         let result = call(move || {
             let Some(api) = api() else { return Err("the runtime is not loaded".to_owned()) };
             let [sx, sy, multiplier] = scales;
@@ -889,6 +890,7 @@ pub(crate) fn dispatch(ctx: &Context, ffx_flags: u32, inputs: &Inputs, title_lis
             Ok(unsafe { (api.execute)(on.handle.0, recording.get(), &params.get()) })
         })
         .and_then(|r| r);
+        crate::cardzones::own(list, "layer: after upscaling");
         // XeSS left its own heaps, root signature and pipeline on the list.
         state.after_foreign(list);
         // The list's run needs the context: destroyed only after it.

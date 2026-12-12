@@ -195,7 +195,8 @@ layer performance panel at startup. F9 toggles it while playing.
 
 `LARP_VRAM_LOG` (alias `vram_log`) accepts a boolean and logs the card's
 memory to the play log: a `vram:` line of `key=value` figures every 10 seconds
-and the layer's memory by pool every 30 (`docs/OPTIONS.md`). For following VRAM
+and the layer's memory by pool every 30 (`docs/OPTIONS.md`). The `upscaler memory`
+lines also sample local and shared usage and submissions around renderer resets. For following VRAM
 growth over a long session; `grep 'vram:' logs/play-*.log` gives the samples.
 
 Any `LARP_*` variable in the environment reaches the title unless the same

@@ -410,9 +410,29 @@ const VRAM_EVERY: Duration = Duration::from_secs(10);
 
 /// Whether `LARP_VRAM_LOG` asks for the account's lines at INFO (set and not
 /// `0`): read once.
-fn vram_log() -> bool {
+pub(crate) fn vram_log() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_VRAM_LOG").is_ok_and(|v| !matches!(v.trim(), "" | "0")))
+}
+
+/// Samples at the render-size reset and logical context boundaries. Read
+/// the adapter counters only. No queue waits or pool locks from callbacks.
+pub(crate) fn upscaler_event(event: &'static str) {
+    if !vram_log() {
+        return;
+    }
+    let Some([own, shared]) = crate::host::host().and_then(|host| host.video_memory_groups()) else { return };
+    let (started, finished) = crate::host::submissions();
+    tracing::info!(
+        event,
+        frame = crate::frame::current(),
+        started,
+        finished,
+        card_used = own[1] >> 20,
+        card_budget = own[0] >> 20,
+        shared_used = shared[1] >> 20,
+        "upscaler memory (MiB)"
+    );
 }
 
 /// When [`vram_line`] was last written, in milliseconds from [`START`].

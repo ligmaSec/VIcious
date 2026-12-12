@@ -693,9 +693,11 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             // The runtime makes its pipelines at the first dispatch: the
             // watchdog is fed.
             let _fed = crate::pipeline::Feeding::new();
+            crate::cardzones::own(list, "layer: FSR upscaling");
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
             result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
+            crate::cardzones::own(list, "layer: after upscaling");
         } else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
