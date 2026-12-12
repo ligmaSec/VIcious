@@ -391,6 +391,9 @@ struct Record {
     shown_hashes: Option<Arc<Hashes>>,
     /// The first level of the last change opened.
     target: u32,
+    /// A failed upload broke the chain of levels successive changes assume.
+    /// Only publish complete replacements on this handle from then on.
+    require_whole: bool,
     /// Changes not complete, oldest first.
     changes: VecDeque<Change>,
     next_change: u64,
@@ -628,6 +631,7 @@ pub fn hand_out(range: &Range) -> u64 {
         shown_whole: false,
         shown_hashes: None,
         target: range.first,
+        require_whole: false,
         changes: VecDeque::new(),
         next_change: 0,
         cpu_slices: BTreeMap::new(),
@@ -1121,6 +1125,12 @@ pub fn landed(into: Destination, ok: bool) {
             r.cpu_image = cpu_image_of(r, &shape);
         }
         let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
+        // A successful storage read can still leave a hole if the host
+        // couldn't stage it. Keep the last complete texture visible.
+        if d.upload_failed {
+            c.hosted = None;
+            r.require_whole = true;
+        }
         c.done.extend(d.done);
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
         c.open -= 1;
@@ -1134,6 +1144,8 @@ const PLACEMENT: u64 = 512;
 /// What a buffer's detiling made.
 struct Detiled {
     upload: Option<Op>,
+    /// Distinct from a read that contains no whole pieces to upload.
+    upload_failed: bool,
     /// The upload memory's mapping, from the start of its buffer (the
     /// footprints' offsets are from there): null with no upload.
     base: *const u8,
@@ -1276,6 +1288,7 @@ fn detile(
     let _zone = larp_tracy::zone!("mips: detile a read");
     let mut d = Detiled {
         upload: None,
+        upload_failed: false,
         base: std::ptr::null(),
         done: Vec::new(),
         misplaced: false,
@@ -1336,6 +1349,7 @@ fn detile(
     }
     let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
         add(NO_UPLOAD, 1);
+        d.upload_failed = true;
         return d;
     };
     let mut copies = Vec::with_capacity(parts.len());
@@ -1419,6 +1433,11 @@ fn advance(store: &mut Store, handle: u64, r: &mut Record) {
         let Some(c) = r.changes.pop_front() else { break };
         complete(store, handle, r, c);
     }
+    if r.require_whole && r.changes.is_empty() {
+        // A retry must bring everything missing from the actual texture,
+        // even if an earlier request for those levels was already issued.
+        r.target = r.shown.as_ref().map_or_else(|| levels_of(r), |s| s.0);
+    }
 }
 
 /// The change `c` of `handle` is complete: the levels it keeps are copied on
@@ -1447,6 +1466,14 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     }
     let layout = shape.layout();
     let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
+    // A queued growth may have been issued against the target of a
+    // failed upload. Even an aligned allocation covering those
+    // subresources can't supply levels that were never populated.
+    if r.require_whole && c.new.1 < layout.desc.mips
+        && r.shown.as_ref().is_none_or(|(first, _, _)| *first > c.new.1)
+    {
+        return;
+    }
     let missing = (c.new.0..c.new.1.min(layout.desc.mips))
         .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
         .filter(|p| !c.done.contains(p))
@@ -1494,6 +1521,9 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                     whole = false;
                     premise(PLACE, || format!("handle {handle:#x}: {lacking} pieces of the levels it keeps are not in its texture"));
                 }
+                if r.require_whole && !whole {
+                    return;
+                }
                 add(CARD_COPIES, subresources.len() as u64);
                 add(CARD_BYTES, bytes);
                 if !subresources.is_empty() {
@@ -1507,6 +1537,9 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                 });
             }
         }
+    }
+    if r.require_whole && !whole {
+        return;
     }
     exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));
@@ -1912,10 +1945,10 @@ thread_local! {
 /// that texture from now on, and its level set never changes. The texture
 /// rests in the shader-read and copy-source states
 /// (`crate::texevents::Hosted::for_loaded`). Its range is noted for this
-/// thread's place ([`placed_pages`]). Never 0.
-pub fn hand_out_loaded(l: &Loaded) -> u64 {
+/// thread's place ([`placed_pages`]). If staging fails, return `None` so
+/// the caller uses the original memory for both resource and CPU access.
+pub fn hand_out_loaded(l: &Loaded) -> Option<u64> {
     let _zone = larp_tracy::zone!("mips: a loaded texture handed out");
-    add(LOADED_HANDED, 1);
     let key = crate::resource::placed_desc_key(&l.desc);
     let shape = crate::texevents::handle_shape(&key, 0);
     let hosted = shape.as_deref().and_then(Hosted::for_loaded);
@@ -1947,6 +1980,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         shown_whole: false,
         shown_hashes: None,
         target: 0,
+        require_whole: false,
         changes: VecDeque::new(),
         next_change: 0,
         cpu_slices: BTreeMap::new(),
@@ -1961,7 +1995,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             let layout = shape.layout();
             let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
             let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
-            if d.misplaced || missing > 0 {
+            if !d.upload_failed && (d.misplaced || missing > 0) {
                 premise(PLACE, || {
                     format!(
                         "loaded texture {texture:#x}: {missing} of its (level, slice) pieces are not in its {:#x} bytes \
@@ -1970,11 +2004,11 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                     )
                 });
             }
-            if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
-                && let Some(loading) = record.loaded.as_mut()
-            {
-                loading.unsent = Some(Unsent { buffer: buffer.clone(), base: d.base, copies: copies.clone() });
-            }
+            // An empty GPU handle would make object_asked refuse creation.
+            // Keep the original address and pages available instead.
+            let Some(Op::Upload { buffer, copies, .. }) = &d.upload else { return None };
+            let loading = record.loaded.as_mut()?;
+            loading.unsent = Some(Unsent { buffer: buffer.clone(), base: d.base, copies: copies.clone() });
             ops.extend(d.upload);
             ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
             record.shown = Some((0, shape.clone(), hosted.clone()));
@@ -1986,6 +2020,8 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             )
         }),
     }
+    // Only give up the original pages once we hold a copy of the bytes.
+    let uploaded = record.shown.is_some();
     let handle = with_mips(|m| {
         let handle = insert(m, record);
         if handle == HANDLE {
@@ -2003,10 +2039,14 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         }
         handle
     });
-    if handle != HANDLE {
+    if handle == HANDLE {
+        return None;
+    }
+    add(LOADED_HANDED, 1);
+    if uploaded {
         NOTES.with(|n| n.borrow_mut().push((handle, l.memory, l.size as usize)));
     }
-    handle
+    Some(handle)
 }
 
 /// Whether `handle` is a loaded handle that lives.
@@ -2831,6 +2871,92 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an isolated D3D12 host for mip textures"]
+    fn failed_upload_keeps_the_old_levels_and_allows_a_complete_retry() {
+        let desc = [3, 0, 0, 0, 256, 0, 256, (9 << 16) | 1, 28, 1, 0, 0, 0, 0];
+        let size = 1 << 20;
+        let handle = hand_out(&Range {
+            kind: Kind::Whole, texinfo: 0x1000, class: 0, first: 4, size, desc,
+            cpu_read: false, shifted: false, content: None,
+        });
+        let read = |fail| {
+            let into = destination(read_into(handle, 0, size) as usize, size as usize);
+            issued(handle);
+            crate::texevents::FAIL_NEXT_UPLOAD.set(fail);
+            landed(into, true);
+            assert!(!crate::texevents::FAIL_NEXT_UPLOAD.get());
+            assert!(!reads_pending(handle));
+            take()
+        };
+        // A failed first load shows nothing. A full retry can create it.
+        assert!(read(true).is_empty());
+        with_mips(|m| {
+            let r = mip_record(m, handle).unwrap();
+            assert!(r.shown.is_none());
+            assert_eq!(r.target, 9);
+        });
+        set_levels(handle, 4);
+        assert!(read(false).iter().any(|op| matches!(op, Op::Shows { .. })));
+        let old = with_mips(|m| mip_record(m, handle).unwrap().shown.as_ref().unwrap().2.clone());
+        set_levels(handle, 0);
+        assert!(read(true).is_empty());
+        with_mips(|m| {
+            let r = mip_record(m, handle).unwrap();
+            assert!(Arc::ptr_eq(&r.shown.as_ref().unwrap().2, &old));
+            assert_eq!(r.target, 4);
+        });
+        // A second read can fail after a first copy is already queued.
+        // That copy can finish, but the incomplete change must not show.
+        set_levels(handle, 0);
+        let shape = with_mips(|m| mip_record(m, handle).unwrap().changes[0].shape.clone().unwrap());
+        let [one, two] = [0, 1].map(|level| {
+            let (start, end) = place(shape.layout(), level, 0);
+            let len = end - start;
+            destination(read_into(handle, start, len) as usize, len as usize)
+        });
+        issued(handle);
+        landed(one, true);
+        assert!(reads_pending(handle));
+        crate::texevents::FAIL_NEXT_UPLOAD.set(true);
+        landed(two, true);
+        assert!(!crate::texevents::FAIL_NEXT_UPLOAD.get());
+        assert!(!reads_pending(handle));
+        assert!(matches!(take().as_slice(), [Op::Upload { .. }]));
+        with_mips(|m| {
+            let r = mip_record(m, handle).unwrap();
+            assert!(Arc::ptr_eq(&r.shown.as_ref().unwrap().2, &old));
+            assert_eq!(r.target, 4);
+        });
+        set_levels(handle, 0);
+        assert!(read(false).iter().any(|op| matches!(op, Op::Shows { .. })));
+        with_mips(|m| {
+            let r = mip_record(m, handle).unwrap();
+            assert_eq!(r.shown.as_ref().unwrap().0, 0);
+            assert!(r.shown_whole);
+        });
+        release(handle);
+
+        let bytes = vec![0x5au8; size as usize];
+        let memory = bytes.as_ptr() as usize;
+        let loaded = Loaded { texture: 0x2000, desc, memory, size, row_prefix_len: 0 };
+        crate::texevents::FAIL_NEXT_UPLOAD.set(true);
+        let placement = hand_out_loaded(&loaded).unwrap_or(memory as u64);
+        assert!(!crate::texevents::FAIL_NEXT_UPLOAD.get());
+        assert_eq!(placement, memory as u64);
+        assert!(!is_handle(placement) && !is_loaded(placement));
+        assert!(take().is_empty());
+        assert!(NOTES.with(|n| n.borrow().iter().all(|&(_, at, _)| at != memory)));
+        // A later placement can upload from the retained bytes. Check
+        // both consumers that would reject a handle without an image.
+        let loaded = hand_out_loaded(&loaded).unwrap();
+        assert!(level_image(loaded, 0).is_some());
+        assert!(matches!(object_asked(loaded, &desc, 0), AtHandle::Loaded(..)));
+        field_names(loaded, false);
+        object_gone(loaded);
+        let _ = take();
+    }
 
     #[test]
     fn reset_trim_preserves_the_cache_when_the_new_targets_fit() {

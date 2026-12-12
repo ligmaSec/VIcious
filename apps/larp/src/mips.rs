@@ -1685,13 +1685,15 @@ extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
             let mut desc = Block::<56>::new();
             t.d3d_desc(&mut desc, tex + 0x38, bind);
             let (rows, words) = row_dimensions(get::<u16>(tex + 0x38));
-            Some(layer::hand_out_loaded(&layer::Loaded {
+            // If staging failed, keep the original address for resource
+            // creation and CPU reads. Its pages stay with the placement.
+            layer::hand_out_loaded(&layer::Loaded {
                 texture: tex,
                 desc: std::array::from_fn(|i| desc.get32(4 * i)),
                 memory: memory as usize,
                 size: u64::from(size),
                 row_prefix_len: (rows * words * 4) as usize,
-            }))
+            })
         };
         // placement {0, 0, memory, count * stride}, dword +32 and byte +36 0.
         let mut placement = Block::<48>::new();
@@ -2728,7 +2730,7 @@ mod row_tests {
             memory: placement.as_ptr() as usize,
             size: placement.len() as u64,
             row_prefix_len: len,
-        });
+        }).expect("CPU row handle");
         layer::field_names(handle, true);
         placement.fill(0);
         assert!(layer::memory_start(handle, len).is_none());
@@ -2750,7 +2752,7 @@ mod row_tests {
             memory: bytes.as_ptr() as usize,
             size: bytes.len() as u64,
             row_prefix_len: 32,
-        });
+        }).expect("CPU row handle");
         layer::field_names(handle, true);
         let recovered = rows_memory(handle, 32);
         layer::field_names(handle, false);

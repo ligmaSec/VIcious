@@ -2208,6 +2208,13 @@ impl HostHeap {
             if event {
                 match crate::texevents::hold(handle, key, &view, for_draw) {
                     crate::texevents::Hold::Keep => {
+                        // A pending replacement can normally keep the previous
+                        // view. If that first upload was refused, hold a null
+                        // slot until the replacement's own copy is safe.
+                        if again && by == By::Drain && crate::texevents::forget_refused(handle) {
+                            self.unmake(&mut made, index);
+                            return Some(view);
+                        }
                         // Made again and kept: the slot shows what it was
                         // made of from this record, which names another
                         // texture now; the making that ends the hold makes

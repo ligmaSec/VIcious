@@ -7548,6 +7548,9 @@ impl Host {
         for handle in drained.mirrors {
             crate::descriptor::mirror_now(handle);
         }
+        for handle in drained.remakes {
+            crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
+        }
     }
 
     /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):
