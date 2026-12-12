@@ -139,7 +139,7 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 
 ## 4. In-Game `F10` Menu & `settings.ini`
 
-`F10` (or **View+Menu** on a controller) opens the 6-page settings menu (**Picture**, **Controls**, **Keys**, **DLC**, **Untested**, **Restart/Quit**) and writes changes immediately to `settings.ini`. Bound `LARP_*` environment variables override `settings.ini` and display as `"environment"` in the menu.
+`F10` (or **View+Menu** on a controller) opens the 7-page settings menu (**Picture**, **Controls**, **Keys**, **DLC**, **Untested**, **HUD**, **Restart/Quit**) and writes changes immediately to `settings.ini`. Bound `LARP_*` environment variables override `settings.ini` and display as `"environment"` in the menu.
 
 | Page | `settings.ini` Key | Choices / Default | Effect Timing | Env Override (short env alias / `ini:` key) |
 |---|---|---|---|---|
@@ -162,6 +162,10 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 | **Picture** | `vignette` | `on` (default, mask `0`), `off` (`3`), `scene off` (`1`), `final off` (`2`). The mask selects effects to remove. Requires the matching final composite replacement shader. | Live | `LARP_VIGNETTE` |
 | **Picture** | `scaling_mode`, `motion_blur`, `motion_blur_limit`, `motion_blur_scale`, `gamma`, `sync_interval` | Title graphics fields (see `settings.ini` comments) | Live / Reset | — |
 | **Picture** | `speaker_gain` | `0 dB`–`24 dB` (default `10 dB`, DualSense USB speaker) | Live | `LARP_SPEAKER_GAIN_DB` (env: `SPEAKER_GAIN_DB`) |
+| **HUD** | `hud_mode` | `off` (default), `compact`, `standard`, `full`. Selects the current and startup mode. | Live | `LARP_PERF_OVERLAY` |
+| **HUD** | `hud_layout` | `split` (default), `slim`, `pacing`, `threads`, `ribbon` in Full mode | Live | — |
+| **HUD** | `hud_scale` | `50%` through `200%` in steps of 12.5 percentage points, default `100%`. Shrinks to fit. | Live | `LARP_PERF_OVERLAY_SCALE` |
+| **HUD** | `hud_transparency` | `0%`, `5%`, `10%` (default), `15%`, `20%`, `25%`, `30%`, `40%`, `50%`. Only the background fades. | Live | — |
 | **Controls** | `input_method` | `auto` (default), `controller` (keyboard and mouse ignored, cursor left free), `mouse and keyboard` (controllers ignored; no rumble, DualSense trigger effects or haptics); the F10 menu, F9 and Alt+Enter work with any | Live | `LARP_INPUT_METHOD` (env: `INPUT_METHOD`; `auto`, `controller`, `keyboard`) |
 | **Controls** | `mouse_sensitivity` | `0.0005`–`0.008` rad/count (default `0.0015`) | Live | `LARP_MOUSE_SENS` (env: `MOUSE_SENS`) |
 | **Controls** | `mouse_invert_y` | `off`, `on` | Live | `LARP_MOUSE_INVERT_Y` (env: `MOUSE_INVERT_Y`) |
@@ -176,6 +180,14 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 **One GPU maker's features.** DLSS upscaling, DLSS frame generation and Reflex need an NVIDIA card; on any other card they are not in the F10 menu at all (XeSS, FSR and ANR run on any card and are always listed). The card is the adapter the game's device was made on, by its PCI vendor ID (not by which driver DLLs are in the prefix). A value for such a feature in `settings.ini` (or its `LARP_*` variable) is not used on another maker's card: the option goes to its default for that run, with one `settings` line in the log, and the file keeps the value. `LARP_SHOW_ALL_VENDOR_FEATURES=1` (env/ini: `SHOW_ALL_VENDOR_FEATURES` / `show_all_vendor_features`) lists and uses every maker's features on any card.
 
 ---
+
+### Performance HUD
+
+The **HUD** tab saves these four options in `[hud]`. Tap **F9** to cycle Off → Compact → Standard → Full for this session. Hold **F9** and use **+** or **−** to change the scale temporarily. In Compact, use **F9 + arrows** to align the bar along the top or bottom edge. In Standard and Full the arrows move the card between corners. The bar keeps its position. Set transparency to **0%** to use an opaque copy. An unavailable blend pipeline also uses the opaque copy.
+
+The main graph covers six seconds of rendered frame intervals. Each interval contributes once to P50, P95, P99 and maximum. The dashed line marks 16.7 ms. The lows use a separate 60-second history. Pacing shows the gaps between successful local Present returns and time spent in Present. With local frame generation it also reports pacer wake delays, late frames and drops. Paired bars show the shortest and longest gaps per time bin. This measures host timing. Display scanout and proxy-generated output intervals are unavailable. A tilde marks an estimated output rate or GPU time.
+
+Game, Render and Submit show each sampled thread's CPU time per rendered frame. Their work can overlap. Threads also shows system activity on up to 32 logical CPUs. Missing samples appear as dashes. On Wine the HUD reads available Linux hardware counters once a second while visible. CPU MHz averages available logical CPU clocks. The first percentage for each device is utilization. Watts require a readable power or package energy counter. A percentage after watts uses the reported power limit. Missing readings are omitted.
 
 ## 5. Runtime `LARP_*` Environment Variables
 
@@ -201,7 +213,8 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 | Variable | Default | Purpose |
 |---|---|---|
 | `LARP_BOOT_SCREEN` | auto (on with `-skipToIIS`, off with `INTRO=1`) | Full-screen OLED Event Horizon boot/pipeline-progress screen (`1` forces on, `0` disables and shows the compact top progress bar). |
-| `LARP_PERF_OVERLAY` (ini: `perf_overlay`) | `0` | Set `1` to display the `F9` performance panel immediately at startup. |
+| `LARP_PERF_OVERLAY` (ini: `perf_overlay`) | `0` | Accepts `0`, `1` (compact), `compact`, `standard` or `full`. Overrides the HUD startup preference. |
+| `LARP_PERF_OVERLAY_SCALE` | `1` | Scale multiplier or percentage, such as `1.25` or `125%`. |
 | `LARP_PERF_LOWS` (ini: `LARP_PERF_LOWS`) | `1` | Set `0` to hide the `F9` panel's 1% low, 0.1% low and longest rows. |
 | `LARP_HDR_UI_WHITE` (env: `HDR_UI_WHITE`) | paper white | Brightness of SDR UI planes and layer overlays in nits (`80`–`1000`, HDR10 only; no `F10` row). |
 | `LARP_DLSS_PATH` (env/ini: `DLSS_PATH` / `dlss_path`) | `bin/dlss` | Folder containing `nvngx_dlss.dll`. |

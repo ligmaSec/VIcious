@@ -89,6 +89,11 @@ pub enum Target {
     /// Camera field-of-view multiplier (0.5 to 2.0, applied on top of the
     /// title's calculated vertical FOV, clamped to the title's 1..130 deg).
     FovScale,
+    /// Presentation-only HUD preferences. No title fields or device reset.
+    HudMode,
+    HudLayout,
+    HudScale,
+    HudTransparency,
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s (`size(0, 0)` stands for `auto`, resolved at startup).
@@ -128,6 +133,10 @@ impl Target {
             Target::Prompts => Some("auto"),
             // `default` follows the launcher's `licenses`/`owned_durables`.
             Target::DlcUltimateEdition | Target::DlcViceCityPack => Some("launcher"),
+            Target::HudMode => Some("off"),
+            Target::HudLayout => Some("split"),
+            Target::HudScale => Some("100%"),
+            Target::HudTransparency => Some("10%"),
             Target::FovScale => Some("1"),
             Target::Vignette => Some("on"),
         }
@@ -161,7 +170,7 @@ impl Target {
     /// `settings.ini` takes that name for `default`, so it is not listed
     /// twice.
     pub const fn default_is_a_mode(self) -> bool {
-        matches!(self, Target::InputMethod)
+        matches!(self, Target::InputMethod | Target::HudMode | Target::HudLayout)
     }
 
     /// Whether it sets fields of the title's settings block (else it is one
@@ -191,6 +200,7 @@ impl Target {
             | Target::Prompts
             | Target::DlcUltimateEdition
             | Target::DlcViceCityPack
+            | Target::HudMode | Target::HudLayout | Target::HudScale | Target::HudTransparency
             | Target::FovScale
             | Target::Vignette => false,
         }
@@ -333,6 +343,8 @@ pub enum Page {
     Dlc,
     /// Fields the title reads whose effect on this host is not known.
     Untested,
+    /// Performance overlay settings.
+    Hud,
 }
 
 /// One value offered: its text in the file and the menu, and the number
@@ -793,6 +805,66 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LARP_SPEAKER_GAIN_DB"),
+    },
+    Setting {
+        key: "hud_mode",
+        page: Page::Hud,
+        label: "Startup HUD",
+        about: "Show this mode now and at startup. F9 cycles off, compact, standard and full without changing this preference.",
+        target: Target::HudMode,
+        choices: &[
+            c("compact", 1.0), c("standard", 2.0), c("full", 3.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_PERF_OVERLAY"),
+    },
+    Setting {
+        key: "hud_layout",
+        page: Page::Hud,
+        label: "Full HUD layout",
+        about: "Split shows timing and memory. Slim saves space. Pacing compares render and Present. Threads separates CPU roles. Ribbon spans the edge.",
+        target: Target::HudLayout,
+        choices: &[
+            c("slim", 1.0), c("pacing", 2.0), c("threads", 3.0), c("ribbon", 4.0),
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hud_scale",
+        page: Page::Hud,
+        label: "HUD scale",
+        about: "Scale the bar and performance panel together. F9 with +/- temporarily adjusts this. The overlay still shrinks to fit.",
+        target: Target::HudScale,
+        choices: &[
+            c("50%", 4.0),
+            c("62.5%", 5.0),
+            c("75%", 6.0),
+            c("87.5%", 7.0),
+            c("100%", 8.0),
+            c("112.5%", 9.0),
+            c("125%", 10.0),
+            c("137.5%", 11.0),
+            c("150%", 12.0),
+            c("162.5%", 13.0),
+            c("175%", 14.0),
+            c("187.5%", 15.0),
+            c("200%", 16.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_PERF_OVERLAY_SCALE"),
+    },
+    Setting {
+        key: "hud_transparency",
+        page: Page::Hud,
+        label: "HUD transparency",
+        about: "Fade the HUD background only. At 0% it is opaque. Text and graph highlights remain solid.",
+        target: Target::HudTransparency,
+        choices: &[
+            c("0%", 0.0), c("5%", 5.0), c("10%", 10.0), c("15%", 15.0), c("20%", 20.0), c("25%", 25.0), c("30%", 30.0), c("40%", 40.0), c("50%", 50.0),
+        ],
+        when: When::Now,
+        env: None,
     },
     Setting {
         key: "input_method",

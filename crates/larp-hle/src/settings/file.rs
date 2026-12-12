@@ -36,6 +36,7 @@ pub(super) fn section(page: Page) -> &'static str {
         Page::Bindings => "bindings",
         Page::Dlc => "dlc",
         Page::Untested => "untested",
+        Page::Hud => "hud",
     }
 }
 
@@ -168,12 +169,13 @@ pub(super) fn default_text() -> String {
 ; reported in the log and ignored.
 ",
     );
-    for page in [Page::Picture, Page::Controls, Page::Dlc, Page::Untested] {
+    for page in [Page::Picture, Page::Controls, Page::Dlc, Page::Untested, Page::Hud] {
         out.push('\n');
         match page {
             Page::Picture => out.push_str("; Settings whose effect was read in the title's code.\n"),
             Page::Controls => out.push_str("; Controls: native mouse, wheel, auto-centre, and live button prompts.\n"),
             Page::Bindings => continue,
+            Page::Hud => out.push_str("; F9 performance overlay.\n"),
             Page::Dlc => out.push_str(
                 "; DLC: offline allowlist for the two named Xbox Store add-ons (also `licenses` in options.ini).\n",
             ),
@@ -200,6 +202,34 @@ pub(super) fn default_text() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hud_preferences_round_trip_in_an_existing_settings_file() {
+        let old = "[picture]\nresolution = auto\n; user comment\n";
+        let mut file = File::parse(old);
+        let choices = [
+            ("hud_mode", "full"),
+            ("hud_layout", "pacing"),
+            ("hud_scale", "112.5%"),
+            ("hud_transparency", "15%"),
+        ];
+        file.set("hud_layout", "slim", Page::Hud);
+        for (key, value) in choices {
+            file.set(key, value, Page::Hud);
+            assert!(default_text().contains(&format!("{key} = default")));
+        }
+        let text = file.text();
+        assert!(text.starts_with(old));
+        assert_eq!(text.matches("[hud]").count(), 1);
+        let file = File::parse(&text);
+        for (key, value) in choices {
+            let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
+            assert!(super::super::parse(def, value).unwrap().is_some());
+            let mut matching = file.entries().filter(|e| e.key == key);
+            assert_eq!(matching.next().unwrap().value, value);
+            assert!(matching.next().is_none());
+        }
+    }
 
     #[test]
     fn default_text_includes_controls_section_and_keys() {

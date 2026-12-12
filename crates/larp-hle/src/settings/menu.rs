@@ -76,7 +76,7 @@ pub(super) struct Menu {
     note: Option<String>,
 }
 
-const PAGE_COUNT: usize = 6;
+const PAGE_COUNT: usize = 7;
 /// The menu's pages: the settings file's, then the page that restarts or
 /// quits the game (`None`).
 const PAGES: [Option<Page>; PAGE_COUNT] = [
@@ -85,10 +85,11 @@ const PAGES: [Option<Page>; PAGE_COUNT] = [
     Some(Page::Bindings),
     Some(Page::Dlc),
     Some(Page::Untested),
+    Some(Page::Hud),
     None,
 ];
 const PAGE_NAMES: [&str; PAGE_COUNT] =
-    ["Picture", "Controls", "Keys", "DLC", "Untested", "Restart/Quit"];
+    ["Picture", "Controls", "Keys", "DLC", "Untested", "HUD", "Restart/Quit"];
 const TAB_START_COLUMN: u16 = 16;
 /// A page's rows, whatever it shows: the title, a line about the page, the
 /// list and the lines about the row the cursor is on, with their rules, and
@@ -896,7 +897,7 @@ fn title_row(page: usize) -> Row {
         } else {
             format!(" {name} ")
         };
-        let width = text.len() as u16 + u16::from(i + 1 < PAGE_NAMES.len());
+        let width = text.len() as u16;
         title.push(span(column, text, tone));
         column += width;
     }
@@ -1164,6 +1165,7 @@ fn show(s: &State) {
         Page::Controls => "Native mouse, wheel, auto-centre, and live button prompts.",
         Page::Bindings => "Select a control, then press its new key or mouse button.",
         Page::Dlc => "Offline add-on allowlist; restart before loading a DLC save.",
+        Page::Hud => "F9 cycles modes. Hold F9 and use the arrows to move the HUD.",
         Page::Untested => "Read by the title; their effect on this host is not known.",
     };
     let (about_page, about_tone) = if s.launch.safe {
@@ -1507,6 +1509,50 @@ mod tests {
             assert_eq!(texts(&s, "upscaler"), upscalers, "{at}");
             assert_eq!(texts(&s, "frame_generator"), generators, "{at}");
         }
+    }
+
+    #[test]
+    fn hud_editor_applies_live_and_f9_keeps_the_startup_choice() {
+        use larp_gpu::overlay::perf;
+        let _guard = crate::settings::HUD_TEST_LOCK.lock().unwrap();
+        let mut s = fresh("hud");
+        let page = PAGES.iter().position(|p| *p == Some(Page::Hud)).unwrap();
+        s.menu.page = page;
+        let list = on_page(&s, page);
+        assert_eq!(list.len(), 4);
+        assert_eq!(texts(&s, "hud_mode"), ["off", "compact", "standard", "full"]);
+        assert_eq!(texts(&s, "hud_layout"), ["split", "slim", "pacing", "threads", "ribbon"]);
+        for (key, wanted) in [
+            ("hud_mode", "full"),
+            ("hud_layout", "pacing"),
+            ("hud_scale", "125%"),
+            ("hud_transparency", "15%"),
+        ] {
+            let o = option(&s, key);
+            let def = s.opts[o].def;
+            assert!(wrap(def.about, usize::from(COLUMNS - 2)).len() <= ABOUT_ROWS);
+            s.menu.cursor[page] = list.iter().position(|&i| i == o).unwrap();
+            let index = texts(&s, key).iter().position(|t| t == wanted).unwrap();
+            act_on(&mut s, CONFIRM);
+            for _ in 0..index {
+                act_on(&mut s, RIGHT);
+            }
+            act_on(&mut s, CONFIRM);
+            assert_eq!(s.opts[o].running_text(), wanted);
+        }
+        assert_eq!(perf::mode(), perf::Mode::Full);
+        assert_eq!(perf::scale_percent(), 125);
+        perf::cycle();
+        assert_eq!(perf::mode(), perf::Mode::Off);
+        let text = std::fs::read_to_string(&s.path).unwrap();
+        assert!(text.contains("hud_mode = full"));
+        assert!(text.contains("hud_layout = pacing"));
+        assert!(text.contains("hud_scale = 125%"));
+        assert!(text.contains("hud_transparency = 15%"));
+        perf::reset_scale();
+        perf::layout(0);
+        perf::transparency(10);
+        let _ = std::fs::remove_file(&s.path);
     }
 
     #[test]
@@ -1999,7 +2045,7 @@ mod tests {
             page: 2, // Bindings
             bind_cursor: 20,
             cursor: [0; PAGE_COUNT],
-            top: [0, 0, 7, 0, 0, 0],
+            top: [0, 0, 7, 0, 0, 0, 0],
             ..Default::default()
         };
         menu.page = 4; // Untested

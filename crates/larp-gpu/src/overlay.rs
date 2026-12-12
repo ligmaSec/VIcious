@@ -5,14 +5,15 @@
 //! Drawn on the host side, at the output size, after the title's frame is
 //! copied into the swap chain's buffer.
 //!
-//! A panel is opaque. It is drawn into pixels on the processor once per
+//! A panel is drawn into pixels on the processor once per
 //! change of its content, into an upload buffer of its own, and each
 //! present while it shows copies that buffer into the back buffer
-//! (`CopyTextureRegion`), on either path a picture reaches the swap chain
+//! (`CopyTextureRegion`) or blends a translucent HUD background, on either path a picture reaches the swap chain
 //! by (`Host::present`, and frame generation's own presents). With none
 //! shown, the present reads one flag and nothing else is done; nothing runs
 //! on the recording threads.
 
+mod blend;
 pub mod boot;
 mod font;
 pub mod perf;
@@ -171,7 +172,7 @@ pub struct Badge {
 }
 
 /// What a row is, which sets its height and its background.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Band {
     Plain,
     /// The panel's title row (draws mini Event Horizon emblem and active tab pill).
@@ -222,6 +223,10 @@ pub enum Band {
         left: (&'static str, String, [u8; 3]),
         right: Option<(&'static str, String, [u8; 3])>,
     },
+    /// Equal-height groups of rows, separated by two grid cells.
+    Columns(Vec<Panel>),
+    /// CPU/GPU busy fraction between the label and the right-aligned time.
+    Load { fraction: u8, tone: Tone, history: Vec<u8> },
     /// Proportional single-row Event Horizon horizontal HUD bar.
     HudBar {
         groups: Vec<HudGroup>,
@@ -645,9 +650,12 @@ pub(crate) fn hud_bar_natural_width(groups: &[HudGroup], right: &[HudToken]) -> 
 
 fn row_height(band: &Band, look: &Look) -> u32 {
     match band {
+        Band::Columns(parts) => parts.iter().map(|p| p.rows.iter().map(|r| row_height(&r.band,look)).sum()).max().unwrap_or(0),
+        Band::Load { .. } => look.row,
         Band::Title => TITLE_H,
         Band::Rule => RULE_H,
-        Band::Bars(_) | Band::Graph { .. } | Band::Head => 2 * look.row,
+        Band::Graph { .. } => 3 * look.row,
+        Band::Bars(_) | Band::Head => 2 * look.row,
         Band::Meter { thick, .. } | Band::DualMeter { thick, .. } => u32::from(*thick) + 5,
         Band::HudBar { .. } => HUD_BAR_H,
         Band::Footer => look.row + 4,
@@ -933,11 +941,11 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 fill(&mut pixels, px(left), y0, px(right), y1, GRAPH_BG);
                 fill(&mut pixels, px(left), px(base), px(right), y1, RULE);
                 let shown = bars.len().min(((right - left) / 3) as usize);
-                let mut x = right - shown as u32 * 3;
-                for &(tall, tone_of) in &bars[bars.len() - shown..] {
+                for (i, &(tall, tone_of)) in bars[bars.len() - shown..].iter().enumerate() {
                     let bar = (u32::from(tall) * (rh - 3) / 255).max(u32::from(tall > 0));
-                    fill(&mut pixels, px(x), px(base - bar), px(x + 2), px(base), tone(tone_of));
-                    x += 3;
+                    let edge = |j: usize| left + (right - left) * j as u32 / shown as u32;
+                    let gap = if edge(i + 1) - edge(i) >= 12 { 4 } else { 1 };
+                    fill(&mut pixels, px(edge(i)), px(base - bar), px(edge(i + 1) - gap), px(base), tone(tone_of));
                 }
                 if let Some(rl) = *ref_line {
                     let ry = px(base.saturating_sub(u32::from(rl) * (rh - 3) / 255));
@@ -1148,6 +1156,42 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 y += rh;
                 continue;
             }
+            Band::Columns(parts) => {
+                let child = Look { margin: 0, border: false, accent_rail_top: None, fixed_width: None, ..look };
+                let mut left = look.margin;
+                for (i, part) in parts.iter().enumerate() {
+                    let tile = raster(part, child);
+                    let x = px(left).min(width);
+                    if i != 0 {
+                        let divider = px(left - CELL_W);
+                        fill(&mut pixels, divider, y0, divider + one, y1, DIVIDER);
+                    }
+                    let n = tile.width.min(width - x) as usize;
+                    for row in 0..tile.height.min(height.saturating_sub(y0)) {
+                        let dst = ((y0 + row) * width + x) as usize;
+                        let src = (row * tile.width) as usize;
+                        pixels[dst..dst+n].copy_from_slice(&tile.pixels[src..src+n]);
+                    }
+                    left += (u32::from(part.columns) + 2) * CELL_W;
+                }
+            }
+            Band::Load { fraction, tone: colour, history } => {
+                let mut x = look.margin + 7 * CELL_W;
+                let end = w.saturating_sub(look.margin + 10 * CELL_W);
+                for &sample in history {
+                    let h = u32::from(sample) * (rh - 4) / 255;
+                    fill(&mut pixels, px(x), px(y + rh - 2 - h), px(x + 3), px(y + rh - 2), tone(*colour));
+                    x += 4;
+                }
+                if !history.is_empty() {
+                    x += CELL_W;
+                }
+                let top = px(y + rh / 2 - 4);
+                let bottom = px(y + rh / 2 + 4);
+                fill(&mut pixels, px(x), top, px(end), bottom, DIVIDER);
+                let mark = x + end.saturating_sub(x) * u32::from(*fraction) / 255;
+                fill(&mut pixels, px(x), top, px(mark), bottom, tone(*colour));
+            }
             Band::Plain | Band::Head => {}
         }
 
@@ -1312,6 +1356,7 @@ mod copy {
     struct Drawn {
         output: (u32, u32, i32, Texel, u32, u32),
         buffer: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+        backgrounds: [u32; 4],
         number: u64,
         inset: u32,
         /// For `Place::Bar`, which edge its accent rail was drawn for.
@@ -1355,7 +1400,7 @@ mod copy {
         super::perf::set_output_size(width, height);
         let texel = texel(format)?;
         // Draw Bar before Corner so `BAR_PIXEL_H` is fresh for corner clearance.
-        let order = [Place::Middle, Place::Top, Place::Bar, Place::Corner];
+        let order = [Place::Top, Place::Bar, Place::Corner, Place::Middle];
         let buffers: Vec<ID3D12Resource> = order
             .into_iter()
             .filter(|&place| SLOTS[place as usize].shown.load(Ordering::Acquire))
@@ -1386,6 +1431,7 @@ mod copy {
         let d = drawn.get_or_insert_with(|| Drawn {
             output,
             buffer: None,
+            backgrounds: [0; 4],
             number: 0,
             inset: 0,
             bar_top: edge_top,
@@ -1403,9 +1449,9 @@ mod copy {
                     Some(Band::HudBar { groups, right }) => hud_bar_natural_width(groups, right),
                     _ => 1200,
                 };
-                let avail_px = width.max(320);
+                let avail_px = width;
                 let fit_s = ((avail_px as f32) / (nat_w.max(1) as f32)).min(base_s);
-                let s = fit_s.clamp(0.375, 4.0);
+                let s = fit_s.clamp(0.125, 4.0);
                 let look = Look::bar(s, edge_top);
                 let (_, h) = size(panel, &look);
                 (look.px(h) <= height).then_some(look)
@@ -1423,7 +1469,14 @@ mod copy {
                 loop {
                     let look = Look::corner(s);
                     let (w, h) = size(panel, &look);
-                    if look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height {
+                    let clearance = if place == Place::Corner {
+                        BAR_PIXEL_H.load(Ordering::Acquire) + 8
+                    } else {
+                        0
+                    };
+                    if look.px(w + 2 * CORNER_INSET) <= width
+                        && look.px(h + 2 * CORNER_INSET) + clearance <= height
+                    {
                         return Some(look);
                     }
                     if s <= 0.375 {
@@ -1450,6 +1503,7 @@ mod copy {
             // SAFETY: the new buffer, mapped, is `pitch` bytes a row for the
             // picture's rows, and nothing reads it yet.
             unsafe { encode(&picture, texel, data, pitch as usize) };
+            d.backgrounds = super::blend::backgrounds(texel);
             d.buffer = Some((resource, footprint));
             d.number = number;
             d.bar_top = edge_top;
@@ -1515,6 +1569,12 @@ mod copy {
             },
             Place::Top => ((width - f.Width) / 2, if bar_h > 0 && edge_top { bar_h + gap } else { inset }),
         };
+        let fade = super::perf::fade();
+        if matches!(place, Place::Bar | Place::Corner) && fade > 0
+            && super::blend::record(host, list, back, buffer, &f, x, y, texel, d.backgrounds, fade)
+        {
+            return Some(buffer.clone());
+        }
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(buffer) },

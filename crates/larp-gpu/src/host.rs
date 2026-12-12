@@ -14206,7 +14206,11 @@ impl Host {
                         crate::overlay::perf::presented_more(u64::from(generated));
                         presented(result);
                     }
-                    None => presented(p.swap_chain.Present(0, present_flags())),
+                    None => {
+                        let result = p.swap_chain.Present(0, present_flags());
+                        crate::dlssfg::sample_present(result, called.elapsed());
+                        presented(result);
+                    }
                 }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());

@@ -21,6 +21,10 @@
 mod file;
 mod menu;
 
+// F9 input and F10 menu tests both change the process-wide HUD.
+#[cfg(test)]
+pub(crate) static HUD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -564,6 +568,9 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                 parse_output_size(trimmed).map(|(w, h)| size(w, h))
             }
         }
+        Target::HudMode => Some(larp_gpu::overlay::perf::startup_mode(&text) as u8 as f64),
+        Target::HudScale => larp_gpu::overlay::perf::parse_scale_env(&text).map(f64::from),
+        Target::HudLayout | Target::HudTransparency => None,
         // Camera FOV multiplier (`0.5` to `2.0`).
         Target::FovScale => text
             .trim()
@@ -728,6 +735,10 @@ fn ours(target: Target, value: Option<f64>) {
             crate::modules::xstore::Dlc::ViceCityPack,
             value.map(|v| v != 0.0),
         ),
+        Target::HudMode => larp_gpu::overlay::perf::select(value.unwrap_or_default() as u8),
+        Target::HudLayout => larp_gpu::overlay::perf::layout(value.unwrap_or_default() as u8),
+        Target::HudScale => larp_gpu::overlay::perf::scale(value.unwrap_or(8.0) as u32),
+        Target::HudTransparency => larp_gpu::overlay::perf::transparency(value.unwrap_or(10.0) as u8),
         Target::FovScale => set_fov_scale(value.unwrap_or(1.0) as f32),
         Target::Vignette => larp_gpu::vignette::ask(value.map_or(0, |v| v as u32)),
         Target::Field { .. } | Target::OutputSize { .. } => {}
@@ -818,6 +829,7 @@ fn ours_status(target: Target) -> String {
         | Target::MouseAimAssist
         | Target::WheelSensitivity
         | Target::VehicleAutoCentre
+        | Target::HudMode | Target::HudLayout | Target::HudScale | Target::HudTransparency
         | Target::FovScale
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
@@ -1230,6 +1242,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Prompts
             | Target::DlcUltimateEdition
             | Target::DlcViceCityPack
+            | Target::HudMode | Target::HudLayout | Target::HudScale | Target::HudTransparency
             | Target::FovScale
             | Target::Vignette => None,
         }
@@ -1273,6 +1286,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Prompts
             | Target::DlcUltimateEdition
             | Target::DlcViceCityPack
+            | Target::HudMode | Target::HudLayout | Target::HudScale | Target::HudTransparency
             | Target::FovScale
             | Target::Vignette => {}
         }

@@ -59,6 +59,37 @@ impl Mode {
     }
 }
 
+mod hardware;
+pub(crate) mod samples;
+
+static LAYOUT: AtomicU8 = AtomicU8::new(0);
+static TRANSPARENCY: AtomicU8 = AtomicU8::new(10);
+
+pub fn startup_mode(text: &str) -> Mode {
+    Mode::from_env(text)
+}
+
+pub fn layout(n: u8) {
+    LAYOUT.store(n.min(4), Ordering::Release);
+}
+
+pub fn scale(eighths: u32) {
+    super::set_user_scale_eighths(eighths);
+}
+
+pub fn transparency(percent: u8) {
+    TRANSPARENCY.store(percent.min(50), Ordering::Release);
+}
+
+pub(super) fn fade() -> u8 {
+    TRANSPARENCY.load(Ordering::Acquire)
+}
+
+/// Clear intervals which straddle a render-size or provider change.
+pub(crate) fn reset_timing() {
+    GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Sentinel before `LARP_PERF_OVERLAY` has been inspected.
 const UNREAD: u8 = u8::MAX;
 static MODE: AtomicU8 = AtomicU8::new(UNREAD);
@@ -108,7 +139,7 @@ pub fn mode() -> Mode {
     Mode::from_u8(MODE.load(Ordering::Acquire))
 }
 
-fn parse_scale_env(raw: &str) -> Option<u32> {
+pub fn parse_scale_env(raw: &str) -> Option<u32> {
     let s = raw.trim();
     if let Some(pct) = s.strip_suffix('%') {
         let v: f32 = pct.trim().parse().ok()?;
@@ -132,9 +163,34 @@ pub fn cycle() {
     start_session();
     let mut held = sampler::lock();
     let cur = mode();
-    let next = cur.next();
+    switch(&mut held, cur, cur.next());
+}
+
+/// Apply a persisted preference without walking F9 through intermediate modes.
+pub fn select(value: u8) {
+    let mut held = sampler::lock();
+    // Startup and the F10 menu can own the settings lock. Leave host queries
+    // and the next rasterization to the presentation path.
+    let next = Mode::from_u8(value);
+    if mode() == Mode::Off && next != Mode::Off {
+        reset_timing();
+        *held = None;
+    }
+    MODE.store(next as u8, Ordering::Release);
+    if next == Mode::Off {
+        super::hide_bar();
+    }
+    if matches!(next, Mode::Off | Mode::Bar) {
+        super::hide_corner();
+    }
+}
+
+fn switch(held: &mut Option<sampler::Sampler>, cur: Mode, next: Mode) {
     if cur == Mode::Off && next != Mode::Off {
         GENERATION.fetch_add(1, Ordering::AcqRel);
+    }
+    if cur == Mode::Off {
+        *held = None;
     }
     MODE.store(next as u8, Ordering::Release);
     match next {
@@ -466,10 +522,12 @@ mod specs {
             let base = format!(r"Z:\sys\class\drm\{card}\device");
             let dpm_pcie_path = format!(r"{base}\pp_dpm_pcie");
             let mclk_path = format!(r"{base}\pp_dpm_mclk");
+            let mut sensors = super::hardware::Poll::default();
             let _ = std::thread::Builder::new()
                 .name("perf-sysfs".into())
                 .spawn(move || loop {
                     if super::is_shown() {
+                        sensors.update(&base);
                         let live = std::fs::read_to_string(&dpm_pcie_path)
                             .ok()
                             .and_then(|txt| parse_active_dpm_pcie(&txt))
@@ -922,10 +980,9 @@ mod sampler {
     use crate::dlssfg::Generator;
     use crate::hostmem::{Place, Pool};
 
-    const CARD_COLUMNS: u16 = 38;
-    const GRAPH: usize = CARD_COLUMNS as usize * 4;
+    const GRAPH: usize = 4096;
     const REFRESH: Duration = Duration::from_millis(250);
-    const RATE_OVER_MS: f32 = 1000.0;
+    const RATE_OVER_MS: f32 = 500.0;
     const LOWS_OVER_MS: f32 = 60_000.0;
     const LOWS_LEAST: usize = 100;
     const PRESENT_SAMPLES: usize = 5;
@@ -950,6 +1007,7 @@ mod sampler {
         last: Instant,
         times: VecDeque<f32>,
         minute: VecDeque<f32>,
+        lanes: VecDeque<(Instant, [u8; 4])>,
         minute_ms: f32,
         refreshed: Option<Instant>,
         presents: VecDeque<(Instant, u64)>,
@@ -974,6 +1032,7 @@ mod sampler {
         if m == Mode::Off {
             return;
         }
+        super::samples::FRAMES.fetch_add(1, Ordering::Relaxed);
         let generation = GENERATION.load(Ordering::Acquire);
         let now = Instant::now();
         if held.as_ref().is_none_or(|s| s.generation != generation) {
@@ -982,6 +1041,7 @@ mod sampler {
                 last: now,
                 times: VecDeque::with_capacity(GRAPH + 1),
                 minute: VecDeque::new(),
+                lanes: VecDeque::new(),
                 minute_ms: 0.0,
                 refreshed: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
@@ -991,7 +1051,12 @@ mod sampler {
         let s = held.as_mut().expect("made above");
         if s.refreshed.is_some() {
             let ms = now.duration_since(s.last).as_secs_f32() * 1000.0;
-            s.times.push_back(ms);
+            if ms > 1000.0 {
+                s.times.clear();
+                s.presents.clear();
+            } else {
+                s.times.push_back(ms);
+            }
             if s.times.len() > GRAPH {
                 s.times.pop_front();
             }
@@ -1406,6 +1471,7 @@ mod sampler {
                         self.last_static_bar = Some((m, sec, pipe_sig));
                         super::super::show_bar(self.specs_bar(pipe_toks, sec));
                     }
+                    self.sample_lanes();
                     super::super::show_in_corner(self.telemetry_card(m == Mode::Full));
                 }
             }
@@ -1492,9 +1558,10 @@ mod sampler {
             if let (Some(fps), Some(ms)) = (avg_fps, avg_ms) {
                 pace_toks.push(HudToken::Text { text: format!("{fps:>3.0}"), tone: Tone::Heading, gap_before: 0 });
                 if let Some(fg) = fg_fps {
-                    // Pad OUTSIDE parentheses (`" (68)"`, `"(240)"`) for zero jitter with clean typography.
+                    let estimate = crate::fsrfg::proxy() && crate::dlssfg::running() == Some(Generator::Fsr);
+                    let prefix = if estimate { "~" } else { "" };
                     pace_toks.push(HudToken::Text {
-                        text: format!("{:>5}", format!("({fg:.0})")),
+                        text: format!("{:>6}", format!("({prefix}{fg:.0})")),
                         tone: Tone::Now,
                         gap_before: 6,
                     });
@@ -1524,6 +1591,10 @@ mod sampler {
                 ref_line: (top_ms >= 20.0).then_some(ref_16),
                 gap_before: 12,
             });
+            let draws = f32::from_bits(DRAW_CALLS.load(Ordering::Relaxed));
+            if draws.is_finite() {
+                pace_toks.push(HudToken::Text { text: format!("{draws:>5.0} draws"), tone: Tone::Value, gap_before: 12 });
+            }
             let g_pace = HudGroup { tokens: pace_toks };
 
             // Group 3: [XSX] [Resolution (scale) Upscaler FG HDR]
@@ -1536,12 +1607,23 @@ mod sampler {
             // Dot gap = 15 + 3 + 15 = 33px > max 1-digit internal label->value gap (6 + 24 = 30px)
             // so every percentage stays visually bound to its own hardware label!
             let mut hw_toks = Vec::new();
+            let sensors = super::hardware::read();
+            let power = |tokens: &mut Vec<HudToken>, d: super::hardware::Device| {
+                let mut value = String::new();
+                if let Some(mhz) = d.mhz { value.push_str(&format!("{mhz:4}MHz")); }
+                if let Some(w) = d.watts { value.push_str(&format!(" {w:3}W")); }
+                if let Some(p) = d.percent { value.push_str(&format!("({p:3}%)")); }
+                if !value.is_empty() {
+                    tokens.push(HudToken::Text { text: value, tone: Tone::Rgb(CYAN), gap_before: 8 });
+                }
+            };
             // CPU: `9800X3D  49%` (`%` dimmed)
             hw_toks.push(HudToken::Text { text: ascii_clean(&s.cpu_short), tone: Tone::Dim, gap_before: 0 });
             if !cpu_busy.is_nan() {
                 hw_toks.push(HudToken::Text { text: format!("{cpu_busy:>3.0}"), tone: Tone::Heading, gap_before: 6 });
                 hw_toks.push(HudToken::Text { text: "%".to_owned(), tone: Tone::Dim, gap_before: 0 });
             }
+            power(&mut hw_toks, sensors.cpu);
             // GPU: `· RX 9070 XT 100%  VRAM 11.8/13.6G  PCIe 5.0x8 [SAM]  BUS  1.9G/s`
             hw_toks.push(HudToken::Dot { gap_before: 15 });
             hw_toks.push(HudToken::Text { text: ascii_clean(&s.gpu_short), tone: Tone::Dim, gap_before: 15 });
@@ -1549,6 +1631,7 @@ mod sampler {
                 hw_toks.push(HudToken::Text { text: format!("{gpu_busy:>3.0}"), tone: Tone::Heading, gap_before: 6 });
                 hw_toks.push(HudToken::Text { text: "%".to_owned(), tone: Tone::Dim, gap_before: 0 });
             }
+            power(&mut hw_toks, sensors.gpu);
             if let Some((used, budget)) = vram {
                 let over = used > budget;
                 hw_toks.push(HudToken::Text { text: "VRAM".to_owned(), tone: Tone::Dim, gap_before: 12 });
@@ -1741,45 +1824,8 @@ mod sampler {
             Self::build_specs_bar(build, pipe_toks, s, specs::live_pcie(s), session_secs)
         }
 
-        /// Standard (`full = false`) or Full (`full = true`) corner telemetry card.
-        fn telemetry_card(&self, full: bool) -> Panel {
-            let cols = CARD_COLUMNS;
-            let s = specs::get();
+        fn lows(&self, cols: u16) -> Vec<Row> {
             let mut rows = Vec::new();
-
-            // 1. Head row: big FPS + (FG) + fps + ms.
-            let (avg_fps, avg_ms, fg_fps) = self.current_pacing();
-            let mut head = Vec::new();
-            if let (Some(fps), Some(ms)) = (avg_fps, avg_ms) {
-                let rate = format!("{fps:.0}");
-                let mut after = rate.chars().count() as u16 * 2 + 1;
-                head.push(span(0, rate, Tone::Heading));
-                if let Some(fg) = fg_fps {
-                    let fg_s = format!("({fg:.0})");
-                    let w = fg_s.chars().count() as u16;
-                    head.push(span(after, fg_s, Tone::Now));
-                    after += w + 1;
-                }
-                head.push(span(after, "fps", Tone::Dim));
-                head.push(right(cols, format!("{ms:.1} ms"), Tone::Value));
-            } else {
-                head.push(span(0, "-", Tone::Dim));
-                head.push(span(3, "fps", Tone::Dim));
-            }
-            rows.push(Row { band: Band::Head, spans: head });
-
-            // 2. Frametime graph with 16.6ms reference hairline.
-            let (bars, top_ms) = self.scaled_bars(GRAPH);
-            let ref_16 = ((16.667 / top_ms) * 255.0).clamp(0.0, 255.0) as u8;
-            rows.push(Row {
-                band: Band::Graph {
-                    bars,
-                    ref_line: (top_ms >= 20.0).then_some(ref_16),
-                    ref_label: Some("16.6ms"),
-                },
-                spans: Vec::new(),
-            });
-
             // 3. 1-minute lows: all 3 rows in both Standard and Full, unless
             // LARP_PERF_LOWS=0 hides them.
             if lows_shown() {
@@ -1799,26 +1845,12 @@ mod sampler {
                     }
                 }
             }
-            rows.push(rule());
+            rows
+        }
 
-            let draws = f32::from_bits(DRAW_CALLS.load(Ordering::Relaxed));
-            if !draws.is_nan() {
-                rows.push(line(cols, "Draw calls", format!("{draws:.0} / frame"), Tone::Value));
-            }
-
-            // 4. Hardware utilization paired with concise component names.
-            let cpu_busy = f32::from_bits(CPU_BUSY.load(Ordering::Relaxed));
-            let gpu_busy = f32::from_bits(GPU_BUSY.load(Ordering::Relaxed));
-            let hw_label = fit(&format!("{} / {}", s.cpu_short, s.gpu_tiny), 18);
-            let cpu_s = if cpu_busy.is_nan() { "-".to_owned() } else { format!("{cpu_busy:.0}%") };
-            let gpu_s = if gpu_busy.is_nan() { "-".to_owned() } else { format!("{gpu_busy:.0}%") };
-            let hw_val = if full && let Some(mclk) = specs::live_mclk_mhz() {
-                format!("{cpu_s} / {gpu_s} {mclk}MHz")
-            } else {
-                format!("{cpu_s} / {gpu_s}")
-            };
-            rows.push(line(cols, &hw_label, hw_val, Tone::Heading));
-
+        fn memory(&self, cols: u16, full: bool) -> Vec<Row> {
+            let s = specs::get();
+            let mut rows = Vec::new();
             // 5. PCIe bus throughput + link/SAM/readback.
             let bus_gb = f32::from_bits(BUS_GB_S.load(Ordering::Relaxed));
             let burst_gb = f32::from_bits(BURST_GB_S.load(Ordering::Relaxed));
@@ -1933,9 +1965,11 @@ mod sampler {
                 rows.push(line(cols, "Pipelines", format!("{}", made + loaded), Tone::Dim));
             }
 
-            Panel { columns: cols, rows }
+            rows
         }
     }
+
+    mod dashboard;
 
     fn push_vram_meter(rows: &mut Vec<Row>, budget: u64, target: u64, used: u64, pool_grid: bool) {
         let a = crate::hostmem::now();

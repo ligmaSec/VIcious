@@ -532,6 +532,17 @@ fn wanted() -> (Generator, u32) {
     }
 }
 
+/// Count successful local Present returns, including ordinary frames when
+/// generation steps aside. A proxy only exposes its input submission cadence.
+pub(crate) fn sample_present(result: windows::core::HRESULT, wait: std::time::Duration) {
+    if result == windows::Win32::Foundation::S_OK
+        && SL_EACH.load(Relaxed) == 0
+        && !(crate::fsrfg::proxy() && running() == Some(Generator::Fsr))
+    {
+        crate::overlay::perf::samples::returned(wait, LATE.load(Relaxed), DROPPED.load(Relaxed));
+    }
+}
+
 /// The frames generated to each of the title's as of its last present (0:
 /// off), and the generator (its index and one; 0: off); changed only by
 /// [`switch`], under the lock of [`PRESENTING`], which holds a presenting
@@ -1647,8 +1658,11 @@ impl Presenting {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
         let before = Instant::now();
-        crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
-        held(&WAITS).present.push(micros(before.elapsed()));
+        let result = unsafe { self.swap_chain.Present(0, crate::host::present_flags()) };
+        let wait = before.elapsed();
+        sample_present(result, wait);
+        crate::host::presented(result);
+        held(&WAITS).present.push(micros(wait));
         PRESENTED.fetch_add(1, Relaxed);
         shown_pacing();
     }
@@ -1855,6 +1869,7 @@ fn switch(
         forget_inputs();
         GENERATED_EACH.store(0, Relaxed);
         RUNNING.store(0, Relaxed);
+        crate::overlay::perf::reset_timing();
         tracing::info!("frame generation: off; the title's frames are presented as they are");
         return 0;
     }
@@ -1885,6 +1900,7 @@ fn switch(
     }
     GENERATED_EACH.store(wanted, Relaxed);
     RUNNING.store(generator.index() as u32 + 1, Relaxed);
+    crate::overlay::perf::reset_timing();
     tracing::info!(
         generated_each = wanted,
         "{} frame generation: on, {wanted} generated to each frame of the title ({}x)",
@@ -2447,6 +2463,7 @@ fn streamline_off() {
     SL_EACH.store(0, Relaxed);
     GENERATED_EACH.store(0, Relaxed);
     RUNNING.store(0, Relaxed);
+    crate::overlay::perf::reset_timing();
     forget_inputs();
     *held(&SL_EARLIER) = None;
     let mut side = held(&SL_SIDE);
@@ -2574,6 +2591,7 @@ fn streamline_frame(
         SL_EACH.store(count, Relaxed);
         GENERATED_EACH.store(count, Relaxed);
         RUNNING.store(Generator::Dlss.index() as u32 + 1, Relaxed);
+        crate::overlay::perf::reset_timing();
         tracing::info!(
             generated_each = count,
             "DLSS frame generation: on, {count} generated to each frame of the title ({}x); Streamline presents \
@@ -2927,6 +2945,7 @@ fn pacer() {
                     if let Some(p) = presenting.as_mut()
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
                     {
+                        crate::overlay::perf::samples::woke(now.duration_since(at));
                         held(&WAITS).pacer.push(micros(now.duration_since(at)));
                         if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
@@ -2949,6 +2968,14 @@ pub(crate) fn report(frames: f64) {
         return;
     }
     let take = |v: &AtomicU64| v.swap(0, Relaxed) as f64;
+    // The HUD and the pacing log have their own sampling windows. Leave
+    // these two totals monotonic and give this report a separate baseline.
+    static LAST_LATE: AtomicU64 = AtomicU64::new(0);
+    static LAST_DROPPED: AtomicU64 = AtomicU64::new(0);
+    let delta = |counter: &AtomicU64, previous: &AtomicU64| {
+        let n = counter.load(Relaxed);
+        n.wrapping_sub(previous.swap(n, Relaxed)) as f64
+    };
     let per_second = |v: f64| if seconds > 0.0 { v / seconds } else { 0.0 };
     let [dlss, fsr, anr] = Generator::ALL.map(|g| g.index());
     let (presented, title) = (take(&PRESENTED), take(&TITLE_FRAMES));
@@ -2976,8 +3003,8 @@ pub(crate) fn report(frames: f64) {
         take(&FAILED[fsr]) / frames,
         take(&FAILED[anr]) / frames,
         take(&RESETS) / frames,
-        take(&LATE) / frames,
-        take(&DROPPED) / frames,
+        delta(&LATE, &LAST_LATE) / frames,
+        delta(&DROPPED, &LAST_DROPPED) / frames,
         UNSUBMITTED.swap(0, Relaxed),
         FEATURES.load(Relaxed),
         COPIES_MADE.load(Relaxed),

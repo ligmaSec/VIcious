@@ -1767,6 +1767,7 @@ mod tests {
     fn perf_key_cycles_bar_standard_full_and_moves_non_looping() {
         use larp_gpu::overlay::{BarAlign, BarEdge, Corner};
         use larp_gpu::overlay::perf;
+        let _guard = crate::settings::HUD_TEST_LOCK.lock().unwrap();
 
         const F9: u8 = 0x78;
         const LEFT: u8 = 0x25;

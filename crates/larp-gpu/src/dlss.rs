@@ -307,6 +307,7 @@ pub fn resetting() {
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
+        crate::overlay::perf::reset_timing();
         if was != NOT_TAKEN {
             crate::mips::prepare_for_reset();
         }

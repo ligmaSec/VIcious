@@ -481,6 +481,7 @@ fn mark(api: Backend, frame: u64, kind: Kind) {
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
+    crate::overlay::perf::samples::thread(crate::overlay::perf::samples::Role::Game);
     let Some(api) = api() else { return };
     // Numbered first: Streamline's sleep is for the frame about to begin.
     let frame = number();
@@ -550,6 +551,7 @@ impl Submitting {
 /// A zero token will acquire an origin on the submit thread. A frame
 /// carrying a token may already have acquired its origin.
 pub fn frame_posted(token: u64) {
+    crate::overlay::perf::samples::thread(crate::overlay::perf::samples::Role::Render);
     let built = BUILT.swap(0, Relaxed);
     if token != 0 {
         if crate::xefg::live() && built >= FIRST_XELL.load(Relaxed) && submitting().attach_tick(token, built) {
@@ -574,6 +576,7 @@ pub fn frame_posted(token: u64) {
 /// The title's submit thread begins a frame at the origin event: the oldest
 /// posted one, or with none posted one of its own.
 pub(crate) fn submit_begin(origin: u64) {
+    crate::overlay::perf::samples::thread(crate::overlay::perf::samples::Role::Submit);
     let Some(api) = api() else { return };
     let (frame, ticked) = {
         let mut submitting = submitting();
