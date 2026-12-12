@@ -907,19 +907,43 @@ if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
   fi
 fi
 
-# The HDR present pass (crates/larp-gpu/src/hdr) has no precompiled form: it is compiled from
-# its source at every build, and without dxc larp.exe is built with no HDR output. Precompiled
-# replacement shaders therefore do not spare the compiler: use the one an earlier run
-# downloaded, or download it, unless DXC_FETCH=0. Only one that runs here is named to the
-# build (a compiler named in DXC fails the build if it does not work); without one the build
-# goes on as it did before there was an HDR pass.
+# Match apps/larp/build.rs. Each replacement needs its own DXIL, and
+# shared includes (including RenoDX) can invalidate every replacement.
+stale_replacement() {
+  local src out include="" f
+  while IFS= read -r -d '' f; do
+    if [ -z "$include" ] || [ "$f" -nt "$include" ]; then include="$f"; fi
+  done < <(
+    find "$HERE/shaders" -type f \( -name '*.hlsli' -o -name '*.h' \) -print0
+    find "$HERE/crates/larp-gpu/src/hdr/renodx" -type f \( -name '*.hlsli' -o -name '*.h' -o -name '*.hlsl' \) -print0
+  )
+  for src in "$HERE"/shaders/replace/*.hlsl; do
+    [ -f "$src" ] || continue
+    f="${src##*/}"
+    out="$SHADER_OUT/${f%.hlsl}.dxil"
+    if [ ! -s "$out" ] || [ "$src" -nt "$out" ] || { [ -n "$include" ] && [ "$include" -nt "$out" ]; }; then
+      printf '%s\n' "$f"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Precompiled replacements can spare DXC only while they are current.
+# The separate HDR present pass is always built from source.
 if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
   if { dxc_usable || fetch_dxc; } && "$DXC_DIR/bin/dxc" --version >/dev/null 2>&1; then
     DXC="$DXC_DIR/bin/dxc"
     export DXC
     echo "Using DXC for the HDR present pass: $DXC" >&2
   else
-    echo "warning: no working dxc (DXC_FETCH=0, the download failed, or $DXC_DIR/bin/dxc does not run here): building without HDR output. Set DXC=/path/to/dxc to build it." >&2
+    reason="the DXC download or compiler check failed (see above)"
+    if [ "${DXC_FETCH:-1}" = 0 ]; then reason="DXC_FETCH=0"; fi
+    if stale="$(stale_replacement)"; then
+      echo "error: $stale needs recompilation but there is no working dxc ($reason). Set DXC=/path/to/dxc or enable DXC_FETCH=1." >&2
+      exit 1
+    fi
+    echo "warning: no working dxc ($reason). Replacement shaders are current. Building without HDR output." >&2
   fi
 fi
 

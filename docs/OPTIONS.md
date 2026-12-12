@@ -35,8 +35,8 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 | Flag | Purpose |
 |---|---|
 | `--diag` | Build the `diag` profile (`--features diagnostics`, enables `F7`/`F8` capture/recording and extra debug checks) into `target/x86_64-pc-windows-msvc/diag/larp.exe`. |
-| `--deploy <dir>` | Install `larp.exe`, its replacement shaders (`shader-replace/`, replaced as a whole) and `d3dcompiler_47.dll` and fetched `fsr/`, `dlss/`, `streamline/` folders if present into `<dir>`. |
-| `--reinstall` | Re-download/reinstall the optional FSR, DLSS, and Streamline DLLs. |
+| `--deploy <dir>` | Install `larp.exe`, its replacement shaders (`shader-replace/`, replaced as a whole) and `d3dcompiler_47.dll` and installed `fsr/`, `dlss/`, `streamline/` and `xess/` folders if present into `<dir>`. |
+| `--reinstall` | Re-download/reinstall the optional FSR, DLSS, Streamline and XeSS DLLs. |
 | `--prompt-licenses` | Ask interactive license prompts again, even if previously declined in `deps/.licenses`. |
 | `-h`, `--help` | Print build script usage and exit. |
 
@@ -53,7 +53,7 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 | `DXC` | auto | Explicit `dxc` compiler path (must support HLSL 2021 for HDR). |
 | `DXC_FETCH` | `1` | Set `0` to disable automatic DXC `v1.10.2611` download (`x86_64` Linux only). |
 | `DXC_DIR` | `./deps/dxc` | Directory for downloaded or manual local Linux DXC (`bin/dxc` + `lib/libdxcompiler.so`). |
-| `SHADER_REPLACE_DIR` | auto | Precompiled `shader-replace/` directory when building without `dxc` (covers replacement shaders only, not the HDR pass). |
+| `SHADER_REPLACE_DIR` | auto | Precompiled `shader-replace/` directory when building without `dxc` (SDR only). Missing or outdated DXIL requires a working compiler, including when a shared header changed. |
 | `D3DCOMPILER_ACCEPT_LICENSE` | prompt | `1` extracts native x64 `d3dcompiler_47.dll` from `Microsoft.Windows.SDK.CPP`; `0` refuses (stops unless `D3DCOMPILER_FETCH=0`). |
 | `D3DCOMPILER_FETCH` | `1` | Set `0` to allow building without `d3dcompiler_47.dll` when none is found. |
 | `D3DCOMPILER_DIR` | `./deps` | Build destination for `d3dcompiler_47.dll`. |
