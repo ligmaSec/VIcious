@@ -156,6 +156,8 @@ pub fn run(
     crate::hooks::streamed_final(&hash, image.base());
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
+    // SAFETY: original image hash, live mapping, before any title thread.
+    unsafe { larp_hle::modules::phase_tags::install(&hash, image.base()) };
     crate::hooks::reflex(&hash, image.base());
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());

@@ -13393,8 +13393,8 @@ impl Plots {
         }
         let now = Plots::read();
         let d = self.deltas(now);
-        if crate::hitch::enabled() {
-            self.hitch.frame(at, interval, frame, &d);
+        if crate::hitch::enabled() && self.hitch.frame(at, interval, frame, &d) {
+            crate::phases::hitch(frame);
         }
         if !larp_tracy::ON {
             return;

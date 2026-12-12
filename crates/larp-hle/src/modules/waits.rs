@@ -15,6 +15,9 @@ extern "system" fn Sleep(_ms: u32) {
 
 /// `Sleep(ms)` called from `caller`.
 extern "system" fn sleep_from(ms: u32, caller: usize) {
+    if ms == 0 {
+        super::phase_tags::sleep(caller);
+    }
     // An offset past the image's end is a caller above the title, and
     // reads as one.
     let place = runtime::main_image().and_then(|base| caller.checked_sub(base)).unwrap_or(0);

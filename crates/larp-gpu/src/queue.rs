@@ -898,7 +898,7 @@ impl Written {
     }
 }
 
-fn system_timestamp() -> u64 {
+pub(crate) fn system_timestamp() -> u64 {
     let mut count = 0;
     // SAFETY: a valid out pointer.
     unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut count) };
@@ -935,6 +935,7 @@ extern "system" fn present(
     plane_parameters: *const Plane,
     _parameters: *const u8,
 ) -> HRESULT {
+    let entry = crate::phases::capture();
     larp_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
@@ -1038,6 +1039,9 @@ extern "system" fn present(
         let reflex = crate::reflex::present_begin();
         let shown = host.present(&texture, &over, &spaces, frame);
         crate::reflex::present_end(reflex);
+        if let Some(entry) = entry && shown.is_some() {
+            crate::phases::presented(entry, frame, all[0].token);
+        }
         #[cfg(feature = "diagnostics")]
         blinks(frame, resource, shown);
         #[cfg(not(feature = "diagnostics"))]

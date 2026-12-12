@@ -18,6 +18,7 @@
 mod submitzones;
 pub mod framewaits;
 mod hitch;
+pub mod phases;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;

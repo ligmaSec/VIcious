@@ -1408,6 +1408,18 @@ pub struct FirstPerson {
     pub wrap_call: (usize, [u8; 5]),
 }
 
+/// Title frame trace globals and Win32 import return addresses, as RVAs.
+#[derive(Debug, Clone, Copy)]
+pub struct FrameTrace {
+    pub ring: usize,
+    pub enabled: usize,
+    pub present_id: usize,
+    pub sync_begin: usize,
+    pub sync_end: usize,
+    pub peek: usize,
+    pub fence: usize,
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1430,6 +1442,7 @@ pub struct Hooks {
     /// and builds the frame's draws. The loading screen does not come
     /// through it.
     pub ingame_tick: Option<Function>,
+    pub frame_trace: Option<FrameTrace>,
     /// `frame_post_frame_token(token)`: the render thread, at the start of
     /// each of its frames (`frame_new_gpu_frame_q`, its one caller), posts
     /// the frame's token item to the submit thread. `token` is 0 for a
@@ -1730,6 +1743,10 @@ const HOOKS: &[Hooks] = &[Hooks {
     render_phases_create: Some(Function { rva: 0x1D8_7EF0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57], rip_relative: &[] }),
     // `push rsi`, `sub rsp, 30h`; `mov rsi, rcx` and a call follow.
     ingame_tick: Some(Function { rva: 0x81_2620, entry: &[0x56, 0x48, 0x83, 0xEC, 0x30], rip_relative: &[] }),
+    frame_trace: Some(FrameTrace {
+        ring: 0x75D_E4B0, enabled: 0x75D_EDC0, present_id: 0x75E_0E20,
+        sync_begin: 0x23C_F6E0, sync_end: 0x23C_F76B, peek: 0x248_47D8, fence: 0x4FB_0C27,
+    }),
     // `sub rsp, 58h`, `mov rax, cs:g_frame_index`.
     post_frame_token: Some(Function {
         rva: 0x248_44D0,
