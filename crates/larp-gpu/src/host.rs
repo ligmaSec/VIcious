@@ -771,7 +771,8 @@ mod copy_runs_tests {
 pub(crate) fn copy_line(frames: f64) -> f64 {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
-    if c.iter().all(|&v| v == 0) && waits == [0, 0] {
+    let skips = take_early_skips();
+    if c.iter().all(|&v| v == 0) && waits == [0, 0] && skips == [0, 0] {
         return 0.0;
     }
     let n = |v: u64| v as f64 / frames;
@@ -781,7 +782,8 @@ pub(crate) fn copy_line(frames: f64) -> f64 {
     tracing::debug!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
-         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
+         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached; early feed skipped: \
+         busy {:.2}, live {:.2}",
         h.0,
         h.1,
         o.0,
@@ -794,6 +796,8 @@ pub(crate) fn copy_line(frames: f64) -> f64 {
         n(c[COPY_SIGNAL_COUNT]),
         n(waits[0]),
         n(waits[1]),
+        n(skips[0]),
+        n(skips[1]),
     );
     h.1 + o.1 + t.1 + w.1
 }
@@ -1236,6 +1240,9 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::shadow::trim_staging();
     crate::heapfeed::trim_staging();
+    if let Some(h) = host_if_initialized() {
+        release_early(h);
+    }
     crate::dlssfg::reap();
     crate::rt::sweep();
     crate::resource::reclaim_placed();
@@ -2481,6 +2488,104 @@ static HOST: OnceLock<Option<Host>> = OnceLock::new();
 /// The host GPU if [`host`] has made it (or found none); never makes it.
 pub(crate) fn host_if_initialized() -> Option<&'static Host> {
     HOST.get().and_then(Option::as_ref)
+}
+
+// Dedicated uploads are normally retired against a started submission. Early
+// fed-heap copies have no started submission yet, so both endpoints are held
+// until the copy fence passes the value signalled behind them (adapted from
+// `larpcity/larp` `#6200`, GPL-3.0-or-later).
+type EarlyBuffers = (u64, Vec<ID3D12Resource>);
+static EARLY_BUFFERS: Mutex<Vec<EarlyBuffers>> = Mutex::new(Vec::new());
+
+fn release_early(host: &Host) {
+    // SAFETY: query only, with the host fence alive. Entries are appended in
+    // strictly non-decreasing `copy_sent` order under `host.submitted`.
+    let completed = unsafe { host.copy_fence.GetCompletedValue() };
+    if completed == u64::MAX {
+        fail(format_args!("the host device was removed while querying the copy fence"));
+    }
+    let expired: Vec<_> = {
+        let mut held = EARLY_BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
+        let ready = held.partition_point(|(at, _)| *at <= completed);
+        held.drain(..ready).collect()
+    };
+    drop(expired);
+}
+
+#[derive(Default)]
+struct EarlySkips {
+    busy: std::sync::atomic::AtomicU64,
+    live: std::sync::atomic::AtomicU64,
+}
+
+static EARLY_SKIPS: Mutex<Vec<std::sync::Arc<EarlySkips>>> = Mutex::new(Vec::new());
+
+thread_local! {
+    static EARLY_FEED_SKIPS: std::sync::Arc<EarlySkips> = {
+        let counts = std::sync::Arc::new(EarlySkips::default());
+        EARLY_SKIPS.lock().unwrap_or_else(|e| e.into_inner()).push(counts.clone());
+        counts
+    };
+}
+
+fn take_early_skips() -> [u64; 2] {
+    let mut total = [0; 2];
+    EARLY_SKIPS.lock().unwrap_or_else(|e| e.into_inner()).retain(|counts| {
+        let active = std::sync::Arc::strong_count(counts) > 1;
+        total[0] += counts.busy.swap(0, Ordering::Relaxed);
+        total[1] += counts.live.swap(0, Ordering::Relaxed);
+        active
+    });
+    total
+}
+
+/// Sends queued fed-heap copies early on the copy queue when the submission
+/// lock is free and all prior host submissions have finished.
+pub(crate) fn heap_early() {
+    if let Some(host) = host_if_initialized() {
+        host.try_feed_early(crate::heapfeed::take_for_send);
+    }
+}
+
+impl Host {
+    fn try_feed_early(
+        &self,
+        take: impl FnOnce(u64) -> Option<(Vec<crate::heapfeed::Queued>, ID3D12Resource)>,
+    ) {
+        let Ok(_lock) = self.submitted.try_lock() else {
+            EARLY_FEED_SKIPS.with(|c| c.busy.fetch_add(1, Ordering::Relaxed));
+            return;
+        };
+        // Avoid ordering the copy queue behind an in-flight graphics reader
+        // (which can form a cycle): leave writes queued for normal submission
+        // whenever any older host submission is still live.
+        let prior = started();
+        if prior > finished() {
+            EARLY_FEED_SKIPS.with(|c| c.live.fetch_add(1, Ordering::Relaxed));
+            return;
+        }
+        let number = prior + 1;
+        let Some((queued, buffer)) = take(number) else { return };
+        let copies: Vec<CopyUp> = queued
+            .iter()
+            .map(|q| CopyUp {
+                class: CopyClass::Heap,
+                to: buffer.clone(),
+                from: q.buffer.clone(),
+                offset: q.offset,
+                at: q.at,
+                len: q.len,
+            })
+            .collect();
+        self.copy_send(number, &copies);
+        self.signal_copies();
+        let value = self.copy_sent.load(Ordering::Acquire);
+        let mut held = vec![buffer];
+        held.extend(queued.into_iter().filter(|q| q.arena.is_none()).map(|q| q.buffer));
+        EARLY_BUFFERS.lock().unwrap_or_else(|e| e.into_inner()).push((value, held));
+        drop(_lock);
+        release_early(self);
+    }
 }
 
 /// The host GPU, created on first use; `None` without one (a run then
@@ -7792,6 +7897,20 @@ impl Host {
         }
     }
 
+    /// Signals `copy_fence` behind any copies sent since the last signal.
+    /// Called under `self.submitted`.
+    fn signal_copies(&self) {
+        if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
+            let value = self.copy_sent.load(Ordering::Acquire) + 1;
+            // SAFETY: our queue and its fence.
+            if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
+                fail(format_args!("the copy queue's fence could not be signalled ({e})"));
+            }
+            self.copy_sent.store(value, Ordering::Release);
+            COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Host queue `queue` runs nothing sent to it from here on before the
     /// copy queue has run everything sent to it so far ([`Host::copy_send`]):
     /// the copy queue's fence signalled behind what it was sent since its
@@ -7802,15 +7921,7 @@ impl Host {
     /// under the lock of [`Host::copy_waited`], so that whatever any thread
     /// sends to the queue after it returns is behind the copies.
     fn behind_copies(&self, queue: usize) {
-        if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
-            let value = self.copy_sent.load(Ordering::Acquire) + 1;
-            // SAFETY: our queue and its fence.
-            if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
-                fail(format_args!("the copy queue's fence could not be signalled ({e})"));
-            }
-            self.copy_sent.store(value, Ordering::Release);
-            COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
-        }
+        self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
         if value <= waited[queue] {
@@ -7819,7 +7930,11 @@ impl Host {
         waited[queue] = value;
         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
         // SAFETY: a plain query.
-        if unsafe { self.copy_fence.GetCompletedValue() } >= value {
+        let completed = unsafe { self.copy_fence.GetCompletedValue() };
+        if completed == u64::MAX {
+            fail(format_args!("the host device was removed while waiting for the copy fence"));
+        }
+        if completed >= value {
             return;
         }
         // SAFETY: our queue and the copy queue's fence, at a value whose
@@ -10687,9 +10802,13 @@ impl Host {
             working(was_working);
             return Some((submitted, sent));
         }
-        // Diagnostics: each list on its own, timed (`LARP_GPU_TIMING`).
+        // Diagnostics: each list on its own, timed (`LARP_GPU_TIMING`). Keep a
+        // single empty group when `firsts` is empty so `behind_copies` still
+        // signals and waits on the graphics fence before publishing `FINISHED`.
         #[cfg(feature = "diagnostics")]
-        let groups: Vec<(usize, &[Option<ID3D12CommandList>])> = if timing() {
+        let timed_groups = timing() && !firsts.is_empty();
+        #[cfg(feature = "diagnostics")]
+        let groups: Vec<(usize, &[Option<ID3D12CommandList>])> = if timed_groups {
             firsts
                 .iter()
                 .zip(firsts.iter().skip(1).chain([&lists.len()]))
@@ -10727,7 +10846,7 @@ impl Host {
                         // and nothing said which lists were on the card.
                         #[cfg(feature = "diagnostics")]
                         if WaitForSingleObject(self.event, 5000) == windows::Win32::Foundation::WAIT_TIMEOUT {
-                            let held = if timing() { &runs[i..=i] } else { &runs[..] };
+                            let held = if timed_groups { &runs[i..=i] } else { &runs[..] };
                             tracing::warn!(lists = held.len(), submission = this_submission, "host submission: not finished after 5 s; its lists follow");
                             for (n, run) in held.iter().enumerate() {
                                 let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -10760,7 +10879,7 @@ impl Host {
             // of copies in the card's memory, with the last): every
             // command's time on the card goes to the sums by pipeline.
             #[cfg(feature = "diagnostics")]
-            if timing() {
+            if timed_groups {
                 // SAFETY: a plain query.
                 let frequency = unsafe { self.queues[crate::queues::GRAPHICS].GetTimestampFrequency() }.unwrap_or(1);
                 let mut timed = 0.0;
@@ -10780,7 +10899,7 @@ impl Host {
             // > 1` was the test): the two 50 ms lists of the gameplay
             // frame, each a submission of its own, printed nothing.
             #[cfg(feature = "diagnostics")]
-            if timing() && started.elapsed() > std::time::Duration::from_millis(50) {
+            if timed_groups && started.elapsed() > std::time::Duration::from_millis(50) {
                 // SAFETY: a plain query.
                 let frequency = unsafe { self.queues[crate::queues::GRAPHICS].GetTimestampFrequency() }.unwrap_or(1);
                 let commands = runs[i].notes.lock().unwrap_or_else(|e| e.into_inner()).len();

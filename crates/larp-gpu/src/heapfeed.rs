@@ -186,12 +186,12 @@ pub struct Region {
 /// A copy queued: `len` bytes from `offset` of upload buffer `buffer` (cut
 /// from arena `arena`, `crate::staging::Piece`), to offset `at` of the card
 /// buffer.
-struct Queued {
-    buffer: ID3D12Resource,
-    offset: u64,
-    arena: Option<usize>,
-    at: u64,
-    len: u64,
+pub(crate) struct Queued {
+    pub(crate) buffer: ID3D12Resource,
+    pub(crate) offset: u64,
+    pub(crate) arena: Option<usize>,
+    pub(crate) at: u64,
+    pub(crate) len: u64,
 }
 
 /// The card buffer and what it is of.
@@ -215,6 +215,7 @@ struct Heap {
 struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
+    queued_bytes: u64,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
@@ -235,6 +236,7 @@ struct Feed {
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
+    queued_bytes: 0,
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -279,6 +281,23 @@ static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
+
+/// Queued bytes from which an announcement sends them to the copy queue at
+/// once, ahead of the next submission (`crate::host::heap_early`), adapted
+/// from `larpcity/larp` (`#6200`, GPL-3.0-or-later). Sent as they arrive, the
+/// copy queue moves fed-heap uploads while the title is still recording.
+pub(crate) const EARLY_BYTES: u64 = 512 << 10;
+
+/// Whether the queued copies have reached [`EARLY_BYTES`].
+fn early_due(queued: u64) -> bool {
+    queued >= EARLY_BYTES
+}
+
+fn try_early(bytes: u64, send: impl FnOnce()) {
+    if early_due(bytes) {
+        send();
+    }
+}
 
 /// Since the last frame line: per [`Event`], copies queued and their bytes;
 /// then ranges refused (in the card's own memory) and their bytes; ranges
@@ -325,6 +344,12 @@ fn take(src: usize, dst: *mut u8, len: usize) {
 }
 
 impl Feed {
+    fn push_queued(&mut self, buffer: ID3D12Resource, offset: u64, arena: Option<usize>, at: u64, len: u64) {
+        self.queued_bytes = self.queued_bytes.saturating_add(len);
+        self.queued.push(Queued { buffer, offset, arena, at, len });
+        QUEUED.store(true, Ordering::Release);
+    }
+
     /// Title bytes `[from, to)` of the heap into upload memory, and their
     /// copy queued, in this one section of the feed's lock. `made`: upload
     /// memory made for this range's [`Want`] with the lock let go, taken
@@ -343,13 +368,11 @@ impl Feed {
             // SAFETY: `data` is mapped upload memory of `to - from` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
-            QUEUED.store(true, Ordering::Release);
+            self.push_queued(buffer, offset, arena, (from - start) as u64, len);
             return Ok(());
         }
         take(from, data, to - from);
-        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
-        QUEUED.store(true, Ordering::Release);
+        self.push_queued(buffer, offset, arena, (from - start) as u64, len);
         Ok(())
     }
 }
@@ -547,11 +570,15 @@ pub fn written(address: usize, len: usize, event: Event) {
                 count(REFUSED + 1, (passed - kept) as u64);
             }
         }
+        let queued_bytes = feed.queued_bytes;
         drop(feed);
         count(HELD_US, held.elapsed().as_micros() as u64);
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
-        let Some((want, a)) = wanted else { return };
+        let Some((want, a)) = wanted else {
+            try_early(queued_bytes, crate::host::heap_early);
+            return;
+        };
         match want.make() {
             Some(m) => made = Some(m),
             None => {
@@ -1618,27 +1645,35 @@ pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
 }
 
+/// Drains every copy queued so far for submission `number`, marking staging
+/// arena pieces as taken by `number` and resetting the queued byte total.
+pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    let (queued, buffer) = {
+        let mut feed = feed();
+        let queued = std::mem::take(&mut feed.queued);
+        feed.queued_bytes = 0;
+        QUEUED.store(false, Ordering::Release);
+        if queued.is_empty() {
+            return None;
+        }
+        for q in &queued {
+            feed.staging.taken(q.arena, number);
+        }
+        let Some(heap) = &feed.heap else { return None };
+        (queued, heap.shadow.buffer.clone())
+    };
+    if crate::cardzones::times() {
+        lie(&queued);
+    }
+    Some((queued, buffer))
+}
+
 /// Ahead of host submission `number`'s lists: every copy queued so far goes
 /// to the copy queue (`Host::copy_send`), in the order queued, the staging
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let (queued, buffer) = {
-        let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
-        let queued = std::mem::take(&mut feed.queued);
-        for q in &queued {
-            feed.staging.taken(q.arena, number);
-        }
-        let Some(heap) = &feed.heap else { return };
-        (queued, heap.shadow.buffer.clone())
-    };
-    if queued.is_empty() {
-        return;
-    }
-    if crate::cardzones::times() {
-        lie(&queued);
-    }
+    let Some((queued, buffer)) = take_for_send(number) else { return };
     let copies: Vec<CopyUp> = queued
         .iter()
         .map(|q| CopyUp {
@@ -1657,5 +1692,23 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         if q.arena.is_none() {
             crate::host::retire(q.buffer);
         }
+    }
+}
+
+#[cfg(test)]
+mod early_tests {
+    use super::{EARLY_BYTES, early_due, try_early};
+
+    #[test]
+    fn queued_copies_go_early_from_the_threshold_on_and_not_before() {
+        assert!(!early_due(0));
+        assert!(!early_due(EARLY_BYTES - 1));
+        assert!(early_due(EARLY_BYTES));
+        assert!(EARLY_BYTES >= 64 << 10 && EARLY_BYTES <= 4 << 20);
+        let mut sent = 0u32;
+        try_early(EARLY_BYTES - 1, || sent += 1);
+        assert_eq!(sent, 0);
+        try_early(EARLY_BYTES, || sent += 1);
+        assert_eq!(sent, 1);
     }
 }
