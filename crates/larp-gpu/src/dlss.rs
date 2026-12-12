@@ -1519,7 +1519,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_f32(c"Sharpness", 0.0);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
-            map.set_f32(c"DLSS.Pre.Exposure", if pre_exposure == 0.0 { 1.0 } else { pre_exposure });
+            map.set_f32(c"DLSS.Pre.Exposure", sanitize_pre_exposure(pre_exposure));
             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
             map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
             crate::cardzones::own(list, "layer: DLSS upscaling");
@@ -1572,6 +1572,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
     }
     code
+}
+
+/// Sanitizes `DLSS.Pre.Exposure` before passing it to NGX so non-finite or
+/// non-positive values (`NaN`, `±Inf`, `<= 0.0`) fall back to `1.0` instead
+/// of poisoning DLSS temporal history (adapted from `skuza-oss/vodka`
+/// `9ce1d88`, GPL-3.0-or-later).
+fn sanitize_pre_exposure(value: f32) -> f32 {
+    if value.is_finite() && value > 0.0 { value } else { 1.0 }
 }
 
 // SAFETY: two integers that name NGX objects; they are used under `LOCK`.
@@ -1658,5 +1666,19 @@ mod tests {
         assert_eq!(xess_fallback(true, false), FSR);
         assert_eq!(xess_fallback(false, true), DLSS);
         assert_eq!(xess_fallback(false, false), OWN, "no DLSS context without NGX");
+    }
+
+    #[test]
+    fn sanitize_pre_exposure_guards_non_finite_and_non_positive() {
+        assert_eq!(sanitize_pre_exposure(2.5), 2.5);
+        assert_eq!(sanitize_pre_exposure(f32::MIN_POSITIVE), f32::MIN_POSITIVE);
+        assert_eq!(sanitize_pre_exposure(f32::from_bits(1)), f32::from_bits(1));
+        assert_eq!(sanitize_pre_exposure(-f32::from_bits(1)), 1.0);
+        assert_eq!(sanitize_pre_exposure(0.0), 1.0);
+        assert_eq!(sanitize_pre_exposure(-0.0), 1.0);
+        assert_eq!(sanitize_pre_exposure(-1.5), 1.0);
+        assert_eq!(sanitize_pre_exposure(f32::NAN), 1.0);
+        assert_eq!(sanitize_pre_exposure(f32::INFINITY), 1.0);
+        assert_eq!(sanitize_pre_exposure(f32::NEG_INFINITY), 1.0);
     }
 }
