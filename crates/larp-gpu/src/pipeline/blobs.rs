@@ -42,7 +42,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -463,9 +463,12 @@ struct Counts {
     written_bytes: AtomicU64,
     write_failed: AtomicU64,
     blob_failed: AtomicU64,
-    /// Entries in the writer's queue now, and the most at once.
+    /// Entries in the writer's queue now, and the most at once; peak queued
+    /// blob bytes and backpressure waits.
     queue: AtomicU64,
     queue_peak: AtomicU64,
+    queue_bytes_peak: AtomicU64,
+    queue_waits: AtomicU64,
     write: Timed,
     get_blob: Timed,
     read: Timed,
@@ -486,6 +489,8 @@ static COUNTS: Counts = Counts {
     blob_failed: AtomicU64::new(0),
     queue: AtomicU64::new(0),
     queue_peak: AtomicU64::new(0),
+    queue_bytes_peak: AtomicU64::new(0),
+    queue_waits: AtomicU64::new(0),
     write: Timed::new(),
     get_blob: Timed::new(),
     read: Timed::new(),
@@ -628,8 +633,164 @@ pub(crate) fn mark_world_reached() {
     let _ = send(Job::WorldReached);
 }
 
-/// Hands `blob` to the writer.
+/// Bounds for the background blob-writer queue byte budget.
+const MIN_QUEUE_BYTES: u64 = 16 << 20;
+const DEFAULT_QUEUE_BYTES: u64 = 64 << 20;
+const MAX_QUEUE_BYTES: u64 = 256 << 20;
+const HEADROOM_CACHE_MS: Duration = Duration::from_millis(250);
+
+/// Computes the queued-blob byte budget from available host commit/RAM
+/// headroom: `min(256 MiB, max(16 MiB, headroom / 8))`, defaulting to
+/// 64 MiB if host memory status cannot be queried.
+fn queue_byte_limit(headroom: Option<u64>) -> u64 {
+    match headroom {
+        Some(avail) => (avail / 8).clamp(MIN_QUEUE_BYTES, MAX_QUEUE_BYTES),
+        None => DEFAULT_QUEUE_BYTES,
+    }
+}
+
+/// Available host commit/RAM headroom in bytes (`GlobalMemoryStatusEx`).
+/// Returns `None` only when the OS query itself fails; a genuine `0` byte
+/// headroom stays `Some(0)` so the budget clamps to `MIN_QUEUE_BYTES`.
+fn avail_commit_headroom() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut mem = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: `dwLength` is initialized to the struct size.
+    if unsafe { GlobalMemoryStatusEx(&raw mut mem) } == 0 {
+        return None;
+    }
+    Some(mem.ullAvailPageFile.min(mem.ullAvailPhys))
+}
+
+struct BudgetState {
+    in_flight: u64,
+    closed: bool,
+    cached_limit: Option<(Instant, u64)>,
+    #[cfg(test)]
+    waiters: usize,
+}
+
+/// Byte-bounded Condvar backpressure gate for queued pipeline blobs.
+/// Prevents bulk cold-compile worker bursts from exhausting system RAM
+/// while never deadlocking on a single oversized blob or writer exit.
+struct QueueBudget {
+    state: Mutex<BudgetState>,
+    space: Condvar,
+    #[cfg(test)]
+    waiter_entered: Condvar,
+}
+
+impl QueueBudget {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(BudgetState {
+                in_flight: 0,
+                closed: false,
+                cached_limit: None,
+                #[cfg(test)]
+                waiters: 0,
+            }),
+            space: Condvar::new(),
+            #[cfg(test)]
+            waiter_entered: Condvar::new(),
+        }
+    }
+
+    fn limit_locked(&self, state: &mut BudgetState, query_headroom: impl Fn() -> Option<u64>) -> u64 {
+        let now = Instant::now();
+        if let Some((at, limit)) = state.cached_limit
+            && now.saturating_duration_since(at) < HEADROOM_CACHE_MS
+        {
+            return limit;
+        }
+        let limit = queue_byte_limit(query_headroom());
+        state.cached_limit = Some((now, limit));
+        limit
+    }
+
+    /// Waits until `bytes` fits within the dynamic byte budget (or the queue is
+    /// empty, so a single blob larger than the budget still makes progress),
+    /// returning `(admitted, waited, new_in_flight)`. Returns `(false, ..)` if
+    /// the writer has closed.
+    fn acquire(&self, bytes: u64, query_headroom: impl Fn() -> Option<u64>) -> (bool, bool, u64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut waited = false;
+        loop {
+            if state.closed {
+                return (false, waited, state.in_flight);
+            }
+            let limit = self.limit_locked(&mut state, &query_headroom);
+            if state.in_flight == 0 || state.in_flight.saturating_add(bytes) <= limit {
+                state.in_flight = state.in_flight.saturating_add(bytes);
+                return (true, waited, state.in_flight);
+            }
+            waited = true;
+            #[cfg(test)]
+            {
+                state.waiters += 1;
+                self.waiter_entered.notify_all();
+            }
+            state = self.space.wait(state).unwrap_or_else(|e| e.into_inner());
+            #[cfg(test)]
+            {
+                state.waiters -= 1;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn wait_for_waiters(&self, target: usize, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.waiters < target {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (next, res) = self.waiter_entered.wait_timeout(state, rem).unwrap_or_else(|e| e.into_inner());
+            state = next;
+            if res.timed_out() && state.waiters < target {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Releases `bytes` after a blob finishes writing (or fails to enqueue) and
+    /// wakes any blocked producers.
+    fn release(&self, bytes: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.in_flight = state.in_flight.saturating_sub(bytes);
+        self.space.notify_all();
+    }
+
+    /// Marks the writer closed and wakes all blocked producers so none can hang.
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        self.space.notify_all();
+    }
+}
+
+static BUDGET: QueueBudget = QueueBudget::new();
+
+/// Hands `blob` to the writer, applying byte-bounded backpressure so cold
+/// compiles cannot exhaust host RAM while the writer thread catches up.
 fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
+    // Ensure the writer thread exists before waiting on the byte budget; if
+    // thread creation failed, skip queueing immediately.
+    if writer().is_none() {
+        return;
+    }
+    let bytes = blob.len() as u64;
+    let (admitted, waited, in_flight) = BUDGET.acquire(bytes, avail_commit_headroom);
+    if !admitted {
+        return;
+    }
+    if waited {
+        COUNTS.queue_waits.fetch_add(1, Relaxed);
+    }
+    COUNTS.queue_bytes_peak.fetch_max(in_flight, Relaxed);
+
     QUEUED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -639,6 +800,7 @@ fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
     if !send(Job::Entry { name: name.to_owned(), blob, replace }) {
         COUNTS.write_failed.fetch_add(1, Relaxed);
         forget(name);
+        BUDGET.release(bytes);
     }
 }
 
@@ -650,47 +812,64 @@ fn forget(name: &str) {
     COUNTS.queue.fetch_sub(1, Relaxed);
 }
 
-/// Sends `job` to the writer, started on first use; whether it went.
-fn send(job: Job) -> bool {
+/// The background writer channel, started on first use.
+fn writer() -> Option<&'static Mutex<Sender<Job>>> {
     static WRITER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
-    let writer = WRITER.get_or_init(|| {
-        let (sender, jobs) = channel::<Job>();
-        let spawned = std::thread::Builder::new().name("larp-pipeline-blobs".into()).spawn(move || {
-            // Below the title's threads and ours that it waits for.
-            // SAFETY: a plain call on our own thread.
-            unsafe {
-                use windows::Win32::System::Threading::*;
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            }
-            for job in jobs {
-                match job {
-                    Job::Entry { name, blob, replace } => {
-                        write(&name, &blob, replace);
-                        forget(&name);
+    WRITER
+        .get_or_init(|| {
+            let (sender, jobs) = channel::<Job>();
+            let spawned = std::thread::Builder::new().name("larp-pipeline-blobs".into()).spawn(move || {
+                struct CloseOnDrop;
+                impl Drop for CloseOnDrop {
+                    fn drop(&mut self) {
+                        BUDGET.close();
                     }
-                    Job::Created => {
-                        save_created();
-                        say("a save of the list");
-                    }
-                    Job::WorldReached => {
-                        if save_created() {
-                            super::created::mark_world_reached();
+                }
+                let _close = CloseOnDrop;
+                // Below the title's threads and ours that it waits for.
+                // SAFETY: a plain call on our own thread.
+                unsafe {
+                    use windows::Win32::System::Threading::*;
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                for job in jobs {
+                    match job {
+                        Job::Entry { name, blob, replace } => {
+                            let bytes = blob.len() as u64;
+                            write(&name, &blob, replace);
+                            // Drop both QUEUED's clone and our own blob Arc before waking
+                            // producers so memory is freed before new blobs are admitted.
+                            forget(&name);
+                            drop(blob);
+                            BUDGET.release(bytes);
+                        }
+                        Job::Created => {
+                            save_created();
+                            say("a save of the list");
+                        }
+                        Job::WorldReached => {
+                            if save_created() {
+                                super::created::mark_world_reached();
+                            }
                         }
                     }
                 }
+            });
+            match spawned {
+                Ok(_) => Some(Mutex::new(sender)),
+                Err(e) => {
+                    BUDGET.close();
+                    tracing::warn!(error = %e, "pipeline blobs: no thread to write them, pipelines are not kept");
+                    None
+                }
             }
-        });
-        match spawned {
-            Ok(_) => Some(Mutex::new(sender)),
-            Err(e) => {
-                tracing::warn!(error = %e, "pipeline blobs: no thread to write them, pipelines are not kept");
-                None
-            }
-        }
-    });
-    writer
+        })
         .as_ref()
-        .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
+}
+
+/// Sends `job` to the writer, started on first use; whether it went.
+fn send(job: Job) -> bool {
+    writer().is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
 }
 
 /// Writes the entry named `name` (the writer's thread): to a temporary
@@ -829,6 +1008,8 @@ fn say(at: &str) {
         no_blob_from_host = COUNTS.blob_failed.load(Relaxed),
         queue_now = COUNTS.queue.load(Relaxed),
         queue_peak = COUNTS.queue_peak.load(Relaxed),
+        queue_peak_mb = format_args!("{:.1}", COUNTS.queue_bytes_peak.load(Relaxed) as f64 / 1e6),
+        queue_waits = COUNTS.queue_waits.load(Relaxed),
         writes = %COUNTS.write.text(),
         get_cached_blob = %COUNTS.get_blob.text(),
         reads = %COUNTS.read.text(),
@@ -846,4 +1027,54 @@ fn say(at: &str) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report() {
     say("the diagnostics report");
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn queue_byte_limit_clamps_headroom_and_defaults_cleanly() {
+        assert_eq!(queue_byte_limit(None), DEFAULT_QUEUE_BYTES);
+        assert_eq!(queue_byte_limit(Some(0)), MIN_QUEUE_BYTES);
+        assert_eq!(queue_byte_limit(Some(64 << 20)), MIN_QUEUE_BYTES);
+        assert_eq!(queue_byte_limit(Some(1 << 30)), 128 << 20);
+        assert_eq!(queue_byte_limit(Some(32 << 30)), MAX_QUEUE_BYTES);
+    }
+
+    #[test]
+    fn budget_blocks_over_limit_allows_single_oversized_and_wakes_on_release_or_close() {
+        let budget = Arc::new(QueueBudget::new());
+        // Limit is 16 MiB (headroom = 128 MiB -> 128 / 8 = 16 MiB).
+        let headroom = || Some(128u64 << 20);
+
+        // Single oversized blob (20 MiB > 16 MiB limit) is admitted when queue is empty.
+        assert_eq!(budget.acquire(20 << 20, headroom), (true, false, 20 << 20));
+        budget.release(20 << 20);
+
+        // Fill to 12 MiB.
+        assert_eq!(budget.acquire(12 << 20, headroom), (true, false, 12 << 20));
+
+        // Second producer asking for 8 MiB (12 + 8 > 16) blocks until first releases.
+        let b2 = budget.clone();
+        let handle = std::thread::spawn(move || b2.acquire(8 << 20, headroom));
+        assert!(budget.wait_for_waiters(1, Duration::from_secs(2)), "producer did not enter wait path");
+        assert!(!handle.is_finished(), "producer should block under backpressure");
+        budget.release(12 << 20);
+        let (admitted, waited, in_flight) = handle.join().unwrap();
+        assert!(admitted);
+        assert!(waited);
+        assert_eq!(in_flight, 8 << 20);
+
+        // Closing wakes any blocked producer cleanly without deadlock.
+        let b3 = budget.clone();
+        let blocked = std::thread::spawn(move || b3.acquire(12 << 20, headroom));
+        assert!(budget.wait_for_waiters(1, Duration::from_secs(2)), "producer did not enter wait path before close");
+        assert!(!blocked.is_finished());
+        budget.close();
+        let (admitted, waited, _) = blocked.join().unwrap();
+        assert!(!admitted);
+        assert!(waited);
+        assert!(!budget.acquire(1, headroom).0);
+    }
 }
