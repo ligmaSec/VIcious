@@ -6,7 +6,8 @@
 //! `DayPattern` tables — no title data tables or asset strings are embedded.
 //!
 //! Enabled by default on builds with a weather hook table; set
-//! `LARP_WEATHER_FIX=0` to disable.
+//! `LARP_WEATHER_FIX=0` to disable. `LARP_WEATHER_LOG=1` logs the weather
+//! state at info level (with or without the fixes).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -22,6 +23,28 @@ const POST_SAVE_GRACE_SEC: f32 = 30.0;
 const FREEROAM_TIMEOUT_SEC: f32 = 120.0;
 const RECENT_WINDOW: Duration = Duration::from_secs(600);
 const CLOCK_RUNNING_WINDOW: Duration = Duration::from_secs(5);
+const LOG_REPORT_EVERY: Duration = Duration::from_secs(60);
+
+/// Whether the fixes are installed; when only the state log is on, the
+/// schedule update hook passes straight through to the title.
+static FIX_ON: AtomicBool = AtomicBool::new(false);
+
+/// A note about what the fixes did: debug, and with `LARP_WEATHER_LOG=1`
+/// also info for the first 8 times and then at powers of two (some paths,
+/// such as a finished script blend, repeat every frame).
+macro_rules! note {
+    ($($arg:tt)*) => {{
+        static TIMES: AtomicU32 = AtomicU32::new(0);
+        // Counted only while the log is on: with it off, a path that repeats
+        // every frame pays no atomic for its note.
+        let times = if log_enabled() { TIMES.fetch_add(1, Ordering::Relaxed).wrapping_add(1) } else { 0 };
+        if times != 0 && (times <= 8 || times.is_power_of_two()) {
+            tracing::info!(times, $($arg)*)
+        } else {
+            tracing::debug!($($arg)*)
+        }
+    }};
+}
 
 struct At {
     w: Weather,
@@ -522,7 +545,7 @@ extern "system" fn hook_find_weather_in_season(type_idx: i32, out_day_off: *mut 
             // 1. Direct scan of the active subseason's generic `arr_a` slots.
             if find_in_season_array_a(t, type_idx, out_day_off, out_time_off) {
                 ok = 1;
-                tracing::debug!("weather: matched type #{type_idx} via active subseason arr_a (cycle={ci}, sub={si})");
+                note!("weather: matched type #{type_idx} via active subseason arr_a (cycle={ci}, sub={si})");
             }
 
             // 2. Runtime equivalence graph across loaded `DayPattern` tables.
@@ -535,7 +558,7 @@ extern "system" fn hook_find_weather_in_season(type_idx: i32, out_day_off: *mut 
                         candidate = i32::from(map.a_to_b[canon as usize][rank]);
                         if candidate < 0 && find_in_season_array_a(t, i32::from(canon), out_day_off, out_time_off) {
                             ok = 1;
-                            tracing::debug!(
+                            note!(
                                 "weather: remapped type #{type_idx} via canonical #{canon} in arr_a (cycle={ci}, sub={si})"
                             );
                         }
@@ -544,7 +567,7 @@ extern "system" fn hook_find_weather_in_season(type_idx: i32, out_day_off: *mut 
                 if ok == 0 && candidate >= 0 && candidate != type_idx {
                     ok = orig(candidate, out_day_off, out_time_off);
                     if ok != 0 {
-                        tracing::debug!(
+                        note!(
                             "weather: remapped type #{type_idx} -> #{candidate} (cycle={ci}, sub={si})"
                         );
                     }
@@ -588,7 +611,7 @@ extern "system" fn hook_handoff_to_dynamic(type_idx: i32, allow_fallback: u8) {
         let force = get::<i32>(t.g(g.force_type_idx));
         let over = get::<i32>(t.g(g.over_type_idx));
         if allow_fallback == 0 && force >= 0 && over == -1 {
-            tracing::debug!("weather: unmapped handoff for type #{type_idx}, falling back to dynamic");
+            note!("weather: unmapped handoff for type #{type_idx}, falling back to dynamic");
             orig(type_idx, 1);
             if get::<i32>(t.g(g.force_type_idx)) >= 0 && get::<i32>(t.g(g.over_type_idx)) == -1 {
                 t.clear_forced_weather();
@@ -608,7 +631,7 @@ extern "system" fn hook_clear_weather_persist() {
         let pers_after = get::<u8>(t.g(g.persist_after_over));
         if force < 0 && over != -1 && pers_after == 1 {
             put::<u8>(t.g(g.persist_after_over), 0);
-            tracing::debug!("weather: cleared mid-overtime persist flag for type #{over}");
+            note!("weather: cleared mid-overtime persist flag for type #{over}");
         }
     }
     let orig: extern "system" fn() =
@@ -647,7 +670,7 @@ extern "system" fn hook_reset_weather_overrides(ctx: usize) -> i64 {
             if get::<i32>(t.g(g.force_type_idx)) >= 0 && get::<i32>(t.g(g.over_type_idx)) == -1 {
                 t.clear_forced_weather();
             }
-            tracing::debug!("weather: _RESET_WEATHER_OVERRIDES cleared residual lock/freeze");
+            note!("weather: _RESET_WEATHER_OVERRIDES cleared residual lock/freeze");
         }
         t.unlock_mutex();
     }
@@ -683,8 +706,14 @@ extern "system" fn hook_get_prev_day_pattern(state: *const SeasonDayState) -> us
 
         if s.day_idx == 0 {
             let n = DAY0_WRAPS_FIXED.fetch_add(1, Ordering::Relaxed) + 1;
+            // Already rate limited by its own count: logged directly, not
+            // through `note!`, whose count would thin it out a second time.
             if n == 1 || n.is_power_of_two() {
-                tracing::debug!("weather: day-0 previous-day wraparound prevented ({n}x)");
+                if log_enabled() {
+                    tracing::info!("weather: day-0 previous-day wraparound prevented ({n}x)");
+                } else {
+                    tracing::debug!("weather: day-0 previous-day wraparound prevented ({n}x)");
+                }
             }
         }
         let prev_idx = (s.day_idx + num_days - 1) % num_days;
@@ -750,7 +779,7 @@ extern "system" fn hook_update_overtime(allow_complete: u8) -> u8 {
                 if get::<i32>(t.g(g.force_type_idx)) >= 0 && get::<i32>(t.g(g.over_type_idx)) == -1 {
                     t.clear_forced_weather();
                 }
-                tracing::debug!("weather: released unmapped overtime handoff for type #{over_before}");
+                note!("weather: released unmapped overtime handoff for type #{over_before}");
             }
             return done;
         }
@@ -838,7 +867,7 @@ extern "system" fn hook_update_overtime(allow_complete: u8) -> u8 {
             put::<i32>(t.g(g.hold_until_epoch_sec), t.epoch_seconds(&hold_date, 1970));
         }
 
-        tracing::debug!(
+        note!(
             "weather: synced Stage-2 release -> type #{} (rel={rel_dur:.0}s, hold={})",
             eval_out.next_type,
             get::<i32>(t.g(g.hold_until_epoch_sec))
@@ -928,8 +957,25 @@ unsafe fn sync_season_on_game_thread(t: &At, target_rank: i32) {
 /// (free-roam orphaned-lock watchdog).
 extern "system" fn hook_update_dynamic() {
     let t = at();
+    let fix = FIX_ON.load(Ordering::Relaxed);
+    if fix {
+        unsafe { clear_stale_hold(t) };
+    }
 
-    // Fix 3b: Clear expired or mismatched hold timer before dynamic evaluation.
+    let orig: extern "system" fn() =
+        unsafe { std::mem::transmute(original(&ORIG_UPDATE_DYNAMIC, at().w.update_dynamic)) };
+    orig();
+
+    if fix {
+        unsafe { after_update_dynamic(t) };
+    }
+    if log_enabled() {
+        unsafe { log_state(t) };
+    }
+}
+
+/// Fix 3b: Clear expired or mismatched hold timer before dynamic evaluation.
+unsafe fn clear_stale_hold(t: &At) {
     unsafe {
         let g = &t.w.globals;
         let hold = get::<i32>(t.g(g.hold_until_epoch_sec));
@@ -945,16 +991,15 @@ extern "system" fn hook_update_dynamic() {
                 let hold64 = i64::from(hold);
                 if hold64 < now_sec || hold64 > now_sec + 86_400 {
                     put::<i32>(t.g(g.hold_until_epoch_sec), 0);
-                    tracing::debug!("weather: cleared stale/mismatched hold timer ({:+}h)", (hold64 - now_sec) / 3600);
+                    note!("weather: cleared stale/mismatched hold timer ({:+}h)", (hold64 - now_sec) / 3600);
                 }
             }
         }
     }
+}
 
-    let orig: extern "system" fn() =
-        unsafe { std::mem::transmute(original(&ORIG_UPDATE_DYNAMIC, at().w.update_dynamic)) };
-    orig();
-
+/// Fix 6 and Fix 7, after the title's schedule update.
+unsafe fn after_update_dynamic(t: &At) {
     unsafe {
         if !weather_tables_ready(t) {
             return;
@@ -1091,6 +1136,324 @@ extern "system" fn hook_update_dynamic() {
 }
 
 // ---------------------------------------------------------------------------
+// State log (`LARP_WEATHER_LOG=1`)
+// ---------------------------------------------------------------------------
+
+/// The weather state the log compares frame to frame. Values that move every
+/// frame (the blend, timers, wetness) are left out and shown in the report.
+#[derive(Clone, Copy, PartialEq)]
+struct Snapshot {
+    prev: u32,
+    next: u32,
+    force: i32,
+    frozen: u8,
+    override_type: i32,
+    script_prev: i32,
+    script_next: i32,
+    over_type: i32,
+    over_persist: u8,
+    release_pending: u8,
+    hold: i32,
+    day_offset: i32,
+    time_offset_bits: u32,
+    cycle: u32,
+    season: u32,
+    on_mission: u8,
+    presets: u32,
+    wet_override_bits: u32,
+    wet_b_override_bits: u32,
+}
+
+struct LogState {
+    last: Option<Snapshot>,
+    last_report: Option<Instant>,
+    /// Change lines in the current second, and those left out because a
+    /// value kept flipping (more than `MAX_CHANGE_LINES_PER_SEC`).
+    second_start: Option<Instant>,
+    second_lines: u32,
+    skipped: u32,
+}
+
+const MAX_CHANGE_LINES_PER_SEC: u32 = 10;
+
+static LOG_STATE: Mutex<LogState> =
+    Mutex::new(LogState { last: None, last_report: None, second_start: None, second_lines: 0, skipped: 0 });
+
+unsafe fn snapshot(t: &At) -> Snapshot {
+    let g = &t.w.globals;
+    unsafe {
+        let cur = get::<WeatherEvalOut>(t.g(g.current));
+        Snapshot {
+            prev: cur.prev_type,
+            next: cur.next_type,
+            force: get::<i32>(t.g(g.force_type_idx)),
+            frozen: get::<u8>(t.g(g.freeze_weather)),
+            override_type: get::<i32>(t.g(g.override_type_idx)),
+            script_prev: get::<i32>(t.g(g.script_trans_prev)),
+            script_next: get::<i32>(t.g(g.script_trans_next)),
+            over_type: get::<i32>(t.g(g.over_type_idx)),
+            over_persist: get::<u8>(t.g(g.persist_after_over)),
+            release_pending: get::<u8>(t.g(g.release_pending)),
+            hold: get::<i32>(t.g(g.hold_until_epoch_sec)),
+            day_offset: get::<i32>(t.g(g.day_offset)),
+            time_offset_bits: get::<u32>(t.g(g.time_offset)),
+            cycle: get::<u32>(t.g(g.active_cycle_idx)),
+            season: get::<u32>(t.g(g.active_season_idx)),
+            on_mission: get::<u8>(t.g(g.on_mission_flag)),
+            presets: get_active_preset_count(t),
+            wet_override_bits: get::<u32>(t.g(g.wetness_override)),
+            wet_b_override_bits: get::<u32>(t.g(g.wetness_b_override)),
+        }
+    }
+}
+
+/// `#45 (like #8)`: the index, and the generic type the day patterns pair it
+/// with when there is one.
+fn type_name(idx: i64) -> String {
+    if idx < 0 {
+        return "none".into();
+    }
+    let like = SEASON_MAP
+        .get()
+        .and_then(|m| m.b_to_a.get(idx as usize).copied())
+        .filter(|&a| a >= 0 && i64::from(a) != idx);
+    match like {
+        Some(a) => format!("#{idx} (like #{a})"),
+        None => format!("#{idx}"),
+    }
+}
+
+fn yes_no(b: bool) -> &'static str {
+    if b { "yes" } else { "no" }
+}
+
+fn override_text(bits: u32) -> String {
+    let v = f32::from_bits(bits);
+    if v >= 0.0 { format!("{v:.2}") } else { "off".into() }
+}
+
+/// `13:05` for a fraction of a day.
+fn day_frac_text(frac: f32) -> String {
+    let min = (frac.rem_euclid(1.0) * 1440.0).round() as i32 % 1440;
+    format!("{:02}:{:02}", min / 60, min % 60)
+}
+
+fn changes(a: &Snapshot, b: &Snapshot) -> String {
+    let mut out = Vec::new();
+    if (a.prev, a.next) != (b.prev, b.next) {
+        out.push("types");
+    }
+    if a.force != b.force {
+        out.push("forced type");
+    }
+    if a.frozen != b.frozen {
+        out.push("freeze");
+    }
+    if a.override_type != b.override_type {
+        out.push("override type");
+    }
+    if (a.script_prev, a.script_next) != (b.script_prev, b.script_next) {
+        out.push("script blend");
+    }
+    if (a.over_type, a.over_persist, a.release_pending) != (b.over_type, b.over_persist, b.release_pending) {
+        out.push("timed change");
+    }
+    if a.hold != b.hold {
+        out.push("hold");
+    }
+    if (a.day_offset, a.time_offset_bits) != (b.day_offset, b.time_offset_bits) {
+        out.push("schedule offset");
+    }
+    if (a.cycle, a.season) != (b.cycle, b.season) {
+        out.push("season");
+    }
+    if a.on_mission != b.on_mission {
+        out.push("mission");
+    }
+    if a.presets != b.presets {
+        out.push("presets");
+    }
+    if (a.wet_override_bits, a.wet_b_override_bits) != (b.wet_override_bits, b.wet_b_override_bits) {
+        out.push("wetness override");
+    }
+    out.join(", ")
+}
+
+/// The state in one line, without the per-frame values.
+unsafe fn state_text(t: &At, s: &Snapshot) -> String {
+    let g = &t.w.globals;
+    let interp = unsafe { get::<WeatherEvalOut>(t.g(g.current)) }.interp;
+    let timed = if s.over_type == -1 {
+        "none".to_string()
+    } else {
+        let left_s = unsafe { get::<f32>(t.g(g.over_rem_ms)) } / 1000.0;
+        let dur_s = unsafe { get::<f32>(t.g(g.over_dur_ms)) } / 1000.0;
+        format!(
+            "to {} ({left_s:.0} of {dur_s:.0} s left, then {})",
+            type_name(i64::from(s.over_type)),
+            if s.over_persist != 0 { "forced" } else { "back to the schedule" }
+        )
+    };
+    let release = if s.release_pending != 0 {
+        let rel_s = unsafe { get::<f32>(t.g(g.release_dur)) };
+        format!(", then released to the schedule over {rel_s:.0} s")
+    } else {
+        String::new()
+    };
+    let script = if s.script_prev >= 0 && s.script_next >= 0 {
+        format!("{} -> {}", type_name(i64::from(s.script_prev)), type_name(i64::from(s.script_next)))
+    } else {
+        "none".into()
+    };
+    let hold = if s.hold > 0 {
+        let clk = unsafe { get::<DateTime>(t.g(g.clock)) };
+        if clock_is_valid(&clk) {
+            // The hold is in schedule time: the clock plus both offsets.
+            let mut shifted = clk;
+            unsafe {
+                t.add_days(&mut shifted, s.day_offset);
+                t.add_seconds(&mut shifted, (f32::from_bits(s.time_offset_bits) * 86_400.0) as i32);
+            }
+            let left_s = i64::from(s.hold) - i64::from(unsafe { t.epoch_seconds(&shifted, 1970) });
+            format!("for {:.0} game min", left_s as f64 / 60.0)
+        } else {
+            "set".into()
+        }
+    } else {
+        "none".into()
+    };
+    format!(
+        "showing {} -> {} at {:.0}%; forced {}, frozen {}, override {}, script blend {}, timed change {}{}, \
+         hold {}; schedule offset {:+} d {:+.0} min, season {}/{}, mission {}, presets {}, wetness override {}/{}",
+        type_name(i64::from(s.prev)),
+        type_name(i64::from(s.next)),
+        interp * 100.0,
+        type_name(i64::from(s.force)),
+        yes_no(s.frozen != 0),
+        type_name(i64::from(s.override_type)),
+        script,
+        timed,
+        release,
+        hold,
+        s.day_offset,
+        f32::from_bits(s.time_offset_bits) * 1440.0,
+        s.cycle,
+        s.season,
+        yes_no(s.on_mission != 0),
+        s.presets,
+        override_text(s.wet_override_bits),
+        override_text(s.wet_b_override_bits),
+    )
+}
+
+/// What the schedule says for now, and when its current slot ends.
+unsafe fn schedule_text(t: &At) -> String {
+    let g = &t.w.globals;
+    unsafe {
+        let clk = get::<DateTime>(t.g(g.clock));
+        if !clock_is_valid(&clk) || !weather_tables_ready(t) {
+            return "schedule not loaded".into();
+        }
+        let time_off = get::<f32>(t.g(g.time_offset));
+        let mut probe = clk;
+        t.add_seconds(&mut probe, (time_off * 86_400.0) as i32);
+        let mut sd = SeasonDayState::default();
+        let mut out = WeatherEvalOut::default();
+        t.eval_dynamic_at_date(&mut probe, &mut sd, &mut out);
+        let frac = time_of_day_fraction(&probe);
+        // The schedule chooses the first end strictly after the clock,
+        // while the bounds helpers accept equality. Only advance the
+        // diagnostic lookup, leaving the clock and the actual blend alone.
+        let lookup = frac.next_up().min(1.0);
+        let start = t.find_segment_start_time(&sd, lookup);
+        let end = t.find_segment_end_time(&sd, lookup);
+        let blend_end = start + get::<f32>(t.g(g.transition_frac)) * (end - start);
+
+        let mut left = end - frac;
+        if left < 0.0 {
+            left += 1.0;
+        }
+        let left_game_min = left * 1440.0;
+        let ms_per_min = t.get_ms_per_game_min();
+        let scale = get::<f32>(t.g(g.clock_time_scale));
+        let real = if ms_per_min > 0 && scale > 0.0 {
+            format!(" (about {:.1} min real)", left_game_min * ms_per_min as f32 / 60_000.0 / scale)
+        } else {
+            String::new()
+        };
+        format!(
+            "game time {:04}-{:02}-{:02} {:02}:{:02}, {} ms per game minute, clock speed x{scale:.2}; \
+             schedule day {} at {}: {} -> {} at {:.0}%, slot {}-{} blending until {}, slot ends in {:.0} game min{real}",
+            clk.year,
+            clk.month + 1,
+            clk.day,
+            clk.hour,
+            clk.minute,
+            ms_per_min,
+            sd.day_idx,
+            day_frac_text(frac),
+            type_name(i64::from(out.prev_type)),
+            type_name(i64::from(out.next_type)),
+            out.interp * 100.0,
+            day_frac_text(start),
+            day_frac_text(end),
+            day_frac_text(blend_end),
+            left_game_min,
+        )
+    }
+}
+
+/// Logs the weather state when it changes, and a report with the schedule
+/// and wetness every `LOG_REPORT_EVERY`. Runs on the game thread after the
+/// schedule update.
+unsafe fn log_state(t: &At) {
+    let Ok(mut st) = LOG_STATE.lock() else { return };
+    let now = Instant::now();
+    let snap = unsafe { snapshot(t) };
+    if unsafe { weather_tables_ready(t) } {
+        let _ = unsafe { ensure_season_map(t) };
+    }
+    match st.last {
+        None => tracing::info!("weather: state at start: {}", unsafe { state_text(t, &snap) }),
+        Some(last) if last != snap => {
+            if st.second_start.is_none_or(|t0| now.saturating_duration_since(t0) >= Duration::from_secs(1)) {
+                st.second_start = Some(now);
+                st.second_lines = 0;
+            }
+            if st.second_lines < MAX_CHANGE_LINES_PER_SEC {
+                st.second_lines += 1;
+                tracing::info!("weather: {} changed: {}", changes(&last, &snap), unsafe { state_text(t, &snap) });
+            } else {
+                st.skipped += 1;
+            }
+        }
+        _ => {}
+    }
+    st.last = Some(snap);
+
+    if st.last_report.is_some_and(|t0| now.saturating_duration_since(t0) < LOG_REPORT_EVERY) {
+        return;
+    }
+    st.last_report = Some(now);
+    let g = &t.w.globals;
+    let (rain, wet, wet_b) = unsafe {
+        (get::<f32>(t.g(g.rain_level)), get::<f32>(t.g(g.wetness)), get::<f32>(t.g(g.wetness_b)))
+    };
+    let skipped = std::mem::take(&mut st.skipped);
+    let skipped = if skipped > 0 {
+        format!("; {skipped} change lines left out (over {MAX_CHANGE_LINES_PER_SEC} a second), expected 0")
+    } else {
+        String::new()
+    };
+    tracing::info!(
+        "weather: report every {} s: {}\n  rain level {rain:.2}, wetness {wet:.2}/{wet_b:.2}{skipped}\n  {}",
+        LOG_REPORT_EVERY.as_secs(),
+        unsafe { schedule_text(t) },
+        unsafe { state_text(t, &snap) },
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Installation
 // ---------------------------------------------------------------------------
 
@@ -1103,6 +1466,21 @@ fn env_disabled() -> bool {
             .as_deref(),
         Some("0" | "off" | "false" | "no")
     )
+}
+
+/// `LARP_WEATHER_LOG=1`: log the weather state (`log_state`).
+fn log_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("LARP_WEATHER_LOG")
+                .ok()
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("1" | "on" | "true" | "yes")
+        )
+    })
 }
 
 /// Fix 6 moves a save's season forward to match story progress, and the
@@ -1126,9 +1504,12 @@ fn season_sync_enabled() -> bool {
 /// if this build has a weather hook table (`larp_game::hooks::Hooks::weather`).
 /// Call before the title runs.
 pub fn install(blake3_hex: &str, base: usize) {
-    if env_disabled() {
-        tracing::info!("weather: disabled by LARP_WEATHER_FIX");
-        return;
+    let fix = !env_disabled();
+    if !fix {
+        tracing::info!("weather: fixes disabled by LARP_WEATHER_FIX");
+        if !log_enabled() {
+            return;
+        }
     }
     let Some(w) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.weather) else {
         tracing::debug!("weather: no hook table for this build");
@@ -1136,6 +1517,19 @@ pub fn install(blake3_hex: &str, base: usize) {
     };
 
     let _ = AT.set(At { w, base });
+    FIX_ON.store(fix, Ordering::Relaxed);
+
+    if !fix {
+        // Only the state log: the schedule update hook, passing through.
+        let f = w.update_dynamic;
+        let hook = hook_update_dynamic as *const () as usize;
+        // SAFETY: as below.
+        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &ORIG_UPDATE_DYNAMIC) } {
+            Ok(()) => tracing::info!("weather: state log on, report every {} s", LOG_REPORT_EVERY.as_secs()),
+            Err(e) => tracing::warn!("weather: update_dynamic at title+{:#x} not detoured, no state log: {e}", f.rva),
+        }
+        return;
+    }
 
     // Fix 1: 3-byte surgical patch (`mov r8b, 1` -> `mov r8b, bl`).
     let p = w.overtime_persist_patch;
@@ -1210,14 +1604,82 @@ pub fn install(blake3_hex: &str, base: usize) {
         ),
     ];
 
+    let mut schedule_installed = false;
     for (name, f, hook, original) in detours {
         // SAFETY: exact build image mapped at `base`, before any title thread
         // starts; `detour` verifies `f.entry` before patching.
         match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
-            Ok(()) => placed += 1,
+            Ok(()) => {
+                placed += 1;
+                schedule_installed |= f.rva == w.update_dynamic.rva;
+            }
             Err(e) => tracing::warn!("weather: {name} at title+{:#x} not detoured: {e}", f.rva),
         }
     }
 
     tracing::info!("weather: dynamic weather & season fixes installed ({placed}/11 hooks)");
+    // The state log runs from the schedule update's detour.
+    if log_enabled() {
+        if schedule_installed {
+            tracing::info!("weather: state log on, report every {} s", LOG_REPORT_EVERY.as_secs());
+        } else {
+            tracing::warn!("weather: update_dynamic not detoured, no state log");
+        }
+    }
+}
+
+#[cfg(test)]
+mod log_text_tests {
+    use super::*;
+
+    fn snap() -> Snapshot {
+        Snapshot {
+            prev: 1,
+            next: 8,
+            force: -1,
+            frozen: 0,
+            override_type: -1,
+            script_prev: -1,
+            script_next: -1,
+            over_type: -1,
+            over_persist: 0,
+            release_pending: 0,
+            hold: 0,
+            day_offset: 0,
+            time_offset_bits: 0,
+            cycle: 0,
+            season: 0,
+            on_mission: 0,
+            presets: 0,
+            wet_override_bits: (-0.01f32).to_bits(),
+            wet_b_override_bits: (-0.01f32).to_bits(),
+        }
+    }
+
+    #[test]
+    fn day_fractions_read_as_clock_times() {
+        assert_eq!(day_frac_text(0.0), "00:00");
+        assert_eq!(day_frac_text(0.5), "12:00");
+        assert_eq!(day_frac_text(13.0 / 24.0 + 5.0 / 1440.0), "13:05");
+        // The last half minute of a day rounds to midnight, not 24:00.
+        assert_eq!(day_frac_text(1.0 - 0.1 / 1440.0), "00:00");
+        assert_eq!(day_frac_text(-0.25), "18:00");
+        assert_eq!(day_frac_text(1.25), "06:00");
+        assert_eq!(day_frac_text(f32::NAN), "00:00");
+    }
+
+    #[test]
+    fn negative_overrides_read_as_off() {
+        assert_eq!(override_text((-0.01f32).to_bits()), "off");
+        assert_eq!(override_text(0.0f32.to_bits()), "0.00");
+        assert_eq!(override_text(0.75f32.to_bits()), "0.75");
+    }
+
+    #[test]
+    fn changes_name_what_moved() {
+        let a = snap();
+        assert_eq!(changes(&a, &a), "");
+        let b = Snapshot { next: 9, force: 8, wet_override_bits: 1.0f32.to_bits(), ..a };
+        assert_eq!(changes(&a, &b), "types, forced type, wetness override");
+    }
 }

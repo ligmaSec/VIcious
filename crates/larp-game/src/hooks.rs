@@ -2405,6 +2405,12 @@ const HOOKS: &[Hooks] = &[Hooks {
             script_trans_prev: 0xAB4_61E8,
             script_trans_next: 0xAB4_61EC,
             override_type_idx: 0xAB4_6418,
+            current: 0xAB4_6190,
+            rain_level: 0xAB4_6204,
+            wetness: 0xAB4_6220,
+            wetness_b: 0xAB4_622C,
+            wetness_override: 0xAB4_6410,
+            wetness_b_override: 0xAB4_6414,
             transition_frac: 0xAB4_651C,
             day_patterns_ptr: 0xAB4_6528,
             day_patterns_count: 0xAB4_6530,
@@ -2525,6 +2531,20 @@ pub struct WeatherGlobals {
     pub script_trans_prev: usize,
     pub script_trans_next: usize,
     pub override_type_idx: usize,
+    /// The weather shown this frame: previous type (u32), next type (u32),
+    /// blend between them (f32).
+    pub current: usize,
+    /// f32 the surface wetness rises towards while it is above 0. It comes
+    /// from a separate system, not from the weather type.
+    pub rain_level: usize,
+    /// f32 surface wetness, easing towards wet or dry at set rates.
+    pub wetness: usize,
+    /// f32 second wetness value, also eased towards a target each frame.
+    pub wetness_b: usize,
+    /// f32 script overrides of `wetness` and `wetness_b`; below 0 (the
+    /// title's clear value is -0.01) means none.
+    pub wetness_override: usize,
+    pub wetness_b_override: usize,
     pub transition_frac: usize,
     pub day_patterns_ptr: usize,
     pub day_patterns_count: usize,
