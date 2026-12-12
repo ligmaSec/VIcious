@@ -2231,6 +2231,8 @@ fn create() -> windows::core::Result<Host> {
             .is_ok()
             && o4.Native16BitShaderOpsSupported.as_bool();
         larp_shader::emit::set_host_native16(native16);
+        crate::shader_replace::set_native_16bit_ops(native16);
+        tracing::info!(native16, "host device: native 16-bit shader ops");
         if std::env::var("LARP_NATIVE_F16").is_ok_and(|v| v.trim() == "1") && !native16 {
             tracing::warn!("LARP_NATIVE_F16: the host has no native 16-bit shader operations; ignored");
         }

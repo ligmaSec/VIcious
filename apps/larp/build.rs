@@ -166,9 +166,12 @@ fn dxc() -> PathBuf {
 fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
-    // RenoDX declares half/uint16 helpers for SM 6.2+, even though this
-    // replacement calls only its float32 path.
-    if from.file_name().and_then(|s| s.to_str()) == Some("7c649c422f6208e4.pixel.hlsl") {
+    // RenoDX declares half/uint16 helpers for SM 6.2+ (float32 path only),
+    // and f8425d3c03df62a0 uses native fp16 math.
+    if matches!(
+        from.file_name().and_then(|s| s.to_str()),
+        Some("7c649c422f6208e4.pixel.hlsl" | "f8425d3c03df62a0.compute.hlsl")
+    ) {
         command.arg("-enable-16bit-types");
     }
     let run = command

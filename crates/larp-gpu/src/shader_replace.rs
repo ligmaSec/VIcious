@@ -804,6 +804,16 @@ pub(crate) fn set_wave32_support(supported: bool) {
     WAVE32.store(supported, Relaxed);
 }
 
+/// Whether the host D3D12 device reported `D3D12_OPTIONS4.Native16BitShaderOpsSupported`.
+/// Defaults to `false` when unknown/unqueried so replacements requiring native 16-bit
+/// ops preserve the translated shader unless capability is explicitly confirmed.
+static NATIVE_16BIT_OPS: AtomicBool = AtomicBool::new(false);
+
+/// Records whether the host D3D12 device supports native 16-bit shader ops.
+pub(crate) fn set_native_16bit_ops(supported: bool) {
+    NATIVE_16BIT_OPS.store(supported, Relaxed);
+}
+
 fn portable_heap_active(view_heap_limit: u32, view_title_limit: u32, heap_view_slot: u32) -> bool {
     view_heap_limit == 999_999 && view_title_limit == 606_782 && heap_view_slot == 606_783
 }
@@ -811,17 +821,25 @@ fn portable_heap_active(view_heap_limit: u32, view_title_limit: u32, heap_view_s
 fn host_incompatibility(hash: &str, stage: &str) -> Option<&'static str> {
     use larp_shader::emit::{heap_view_slot, view_heap_limit, view_title_limit};
     let portable = portable_heap_active(view_heap_limit(), view_title_limit(), heap_view_slot());
-    incompatible_reason(hash, stage, portable, WAVE32.load(Relaxed))
+    incompatible_reason(hash, stage, portable, WAVE32.load(Relaxed), NATIVE_16BIT_OPS.load(Relaxed))
 }
 
-/// These files bake in the portable heap slots. Some also require a fixed wave size.
-fn incompatible_reason(hash: &str, stage: &str, portable_heap: bool, wave32: bool) -> Option<&'static str> {
+/// These files bake in the portable heap slots. Some also require a fixed wave size or native fp16.
+fn incompatible_reason(
+    hash: &str,
+    stage: &str,
+    portable_heap: bool,
+    wave32: bool,
+    native16: bool,
+) -> Option<&'static str> {
     enum Needs {
         Heap,
         Wave32,
+        Native16,
     }
     let needs = match (hash, stage) {
         ("b1317a69b11072be", "compute") => Needs::Heap,
+        ("f8425d3c03df62a0", "compute") => Needs::Native16,
         ("2d0cace65bc05bb2", "pixel") => Needs::Heap,
         ("456f02b52910aabc", "pixel") => Needs::Heap,
         ("eae3498e6553afa8", "compute") => Needs::Wave32,
@@ -833,6 +851,7 @@ fn incompatible_reason(hash: &str, stage: &str, portable_heap: bool, wave32: boo
         return Some("host view heap differs from portable 1M heap constants");
     }
     match needs {
+        Needs::Native16 if !native16 => Some("host device does not support native 16-bit shader operations"),
         Needs::Wave32 if !wave32 => Some("host device does not support Wave32"),
         _ => None,
     }
@@ -1263,14 +1282,14 @@ mod tests {
     #[test]
     fn radix_and_raster_count_replacements_gate_on_portable_heap_and_wave32() {
         for hash in ["b1317a69b11072be", "eae3498e6553afa8"] {
-            assert_eq!(incompatible_reason(hash, "compute", true, true), None);
-            assert!(incompatible_reason(hash, "compute", false, true).is_some());
-            assert_eq!(incompatible_reason(hash, "pixel", false, false), None);
+            assert_eq!(incompatible_reason(hash, "compute", true, true, false), None);
+            assert!(incompatible_reason(hash, "compute", false, true, false).is_some());
+            assert_eq!(incompatible_reason(hash, "pixel", false, false, false), None);
         }
         // Radix sort is wave-size-independent. Raster bin counts require Wave32.
-        assert_eq!(incompatible_reason("b1317a69b11072be", "compute", true, false), None);
-        assert!(incompatible_reason("eae3498e6553afa8", "compute", true, false).is_some());
-        assert_eq!(incompatible_reason("002e93a6cc2aa355", "compute", false, false), None);
+        assert_eq!(incompatible_reason("b1317a69b11072be", "compute", true, false, false), None);
+        assert!(incompatible_reason("eae3498e6553afa8", "compute", true, false, false).is_some());
+        assert_eq!(incompatible_reason("002e93a6cc2aa355", "compute", false, false, false), None);
         assert!(portable_heap_active(999_999, 606_782, 606_783));
         assert!(!portable_heap_active(2_097_151, 606_782, 1_703_935));
     }
@@ -1278,29 +1297,29 @@ mod tests {
     #[test]
     fn volumetric_compute_replacements_gate_on_portable_heap_and_wave32() {
         for hash in ["0908c3a85098c08c", "a25ed0e3d4d521ba"] {
-            assert_eq!(incompatible_reason(hash, "compute", true, true), None);
-            assert!(incompatible_reason(hash, "compute", true, false).is_some());
-            assert!(incompatible_reason(hash, "compute", false, true).is_some());
-            assert_eq!(incompatible_reason(hash, "pixel", false, false), None);
+            assert_eq!(incompatible_reason(hash, "compute", true, true, false), None);
+            assert!(incompatible_reason(hash, "compute", true, false, false).is_some());
+            assert!(incompatible_reason(hash, "compute", false, true, false).is_some());
+            assert_eq!(incompatible_reason(hash, "pixel", false, false, false), None);
         }
     }
 
     #[test]
     fn gi_probe_replacements_gate_on_portable_heap_and_wave32() {
         for hash in ["2dc364df5d3278b8", "940c2635dc1312f4", "34fb51b8a0312e82"] {
-            assert_eq!(incompatible_reason(hash, "compute", true, true), None);
-            assert!(incompatible_reason(hash, "compute", true, false).is_some());
-            assert!(incompatible_reason(hash, "compute", false, true).is_some());
-            assert_eq!(incompatible_reason(hash, "pixel", false, false), None);
+            assert_eq!(incompatible_reason(hash, "compute", true, true, false), None);
+            assert!(incompatible_reason(hash, "compute", true, false, false).is_some());
+            assert!(incompatible_reason(hash, "compute", false, true, false).is_some());
+            assert_eq!(incompatible_reason(hash, "pixel", false, false, false), None);
         }
     }
 
     #[test]
     fn dof_composite_pixel_replacement_gates_on_portable_heap() {
-        assert_eq!(incompatible_reason("456f02b52910aabc", "pixel", true, false), None);
-        assert!(incompatible_reason("456f02b52910aabc", "pixel", false, true).is_some());
-        assert_eq!(incompatible_reason("456f02b52910aabc", "compute", false, false), None);
-        assert_eq!(incompatible_reason("002e93a6cc2aa355", "pixel", false, false), None);
+        assert_eq!(incompatible_reason("456f02b52910aabc", "pixel", true, false, false), None);
+        assert!(incompatible_reason("456f02b52910aabc", "pixel", false, true, false).is_some());
+        assert_eq!(incompatible_reason("456f02b52910aabc", "compute", false, false, false), None);
+        assert_eq!(incompatible_reason("002e93a6cc2aa355", "pixel", false, false, false), None);
 
         assert!(portable_heap_active(999_999, 606_782, 606_783));
         assert!(!portable_heap_active(2_097_151, 606_782, 606_783));
@@ -1310,10 +1329,10 @@ mod tests {
 
     #[test]
     fn hair_vbuffer_pixel_replacement_gates_on_portable_heap() {
-        assert_eq!(incompatible_reason("2d0cace65bc05bb2", "pixel", true, false), None);
-        assert!(incompatible_reason("2d0cace65bc05bb2", "pixel", false, true).is_some());
-        assert_eq!(incompatible_reason("2d0cace65bc05bb2", "compute", false, false), None);
-        assert_eq!(incompatible_reason("002e93a6cc2aa355", "pixel", false, false), None);
+        assert_eq!(incompatible_reason("2d0cace65bc05bb2", "pixel", true, false, false), None);
+        assert!(incompatible_reason("2d0cace65bc05bb2", "pixel", false, true, false).is_some());
+        assert_eq!(incompatible_reason("2d0cace65bc05bb2", "compute", false, false, false), None);
+        assert_eq!(incompatible_reason("002e93a6cc2aa355", "pixel", false, false, false), None);
 
         assert!(portable_heap_active(999_999, 606_782, 606_783));
         // Independent single-constant mismatches must all fail.
@@ -1321,5 +1340,17 @@ mod tests {
         assert!(!portable_heap_active(999_999, 1_703_934, 606_783));
         assert!(!portable_heap_active(999_999, 606_782, 1_703_935));
         assert!(!portable_heap_active(2_097_151, 1_703_934, 1_703_935));
+    }
+
+    #[test]
+    fn matmul_fp16_replacement_gates_on_portable_heap_and_native_16bit_ops() {
+        let hash = "f8425d3c03df62a0";
+        assert_eq!(incompatible_reason(hash, "compute", true, false, true), None);
+        assert!(incompatible_reason(hash, "compute", true, true, false).is_some());
+        assert!(incompatible_reason(hash, "compute", false, true, true).is_some());
+        assert!(incompatible_reason(hash, "compute", false, true, false).is_some());
+        assert_eq!(incompatible_reason(hash, "pixel", false, false, false), None);
+        assert_eq!(incompatible_reason("002e93a6cc2aa355", "compute", false, false, false), None);
+        assert!(!portable_heap_active(0, 0, 1));
     }
 }
