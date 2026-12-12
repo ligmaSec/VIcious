@@ -18,6 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 RID = "zTestRepo"
 NID = "z6MkTestDelegate"
+RAD_VERSION = "rad 1.10.3 (0000000)"
 
 FETCHED = "Fetching rad:{rid} from the network, found 5 potential seed(s).\n✓ Target met: {n} seed(s)\n" + "".join(
     f"🌱 Fetched from z6MkSeed{i}\n" for i in range(3)
@@ -67,7 +68,10 @@ class Harness(unittest.TestCase):
         bin_dir = self.tmp / "bin"
         bin_dir.mkdir()
         self.write_exec(
-            bin_dir / "rad", '#!/bin/sh\necho "rad $*" >> "$FAKE_LOG"\ncat "$FAKE_RAD_OUT"\nexit "${FAKE_RAD_EXIT:-0}"\n'
+            bin_dir / "rad",
+            "#!/bin/sh\n"
+            f'[ "$1" != --version ] || {{ echo "{RAD_VERSION}"; exit 0; }}\n'
+            'echo "rad $*" >> "$FAKE_LOG"\ncat "$FAKE_RAD_OUT"\nexit "${FAKE_RAD_EXIT:-0}"\n',
         )
         # Records the limit and runs the command; a real time-out is simulated by the fake rad's exit code.
         self.write_exec(bin_dir / "timeout", '#!/bin/sh\necho "timeout $*" >> "$FAKE_LOG"\nshift 3\nexec "$@"\n')
@@ -202,6 +206,23 @@ class UpdateTest(Harness):
         self.assertIn("No Radicle seed answered", out)
         self.assertIn("not signature-checked", out)
         self.assertEqual(self.head(), self.commits["B"])
+
+    def test_another_program_named_rad_is_not_run_as_radicle(self):
+        # It prints its usage whatever it is asked, as a router advertisement daemon of that name does.
+        self.write_exec(
+            self.tmp / "bin" / "rad",
+            '#!/bin/sh\necho "rad $*" >> "$FAKE_LOG"\necho "usage: rad [-dfhv]"\necho "Written by someone else"\nexit 1\n',
+        )
+        self.publish("canonical", "A")
+        self.publish("mirror", "B")
+        code, out = self.run_update("--no-build")
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"{self.tmp / 'bin' / 'rad'} does not answer as the Radicle CLI", out)
+        self.assertNotIn("Written by", out)
+        self.assertNotIn("No Radicle seed answered", out)
+        self.assertIn("not signature-checked", out)
+        self.assertEqual(self.head(), self.commits["B"])
+        self.assertNotIn("rad sync", (self.tmp / "calls").read_text())
 
     def test_timed_out_sync_falls_back_to_mirror(self):
         self.set_rad(CANCELED, 124)
@@ -474,6 +495,41 @@ class BranchTest(BranchHarness):
         self.assertIn("git checkout -- FILE", out)
         self.assertEqual((self.current(), (self.checkout / "file").read_text()), ("main", "mine"))
         self.assertNotIn("stash@", self.git("stash", "list", cwd=self.checkout))
+
+    def test_deleted_files_do_not_stop_a_switch(self):
+        (self.checkout / "file").unlink()
+        code, out = self.switch("test-x")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("changes of yours", out)
+        self.assertIn("Missing from this folder: file", out)
+        self.assertIn("git checkout -- FILE", out)
+        self.assertEqual(self.current(), "fix/test-x")
+        # Deleted with git rm, the deletion is staged, which is a change the switch would carry over.
+        self.git("rm", "-q", "--cached", "-f", "file", cwd=self.checkout)
+        (self.checkout / "file").unlink(missing_ok=True)
+        code, out = self.switch("main")
+        self.assertEqual(code, 1, out)
+        self.assertIn("D  file", out)
+        self.assertEqual(self.current(), "fix/test-x")
+
+    def test_a_git_that_cannot_list_changes_stops_the_switch(self):
+        (self.checkout / "file").write_text("mine")
+        self.write_exec(
+            self.tmp / "bin" / "git",
+            f'#!/bin/sh\ncase "$1" in status) echo "fatal: cannot" >&2; exit 128 ;; esac\nexec {shutil.which("git")} "$@"\n',
+        )
+        code, out = self.switch("test-x")
+        self.assertEqual(code, 1, out)
+        self.assertIn("git status failed", out)
+        self.assertEqual((self.current(), (self.checkout / "file").read_text()), ("main", "mine"))
+
+    def test_rewritten_test_branch_is_reset_with_deleted_files(self):
+        self.switch("test-x")
+        (self.checkout / "file").unlink()
+        self.publish_all("fix/test-x", "T2")
+        code, out = self.run_update("--no-build")
+        self.assertEqual(code, 0, out)
+        self.assertEqual((self.current(), self.head()), ("fix/test-x", self.commits["T2"]))
 
     def test_rewritten_test_branch_is_reset(self):
         self.switch("test-x")
@@ -797,7 +853,7 @@ class TerminalTest(BranchHarness):
         self.assertGreater(out.rfind("\x1b[J"), max(out.rfind("Enter choose"), out.rfind("Enter switch")), out)
 
     def test_menu_runs_the_chosen_action(self):
-        code, out = self.run_terminal((), [("Enter choose", DOWN + ENTER), ("Press Enter to close", ENTER)])
+        code, out = self.run_terminal((), [("Enter choose", DOWN * 3 + ENTER), ("Enter menu", "q")])
         self.assertEqual(code, 0, out)
         self.assertIn("mythical - larp updater", out)
         self.assertIn("\x1b[36mmain\x1b[0m", out)
@@ -809,19 +865,31 @@ class TerminalTest(BranchHarness):
     def test_menu_keys(self):
         # j and k move too, a key that means nothing and an unknown escape sequence are ignored,
         # and the list stops at its ends: three ups from the top still leave Update and build.
-        keys = "jjkx\x1b[5~" + UP * 3 + DOWN
-        code, out = self.run_terminal((), [("Enter choose", keys + ENTER), ("Press Enter to close", ENTER)])
+        keys = "jjkx\x1b[5~" + UP * 3 + DOWN * 3
+        code, out = self.run_terminal((), [("Enter choose", keys + ENTER), ("Enter menu", "q")])
         self.assertEqual(code, 0, out)
         self.assertIn("\x1b[1mCheck for updates", out.split("\x1b[J")[-1])
         code, out = self.run_terminal((), [("Enter choose", "q")])
         self.assertEqual(code, 0, out)
-        self.assertNotIn("Press Enter to close", out)
+        self.assertNotIn("Enter menu", out)
         self.assert_terminal_left_tidy(out)
+
+    def test_failed_build_says_where_the_folder_is_and_what_to_do(self):
+        self.commits["R2"] = self.commit("R", {"build.sh": "#!/bin/sh\necho 'error: boom' >&2\nexit 3\n"})
+        self.publish_all("main", "R2")
+        code, out = self.run_update("--yes")
+        self.assertEqual(code, 3, out)
+        self.assertIn(f"the build failed. This folder is on main at {self.commits['R2'][:7]}", out)
+        self.assertIn("./update.sh --rebuild", out)
+        code, out = self.run_terminal((), [("Enter choose", DOWN * 6 + ENTER), ("Enter menu", "q")])
+        self.assertEqual(code, 3, out)
+        self.assertIn("choose Rebuild from the menu", out)
+        self.assertNotIn("./update.sh --rebuild", out)
 
     def test_check_from_the_menu_offers_the_update(self):
         self.commits["R2"] = self.commit("R", {"build.sh": FAKE_BUILD})
         self.publish_all("main", "R2")
-        steps = [("Enter choose", DOWN + ENTER), ("Update and build now?", "n" + ENTER), ("Press Enter to close", ENTER)]
+        steps = [("Enter choose", DOWN * 3 + ENTER), ("Update and build now?", "n" + ENTER), ("Enter menu", "q")]
         code, out = self.run_terminal((), steps)
         self.assertEqual(code, 10, out)
         self.assertEqual(self.head(), self.commits["R"])
@@ -853,7 +921,49 @@ class TerminalTest(BranchHarness):
         code, out = self.run_terminal((), steps)
         self.assertEqual(code, 0, out)
         self.assertEqual(self.current(), "main")
-        self.assertNotIn("Press Enter to close", out)
+        self.assertNotIn("Enter menu", out)
+
+    def test_menu_comes_back_after_an_action(self):
+        # An Enter pressed while the action ran is not taken for the answer, and a second Enter
+        # right behind the answer does not choose Update and build from the menu that comes back.
+        steps = [("Enter choose", DOWN * 3 + ENTER + ENTER), ("Enter menu", ENTER + ENTER), ("Enter choose", DOWN * 2 + ENTER),
+                 ("Enter switch", DOWN + ENTER), ("Enter menu", "x" + ENTER), ("Enter choose", "q")]
+        code, out = self.run_terminal((), steps)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out.count("Up to date"), 1)
+        self.assertNotIn("Update and build\x1b[0m\n", out)
+        self.assertEqual(self.current(), "fix/test-x")
+        # The line above the menu is shown again, with the branch as it is now.
+        self.assertEqual(out.count("mythical - larp updater"), 3)
+        self.assertIn("\x1b[35mfix/test-x\x1b[0m", out.split("mythical - larp updater")[-1])
+        self.assert_terminal_left_tidy(out)
+
+    def test_menu_swaps_between_main_and_the_test_branch(self):
+        registry = "main | stable | | Released.\nexperimental | active | | Patches under test.\nfix/a | active | | A.\n"
+        self.commits["R2"] = self.commit("R", {"update.sh": script(registry), "build.sh": FAKE_BUILD})
+        self.commits["E1"] = self.commit("R2", {"more": "y"})
+        self.publish_all("main", "R2")
+        self.publish_all("experimental", "E1")
+        self.publish_all("fix/a", "E1")
+        steps = [("Switch to experimental", DOWN + ENTER), ("Enter menu", ENTER), ("Switch to main", DOWN + ENTER), ("Enter menu", "q")]
+        code, out = self.run_terminal((), steps[:2] + [("Enter choose", "q")])
+        self.assertEqual(code, 0, out)
+        self.assertEqual((self.current(), self.head()), ("experimental", self.commits["E1"]))
+        self.assertIn("Switch to main", out.split("Enter menu")[-1])
+        code, out = self.run_terminal((), steps[2:])
+        self.assertEqual(code, 0, out)
+        self.assertEqual((self.current(), self.head()), ("main", self.commits["R2"]))
+        # From any other test branch that row goes back to main as well.
+        self.switch("fix/a")
+        code, out = self.run_terminal((), steps[2:])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.current(), "main")
+
+    def test_menu_fits_an_80_column_terminal(self):
+        code, out = self.run_terminal((), [("Enter choose", "q")], rows=24, cols=80)
+        self.assertEqual(code, 0, out)
+        self.assertIn("Switch to experimental", out)
+        self.assertNotIn("Which number?", out)
 
     def test_card_colours(self):
         registry = "main | stable | | Released.\nfix/a | active | | [AMD] A.\nfix/n | active | | [NVIDIA] N.\nfix/i | active | | [Intel] I.\n"
@@ -867,7 +977,7 @@ class TerminalTest(BranchHarness):
         self.assertNotRegex(out, r"\x1b\[1m\x1b\[3[12]m(AMD|NVIDIA)")
 
     def test_no_color(self):
-        steps = [("Enter choose", DOWN * 2 + ENTER), ("Enter switch", DOWN + ENTER), ("Press Enter to close", ENTER)]
+        steps = [("Enter choose", DOWN * 2 + ENTER), ("Enter switch", DOWN + ENTER), ("Enter menu", "q")]
         code, out = self.run_terminal((), steps, NO_COLOR="1")
         self.assertNotRegex(out, r"\x1b\[[0-9;]*m")
         self.assertIn("▸ fix/test-x", out)
@@ -896,9 +1006,21 @@ class TerminalTest(BranchHarness):
             self.assertEqual(code, 0, out)
             self.assertEqual(self.current(), "fix/test-x", out)
             self.assertNotIn("\x1b[?25l", out)
-        code, out = self.run_terminal((), [("Which number?", "9" + ENTER), ("Which number?", "7" + ENTER)], TERM="dumb")
+        code, out = self.run_terminal((), [("Which number?", "9" + ENTER), ("Enter or q quits", "q" + ENTER)], TERM="dumb")
         self.assertEqual(code, 0, out)
+        self.assertNotIn("there is no number q", out)
         self.assertNotIn("\x1b", out)
+        # After an action the numbered menu comes back too, and q leaves. A terminal too small for
+        # the arrow-key menu asks the same way as one that cannot move its cursor.
+        for env, size in (({"TERM": "dumb"}, (30, 100)), ({}, (6, 100))):
+            steps = [("Which number?", "4" + ENTER), ("q and Enter to quit", ENTER), ("Which number?", "4" + ENTER),
+                     ("q and Enter to quit", "q" + ENTER)]
+            code, out = self.run_terminal((), steps, *size, **env)
+            self.assertEqual(code, 0, out)
+            self.assertEqual(out.count("Up to date"), 2)
+            self.assertNotIn("Enter menu", out)
+            if env:
+                self.assertNotIn("\x1b", out)
 
     def test_numbered_list_when_a_line_of_the_list_would_wrap(self):
         # The rows fit 40 columns; the heading above them does not.
@@ -928,7 +1050,10 @@ class TerminalTest(BranchHarness):
         self.assertIn("no branch to switch to", out)
 
     def test_spinner_shows_while_radicle_is_asked_and_goes_away(self):
-        self.write_exec(self.tmp / "bin" / "rad", '#!/bin/sh\nsleep 1\ncat "$FAKE_RAD_OUT"\n')
+        self.write_exec(
+            self.tmp / "bin" / "rad",
+            f'#!/bin/sh\n[ "$1" != --version ] || {{ echo "{RAD_VERSION}"; exit 0; }}\nsleep 1\ncat "$FAKE_RAD_OUT"\n',
+        )
         code, out = self.run_terminal(("--check",), [])
         self.assertEqual(code, 0, out)
         self.assertRegex(out, r"⠋\x1b\[0m Checking Radicle seeds")
