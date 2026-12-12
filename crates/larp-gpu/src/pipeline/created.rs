@@ -550,12 +550,6 @@ fn containers_checked_at(dir: &Path) -> (HashMap<String, Vec<u8>>, u64, bool) {
     (stored, len, complete)
 }
 
-/// The keys of the pipelines a draw of some run asked a quad mask variant of.
-pub(crate) fn quads() -> HashSet<String> {
-    let Some(dir) = super::blobs::dir() else { return HashSet::new() };
-    quads_checked_at(dir).0
-}
-
 /// The quad-mask keys and whether `quad-pipelines.txt` was either absent or
 /// read cleanly as UTF-8 without I/O errors.
 pub(crate) fn quads_checked() -> (HashSet<String>, bool) {
