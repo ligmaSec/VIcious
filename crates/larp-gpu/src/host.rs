@@ -5096,6 +5096,27 @@ impl ReadSettle {
 /// frame, 15 ms a frame of waiting. A longer time keeps idle host objects
 /// (copies of windows) that long before they are let go.
 const SWEEP_SETTLE_MS: u64 = 5000;
+const SWEEP_MAX_MS: u64 = 30_000;
+
+fn sweep_trial() -> bool {
+    static TRIAL: OnceLock<bool> = OnceLock::new();
+    *TRIAL.get_or_init(|| std::env::var("LARP_SWEEP_SETTLE").as_deref() == Ok("0"))
+}
+
+/// Only called when busy and the normal five-second deadline has passed.
+/// Without reliable headroom, preserve the normal cleanup schedule.
+fn defer_sweep(age: u64, trial: bool, headroom: impl FnOnce() -> bool) -> bool {
+    trial && age < SWEEP_MAX_MS && headroom()
+}
+
+#[test]
+fn sweep_deferral_requires_an_explicit_trial_and_headroom() {
+    assert!(!defer_sweep(5001, false, || panic!("ordinary cleanup must not query memory")));
+    assert!(!defer_sweep(5001, true, || false));
+    assert!(defer_sweep(5001, true, || true));
+    assert!(defer_sweep(29_999, true, || true));
+    assert!(!defer_sweep(30_000, true, || panic!("hard deadline")));
+}
 
 /// What the flights in the air may write ([`Line`]'s `written` and
 /// `by_copy`) as they were last changed, written under the line's lock
@@ -9696,28 +9717,46 @@ impl Host {
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static RECHECK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let last = SWEPT.load(Ordering::Relaxed);
         if !behind {
             {
                 let _sweep = SweepGuard::enter();
                 sweep();
             }
             SWEPT.store(now_ms(), Ordering::Relaxed);
-        } else if now_ms() > SWEPT.load(Ordering::Relaxed) + SWEEP_SETTLE_MS {
-            // With the present sent ahead nothing else brings a moment
-            // with nothing in the air: one is made for the sweep.
-            #[cfg(feature = "diagnostics")]
-            let waiting = std::time::Instant::now();
-            self.settle(&mut submitted, WHY_SYNC);
-            #[cfg(feature = "diagnostics")]
-            {
-                READ_SETTLES[6].fetch_add(1, Ordering::Relaxed);
-                READ_SETTLES[7].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+            RECHECK.store(0, Ordering::Relaxed);
+        } else {
+            let now = now_ms();
+            let age = now.saturating_sub(last);
+            if age > SWEEP_SETTLE_MS && now >= RECHECK.load(Ordering::Relaxed) {
+                if defer_sweep(age, sweep_trial(), || crate::cardmem::figures().is_some_and(|f| f.used < f.target())) {
+                    // The submission lock serializes this decision. Probe the
+                    // budget at most once a second during a deferral.
+                    RECHECK.store((now + 1000).min(last + SWEEP_MAX_MS), Ordering::Relaxed);
+                    if age <= SWEEP_SETTLE_MS + 1000 {
+                        tracing::info!(age_ms = age, "sweep: waiting for a natural idle point");
+                    }
+                } else {
+                    // Several caches here still require *all* flights to have
+                    // landed. A timeout never permits an in-flight sweep.
+                    let waiting = std::time::Instant::now();
+                    self.settle(&mut submitted, WHY_SYNC);
+                    let wait_us = waiting.elapsed().as_micros() as u64;
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        READ_SETTLES[6].fetch_add(1, Ordering::Relaxed);
+                        READ_SETTLES[7].fetch_add(wait_us, Ordering::Relaxed);
+                    }
+                    {
+                        let _sweep = SweepGuard::enter();
+                        sweep();
+                    }
+                    SWEPT.store(now_ms(), Ordering::Relaxed);
+                    RECHECK.store(0, Ordering::Relaxed);
+                    tracing::debug!(age_ms = age, wait_us, total_us = waiting.elapsed().as_micros() as u64, "sweep: settled flights");
+                }
             }
-            {
-                let _sweep = SweepGuard::enter();
-                sweep();
-            }
-            SWEPT.store(now_ms(), Ordering::Relaxed);
         }
         crate::submitzones::to(crate::submitzones::Place::Begin);
         let behind = late && flying();
