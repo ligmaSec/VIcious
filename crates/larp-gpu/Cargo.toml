@@ -13,6 +13,7 @@ zlib-rs.workspace = true
 tracing.workspace = true
 larp-tracy.workspace = true
 anyhow.workspace = true
+larp-core.workspace = true
 larp-formats.workspace = true
 larp-pipeline.workspace = true
 larp-shader.workspace = true

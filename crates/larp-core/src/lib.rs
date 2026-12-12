@@ -9,6 +9,7 @@
 pub mod config;
 pub mod logging;
 pub mod policy;
+pub mod wine;
 
 pub use config::Config;
 pub use policy::{PolicyError, check_outside_repo, ensure_outside_repo};

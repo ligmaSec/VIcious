@@ -136,7 +136,7 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-pub use host::{alt_enter, build_name, name_build, on_every_report, on_failure, on_frame_thread, on_report};
+pub use host::{alt_enter, build_name, name_build, on_every_report, on_failure, on_frame_thread, on_report, on_wine};
 pub use hostmem::title_wc_heap;
 pub use larp_shader::emit::set_reflection_stability;
 pub use titleviews::title_memory_view;

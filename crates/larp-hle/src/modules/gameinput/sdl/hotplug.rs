@@ -13,8 +13,6 @@
 //! The environment winebus has is the one Wine started with: nothing here
 //! can change it. This says so in the log, once, at the start.
 
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-
 /// The variable that has SDL watch `/dev/input` instead of udev; SDL only
 /// asks whether it is set.
 const DISABLE_UDEV: &str = "SDL_JOYSTICK_DISABLE_UDEV";
@@ -23,7 +21,7 @@ const NET_DEV: &str = r"Z:\proc\net\dev";
 
 /// Warns when pads plugged in after the start will not reach us.
 pub(super) fn check() {
-    if !on_wine() {
+    if !larp_gpu::on_wine() {
         return;
     }
     let disabled = std::env::var_os(DISABLE_UDEV).is_some();
@@ -34,15 +32,6 @@ pub(super) fn check() {
              does not reach it: a pad plugged in or woken after the start is not seen. Start Wine \
              with {DISABLE_UDEV}=1 in its environment"
         );
-    }
-}
-
-/// Whether we run under Wine (ntdll exports `wine_get_version`).
-fn on_wine() -> bool {
-    // SAFETY: plain lookups in ntdll, always loaded.
-    unsafe {
-        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
-        !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
     }
 }
 

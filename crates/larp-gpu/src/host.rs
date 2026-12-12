@@ -13134,9 +13134,25 @@ pub(crate) fn wine_version() -> Option<&'static str> {
     })
 }
 
-/// Whether we run under Wine (ntdll exports `wine_get_version`).
-pub(crate) fn on_wine() -> bool {
-    wine_version().is_some()
+/// Whether we run under Wine (either `ntdll!wine_get_version` or the
+/// `kernel32` Wine path-conversion exports are present, covering setups where
+/// `HideWineExports` hides the `ntdll` version exports).
+pub fn on_wine() -> bool {
+    static WINE: OnceLock<bool> = OnceLock::new();
+    *WINE.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: plain lookups in ntdll and kernel32, both always loaded.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            let kernel32 = GetModuleHandleA(c"kernel32.dll".as_ptr().cast());
+            let version_export =
+                !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some();
+            let path_export = !kernel32.is_null()
+                && (GetProcAddress(kernel32, c"wine_get_unix_file_name".as_ptr().cast()).is_some()
+                    || GetProcAddress(kernel32, c"wine_get_dos_file_name".as_ptr().cast()).is_some());
+            larp_core::wine::is_wine(version_export, path_export)
+        }
+    })
 }
 
 /// Copies host memory into title memory after a submission (what shaders
