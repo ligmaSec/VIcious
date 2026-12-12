@@ -87,11 +87,16 @@ pub fn sync(start: bool, at: u64) {
     }
 }
 
-/// The render thread's final PeekMessageA in prepare-present.
-pub fn peek() {
+/// Only the empty return ends the message pump. A burst of messages must
+/// not overwrite a preceding frame's tags. Keep the time at call entry.
+pub fn peek(forward: impl FnOnce() -> i32) -> i32 {
     let at = crate::queue::system_timestamp();
-    POLLING.set(true);
-    tag(Tag::Peek(at));
+    let result = forward();
+    if result == 0 {
+        POLLING.set(true);
+        tag(Tag::Peek(at));
+    }
+    result
 }
 
 /// First Sleep(0) on the same thread after the message pump.
@@ -134,7 +139,7 @@ pub(crate) fn capture() -> Option<Entry> {
 }
 
 type Record = [u64; 18];
-const N: usize = 9;
+const N: usize = 11;
 type Times = [Option<u64>; N];
 
 /// The render end and submit timestamps belong to different threads.
@@ -170,6 +175,7 @@ fn decode(m: Mark, a: &Record, b: &Record, tags: &Tags, hz: u64) -> Result<Times
             }
         }
         t[3] = us(p2, p3);
+        t[9] = us(a[17], p1);
     }
     let peek = tags.ring.iter().filter_map(|&event| match event {
         Tag::Peek(at) if (p3..=p4).contains(&at) => Some(at),
@@ -183,6 +189,7 @@ fn decode(m: Mark, a: &Record, b: &Record, tags: &Tags, hz: u64) -> Result<Times
         t[4] = us(p3, peek);
         t[5] = us(peek, wait);
         t[6] = us(wait, p4);
+        t[10] = us(peek, p5);
     }
     t[7] = us(p5, m.entry.at);
     t[8] = us(m.entry.at, p6);
@@ -198,7 +205,10 @@ struct Summary {
     totals: [(u64, u64, u64); N],
 }
 
-const NAMES: [&str; N] = ["game", "sync", "handoff", "render_start", "record", "render_submit", "fence_poll", "flip", "present"];
+const NAMES: [&str; N] = [
+    "game", "sync", "handoff", "render_start", "record", "render_submit",
+    "fence_poll", "flip", "presentx", "preupdate", "submit_pickup",
+];
 
 impl Summary {
     fn record(&mut self, m: Mark, result: Result<Times, &'static str>, token_unset: bool) {
@@ -213,9 +223,11 @@ impl Summary {
                     }
                 }
                 if m.hitch {
-                    let [game_us, sync_us, handoff_us, render_start_us, record_us, render_submit_us, fence_poll_us, flip_us, present_us] = times;
-                    tracing::info!(frame = m.frame, game_frame = m.entry.game, token_unset, game_us, sync_us, handoff_us,
-                        render_start_us, record_us, render_submit_us, fence_poll_us, flip_us, present_us, "frame phases: hitch");
+                    let [game_us, sync_us, handoff_us, render_start_us, record_us, render_submit_us,
+                        fence_poll_us, flip_us, presentx_us, preupdate_us, submit_pickup_us] = times;
+                    tracing::info!(frame = m.frame, game_frame = m.entry.game, token_unset, preupdate_us,
+                        game_us, sync_us, handoff_us, render_start_us, record_us, render_submit_us,
+                        fence_poll_us, submit_pickup_us, flip_us, presentx_us, "frame phases: hitch");
                 }
             }
             Err(reason) => {
@@ -263,6 +275,7 @@ mod tests {
         r[0] = 17;
         r[1] = 47;
         r[4] = 1 << 32 | 2;
+        r[17] = 80;
         r[6..12].copy_from_slice(&[100, 200, 201, 400, 360, 500]);
         let m = Mark { entry: Entry { game: 17, at: 410, active: true }, frame: 23, token: 47, hitch: true };
         let mut tags = Tags::new();
@@ -274,9 +287,25 @@ mod tests {
     }
 
     #[test]
+    fn one_render_tag_per_message_burst() {
+        let start = TAGS.lock().unwrap().cursor;
+        for _ in 0..256 {
+            assert_eq!(peek(|| 1), 1);
+        }
+        assert_eq!(TAGS.lock().unwrap().cursor, start);
+        assert_eq!(peek(|| 0), 0);
+        fence_poll();
+        fence_poll();
+        let tags = TAGS.lock().unwrap();
+        assert_eq!(tags.cursor, (start + 2) % tags.ring.len());
+        assert!(matches!(tags.ring[start], Tag::Peek(_)));
+        assert!(matches!(tags.ring[(start + 1) % tags.ring.len()], Tag::Fence(_)));
+    }
+
+    #[test]
     fn splits_game_and_render_even_when_submit_overlaps_render() {
         let (m, r, tags) = fixture();
-        assert_eq!(decode(m, &r, &r, &tags, 10_000_000).unwrap(), [6, 3, 1, 0, 9, 4, 6, 5, 9].map(Some));
+        assert_eq!(decode(m, &r, &r, &tags, 10_000_000).unwrap(), [6, 3, 1, 0, 9, 4, 6, 5, 9, 2, 6].map(Some));
     }
 
     #[test]

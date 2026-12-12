@@ -70,8 +70,7 @@ extern "system" fn PeekMessageA(_msg: *mut MSG, _window: HWND, _min: u32, _max: 
 }
 
 extern "system" fn render_peek(msg: *mut MSG, window: HWND, min: u32, max: u32, flags: u32) -> i32 {
-    phases::peek();
-    peek(msg, window, min, max, flags)
+    phases::peek(|| peek(msg, window, min, max, flags))
 }
 
 extern "system" fn peek(msg: *mut MSG, window: HWND, min: u32, max: u32, flags: u32) -> i32 {
@@ -112,4 +111,17 @@ fn forward_counter_and_preserve_message_removal_flag() {
     assert_ne!(poll(&mut msg, PM_REMOVE), 0);
     assert_eq!(msg.wParam, 42);
     assert_eq!(poll(&mut msg, PM_REMOVE), 0);
+}
+
+#[test]
+fn phase_tags_follow_the_opt_in_on_the_matched_imports() {
+    let mut modules = Vec::new();
+    register(&mut modules);
+    for (dll, name) in [
+        ("api-ms-win-core-profile-l1-1-0.dll", "QueryPerformanceCounter"),
+        ("ext-ms-win-rtcore-ntuser-message-ansi-l1-1-0.dll", "PeekMessageA"),
+    ] {
+        let matched = modules.iter().any(|m| m.serves(dll) && m.exports.iter().any(|e| e.name == name));
+        assert_eq!(matched, phases::requested());
+    }
 }
