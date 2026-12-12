@@ -47,6 +47,17 @@ use windows::core::Interface;
 /// Streamline 2.14.16, the SDK these structures are from.
 const SDK_VERSION: u64 = (2 << 48) | (14 << 32) | (16 << 16) | 0xfedc;
 
+/// `sl::Result::eOk` and `sl::Result::eWarnOutOfVRAM` (Streamline 2.14.16).
+const RESULT_OK: i32 = 0;
+const RESULT_WARN_OUT_OF_VRAM: i32 = 39;
+
+/// Both `slDLSSGSetOptions` and `slDLSSGGetState` still succeed and populate
+/// state when returning `eWarnOutOfVRAM` (39) on tight-VRAM GPUs.
+#[inline]
+const fn dlssg_result_ok(result: i32) -> bool {
+    result == RESULT_OK || result == RESULT_WARN_OUT_OF_VRAM
+}
+
 const FEATURE_REFLEX: u32 = 3;
 const FEATURE_PCL: u32 = 4;
 const FEATURE_DLSS_G: u32 = 1000;
@@ -902,11 +913,12 @@ pub(crate) fn dlssg(on: bool, count: u32) -> bool {
     // SAFETY: options of the SDK's layout, alive for the call.
     let result = unsafe { (api.dlssg_set_options)(&viewport, &options) };
     said("slDLSSGSetOptions", result);
-    if result == 0 {
+    let ok = dlssg_result_ok(result);
+    if ok {
         GIVEN.store(key, Relaxed);
-        tracing::debug!(on, count, "Streamline: DLSS-G options given");
+        tracing::debug!(on, count, result, "Streamline: DLSS-G options given");
     }
-    result == 0
+    ok
 }
 
 /// DLSS-G's state: its status bits (`DLSSGStatus`, 0 fine), the frames it
@@ -931,7 +943,23 @@ pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
     // SAFETY: a state of the SDK's layout for it to write; no options.
     let result = unsafe { (api.dlssg_get_state)(&viewport, &mut state, std::ptr::null()) };
     said("slDLSSGGetState", result);
-    (result == 0).then_some((state.status, state.num_frames_actually_presented, state.num_frames_to_generate_max))
+    dlssg_result_ok(result).then_some((state.status, state.num_frames_actually_presented, state.num_frames_to_generate_max))
+}
+
+#[cfg(test)]
+mod dlssg_result_tests {
+    use super::{RESULT_OK, RESULT_WARN_OUT_OF_VRAM, dlssg_result_ok};
+
+    #[test]
+    fn dlssg_accepts_ok_and_warn_out_of_vram_only() {
+        assert!(dlssg_result_ok(RESULT_OK));
+        assert!(dlssg_result_ok(RESULT_WARN_OUT_OF_VRAM));
+        assert!(!dlssg_result_ok(1));
+        assert!(!dlssg_result_ok(25));
+        assert!(!dlssg_result_ok(38));
+        assert!(!dlssg_result_ok(40));
+        assert!(!dlssg_result_ok(-1));
+    }
 }
 
 #[cfg(test)]
