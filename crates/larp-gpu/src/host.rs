@@ -798,6 +798,248 @@ pub(crate) fn copy_line(frames: f64) -> f64 {
     h.1 + o.1 + t.1 + w.1
 }
 
+/// One `CopyBufferRegion` to record for a disjoint run of [`CopyUp`]s:
+/// `copies[first]`'s class, destination, source, and start offsets, extended
+/// to `len` bytes across any touching copies fused onto it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CoalescedCopy {
+    first: usize,
+    len: u64,
+}
+
+#[derive(Clone, Copy)]
+struct CopyRunItem {
+    to: usize,
+    zero: bool,
+    at: u64,
+    pos: usize,
+    idx: usize,
+    class: usize,
+    from: usize,
+    offset: u64,
+    len: u64,
+}
+
+/// Coalesces touching copies within one disjoint run from [`copy_runs`].
+///
+/// Every copy in `run` writes destination bytes disjoint from every other copy
+/// in `run`, and upload sources (`from`) are read-only buffers distinct from
+/// destinations (`to`). Sorting by destination buffer and offset and fusing
+/// adjacent non-empty spans with the same `(class, to, from)` whose
+/// destination and source byte ranges touch preserves every destination byte
+/// and per-class byte total while reducing `CopyBufferRegion` commands.
+fn coalesce_copy_run(
+    copies: &[CopyUp],
+    run: &[usize],
+    scratch: &mut Vec<CopyRunItem>,
+    out: &mut Vec<CoalescedCopy>,
+) {
+    coalesce_copy_run_core(run, scratch, out, |i| {
+        let c = &copies[i];
+        (c.class as usize, c.to.as_raw() as usize, c.from.as_raw() as usize, c.offset, c.at, c.len)
+    });
+}
+
+fn coalesce_copy_run_core(
+    run: &[usize],
+    scratch: &mut Vec<CopyRunItem>,
+    out: &mut Vec<CoalescedCopy>,
+    get: impl Fn(usize) -> (usize, usize, usize, u64, u64, u64),
+) {
+    out.clear();
+    if run.is_empty() {
+        return;
+    }
+    if run.len() == 1 {
+        let idx = run[0];
+        out.push(CoalescedCopy { first: idx, len: get(idx).5 });
+        return;
+    }
+    // Two non-empty copies can only touch (`prev.at + prev.len == cur.at`)
+    // if at least one copy has `at > 0`. Whole-buffer `small_send` batches
+    // all start at `at == 0` and skip sorting completely.
+    if !run.iter().any(|&idx| get(idx).4 != 0) {
+        out.reserve(run.len());
+        for &idx in run {
+            out.push(CoalescedCopy { first: idx, len: get(idx).5 });
+        }
+        return;
+    }
+    scratch.clear();
+    scratch.reserve(run.len());
+    for (pos, &idx) in run.iter().enumerate() {
+        let (class, to, from, offset, at, len) = get(idx);
+        scratch.push(CopyRunItem { to, zero: len == 0, at, pos, idx, class, from, offset, len });
+    }
+    // Order non-empty copies before zero-length copies per destination buffer
+    // so a zero-length copy at a boundary cannot split two touching non-empty
+    // copies.
+    scratch.sort_unstable_by_key(|it| (it.to, it.zero, it.at, it.pos));
+
+    let mut cur = scratch[0];
+    for &next in &scratch[1..] {
+        let can_merge = !cur.zero
+            && !next.zero
+            && cur.class == next.class
+            && cur.to == next.to
+            && cur.from == next.from
+            && cur.at.checked_add(cur.len) == Some(next.at)
+            && cur.offset.checked_add(cur.len) == Some(next.offset)
+            && next.at.checked_add(next.len).is_some()
+            && next.offset.checked_add(next.len).is_some()
+            && cur.len.checked_add(next.len).is_some();
+        if can_merge {
+            cur.len += next.len;
+        } else {
+            out.push(CoalescedCopy { first: cur.idx, len: cur.len });
+            cur = next;
+        }
+    }
+    out.push(CoalescedCopy { first: cur.idx, len: cur.len });
+}
+
+#[cfg(test)]
+mod coalesce_copy_run_tests {
+    use super::*;
+
+    fn run_coalesce(copies: &[(usize, usize, usize, u64, u64, u64)], run: &[usize]) -> Vec<CoalescedCopy> {
+        let mut scratch = Vec::new();
+        let mut out = Vec::new();
+        coalesce_copy_run_core(run, &mut scratch, &mut out, |i| copies[i]);
+        out
+    }
+
+    #[test]
+    fn coalesce_copy_run_merges_touching_and_preserves_boundaries() {
+        // Out-of-order 3-piece chain on buffer 1, plus a second buffer 2.
+        let copies = vec![
+            (0, 1, 10, 32, 32, 16), // 0: middle
+            (0, 2, 10, 100, 0, 16), // 1: other dst
+            (0, 1, 10, 48, 48, 32), // 2: tail
+            (0, 1, 10, 0, 0, 32),   // 3: head
+            (0, 2, 10, 116, 16, 8), // 4: touches 1
+        ];
+        let merged = run_coalesce(&copies, &[0, 1, 2, 3, 4]);
+        assert_eq!(
+            merged,
+            vec![CoalescedCopy { first: 3, len: 80 }, CoalescedCopy { first: 1, len: 24 }]
+        );
+
+        // Zero-length copy at a boundary must not block touching non-empty copies.
+        let with_zero = vec![
+            (0, 1, 10, 0, 0, 16),
+            (0, 1, 20, 99, 16, 0),
+            (0, 1, 10, 16, 16, 16),
+        ];
+        let merged_zero = run_coalesce(&with_zero, &[0, 1, 2]);
+        assert_eq!(
+            merged_zero,
+            vec![CoalescedCopy { first: 0, len: 32 }, CoalescedCopy { first: 1, len: 0 }]
+        );
+
+        // Mismatched class, from, source offset, destination gap, or overflow must not merge.
+        let non_merging = vec![
+            (0, 1, 10, 0, 0, 16),               // 0
+            (1, 1, 10, 16, 16, 16),             // 1: different class
+            (1, 1, 11, 32, 32, 16),             // 2: different from
+            (1, 1, 11, 64, 48, 16),             // 3: source gap
+            (1, 1, 11, 80, 65, 16),             // 4: destination gap
+            (0, 3, 10, u64::MAX - 8, 0, 8),     // 5: offset reaches u64::MAX
+            (0, 3, 10, u64::MAX, 8, 4),         // 6: next.offset + next.len overflows
+        ];
+        let merged_none = run_coalesce(&non_merging, &[0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(merged_none.len(), non_merging.len());
+
+        // Whole-buffer `at == 0` fast path preserves order without merging.
+        let all_zero_at = vec![(1, 1, 10, 0, 0, 16), (2, 2, 10, 16, 0, 16)];
+        assert_eq!(
+            run_coalesce(&all_zero_at, &[0, 1]),
+            vec![CoalescedCopy { first: 0, len: 16 }, CoalescedCopy { first: 1, len: 16 }]
+        );
+    }
+
+    #[test]
+    fn coalesce_copy_run_byte_exact_fuzz_with_copy_runs() {
+        let mut seed: u64 = 0xC0A1_E5CE_5EED_1234;
+        let mut next = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        const SRC_COUNT: usize = 3;
+        const DST_COUNT: usize = 4;
+        const BUF_LEN: usize = 256;
+        let srcs: Vec<Vec<u8>> = (0..SRC_COUNT)
+            .map(|s| (0..BUF_LEN).map(|b| ((s * 73 + b * 29 + 17) & 0xFF) as u8).collect())
+            .collect();
+
+        let mut scratch = Vec::new();
+        let mut merged = Vec::new();
+        let mut total_merged_away = 0usize;
+
+        for _ in 0..2_000 {
+            let n = (next() % 48) as usize;
+            let mut copies: Vec<(usize, usize, usize, u64, u64, u64)> = Vec::with_capacity(n);
+            let mut cursor_at = 0u64;
+            let mut cursor_off = 0u64;
+            for _ in 0..n {
+                let class = (next() % COPY_CLASSES as u64) as usize;
+                let to = (next() % DST_COUNT as u64) as usize;
+                let from = (next() % SRC_COUNT as u64) as usize;
+                let (to, from, off, at, len) = if !copies.is_empty() && next() % 3 == 0 {
+                    // Bias toward touching continuation in both src and dst.
+                    let prev = copies[copies.len() - 1];
+                    let len = (next() % 24).min(BUF_LEN as u64 - cursor_at).min(BUF_LEN as u64 - cursor_off);
+                    let at = cursor_at;
+                    let off = cursor_off;
+                    cursor_at = (cursor_at + len) % BUF_LEN as u64;
+                    cursor_off = (cursor_off + len) % BUF_LEN as u64;
+                    (prev.1, prev.2, off, at, len)
+                } else {
+                    let at = next() % BUF_LEN as u64;
+                    let off = next() % BUF_LEN as u64;
+                    let max_len = (BUF_LEN as u64 - at).min(BUF_LEN as u64 - off).min(32);
+                    let len = if max_len == 0 || next() % 16 == 0 { 0 } else { 1 + (next() % max_len) };
+                    cursor_at = (at + len) % BUF_LEN as u64;
+                    cursor_off = (off + len) % BUF_LEN as u64;
+                    (to, from, off, at, len)
+                };
+                copies.push((class, to, from, off, at, len));
+            }
+
+            let runs = copy_runs_core(copies.len(), |i| (copies[i].1, copies[i].4, copies[i].5));
+
+            let mut ref_dst = vec![vec![0xAAu8; BUF_LEN]; DST_COUNT];
+            let mut act_dst = vec![vec![0xAAu8; BUF_LEN]; DST_COUNT];
+            let mut ref_bytes = [0u64; COPY_CLASSES];
+            let mut act_bytes = [0u64; COPY_CLASSES];
+
+            for run in &runs {
+                for &i in run {
+                    let (class, to, from, off, at, len) = copies[i];
+                    let (at, off, len) = (at as usize, off as usize, len as usize);
+                    ref_dst[to][at..at + len].copy_from_slice(&srcs[from][off..off + len]);
+                    ref_bytes[class] += len as u64;
+                }
+                coalesce_copy_run_core(run, &mut scratch, &mut merged, |i| copies[i]);
+                assert!(merged.len() <= run.len());
+                total_merged_away += run.len() - merged.len();
+                for &entry in &merged {
+                    let (class, to, from, off, at, _) = copies[entry.first];
+                    let (at, off, len) = (at as usize, off as usize, entry.len as usize);
+                    act_dst[to][at..at + len].copy_from_slice(&srcs[from][off..off + len]);
+                    act_bytes[class] += entry.len;
+                }
+            }
+
+            assert_eq!(act_dst, ref_dst, "coalesced copy output diverged: {copies:?}");
+            assert_eq!(act_bytes, ref_bytes, "per-class bytes diverged: {copies:?}");
+        }
+        assert!(total_merged_away > 0, "fuzz suite did not exercise any coalescing");
+    }
+}
+
 /// A retired object, dropped on whatever thread finishes the submission.
 struct Retired(#[allow(dead_code)] Box<dyn std::any::Any>);
 // SAFETY: what is retired is D3D12 objects (free-threaded) and the
@@ -7496,8 +7738,11 @@ impl Host {
     /// their bytes were taken ([`copy_runs`]: a copy all of whose bytes
     /// later ones write is left out; each run is a list of its own and an
     /// `ExecuteCommandLists` call of its own, in order, its copies writing no
-    /// byte another copy of the run writes; a byte two runs write is written
-    /// by the later run last, the calls finishing in order on the queue).
+    /// byte another copy of the run writes; within each disjoint run, touching
+    /// copies with the same class, destination, and contiguous source upload
+    /// bytes are coalesced into one `CopyBufferRegion`; a byte two runs write
+    /// is written by the later run last, the calls finishing in order on the
+    /// queue).
     /// The copy queue's fence is signalled behind them where the next host
     /// submission's queue goes behind them ([`Host::behind_copies`]), so
     /// that one submission's sends of every class take one signal. The lists
@@ -7509,7 +7754,10 @@ impl Host {
         if copies.is_empty() {
             return;
         }
+        let mut scratch = Vec::new();
+        let mut merged = Vec::new();
         for run in copy_runs(copies) {
+            coalesce_copy_run(copies, &run, &mut scratch, &mut merged);
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
@@ -7517,8 +7765,9 @@ impl Host {
             // caller keeps them until this one has).
             let sent = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
-                    for copy in run.iter().map(|&i| &copies[i]) {
-                        list.CopyBufferRegion(&copy.to, copy.at, &copy.from, copy.offset, copy.len);
+                    for &entry in &merged {
+                        let copy = &copies[entry.first];
+                        list.CopyBufferRegion(&copy.to, copy.at, &copy.from, copy.offset, entry.len);
                     }
                     list.Close()?;
                     self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -7528,11 +7777,15 @@ impl Host {
             if let Err(e) = sent {
                 fail(format_args!("copies could not be sent on the copy queue ({e})"));
             }
-            crate::transfer_stats::internal_copy(run.len() as u64, run.iter().map(|&i| copies[i].len).sum());
+            crate::transfer_stats::internal_copy(
+                merged.len() as u64,
+                merged.iter().map(|entry| entry.len).sum(),
+            );
             keep_copy(number, (lease, list));
-            for copy in run.iter().map(|&i| &copies[i]) {
+            for &entry in &merged {
+                let copy = &copies[entry.first];
                 COPY_COUNTS[2 * copy.class as usize].fetch_add(1, Ordering::Relaxed);
-                COPY_COUNTS[2 * copy.class as usize + 1].fetch_add(copy.len, Ordering::Relaxed);
+                COPY_COUNTS[2 * copy.class as usize + 1].fetch_add(entry.len, Ordering::Relaxed);
             }
             COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
             COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
