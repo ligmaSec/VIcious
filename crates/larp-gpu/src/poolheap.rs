@@ -301,6 +301,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         size: u64,
         alignment: u64,
         heap: usize,
+        bytes: u64,
+        spans: Vec<([usize; 2], usize, usize)>,
     }
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
     // SAFETY: a plain query into a structure of the size given.
@@ -342,13 +344,54 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                 info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64),
             )
         };
-        ones.push(One { address, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) } });
+        let first = pages.partition_point(|p| p.0 < address & !(PAGE - 1));
+        let spans = pages[first..]
+            .iter()
+            .take_while(|p| p.0 < m.end)
+            .map(|p| {
+                let lo = address.max(p.0).saturating_sub(p.0);
+                let hi = m.end.min(p.0.saturating_add(PAGE)).saturating_sub(p.0);
+                (p.1, lo, hi)
+            })
+            .filter(|&(_, lo, hi)| hi > lo)
+            .collect();
+        ones.push(One {
+            address,
+            desc: m.desc,
+            size,
+            alignment,
+            heap: if one_heap { 0 } else { kind(&m.desc) },
+            bytes: m.end.saturating_sub(address) as u64,
+            spans,
+        });
     }
     let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
     for there in by_page.values() {
         for &i in there {
             for &j in there {
                 shares[i][j] = i != j;
+            }
+        }
+    }
+    // PR #443 (rison1337, issues #295 / #322; ported from skuza-oss/vodka f66e98a):
+    // even when sharing guest pages, the shoreline RGBA32F UAV and
+    // R11G11B10_FLOAT RT+UAV have incompatible opaque native D3D12 layouts when
+    // only partially overlapping — keep them disjoint in the placed packer.
+    for i in 0..ones.len() {
+        for j in (i + 1)..ones.len() {
+            if !shares[i][j] {
+                continue;
+            }
+            if is_shoreline_float_pair(&ones[i].desc, &ones[j].desc) {
+                let common = common_bytes(&ones[i].spans, &ones[j].spans);
+                if incompatible_float_alias(
+                    (&ones[i].desc, ones[i].bytes),
+                    (&ones[j].desc, ones[j].bytes),
+                    common,
+                ) {
+                    shares[i][j] = false;
+                    shares[j][i] = false;
+                }
             }
         }
     }
@@ -461,6 +504,136 @@ fn castable_info(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC, casts: &[
     // SAFETY: one description, its one list of `count` formats.
     let info = unsafe { device.GetResourceAllocationInfo3(0, 1, &desc1, Some(&count), Some(&list), None) };
     (info.SizeInBytes != u64::MAX && info.Alignment != 0).then_some((info.SizeInBytes, info.Alignment))
+}
+
+/// Union of half-open `[lo, hi)` byte spans within each physical page,
+/// returning total shared bytes between `a` and `b` without double-counting
+/// if a member maps the same physical page more than once.
+fn common_bytes(a: &[([usize; 2], usize, usize)], b: &[([usize; 2], usize, usize)]) -> u64 {
+    let merged = |spans: &[([usize; 2], usize, usize)]| -> HashMap<[usize; 2], Vec<(usize, usize)>> {
+        let mut by_page: HashMap<[usize; 2], Vec<(usize, usize)>> = HashMap::new();
+        for &(page, lo, hi) in spans {
+            if hi > lo {
+                by_page.entry(page).or_default().push((lo, hi));
+            }
+        }
+        for ranges in by_page.values_mut() {
+            ranges.sort_unstable();
+            let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+            for (lo, hi) in ranges.drain(..) {
+                if let Some(last) = out.last_mut()
+                    && lo <= last.1
+                {
+                    last.1 = last.1.max(hi);
+                } else {
+                    out.push((lo, hi));
+                }
+            }
+            *ranges = out;
+        }
+        by_page
+    };
+    let ma = merged(a);
+    let mb = merged(b);
+    let mut total = 0u64;
+    for (page, ra) in &ma {
+        let Some(rb) = mb.get(page) else {
+            continue;
+        };
+        let (mut ia, mut ib) = (0, 0);
+        while ia < ra.len() && ib < rb.len() {
+            let lo = ra[ia].0.max(rb[ib].0);
+            let hi = ra[ia].1.min(rb[ib].1);
+            if hi > lo {
+                total += (hi - lo) as u64;
+            }
+            if ra[ia].1 < rb[ib].1 {
+                ia += 1;
+            } else {
+                ib += 1;
+            }
+        }
+    }
+    total
+}
+
+/// Quick format/dimension/flag check for the shoreline RGBA32F UAV and
+/// R11G11B10_FLOAT RT+UAV pair (PR #443, rison1337; issues #295 / #322).
+fn is_shoreline_float_pair(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+    };
+    let (storage, target) = match (a.Format, b.Format) {
+        (DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R11G11B10_FLOAT) => (a, b),
+        (DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT) => (b, a),
+        _ => return false,
+    };
+    storage.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && target.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && storage.Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        && target.Flags == (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+}
+
+/// The shoreline pass writes an RGBA32F UAV (`691c456b95e4519f`) and later
+/// samples it (`ee153b918d4ef2c9`). A packed-float render target aliases
+/// part of it on the console. On D3D12 those textures have opaque native
+/// layouts: keeping partially overlapping pairs disjoint avoids shoreline
+/// color-fringe corruption (#322).
+fn incompatible_float_alias(
+    (a, bytes_a): (&D3D12_RESOURCE_DESC, u64),
+    (b, bytes_b): (&D3D12_RESOURCE_DESC, u64),
+    common: u64,
+) -> bool {
+    if common >= bytes_a && common >= bytes_b {
+        return false;
+    }
+    is_shoreline_float_pair(a, b)
+}
+
+#[cfg(test)]
+mod shoreline_tests {
+    use super::{common_bytes, incompatible_float_alias, PAGE};
+
+    #[test]
+    fn shoreline_float_views_cannot_share_a_partial_allocation() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let storage = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let target = D3D12_RESOURCE_DESC {
+            Format: DXGI_FORMAT_R11G11B10_FLOAT,
+            Flags: storage.Flags | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..storage
+        };
+        let full = 4 << 20;
+        let part = 960 << 10;
+        assert!(incompatible_float_alias((&storage, full), (&target, part), part));
+        assert!(incompatible_float_alias((&target, part), (&storage, full), part));
+        assert!(!incompatible_float_alias((&storage, full), (&target, full), full));
+        let mask = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8_UNORM, ..target };
+        assert!(!incompatible_float_alias((&storage, full), (&mask, part), part));
+        let sampled = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..target };
+        assert!(!incompatible_float_alias((&storage, full), (&sampled, part), part));
+    }
+
+    #[test]
+    fn common_bytes_handles_partial_and_repeated_physical_pages() {
+        let p0 = [1, 0];
+        let p1 = [1, 1];
+        let p2 = [1, 2];
+        // Repeated physical page in `a` must not double-count shared bytes.
+        let a = [(p0, 0, PAGE), (p0, 0, PAGE), (p1, 0, 4096)];
+        let b = [(p0, 1024, PAGE), (p1, 2048, 8192), (p2, 0, PAGE)];
+        assert_eq!(common_bytes(&a, &b), (PAGE - 1024) as u64 + 2048);
+    }
 }
 
 /// The diagnostics report's line.
