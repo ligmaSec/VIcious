@@ -379,6 +379,21 @@ pub(crate) fn passed_over() -> bool {
     WARMING.get().1
 }
 
+#[cfg(test)]
+thread_local! {
+    static LAST_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn note_last_name(name: &str) {
+    LAST_NAME.with(|slot| *slot.borrow_mut() = Some(name.to_owned()));
+}
+
+#[cfg(test)]
+pub(crate) fn take_last_name() -> Option<String> {
+    LAST_NAME.with(|slot| slot.borrow_mut().take())
+}
+
 /// Whether the entry named `name` is queued for the writer or on disk at
 /// its full header's length (a damaged one is found when it is read).
 fn on_disk(name: &str) -> bool {
@@ -544,6 +559,8 @@ pub(crate) fn pipeline(
                             began.elapsed().as_secs_f64() * 1e3
                         )
                     });
+                    #[cfg(test)]
+                    note_last_name(name);
                     return Ok(pso);
                 }
                 Err(e) => {
@@ -588,6 +605,8 @@ pub(crate) fn pipeline(
             began.elapsed().as_secs_f64() * 1e3
         )
     });
+    #[cfg(test)]
+    note_last_name(name);
     if DIR.get().is_none() {
         return Ok(pso);
     }

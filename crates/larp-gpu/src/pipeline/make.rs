@@ -133,7 +133,9 @@ impl Pending {
     pub(super) fn offline(&self) -> bool {
         self.asked.store(0, Ordering::Relaxed);
         self.make();
-        self.made.get().is_some_and(Option::is_some)
+        // A live draw can use an original translation after a refusal. Offline
+        // replay must still report that the requested replacement failed.
+        self.made.get().and_then(Option::as_ref).is_some_and(|p| !p.stages.iter().any(|s| s.fallback))
     }
 
     /// Runs `make`; if it panics, the pipeline is refused (made as `None`,
@@ -189,7 +191,7 @@ impl Pending {
                 let with = constant && compared.is_none();
                 let mut made = HostPipeline::new(&self.shaders, self.graphics.as_deref(), false, with);
                 // (Passed over: its blob is there, nothing failed.)
-                if made.is_none() && with && !super::blobs::passed_over() {
+                if made.is_none() && with && !super::blobs::passed_over() && !crate::host::device_removed() {
                     tracing::debug!(shaders = ?self.shaders, "constant buffers: no host pipeline with them, made without");
                     made = HostPipeline::new(&self.shaders, self.graphics.as_deref(), false, false);
                 }
@@ -1607,6 +1609,8 @@ mod tests {
             translated: OnceLock::new(),
             quad: OnceLock::new(),
             constant: OnceLock::new(),
+            unreplaced: OnceLock::new(),
+            unreplaced_quad: OnceLock::new(),
         })
     }
 
