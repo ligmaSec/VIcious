@@ -948,8 +948,76 @@ fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
     }
 }
 
-/// Places of a thread's [`SHAPE_NUMBERS`].
-const SHAPE_NUMBERS_KEPT: usize = 1 << 12;
+/// Sets of a thread's 2-way set-associative [`SHAPE_NUMBERS`] cache
+/// (4,096 cached shapes total, matching the prior direct-mapped capacity while
+/// avoiding 2-way hash-collision thrashing).
+const SHAPE_NUMBERS_SETS: usize = 1 << 11;
+
+/// One entry in a thread's 2-way [`ShapeCache`].
+#[derive(Clone, Copy)]
+struct CachedShape {
+    /// Full 64-bit [`shape_hash`] used as a fast pre-filter before comparing
+    /// the 29-word [`Shape`].
+    hash: u64,
+    /// Shape number plus one so `Option<CachedShape>` uses the `NonZeroU32`
+    /// niche.
+    number_plus_one: std::num::NonZeroU32,
+    shape: Shape,
+}
+
+/// Thread-local 2-way set-associative LRU cache mapping placed-view [`Shape`]s
+/// to their immutable global shape numbers.
+struct ShapeCache {
+    sets: Vec<[Option<CachedShape>; 2]>,
+}
+
+impl ShapeCache {
+    const fn new() -> Self {
+        Self { sets: Vec::new() }
+    }
+
+    #[inline]
+    fn set_index(hash: u64) -> usize {
+        const _: () = assert!(SHAPE_NUMBERS_SETS.is_power_of_two());
+        (hash as usize) & (SHAPE_NUMBERS_SETS - 1)
+    }
+
+    fn lookup(&mut self, shape: &Shape, hash: u64) -> Option<u32> {
+        let set = self.sets.get_mut(Self::set_index(hash))?;
+        if let Some(entry) = &set[0]
+            && entry.hash == hash
+            && entry.shape == *shape
+        {
+            return Some(entry.number_plus_one.get() - 1);
+        }
+        if let Some(entry) = &set[1]
+            && entry.hash == hash
+            && entry.shape == *shape
+        {
+            let number = entry.number_plus_one.get() - 1;
+            set.swap(0, 1);
+            return Some(number);
+        }
+        None
+    }
+
+    fn insert(&mut self, shape: Shape, hash: u64, number: u32) {
+        let Some(number_plus_one) = number.checked_add(1).and_then(std::num::NonZeroU32::new) else {
+            return;
+        };
+        if self.sets.is_empty() {
+            self.sets.resize(SHAPE_NUMBERS_SETS, [None; 2]);
+        }
+        let set = &mut self.sets[Self::set_index(hash)];
+        let entry = CachedShape { hash, number_plus_one, shape };
+        if set[0].as_ref().is_some_and(|e| e.hash == hash && e.shape == shape) {
+            set[0] = Some(entry);
+            return;
+        }
+        set[1] = set[0];
+        set[0] = Some(entry);
+    }
+}
 
 /// Shapes numbered, by where the number was had: the thread's own list,
 /// [`SHAPE_INDEX`], under [`VIEWS`]' lock (diagnostics builds).
@@ -968,10 +1036,10 @@ pub(crate) fn shapes_line(frames: f64) {
 }
 
 thread_local! {
-    /// The numbers of the shapes the thread named last, each at the place
-    /// its words hash to: a shape's number never changes, so the title's
-    /// creates of placed views mostly find it here, with no lock.
-    static SHAPE_NUMBERS: std::cell::RefCell<Vec<Option<(Shape, u32)>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The numbers of the shapes the thread named last, in a 2-way LRU set at
+    /// the place their words hash to: a shape's number never changes, so the
+    /// title's creates of placed views mostly find it here, with no lock.
+    static SHAPE_NUMBERS: std::cell::RefCell<ShapeCache> = const { std::cell::RefCell::new(ShapeCache::new()) };
 }
 
 /// The number of `shape` ([`Views::shape`]): from the thread's own list
@@ -981,11 +1049,7 @@ fn shape_number(shape: Shape) -> Option<u32> {
     #[cfg(feature = "diagnostics")]
     let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let h = shape_hash(&shape);
-    let at = h as usize % SHAPE_NUMBERS_KEPT;
-    let known = SHAPE_NUMBERS.with_borrow(|kept| match kept.get(at) {
-        Some(Some((s, n))) if *s == shape => Some(*n),
-        _ => None,
-    });
+    let known = SHAPE_NUMBERS.with_borrow_mut(|kept| kept.lookup(&shape, h));
     if known.is_some() {
         #[cfg(feature = "diagnostics")]
         had(0);
@@ -1003,12 +1067,7 @@ fn shape_number(shape: Shape) -> Option<u32> {
             VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
         }
     };
-    SHAPE_NUMBERS.with_borrow_mut(|kept| {
-        if kept.is_empty() {
-            kept.resize(SHAPE_NUMBERS_KEPT, None);
-        }
-        kept[at] = Some((shape, n));
-    });
+    SHAPE_NUMBERS.with_borrow_mut(|kept| kept.insert(shape, h, n));
     Some(n)
 }
 
@@ -2540,5 +2599,59 @@ mod tests {
         assert_eq!(fb_a, fb_b);
         assert_eq!(fb_a.1 >> KIND_SHIFT, 0);
         assert_eq!(view_at(fb_a.0, fb_a.1), Some(canonical_placed(View::Placed(false, r1, df1))));
+    }
+
+    #[test]
+    fn shape_cache_two_way_lru_and_collision_handling() {
+        let mut cache = ShapeCache::new();
+        let make_shape = |id: u32| -> Shape {
+            let mut r = [0u32; 14];
+            let mut d = [0u32; 14];
+            r[0] = id;
+            d[0] = id.wrapping_mul(31);
+            (id & 1 != 0, r, d)
+        };
+
+        let s0 = make_shape(0);
+        let s1 = make_shape(1);
+        let s2 = make_shape(2);
+        // Distinct 64-bit hashes landing in the same set (low 11 bits equal).
+        let set_bits = 0x155u64;
+        let h0 = (1u64 << 20) | set_bits;
+        let h1 = (2u64 << 20) | set_bits;
+        let h2 = (3u64 << 20) | set_bits;
+
+        // Empty cache misses without allocating.
+        assert_eq!(cache.lookup(&s0, h0), None);
+        assert!(cache.sets.is_empty());
+
+        // Number 0 round-trips cleanly through NonZeroU32 encoding.
+        cache.insert(s0, h0, 0);
+        assert_eq!(cache.lookup(&s0, h0), Some(0));
+
+        // Second colliding shape stays resident alongside the first.
+        cache.insert(s1, h1, 17);
+        assert_eq!(cache.lookup(&s0, h0), Some(0)); // promotes s0 to MRU
+        assert_eq!(cache.lookup(&s1, h1), Some(17)); // promotes s1 to MRU
+
+        // Re-promote s0 so s1 becomes LRU; inserting s2 evicts s1, keeping s0 and s2.
+        assert_eq!(cache.lookup(&s0, h0), Some(0));
+        cache.insert(s2, h2, 42);
+        assert_eq!(cache.lookup(&s2, h2), Some(42));
+        assert_eq!(cache.lookup(&s0, h0), Some(0));
+        assert_eq!(cache.lookup(&s1, h1), None);
+
+        // Full 64-bit hash collision with a different shape still compares Shape equality.
+        assert_eq!(cache.lookup(&s1, h0), None);
+
+        // Duplicate insert of an already-resident MRU shape does not overwrite the LRU way.
+        cache.insert(s0, h0, 0);
+        assert_eq!(cache.lookup(&s0, h0), Some(0));
+        assert_eq!(cache.lookup(&s2, h2), Some(42));
+
+        // Duplicate insert of an already-resident LRU shape promotes it without duplicating.
+        cache.insert(s2, h2, 42);
+        assert_eq!(cache.lookup(&s2, h2), Some(42));
+        assert_eq!(cache.lookup(&s0, h0), Some(0));
     }
 }
