@@ -491,9 +491,9 @@ pub(crate) const KEPT_DROPPED_BYTES: usize = 3;
 /// there were), and textures larger than a heap, given one of their own.
 pub(crate) const PAST_TARGET: usize = 4;
 pub(crate) const OWN_HEAP: usize = 5;
-/// Streamed textures placed; those of them placed on 4 KiB, and the bytes
-/// that took less than the default alignment would have
-/// (`crate::texheap`).
+/// Streamed textures placed; those of them placed with reduced alignment
+/// (4 KiB small placement or D3D12 Tight Alignment), and the bytes that took
+/// less than the default alignment would have (`crate::texheap`).
 pub(crate) const PLACED: usize = 6;
 pub(crate) const PLACED_SMALL: usize = 7;
 pub(crate) const PLACED_SMALL_SAVED: usize = 8;
@@ -538,7 +538,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB",
+         placed {} with small/tight alignment, {} MB less than at 64 KiB",
         mb(f.target()),
         mb(f.budget),
         if f.budget < f.system { " (--card-budget)" } else { "" },
