@@ -58,6 +58,9 @@ fix/xid109-rt | active | 4248f7b | [NVIDIA] The Xid 109 hang at a mission stage 
 nvidia-test | retired | 7ff20a8 | [NVIDIA] Merged into main: its exact wave32 forms of the shadow and reflection passes are on main.
 fix/nvidia-cache-v4 | retired | | [NVIDIA] Merged into main (025212c): NVIDIA's shader cache is kept in the format that indexes past 4 GiB.
 BRANCH_LIST
+# The test branch that the menu switches to in one step from main. Anywhere else, that row of the
+# menu goes back to main.
+quick_branch=experimental
 # --------------------------------- End of branch list ---------------------------------
 
 # -------------------------------------- Look --------------------------------------
@@ -65,7 +68,7 @@ BRANCH_LIST
 # to a pipe or a file, and TERM=dumb, get plain lines, so scripts and logs read it as text.
 # NO_COLOR takes the colour away and keeps the rest.
 ui_live=0 ui_keys=0 ui_cols=80 ui_rows=24 text_width=96 busy_pid="" cursor_hidden=0 pack_work="" menu_mode=0
-pick_title="" pick_foot="" tty_saved=""
+pick_title="" pick_foot="" pick_typed=0 tty_saved=""
 # The exit status that takes the menu back to its list: the branch list was left without a choice.
 menu_again=113
 bold="" dim="" off="" red="" green="" blue="" magenta="" cyan="" yellow=""
@@ -272,8 +275,8 @@ read_key() {
 # colour, for measuring), under the list the description in pick_desc of the row the pointer is
 # on, when there are descriptions, and last the remark pick_foot. $1 is the row to start on, $2
 # the word for what Enter does and $3 the word for what q does. Sets picked to the chosen row,
-# or to -1 when the user left. Returns 1, with nothing drawn, when the keys cannot be read or
-# the list does not fit the terminal.
+# or to -1 when the user left, and pick_typed to 0. Returns 1, with nothing drawn, when the keys
+# cannot be read or the list does not fit the terminal.
 pick() {
   local sel="$1" n="${#pick_label[@]}" i line key out pad drawn=0 wide=0 notes=0 tall=0 long=0 extra=2
   local keys="$sym_keys move $sym_sep Enter $2 $sym_sep q $3"
@@ -303,6 +306,7 @@ pick() {
     [ "$i" -lt "$ui_cols" ] || return 1
   done
   [ $((n + tall + extra + 1)) -lt "$ui_rows" ] || return 1
+  pick_typed=0
   # A key pressed between two reads would otherwise be echoed into the list and shift it.
   tty_saved="$(stty -g 2>/dev/null)" || tty_saved=""
   [ -z "$tty_saved" ] || stty -echo -icanon 2>/dev/null || true
@@ -346,11 +350,13 @@ pick() {
   tty_restore
 }
 
-# The same choice where pick cannot draw: numbered rows and a typed number. Returns 1 for a
-# number that is not in the list.
+# The same choice where pick cannot draw: numbered rows and a typed number, with $1 saying what
+# Enter alone or q does (goes back, quits). Sets pick_typed to 1. Returns 1 for a number that is
+# not in the list.
 pick_numbered() {
   local i reply wide=0
   picked=-1
+  pick_typed=1
   for i in "${!pick_label[@]}"; do
     [ "${#pick_label[i]}" -le "$wide" ] || wide="${#pick_label[i]}"
   done
@@ -362,9 +368,9 @@ pick_numbered() {
     done
     [ -z "$pick_foot" ] || info "$pick_foot"
   } >&2
-  read -rp "Which number? (Enter goes back) " reply || reply=""
+  read -rp "Which number? (Enter or q $1) " reply || reply=""
   case "$reply" in
-    '') return 0 ;;
+    ''|q|Q) return 0 ;;
     *[!0-9]*) ;;
     *)
       if [ $((10#$reply)) -ge 1 ] && [ $((10#$reply)) -le "${#pick_label[@]}" ]; then
@@ -657,8 +663,19 @@ main() {
 
   # The headings mark where build.sh's own output starts and ends.
   step "Building larp.exe"
-  local began=$SECONDS took
-  ./build.sh "${deploy[@]}"
+  local began=$SECONDS took failed=0
+  ./build.sh "${deploy[@]}" || failed=$?
+  if [ "$failed" != 0 ]; then
+    # build.sh said why. What it cannot say is where that leaves this folder.
+    echo
+    err "the build failed. This folder is on $target at ${head:0:7}, but larp.exe is not built from it."
+    if [ "$menu_mode" = 1 ]; then
+      info "When what build.sh reported above is fixed, choose Rebuild from the menu." >&2
+    else
+      tip "When what build.sh reported above is fixed:" "./update.sh --rebuild" >&2
+    fi
+    return "$failed"
+  fi
   if ! LC_ALL=C grep -aqF "$stamp" "$exe"; then
     err "$exe is not a build of ${head:0:7}"
     return 1
@@ -1084,7 +1101,7 @@ choose_branch() {
   fi
   [ "$hidden" = 0 ] || pick_foot="$hidden more are retired or not published yet: ./update.sh --list-branches"
   if ! pick "$start" switch back; then
-    pick_numbered || return 1
+    pick_numbered "goes back" || return 1
   fi
   [ "$picked" -lt 0 ] || want="${reg_name[rows[picked]]}"
 }
@@ -1698,14 +1715,22 @@ header() {
   printf '%s%s\n\n' "${bold}mythical - larp updater${off}" "$where" >&2
 }
 
-# Shows the menu and sets picked to the row chosen, or to -1 for leaving.
+# Shows the menu and sets picked to the row chosen, or to -1 for leaving, and menu_swap to the
+# branch that the second row switches to.
 menu() {
-  local i
-  pick_label=("Update and build" "Check for updates" "Switch branch" "Pack logs" "Update only" "Rebuild" "Quit")
+  local i branch swap_note="Switch to the released version and build it"
+  branch="$(git symbolic-ref --quiet --short HEAD 2>/dev/null)" || branch=""
+  menu_swap=main
+  if [ "$branch" = main ]; then
+    menu_swap="$quick_branch"
+    swap_note="Switch to the newest test patches and build them"
+  fi
+  pick_label=("Update and build" "Switch to $menu_swap" "Branches" "Check for updates" "Pack logs" "Update only" "Rebuild" "Quit")
   pick_plain=("Get the newest version and build it"
+              "$swap_note"
+              "See what each branch has and switch to one"
               "Only look; nothing is changed"
-              "Try a test branch, or go back to main"
-              "Collect the last play session's logs for a bug report"
+              "Logs of the last play session, for a bug report"
               "Get the newest version without building it"
               "Update, and build even if larp.exe is current"
               "")
@@ -1715,11 +1740,44 @@ menu() {
   done
   if ! pick 0 choose quit; then
     # A number that is not in the list is asked for again.
-    until pick_numbered; do :; done
+    until pick_numbered quits; do :; done
   fi
   [ "$picked" != $((${#pick_label[@]} - 1)) ] || picked=-1
   # The list is gone from the screen; this heading says what was chosen.
   [ "$picked" -lt 0 ] || printf '%s\n' "${bold}${cyan}${sym_head}${off}${bold}${pick_label[picked]}${off}" >&2
+}
+
+# Throws away the keys pressed so far, and those of the next $1 seconds: they are not an answer
+# to what is shown next.
+drop_keys() {
+  local key
+  while IFS= read -rsn1 -t "$1" key; do :; done
+}
+
+# Waits, when an action from the menu has ended, for Enter (back to the menu) or q (leave), with
+# the result of the action still on the screen. Returns 1 to leave. Where the menu was a
+# numbered list, the answer is typed and ended with Enter here too.
+back_to_menu() {
+  local key reply
+  drop_keys 0.01
+  if [ "$ui_keys" = 0 ] || [ "$pick_typed" = 1 ]; then
+    read -rp "Press Enter for the menu, or q and Enter to quit. " reply || return 1
+    case "$reply" in q|Q) return 1 ;; esac
+    return 0
+  fi
+  printf '  %s' "${dim}Enter menu $sym_sep q quit${off}" >&2
+  while true; do
+    read_key
+    case "$key" in
+      enter)
+        printf '\r\e[K' >&2
+        # A second Enter right behind the first would choose the first row of the menu.
+        drop_keys 0.2
+        return 0
+        ;;
+      back) echo >&2; return 1 ;;
+    esac
+  done
 }
 
 # Started without arguments from a file manager, the script opens a terminal for its menu.
@@ -1744,31 +1802,36 @@ start() {
     return
   fi
 
-  local picked status
+  local picked status menu_swap
   menu_mode=1
   trap cleanup EXIT
   cd -- "$self_dir" || exit 1
-  header
   while true; do
+    # Every time: the branch or the build may have changed, and a long result or branch list may
+    # have pushed the line off the screen.
+    header
     menu
     # Each runs in a subshell, where main's set -e stays in force, and on its own line: after || or
     # in an if, set -e would be off.
     case "$picked" in
       0) (main) ;;
-      1) (main --check) ;;
+      1) (main --switch "$menu_swap") ;;
       2) (main --switch) ;;
-      3) (main --pack-logs) ;;
-      4) (main --no-build) ;;
-      5) (main --rebuild) ;;
+      3) (main --check) ;;
+      4) (main --pack-logs) ;;
+      5) (main --no-build) ;;
+      6) (main --rebuild) ;;
       *) exit 0 ;;
     esac
     status=$?
-    [ "$picked" = 2 ] && [ "$status" = "$menu_again" ] || break
     echo >&2
+    # Leaving the branch list goes straight back to the menu. Anything else stays on the screen
+    # until a key is pressed, which also keeps open the window of a terminal that a file manager
+    # opened: it closes when the script ends.
+    if [ "$picked" != 2 ] || [ "$status" != "$menu_again" ]; then
+      back_to_menu || break
+    fi
   done
-  echo
-  # The window of a terminal that a file manager opened closes when the script ends.
-  read -rp "${dim}Press Enter to close.${off} " || true
   exit "$status"
 }
 
