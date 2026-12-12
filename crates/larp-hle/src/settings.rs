@@ -404,6 +404,12 @@ static MENU_SUPPRESSED: AtomicBool = AtomicBool::new(false);
 static REQUESTED_OUTPUT: AtomicU64 = AtomicU64::new(0);
 /// The live camera FOV multiplier (`f32::to_bits`), defaulting to `1.0`.
 static FOV_SCALE: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static FIRST_PERSON: AtomicBool = AtomicBool::new(false);
+
+/// The view manager consumes this preference on its own update thread.
+pub fn first_person() -> bool {
+    FIRST_PERSON.load(Ordering::Relaxed)
+}
 
 /// Whether the F10 settings overlay is currently open.
 pub fn menu_open() -> bool {
@@ -622,7 +628,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "mouse and keyboard" | "keyboard and mouse" | "keyboard" | "kbm" | "mkb" => Some(2.0),
             _ => None,
         },
-        Target::MouseInvertY | Target::MouseAimAssist => match text.trim().to_ascii_lowercase().as_str() {
+        Target::FirstPerson | Target::MouseInvertY | Target::MouseAimAssist => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" => Some(0.0),
             "1" | "on" | "true" => Some(1.0),
             _ => None,
@@ -739,6 +745,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HudLayout => larp_gpu::overlay::perf::layout(value.unwrap_or_default() as u8),
         Target::HudScale => larp_gpu::overlay::perf::scale(value.unwrap_or(8.0) as u32),
         Target::HudTransparency => larp_gpu::overlay::perf::transparency(value.unwrap_or(10.0) as u8),
+        Target::FirstPerson => FIRST_PERSON.store(value == Some(1.0), Ordering::Relaxed),
         Target::FovScale => set_fov_scale(value.unwrap_or(1.0) as f32),
         Target::Vignette => larp_gpu::vignette::ask(value.map_or(0, |v| v as u32)),
         Target::Field { .. } | Target::OutputSize { .. } => {}
@@ -831,6 +838,7 @@ fn ours_status(target: Target) -> String {
         | Target::VehicleAutoCentre
         | Target::HudMode | Target::HudLayout | Target::HudScale | Target::HudTransparency
         | Target::FovScale
+        | Target::FirstPerson
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -1244,6 +1252,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::DlcViceCityPack
             | Target::HudMode | Target::HudLayout | Target::HudScale | Target::HudTransparency
             | Target::FovScale
+            | Target::FirstPerson
             | Target::Vignette => None,
         }
     }
@@ -1288,6 +1297,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::DlcViceCityPack
             | Target::HudMode | Target::HudLayout | Target::HudScale | Target::HudTransparency
             | Target::FovScale
+            | Target::FirstPerson
             | Target::Vignette => {}
         }
     }

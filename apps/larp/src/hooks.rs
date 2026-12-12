@@ -2,6 +2,8 @@
 //! the build is `larp_game::hooks`, the detours are the loader's, and
 //! what a hook learns goes to the graphics side.
 
+pub(crate) mod first_person;
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// The retail build the title patches here are for (its image's BLAKE3), as gamingwithhomie's main names it.

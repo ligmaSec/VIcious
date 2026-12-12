@@ -1389,11 +1389,31 @@ pub struct Widescreen {
     pub devcfg_output: usize,
 }
 
+/// Native view manager and first-person camera helpers. Only the first
+/// three entries are detoured. The others are checked before calling them.
+#[derive(Debug, Clone, Copy)]
+pub struct FirstPerson {
+    pub enforce: Function,
+    pub hood: Function,
+    pub attach: Function,
+    pub set_mode: Function,
+    pub head: Function,
+    pub pitch: Function,
+    pub cycle: Function,
+    pub next_distance: Function,
+    pub skeleton: Function,
+    pub bone_index: Function,
+    /// User cycle and second distance lookup (after crossing the end).
+    pub cycle_call: (usize, [u8; 5]),
+    pub wrap_call: (usize, [u8; 5]),
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
     /// BLAKE3 of the original executable, hex.
     pub blake3: &'static str,
+    pub first_person: Option<FirstPerson>,
     pub pieces: Option<Pieces>,
     pub streamed: Option<StreamedChunks>,
     pub stream_pager: Option<StreamPager>,
@@ -1496,6 +1516,49 @@ pub struct Hooks {
 const HOOKS: &[Hooks] = &[Hooks {
     blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
     constant_alignments: &[0x4D9_F530, 0x4EE_CCD0, 0x3_78DD, 0x4_C11D, 0x248_D6ED, 0x248_D79D],
+    first_person: Some(FirstPerson {
+        skeleton: Function {
+            rva: 0x4fd_5130,
+            entry: &[0x48, 0x8b, 0x01, 0x48, 0x8d, 0x15, 0x16, 0, 0, 0],
+            rip_relative: &[6],
+        },
+        bone_index: Function { rva: 0x4_7dc0, entry: &[0x56, 0x83, 0x79, 0x1c, 0], rip_relative: &[] },
+        cycle_call: (0x422_43d9, [0xe8, 0xe2, 1, 0, 0]),
+        wrap_call: (0x422_460b, [0xe8, 0x60, 2, 0, 0]),
+        cycle: Function {
+            rva: 0x422_45c0,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x8b, 0x91, 0xac, 0, 0, 0],
+            rip_relative: &[],
+        },
+        next_distance: Function {
+            rva: 0x422_4870,
+            entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x30],
+            rip_relative: &[],
+        },
+        // View manager update +0x387 calls this after accepting view input.
+        enforce: Function {
+            rva: 0x422_4620,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x83, 0x79, 0x30, 0x00],
+            rip_relative: &[],
+        },
+        hood: Function { rva: 0x510_c6b0, entry: &[0x80, 0xb9, 0xdc, 0, 0, 0, 1], rip_relative: &[] },
+        attach: Function {
+            rva: 0x427_e590,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0xc5, 0xf8, 0x57, 0xc0],
+            rip_relative: &[],
+        },
+        set_mode: Function { rva: 0x571_1080, entry: &[0x8b, 0x81, 0x98, 0, 0, 0, 0x39, 0xd0], rip_relative: &[] },
+        head: Function {
+            rva: 0x427_e850,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53],
+            rip_relative: &[],
+        },
+        pitch: Function {
+            rva: 0x427_f050,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0xc5, 0xf8, 0x29, 0x74, 0x24, 0x20],
+            rip_relative: &[],
+        },
+    }),
     pieces: Some(Pieces {
         create: Function {
             rva: 0x006_DC20,

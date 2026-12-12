@@ -89,6 +89,8 @@ pub enum Target {
     /// Camera field-of-view multiplier (0.5 to 2.0, applied on top of the
     /// title's calculated vertical FOV, clamped to the title's 1..130 deg).
     FovScale,
+    /// Add the native first-person camera to the view cycle.
+    FirstPerson,
     /// Presentation-only HUD preferences. No title fields or device reset.
     HudMode,
     HudLayout,
@@ -138,6 +140,7 @@ impl Target {
             Target::HudScale => Some("100%"),
             Target::HudTransparency => Some("10%"),
             Target::FovScale => Some("1"),
+            Target::FirstPerson => Some("off"),
             Target::Vignette => Some("on"),
         }
     }
@@ -202,6 +205,7 @@ impl Target {
             | Target::DlcViceCityPack
             | Target::HudMode | Target::HudLayout | Target::HudScale | Target::HudTransparency
             | Target::FovScale
+            | Target::FirstPerson
             | Target::Vignette => false,
         }
     }
@@ -514,6 +518,16 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LARP_FOV_SCALE"),
+    },
+    Setting {
+        key: "first_person",
+        page: Page::Picture,
+        label: "First-person camera",
+        about: "Experimental. Enter first person and include it in the normal camera cycle. Use Change View to leave it.",
+        target: Target::FirstPerson,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_FIRST_PERSON"),
     },
     Setting {
         key: "frame_rate",
@@ -1125,6 +1139,18 @@ mod tests {
         assert_eq!(Target::Upscaler.layer_default_on(false), Some("FSR"));
         assert_eq!(Target::FrameGenerator.layer_default_on(true), Target::FrameGenerator.layer_default());
         assert_eq!(Target::Reflex.layer_default_on(false), Some("on"));
+    }
+
+    #[test]
+    fn first_person_is_live_and_opt_in() {
+        let fp = setting("first_person");
+        assert_eq!(fp.target, Target::FirstPerson);
+        assert_eq!(fp.target.layer_default(), Some("off"));
+        assert!(!fp.target.in_block());
+        assert_eq!(fp.when, When::Now);
+        assert_eq!(fp.page, Page::Picture);
+        assert_eq!(fp.env, Some("LARP_FIRST_PERSON"));
+        assert_eq!(fp.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), [("off", 0.), ("on", 1.)]);
     }
 
     #[test]
