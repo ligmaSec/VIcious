@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use larp_game::hooks::{Function, Weather};
 
+mod coverage;
 mod preview;
 mod sky;
 
@@ -902,6 +903,7 @@ extern "system" fn hook_weather_clock_load(save_buf: usize) -> u64 {
     let orig: extern "system" fn(usize) -> u64 =
         unsafe { std::mem::transmute(original(&ORIG_WEATHER_CLOCK_LOAD, at().w.weather_clock_load)) };
     let ret = orig(save_buf);
+    coverage::reset();
     sky::reset();
     preview::reset();
     PENDING_SEASON_SYNC.store(true, Ordering::Release);
@@ -994,6 +996,7 @@ extern "system" fn hook_update_dynamic() {
 
     if fix {
         unsafe { after_update_dynamic(t) };
+        unsafe { coverage::update(t) };
     }
     if log_enabled() {
         unsafe { log_state(t) };
@@ -1631,6 +1634,7 @@ unsafe fn log_state(t: &At) {
         unsafe { schedule_text(t) },
         unsafe { state_text(t, &snap) },
     );
+    coverage::report();
 }
 
 // ---------------------------------------------------------------------------
@@ -1802,6 +1806,7 @@ pub fn install(blake3_hex: &str, base: usize) {
 
     if schedule_installed {
         preview::install(at());
+        coverage::install(at());
     }
     tracing::info!("weather: dynamic weather & season fixes installed ({placed}/11 hooks)");
     // The state log runs from the schedule update's detour.
