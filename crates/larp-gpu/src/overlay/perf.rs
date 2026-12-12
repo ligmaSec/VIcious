@@ -344,9 +344,7 @@ pub(crate) fn second(
 ) {
     DRAW_CALLS.store((draws_per_frame as f32).to_bits(), Ordering::Relaxed);
     GPU_BUSY.store((gpu_busy_percent as f32).to_bits(), Ordering::Relaxed);
-    if let Some(cpu) = cpu_busy_percent {
-        CPU_BUSY.store(cpu.to_bits(), Ordering::Relaxed);
-    }
+    CPU_BUSY.store(cpu_busy_percent.unwrap_or(f32::NAN).to_bits(), Ordering::Relaxed);
     COPY_MB.store((copy_mb as f32).to_bits(), Ordering::Relaxed);
     let sustained = ((copy_mb * fps) / 1000.0).max(0.0) as f32;
     BUS_GB_S.store(sustained.to_bits(), Ordering::Relaxed);

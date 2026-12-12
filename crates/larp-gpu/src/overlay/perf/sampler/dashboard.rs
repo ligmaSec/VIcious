@@ -134,29 +134,36 @@ fn chart(history: impl DoubleEndedIterator<Item = f32>, width: u16, output: bool
     rows
 }
 
+// Keep capability gaps in their own column. An absent CPU power counter
+// must never make GPU power or utilization look like a CPU reading.
+const ENDS: [u16; 5] = [9, 18, 24, 30, WIDTH];
+
+fn hardware_head() -> Row {
+    Row {
+        band: Band::Hardware,
+        spans: ENDS.into_iter()
+            .zip(["Load", "Clock", "Temp", "Power", "% of limit"])
+            .map(|(end, name)| span(end, name, Tone::Dim))
+            .collect(),
+    }
+}
+
 fn device(label: &str, load: f32, d: hardware::Device) -> Row {
-    let mut text = String::new();
-    if load.is_finite() {
-        text.push_str(&format!("{load:.0}% "))
+    let mut spans = vec![span(0, label, Tone::Text)];
+    let readings = [
+        load.is_finite().then(|| format!("{load:.0}%")),
+        d.mhz.map(|v| format!("{v} MHz")),
+        d.temp.map(|v| format!("{v} C")),
+        d.watts.map(|v| format!("{v} W")),
+        d.percent.map(|v| format!("{v}%")),
+    ];
+    for (end, reading) in ENDS.into_iter().zip(readings) {
+        spans.push(match reading {
+            Some(value) => span(end, value, if end == WIDTH { Tone::Rgb(ROSE) } else { Tone::Heading }),
+            None => span(end, "-", Tone::Dim),
+        });
     }
-    if let Some(v) = d.mhz {
-        text.push_str(&format!("{v}MHz "))
-    }
-    if let Some(v) = d.temp {
-        text.push_str(&format!("{v}C "))
-    }
-    if let Some(v) = d.watts {
-        text.push_str(&format!("{v}W"))
-    }
-    if let Some(v) = d.percent {
-        text.push_str(&format!(" ({v}%)"))
-    }
-    line(
-        WIDTH,
-        label,
-        if text.is_empty() { "-" } else { text.trim() },
-        Tone::Heading,
-    )
+    Row { band: Band::Hardware, spans }
 }
 
 fn busy_times(ms: f32, gpu: f32) -> [Option<f32>; 4] {
@@ -396,6 +403,7 @@ impl Sampler {
                 "HARDWARE",
                 &format!("{} / {}", specs.cpu_short, specs.gpu_tiny),
             ));
+            left.push(hardware_head());
             left.push(device("CPU", cpu, data.cpu));
             left.push(device("GPU", gpu, data.gpu));
             if let Some(v) = specs::live_mclk_mhz() {
@@ -416,7 +424,7 @@ impl Sampler {
             };
             left.push(line(
                 WIDTH,
-                "CPU / GPU",
+                "CPU / GPU load",
                 format!("{} / {}", pct(cpu), pct(gpu)),
                 Tone::Text,
             ));
@@ -518,6 +526,26 @@ mod tests {
             }
         }
         perf::layout(0);
+    }
+
+    #[test]
+    fn load_and_power_limit_have_separate_stable_columns() {
+        let head = hardware_head();
+        let cpu = device("CPU", 61., hardware::Device::default());
+        let gpu = device("GPU", 95., hardware::Device {
+            mhz: Some(3210), temp: Some(55), watts: Some(264), percent: Some(91),
+        });
+        for (i, title) in head.spans.iter().enumerate() {
+            assert_eq!(title.column, cpu.spans[i + 1].column);
+            assert_eq!(title.column, gpu.spans[i + 1].column);
+        }
+        assert_eq!(head.spans[0].text, "Load");
+        assert_eq!(head.spans[4].text, "% of limit");
+        assert_eq!(cpu.spans[1].text, "61%");
+        assert_eq!(cpu.spans[5].text, "-");
+        assert_eq!(gpu.spans[1].text, "95%");
+        assert_eq!(gpu.spans[4].text, "264 W");
+        assert_eq!(gpu.spans[5].text, "91%");
     }
 
     #[test]

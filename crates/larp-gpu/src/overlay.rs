@@ -207,6 +207,8 @@ pub enum Band {
     /// Discrete per-core utilization. Span columns are core slots (0..16).
     Cores(Vec<(u8, Tone)>),
     Section,
+    /// A device label followed by readings aligned to shared column ends.
+    Hardware,
     Percentiles,
     /// Large frame rate with output rate and frame time.
     Head,
@@ -660,7 +662,7 @@ fn row_height(band: &Band, look: &Look) -> u32 {
         Band::HudBar { .. } => HUD_BAR_H,
         Band::Footer => look.row + 4,
         Band::PoolRow { .. } => look.row.saturating_sub(2).max(18),
-        Band::Plain | Band::Selected | Band::MenuRow { .. } | Band::Inspector { .. } => look.row,
+        Band::Hardware | Band::Plain | Band::Selected | Band::MenuRow { .. } | Band::Inspector { .. } => look.row,
     }
 }
 
@@ -961,7 +963,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
             // Performance bands are rendered together by hud::raster above.
             Band::DualMeter { .. } | Band::PoolRow { .. } | Band::HudBar { .. }
             | Band::Columns(_) | Band::Load { .. } | Band::Graph { .. } | Band::Head
-            | Band::Cores(_) | Band::Section | Band::Percentiles => {}
+            | Band::Cores(_) | Band::Section | Band::Hardware | Band::Percentiles => {}
         }
 
         let at = y + rh.saturating_sub(GLYPH_H) / 2;

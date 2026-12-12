@@ -205,6 +205,17 @@ impl Canvas {
                         x += w + 10.;
                     }
                 }
+                Band::Hardware => {
+                    for s in &row.spans {
+                        let face = if s.tone == Tone::Dim { Label } else { Value };
+                        let x = if s.column == 0 {
+                            l
+                        } else {
+                            l + s.column as f32 * CELL_W as f32 - face.width(&s.text)
+                        };
+                        self.text(face, &s.text, x, cy, color(s.tone));
+                    }
+                }
                 Band::Percentiles => {
                     for (i, pair) in row.spans.chunks_exact(2).enumerate() {
                         let x = l + (r - l) * i as f32 / 4.;
