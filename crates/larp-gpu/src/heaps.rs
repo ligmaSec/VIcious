@@ -445,8 +445,12 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
         h.free.insert(at, len);
         let keep = spares(kind);
         let other_empty = || {
-            pool.heaps.iter().enumerate().filter(|(i, h)| *i != heap && h.as_ref().is_some_and(Heap::empty)).count()
-                >= keep
+            pool.heaps
+                .iter()
+                .enumerate()
+                .filter(|(i, h)| *i != heap && h.as_ref().is_some_and(Heap::empty))
+                .take(keep)
+                .count() == keep
         };
         if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
             pool.heaps[heap].take()
