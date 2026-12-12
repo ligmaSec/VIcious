@@ -684,7 +684,7 @@ next_step() {
 # Returns 1 when the branch could be fetched from nowhere.
 fetch_published() {
   local name="$1" ref="refs/heads/$1" new="" from="" stored="" mirror_ref=""
-  if command -v rad >/dev/null; then
+  if have_radicle; then
     if [ "$synced" = 0 ]; then
       synced=1
       busy "Checking Radicle seeds"
@@ -716,7 +716,11 @@ fetch_published() {
     fi
   elif [ "$synced" = 0 ]; then
     synced=1
-    info "Radicle (rad) is not installed."
+    if command -v rad >/dev/null; then
+      info "Radicle is not used: $(command -v rad) does not answer as the Radicle CLI."
+    else
+      info "Radicle (rad) is not installed."
+    fi
   fi
   if [ -z "$from" ]; then
     # Unlike Radicle refs, nothing checks the mirror's signatures.
@@ -1111,6 +1115,17 @@ confirm() {
   case "${reply:-${2:-n}}" in y|Y|yes|Yes) return 0 ;; *) return 1 ;; esac
 }
 
+# True when the rad on PATH answers as the Radicle CLI, with rad_version set to its version line.
+# Other programs have that name too (the router advertisement daemon of ratools is one), and
+# they answer rad sync with their usage text.
+have_radicle() {
+  rad_version=""
+  command -v rad >/dev/null || return 1
+  rad_version="$(limit 5 rad --version 2>/dev/null)" || rad_version=""
+  rad_version="${rad_version%%$'\n'*}"
+  [[ "$rad_version" == "rad "[0-9]* ]]
+}
+
 # Runs a command with a time limit in seconds, or without one when timeout is missing.
 limit() {
   local seconds="$1"
@@ -1383,7 +1398,7 @@ identifiers() {
   done
   value="$(git -C "$here" config user.name 2>/dev/null)" || value=""
   named '<name>' "$value"
-  if command -v rad >/dev/null; then
+  if have_radicle; then
     value="$(limit 5 rad self --did 2>/dev/null)" || value=""
     [ -z "$value" ] || printf '<rad-node>\t%s\n' "${value#did:key:}"
     value="$(limit 5 rad self --alias 2>/dev/null)" || value=""
@@ -1408,22 +1423,22 @@ named() {
 # Says how to get the report onto a Radicle issue, from what the installed rad can do.
 share_help() {
   local summary="$1" archive="$2"
-  local can
+  local can="" rad_version
   headline "To share it on a Radicle issue"
-  if command -v rad >/dev/null; then
+  hang "  1. " 5 "Paste the summary as a comment (it is short enough for one, and its logs are in code blocks):"
+  if have_radicle; then
     local help
     help="$(limit 10 rad issue comment --help 2>/dev/null)" || help=""
     if grep -q -i -E -e '--(attach|embed|file)' <<< "$help"; then
-      can="Your rad ($(rad --version 2>/dev/null | head -n 1)) can attach files to a comment; see: rad issue comment --help"
+      can=" Your rad ($rad_version) can attach files to a comment; see: rad issue comment --help"
     else
-      can="Your rad ($(rad --version 2>/dev/null | head -n 1)) cannot attach files: rad issue comment takes text only."
+      can=" Your rad ($rad_version) cannot attach files: rad issue comment takes text only."
     fi
+    printf '       %s\n' "${bold}rad issue comment ISSUE_ID -m \"\$(cat '$summary')\"${off}"
   else
-    can="The Radicle CLI is not installed here; comment from a Radicle client or the web."
+    prose 5 "The Radicle CLI is not installed here: paste the text of $summary from a Radicle client or the web."
   fi
-  hang "  1. " 5 "Paste the summary as a comment (it is short enough for one, and its logs are in code blocks):"
-  printf '       %s\n' "${bold}rad issue comment ISSUE_ID -m \"\$(cat '$summary')\"${off}"
-  hang "  2. " 5 "For the full logs, attach $archive if your Radicle client can attach files to a comment. $can"
+  hang "  2. " 5 "For the full logs, attach $archive if your Radicle client can attach files to a comment.$can"
   prose 5 "Otherwise put the unpacked log on https://pastebin.com (Paste Exposure: Unlisted), which takes up to 512 KB a paste (split a longer one with: split -b 500k FILE part-), and link it in the comment."
 }
 
