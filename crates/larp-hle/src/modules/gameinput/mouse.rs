@@ -19,7 +19,7 @@
 //!   over the window, and presses and the wheel reach only the F10 menu.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -104,9 +104,131 @@ pub(super) fn wheel_key() -> Option<u8> {
     wheel().poll(ms)
 }
 
-static RAW_DX: AtomicI32 = AtomicI32::new(0);
-static RAW_DY: AtomicI32 = AtomicI32::new(0);
+/// Indivisible `(dx, dy)` raw-mouse delta accumulator with a monotonic capture
+/// epoch so concurrent `WM_INPUT` writes and per-frame reads never tear X and
+/// Y, and packets read before a capture release/recapture reset cannot commit
+/// after [`RawDelta::clear`] bumps the epoch.
+struct RawDeltaState {
+    epoch: u64,
+    dx: i32,
+    dy: i32,
+}
+
+struct RawDelta {
+    epoch: AtomicU64,
+    inner: Mutex<RawDeltaState>,
+}
+
+impl RawDelta {
+    const fn new() -> Self {
+        Self {
+            epoch: AtomicU64::new(0),
+            inner: Mutex::new(RawDeltaState { epoch: 0, dx: 0, dy: 0 }),
+        }
+    }
+
+    fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    /// Adds `(dx, dy)` only if `expected_epoch` still matches the current
+    /// capture epoch and capture remains active (when `require_captured` is
+    /// true). Returns `true` if the delta was committed.
+    fn add_in_epoch(&self, expected_epoch: u64, dx: i32, dy: i32, require_captured: bool) -> bool {
+        if dx == 0 && dy == 0 {
+            return true;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if g.epoch != expected_epoch || (require_captured && !CAPTURED.load(Ordering::Acquire)) {
+            return false;
+        }
+        g.dx = g.dx.saturating_add(dx);
+        g.dy = g.dy.saturating_add(dy);
+        true
+    }
+
+    fn take(&self) -> (i32, i32) {
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let pair = (g.dx, g.dy);
+        g.dx = 0;
+        g.dy = 0;
+        pair
+    }
+
+    fn clear(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        g.epoch = g.epoch.wrapping_add(1);
+        g.dx = 0;
+        g.dy = 0;
+        self.epoch.store(g.epoch, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    fn add(&self, dx: i32, dy: i32) {
+        let epoch = self.epoch();
+        let _ = self.add_in_epoch(epoch, dx, dy, false);
+    }
+
+    #[cfg(test)]
+    fn load(&self) -> (i32, i32) {
+        let g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        (g.dx, g.dy)
+    }
+}
+
+static RAW_DELTA: RawDelta = RawDelta::new();
+/// Monotonic capture-start timestamp (`0` = no cutoff; `1 + GetTickCount()` =
+/// active cutoff) used to drop queued `WM_INPUT` messages whose
+/// `GetMessageTime()` predates the current capture session.
+static CAPTURE_CUTOFF_MS: AtomicU64 = AtomicU64::new(0);
+/// Authoritative lifecycle state of the optional dedicated raw-input thread:
+/// `0 = idle/exited`, `1 = starting`, `2 = active`, `3 = cancelled on timeout`.
+#[cfg(windows)]
+const RAW_THREAD_IDLE: u8 = 0;
+#[cfg(windows)]
+const RAW_THREAD_STARTING: u8 = 1;
+#[cfg(windows)]
+const RAW_THREAD_ACTIVE: u8 = 2;
+#[cfg(windows)]
+const RAW_THREAD_CANCELLED: u8 = 3;
+#[cfg(windows)]
+static RAW_THREAD_STATE: AtomicU8 = AtomicU8::new(RAW_THREAD_IDLE);
+/// Serializes `RAW_WINDOW` ownership publication against dedicated raw-input
+/// worker exit/cleanup so a dying worker can never leave fallback title
+/// registration permanently suppressed.
+#[cfg(windows)]
+static RAW_REG_LOCK: Mutex<()> = Mutex::new(());
 static BUTTONS: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(windows)]
+fn raw_thread_active() -> bool {
+    RAW_THREAD_STATE.load(Ordering::Acquire) == RAW_THREAD_ACTIVE
+}
+
+/// Encodes a 32-bit Win32 tick count into `CAPTURE_CUTOFF_MS` (`0` = disarmed).
+fn encode_capture_cutoff(tick_ms: u32) -> u64 {
+    u64::from(tick_ms) + 1
+}
+
+/// Returns `true` if a `WM_INPUT` message timestamped `msg_time_ms` is at or
+/// after the current capture start cutoff (accounting for 32-bit tick
+/// wraparound). Disarms the cutoff once messages are more than 60 seconds past
+/// capture start so multi-week uninterrupted capture can never wrap negative.
+fn accept_capture_message_time(cutoff: &AtomicU64, msg_time_ms: u32) -> bool {
+    let raw = cutoff.load(Ordering::Acquire);
+    if raw == 0 {
+        return true;
+    }
+    let start_ms = (raw - 1) as u32;
+    let delta = msg_time_ms.wrapping_sub(start_ms) as i32;
+    if delta < 0 {
+        return false;
+    }
+    if delta >= 60_000 {
+        let _ = cutoff.compare_exchange(raw, 0, Ordering::AcqRel, Ordering::Relaxed);
+    }
+    true
+}
 /// Buttons that went down since the last poll began: a click whose up
 /// message came before the poll (the window's messages handled in a burst
 /// after a stall) still shows down to it once ([`begin_poll`]).
@@ -185,6 +307,31 @@ static LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
 #[cfg(windows)]
 static CAPTURE_LOCK: Mutex<Option<(usize, (i32, i32, i32, i32))>> = Mutex::new(None);
 
+/// Opt-in `LARP_MOUSE_RAW_THREAD=1` (default off): spawn a dedicated
+/// `HWND_MESSAGE` thread receiving mouse `WM_INPUT` via `RIDEV_INPUTSINK` so
+/// raw counts drain at full USB polling rate instead of behind the title's
+/// once-per-frame window pump.
+///
+/// Adapted from `Androtim/MiniXS` (`bd01c3c`) / `skuza-oss/vodka` (GPL-3.0-or-later).
+fn raw_thread_enabled_from(value: Option<&str>) -> bool {
+    let Some(v) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    v == "1"
+        || v.eq_ignore_ascii_case("on")
+        || v.eq_ignore_ascii_case("true")
+        || v.eq_ignore_ascii_case("yes")
+}
+
+#[cfg(windows)]
+fn raw_thread_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("LARP_MOUSE_RAW_THREAD").ok();
+        raw_thread_enabled_from(raw.as_deref())
+    })
+}
+
 fn env_flag(primary: &str, fallback: &str, default: bool) -> bool {
     std::env::var(primary)
         .or_else(|_| std::env::var(fallback))
@@ -255,8 +402,7 @@ pub fn camera_delta(
 
 /// Raw movement accumulated since the last read, for the quick-select wheel.
 pub(super) fn take_raw_delta() -> (i32, i32) {
-    let dx = RAW_DX.swap(0, Ordering::AcqRel);
-    let dy = RAW_DY.swap(0, Ordering::AcqRel);
+    let (dx, dy) = RAW_DELTA.take();
     if dx != 0 || dy != 0 {
         super::arbiter::note_mouse_motion(dx, dy);
     }
@@ -275,8 +421,7 @@ pub fn take_frame_delta(block: usize) -> (i32, i32) {
 fn take_frame_delta_at(now: u64, block: usize) -> (i32, i32) {
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
     if !captured() || (last != 0 && now.saturating_sub(last) > STALE_US) {
-        RAW_DX.store(0, Ordering::Relaxed);
-        RAW_DY.store(0, Ordering::Relaxed);
+        RAW_DELTA.clear();
         *LATCH.lock().unwrap_or_else(PoisonError::into_inner) = (0, 0, 0, 0);
         return (0, 0);
     }
@@ -285,8 +430,7 @@ fn take_frame_delta_at(now: u64, block: usize) -> (i32, i32) {
     if last_block != 0 && block != last_block && now.saturating_sub(last_us) < BLEND_WINDOW_US {
         return (last_dx, last_dy);
     }
-    let dx = RAW_DX.swap(0, Ordering::AcqRel);
-    let dy = RAW_DY.swap(0, Ordering::AcqRel);
+    let (dx, dy) = RAW_DELTA.take();
     if dx != 0 || dy != 0 {
         super::arbiter::note_mouse_motion(dx, dy);
         super::aim::note_mouse_look(dx, dy);
@@ -297,8 +441,7 @@ fn take_frame_delta_at(now: u64, block: usize) -> (i32, i32) {
 
 /// Clears only accumulated mouse motion and the frame latch (never wipes buttons/wheel).
 pub fn clear_motion() {
-    RAW_DX.store(0, Ordering::Relaxed);
-    RAW_DY.store(0, Ordering::Relaxed);
+    RAW_DELTA.clear();
     *LATCH.lock().unwrap_or_else(PoisonError::into_inner) = (0, 0, 0, 0);
 }
 
@@ -569,8 +712,15 @@ fn hold_capture(hwnd: windows_sys::Win32::Foundation::HWND) {
         }
         *last_clip = Some(key);
     }
-    if !CAPTURED.swap(true, Ordering::AcqRel) {
+    if !was_captured {
+        // Arm the Win32 tick cutoff and bump the capture epoch BEFORE
+        // publishing `CAPTURED = true` (all serialized under `CAPTURE_LOCK`)
+        // so any thread observing `CAPTURED == true` sees both immediately.
+        // SAFETY: plain 32-bit monotonic tick query matching `GetMessageTime()`.
+        let now_ms = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount() };
+        CAPTURE_CUTOFF_MS.store(encode_capture_cutoff(now_ms), Ordering::Release);
         clear_motion();
+        CAPTURED.store(true, Ordering::Release);
         // SAFETY: asks the window's thread to hide the cursor via WM_SETCURSOR.
         unsafe {
             wm::PostMessageW(
@@ -591,6 +741,7 @@ fn release_capture(hwnd: windows_sys::Win32::Foundation::HWND) {
     let mut last_clip = CAPTURE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     *last_clip = None;
     if CAPTURED.swap(false, Ordering::AcqRel) {
+        CAPTURE_CUTOFF_MS.store(0, Ordering::Release);
         clear_motion();
         // SAFETY: unclips cursor and asks window thread to restore cursor via WM_SETCURSOR.
         unsafe {
@@ -608,6 +759,282 @@ fn release_capture(hwnd: windows_sys::Win32::Foundation::HWND) {
     }
 }
 
+/// `GET_RAWINPUT_CODE_WPARAM(wparam) == RIM_INPUT` (`0`): accepts only
+/// foreground raw input packets and rejects background `RIM_INPUTSINK` (`1`)
+/// packets queued while another window held focus.
+fn is_foreground_raw_input(wparam: usize) -> bool {
+    const RIM_INPUT_CODE: usize = 0;
+    (wparam & 0xFF) == RIM_INPUT_CODE
+}
+
+#[cfg(windows)]
+fn read_raw_mouse_delta(lparam: isize) -> Option<(i32, i32)> {
+    use windows_sys::Win32::UI::Input::{
+        GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTHEADER, RAWMOUSE,
+        RID_INPUT, RIM_TYPEMOUSE,
+    };
+
+    const _: () = assert!(
+        size_of::<[u64; 8]>() >= size_of::<RAWINPUT>()
+            && align_of::<[u64; 8]>() >= align_of::<RAWINPUT>()
+    );
+    let mut raw = [0u64; 8];
+    let mut size = size_of_val(&raw) as u32;
+    // SAFETY: 8-byte aligned stack buffer larger than x64 RAWINPUT (48 bytes).
+    let got = unsafe {
+        GetRawInputData(
+            lparam as HRAWINPUT,
+            RID_INPUT,
+            raw.as_mut_ptr().cast(),
+            &mut size,
+            size_of::<RAWINPUTHEADER>() as u32,
+        )
+    };
+    let min_mouse = std::mem::offset_of!(RAWINPUT, data) + size_of::<RAWMOUSE>();
+    if got == u32::MAX || (got as usize) < min_mouse {
+        return None;
+    }
+    // SAFETY: `raw` is aligned for `RAWINPUT` and `got >= min_mouse`.
+    let input = unsafe { &*(raw.as_ptr() as *const RAWINPUT) };
+    if input.header.dwType != RIM_TYPEMOUSE {
+        return None;
+    }
+    // SAFETY: `dwType == RIM_TYPEMOUSE` and `got >= offset_of!(RAWINPUT, data) + size_of::<RAWMOUSE>()`.
+    let mouse = unsafe { input.data.mouse };
+    if (mouse.usFlags & MOUSE_MOVE_ABSOLUTE as u16) != 0 {
+        return None;
+    }
+    Some((mouse.lLastX, mouse.lLastY))
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn raw_mouse_wndproc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DefWindowProcW, GetMessageTime, WM_INPUT};
+
+    if msg == WM_INPUT && is_foreground_raw_input(wparam) && CAPTURED.load(Ordering::Acquire) {
+        let epoch = RAW_DELTA.epoch();
+        // SAFETY: queries the tick timestamp of the current dispatched message.
+        let msg_time = unsafe { GetMessageTime() } as u32;
+        if super::keyboard_mouse()
+            && accept_capture_message_time(&CAPTURE_CUTOFF_MS, msg_time)
+            && let Some((dx, dy)) = read_raw_mouse_delta(lparam)
+        {
+            RAW_DELTA.add_in_epoch(epoch, dx, dy, true);
+        }
+    }
+    // SAFETY: Win32 requires DefWindowProcW on WM_INPUT so the system frees the input buffer.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Spawns a dedicated `HWND_MESSAGE` thread receiving mouse `WM_INPUT` via
+/// `RIDEV_INPUTSINK` when `LARP_MOUSE_RAW_THREAD=1`, falling back cleanly to
+/// the title window pump on any error or strict 500 ms startup timeout.
+#[cfg(windows)]
+fn start_raw_input_thread() -> bool {
+    if !raw_thread_enabled() {
+        return false;
+    }
+    static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    STARTED.get_or_init(|| {
+        RAW_THREAD_STATE.store(RAW_THREAD_STARTING, Ordering::Release);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let spawned = std::thread::Builder::new()
+            .name("larp-raw-mouse".into())
+            .spawn(move || {
+                use windows_sys::Win32::Foundation::{ERROR_CLASS_ALREADY_EXISTS, GetLastError};
+                use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                };
+                use windows_sys::Win32::UI::Input::{
+                    RAWINPUTDEVICE, RIDEV_INPUTSINK, RegisterRawInputDevices,
+                };
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE,
+                    MSG, RegisterClassExW, WNDCLASSEXW,
+                };
+
+                // SAFETY: raises only this dedicated I/O thread to reduce input jitter under CPU load.
+                unsafe {
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                }
+                let class_name: Vec<u16> = "LarpRawMouseInput\0".encode_utf16().collect();
+                // SAFETY: null requests the current executable's HMODULE.
+                let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
+                let wc = WNDCLASSEXW {
+                    cbSize: size_of::<WNDCLASSEXW>() as u32,
+                    style: 0,
+                    lpfnWndProc: Some(raw_mouse_wndproc),
+                    cbClsExtra: 0,
+                    cbWndExtra: 0,
+                    hInstance: hinstance,
+                    hIcon: std::ptr::null_mut(),
+                    hCursor: std::ptr::null_mut(),
+                    hbrBackground: std::ptr::null_mut(),
+                    lpszMenuName: std::ptr::null(),
+                    lpszClassName: class_name.as_ptr(),
+                    hIconSm: std::ptr::null_mut(),
+                };
+                // SAFETY: registers a minimal window class for the hidden message-only window.
+                if unsafe { RegisterClassExW(&wc) } == 0 {
+                    // SAFETY: plain last-error query after failed Win32 call.
+                    let code = unsafe { GetLastError() };
+                    if code != ERROR_CLASS_ALREADY_EXISTS {
+                        let _ = RAW_THREAD_STATE.compare_exchange(
+                            RAW_THREAD_STARTING,
+                            RAW_THREAD_IDLE,
+                            Ordering::AcqRel,
+                            Ordering::Relaxed,
+                        );
+                        let _ = tx.send(Err(format!("RegisterClassExW failed: error {code}")));
+                        return;
+                    }
+                }
+                // SAFETY: creates a hidden message-only window owned by this thread.
+                let hwnd = unsafe {
+                    CreateWindowExW(
+                        0,
+                        class_name.as_ptr(),
+                        std::ptr::null(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        HWND_MESSAGE,
+                        std::ptr::null_mut(),
+                        hinstance,
+                        std::ptr::null(),
+                    )
+                };
+                if hwnd.is_null() {
+                    let err = std::io::Error::last_os_error();
+                    let _ = RAW_THREAD_STATE.compare_exchange(
+                        RAW_THREAD_STARTING,
+                        RAW_THREAD_IDLE,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    );
+                    let _ = tx.send(Err(format!("CreateWindowExW(HWND_MESSAGE) failed: {err}")));
+                    return;
+                }
+                if RAW_THREAD_STATE.load(Ordering::Acquire) == RAW_THREAD_CANCELLED {
+                    // SAFETY: destroys the message-only window owned by this thread.
+                    unsafe { DestroyWindow(hwnd) };
+                    return;
+                }
+                let rid = RAWINPUTDEVICE {
+                    usUsagePage: 0x01,
+                    usUsage: 0x02,
+                    dwFlags: RIDEV_INPUTSINK,
+                    hwndTarget: hwnd,
+                };
+                // SAFETY: registers mouse raw input for this thread's message-only window.
+                if unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) }
+                    == 0
+                {
+                    let err = std::io::Error::last_os_error();
+                    // SAFETY: destroys the message-only window owned by this thread.
+                    unsafe { DestroyWindow(hwnd) };
+                    let _ = RAW_THREAD_STATE.compare_exchange(
+                        RAW_THREAD_STARTING,
+                        RAW_THREAD_IDLE,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    );
+                    let _ = tx.send(Err(format!("RegisterRawInputDevices failed: {err}")));
+                    return;
+                }
+                if RAW_THREAD_STATE
+                    .compare_exchange(
+                        RAW_THREAD_STARTING,
+                        RAW_THREAD_ACTIVE,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_err()
+                {
+                    // Caller already timed out and fell back; destroy our
+                    // target window and force the title window to re-register
+                    // on its next foreground message.
+                    // SAFETY: destroys the message-only window owned by this thread.
+                    unsafe { DestroyWindow(hwnd) };
+                    let _reg = RAW_REG_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+                    RAW_WINDOW.store(0, Ordering::Release);
+                    return;
+                }
+                let _ = tx.send(Ok(()));
+                let mut msg: MSG = unsafe { std::mem::zeroed() };
+                // SAFETY: blocking message loop for this thread's hidden raw-input window.
+                while unsafe { GetMessageW(&mut msg, hwnd, 0, 0) } > 0 {
+                    unsafe { DispatchMessageW(&msg) };
+                }
+                // SAFETY: destroys the message-only window owned by this thread on exit.
+                unsafe { DestroyWindow(hwnd) };
+                let _reg = RAW_REG_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+                RAW_THREAD_STATE.store(RAW_THREAD_IDLE, Ordering::Release);
+                RAW_WINDOW.store(0, Ordering::Release);
+            });
+        match spawned {
+            Ok(_) => match rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                Ok(Ok(())) => tracing::info!(
+                    native_look = enabled(),
+                    sensitivity = sensitivity(),
+                    invert_y = invert_y(),
+                    "mouse: dedicated raw-input thread active (LARP_MOUSE_RAW_THREAD=1)"
+                ),
+                Ok(Err(why)) => tracing::warn!(
+                    why,
+                    "mouse: dedicated raw-input thread unavailable; falling back to title window pump"
+                ),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    match RAW_THREAD_STATE.compare_exchange(
+                        RAW_THREAD_STARTING,
+                        RAW_THREAD_CANCELLED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => tracing::warn!(
+                            "mouse: dedicated raw-input thread timed out starting; falling back to title window pump"
+                        ),
+                        Err(RAW_THREAD_ACTIVE) => tracing::info!(
+                            native_look = enabled(),
+                            sensitivity = sensitivity(),
+                            invert_y = invert_y(),
+                            "mouse: dedicated raw-input thread active (LARP_MOUSE_RAW_THREAD=1)"
+                        ),
+                        Err(_) => {}
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    let _ = RAW_THREAD_STATE.compare_exchange(
+                        RAW_THREAD_STARTING,
+                        RAW_THREAD_IDLE,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    );
+                    tracing::warn!(
+                        "mouse: dedicated raw-input thread exited before startup; falling back to title window pump"
+                    );
+                }
+            },
+            Err(e) => {
+                RAW_THREAD_STATE.store(RAW_THREAD_IDLE, Ordering::Release);
+                tracing::warn!(
+                    error = %e,
+                    "mouse: could not spawn raw-input thread; falling back to title window pump"
+                );
+            }
+        }
+    });
+    raw_thread_active()
+}
+
 #[cfg(windows)]
 pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
@@ -617,6 +1044,15 @@ pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
     }
     let this = hwnd as usize;
     if RAW_WINDOW.load(Ordering::Acquire) == this {
+        return;
+    }
+    let _ = start_raw_input_thread();
+    let _reg = RAW_REG_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    if RAW_WINDOW.load(Ordering::Acquire) == this {
+        return;
+    }
+    if raw_thread_active() {
+        RAW_WINDOW.store(this, Ordering::Release);
         return;
     }
     let rid = RAWINPUTDEVICE {
@@ -660,10 +1096,6 @@ pub fn handle_window_message(
     lparam: isize,
 ) -> Option<isize> {
     use super::menumouse::UiMode;
-    use windows_sys::Win32::UI::Input::{
-        GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTHEADER, RID_INPUT,
-        RIM_TYPEMOUSE,
-    };
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
     if hwnd.is_null() {
@@ -689,33 +1121,24 @@ pub fn handle_window_message(
     }
 
     // Always consume WM_INPUT when captured before routing UI messages.
+    // When the dedicated raw-input thread owns mouse WM_INPUT, ignore any
+    // stray WM_INPUT on the title window so counts are never double-added.
     if message == wm::WM_INPUT {
-        if !CAPTURED.load(Ordering::Relaxed) || !super::keyboard_mouse() {
+        if raw_thread_active()
+            || !is_foreground_raw_input(wparam)
+            || !CAPTURED.load(Ordering::Acquire)
+            || !super::keyboard_mouse()
+        {
             return None;
         }
-        let mut raw = [0u64; 8];
-        let mut size = size_of_val(&raw) as u32;
-        // SAFETY: 64-byte aligned stack buffer for x64 RAWINPUT (48 bytes).
-        let got = unsafe {
-            GetRawInputData(
-                lparam as HRAWINPUT,
-                RID_INPUT,
-                raw.as_mut_ptr().cast(),
-                &mut size,
-                size_of::<RAWINPUTHEADER>() as u32,
-            )
-        };
-        if got != u32::MAX
-            && (got as usize) >= size_of::<RAWINPUTHEADER>()
-            // SAFETY: aligned buffer holding at least RAWINPUTHEADER.
-            && unsafe { (*(raw.as_ptr() as *const RAWINPUT)).header.dwType } == RIM_TYPEMOUSE
-        {
-            // SAFETY: `dwType` is `RIM_TYPEMOUSE`.
-            let mouse = unsafe { (*(raw.as_ptr() as *const RAWINPUT)).data.mouse };
-            if (mouse.usFlags & MOUSE_MOVE_ABSOLUTE as u16) == 0 {
-                RAW_DX.fetch_add(mouse.lLastX, Ordering::Relaxed);
-                RAW_DY.fetch_add(mouse.lLastY, Ordering::Relaxed);
-            }
+        let epoch = RAW_DELTA.epoch();
+        // SAFETY: queries the tick timestamp of the current dispatched message.
+        let msg_time = unsafe { wm::GetMessageTime() } as u32;
+        if !accept_capture_message_time(&CAPTURE_CUTOFF_MS, msg_time) {
+            return None;
+        }
+        if let Some((dx, dy)) = read_raw_mouse_delta(lparam) {
+            RAW_DELTA.add_in_epoch(epoch, dx, dy, true);
         }
         return None;
     }
@@ -857,14 +1280,102 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn raw_delta_packs_negative_and_saturates_indivisibly() {
+        let _arbiter_guard = super::super::arbiter::TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _aim_guard = super::super::aim::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let d = RawDelta::new();
+        assert_eq!(d.load(), (0, 0));
+        d.add(-12, 34);
+        d.add(5, -40);
+        assert_eq!(d.load(), (-7, -6));
+        assert_eq!(d.take(), (-7, -6));
+        assert_eq!(d.load(), (0, 0));
+        d.add(i32::MAX, i32::MIN);
+        d.add(10, -10);
+        let (dx, dy) = d.take();
+        assert_eq!((dx, dy), (i32::MAX, i32::MIN));
+        // Downstream magnitude checks must never overflow on `i32::MIN`.
+        super::super::arbiter::note_mouse_motion(i32::MIN, i32::MIN);
+        super::super::aim::note_mouse_look(i32::MIN, i32::MIN);
+    }
+
+    #[test]
+    fn raw_delta_drops_delayed_delivery_across_capture_transition() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        CAPTURED.store(true, Ordering::Release);
+        clear_motion();
+
+        // Worker snapshots epoch while captured before reading a packet.
+        let pre_release_epoch = RAW_DELTA.epoch();
+        // Simulate focus loss (release) followed by recapture.
+        CAPTURED.store(false, Ordering::Release);
+        clear_motion();
+        CAPTURED.store(true, Ordering::Release);
+        clear_motion();
+
+        // Delayed pre-release packet must be rejected even though capture is active again.
+        assert!(!RAW_DELTA.add_in_epoch(pre_release_epoch, 50, -30, true));
+        assert_eq!(RAW_DELTA.load(), (0, 0));
+
+        // Fresh packet captured in the new epoch commits cleanly.
+        let post_recapture_epoch = RAW_DELTA.epoch();
+        assert!(RAW_DELTA.add_in_epoch(post_recapture_epoch, 7, -4, true));
+        assert_eq!(RAW_DELTA.take(), (7, -4));
+
+        // Background `RIM_INPUTSINK` packets are rejected.
+        assert!(is_foreground_raw_input(0));
+        assert!(is_foreground_raw_input(0x1234_0000));
+        assert!(!is_foreground_raw_input(1));
+        assert!(!is_foreground_raw_input(0x1234_0001));
+
+        // Queued foreground packets whose Win32 message timestamp predates
+        // recapture (e.g. from while the F10 menu held focus) are rejected
+        // even when dispatched after recapture under the new epoch.
+        let cutoff = AtomicU64::new(encode_capture_cutoff(10_000));
+        assert!(!accept_capture_message_time(&cutoff, 9_999));
+        assert!(!accept_capture_message_time(&cutoff, 9_500));
+        assert!(accept_capture_message_time(&cutoff, 10_000));
+        assert!(accept_capture_message_time(&cutoff, 10_025));
+
+        // 32-bit tick wraparound around u32::MAX.
+        let wrap_cutoff = AtomicU64::new(encode_capture_cutoff(4));
+        assert!(!accept_capture_message_time(&wrap_cutoff, u32::MAX - 3));
+        assert!(accept_capture_message_time(&wrap_cutoff, 4));
+        assert!(accept_capture_message_time(&wrap_cutoff, 20));
+
+        // After 60 seconds, the cutoff disarms so multi-week capture never wraps negative.
+        assert!(accept_capture_message_time(&cutoff, 70_000));
+        assert_eq!(cutoff.load(Ordering::Acquire), 0);
+        assert!(accept_capture_message_time(&cutoff, 10_000u32.wrapping_add(0x9000_0000)));
+
+        CAPTURED.store(false, Ordering::Release);
+        clear_motion();
+    }
+
+    #[test]
+    fn raw_thread_flag_defaults_off_and_parses_opt_in() {
+        assert!(!raw_thread_enabled_from(None));
+        assert!(!raw_thread_enabled_from(Some("")));
+        assert!(!raw_thread_enabled_from(Some("0")));
+        assert!(!raw_thread_enabled_from(Some("off")));
+        assert!(!raw_thread_enabled_from(Some("false")));
+        assert!(raw_thread_enabled_from(Some("1")));
+        assert!(raw_thread_enabled_from(Some(" ON ")));
+        assert!(raw_thread_enabled_from(Some("true")));
+        assert!(raw_thread_enabled_from(Some("Yes")));
+    }
+
+    #[test]
     fn clear_motion_preserves_buttons_and_wheel() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         clear_all();
         BUTTONS.store(MB_LEFT, Ordering::Relaxed);
         wheel().scroll(120);
-        RAW_DX.store(25, Ordering::Relaxed);
+        RAW_DELTA.add(25, -13);
         clear_motion();
-        assert_eq!(RAW_DX.load(Ordering::Relaxed), 0);
+        assert_eq!(RAW_DELTA.load(), (0, 0));
         assert_eq!(BUTTONS.load(Ordering::Relaxed), MB_LEFT);
         assert!(wheel_key().is_some());
         clear_all();
@@ -903,17 +1414,16 @@ pub(super) mod tests {
         CAPTURED.store(true, Ordering::Relaxed);
         LAST_LOOK_US.store(0, Ordering::Relaxed);
         clear_all();
-        RAW_DX.store(12, Ordering::Relaxed);
-        RAW_DY.store(-7, Ordering::Relaxed);
+        RAW_DELTA.add(12, -7);
         // First camera block consumes the delta.
         assert_eq!(take_frame_delta_at(10_000, 0x1000), (12, -7));
         // A second distinct blended block within 1.5 ms shares the same delta.
         assert_eq!(take_frame_delta_at(10_500, 0x2000), (12, -7));
         // The same block called again drains only newly arrived counts (never double-applies old ones).
-        RAW_DX.store(3, Ordering::Relaxed);
+        RAW_DELTA.add(3, 0);
         assert_eq!(take_frame_delta_at(11_000, 0x1000), (3, 0));
         // Counts older than STALE_US (returning from map/cutscene) are dropped.
-        RAW_DX.store(99, Ordering::Relaxed);
+        RAW_DELTA.add(99, 0);
         assert_eq!(take_frame_delta_at(11_000 + STALE_US + 50, 0x1000), (0, 0));
         CAPTURED.store(false, Ordering::Relaxed);
         LAST_LOOK_US.store(0, Ordering::Relaxed);

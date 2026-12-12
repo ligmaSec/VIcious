@@ -72,7 +72,7 @@ fn note(aimer: u8) {
 
 /// The mouse turned the gameplay camera by `(dx, dy)` counts.
 pub(super) fn note_mouse_look(dx: i32, dy: i32) {
-    if dx.abs() + dy.abs() >= MOUSE_JITTER {
+    if dx.unsigned_abs().saturating_add(dy.unsigned_abs()) >= MOUSE_JITTER as u32 {
         note(MOUSE);
     }
 }

@@ -303,6 +303,7 @@ Game, Render and Submit show each sampled thread's CPU time per rendered frame. 
 | `LARP_DUALSENSE_ICONS` (env/ini: `DUALSENSE_ICONS` / `dualsense_icons`) | `auto` | PlayStation prompt/diagram assets: `auto` (dynamic), `1` (always), `0` (disabled). |
 | `LARP_DUALSENSE_ICONS_PATH` (env/ini: `DUALSENSE_ICONS_PATH` / `dualsense_icons_path`) | `data/dualsense-icons` | Folder containing `platform.ttpf` and/or `platform_ps5.input_icons.gfx`. |
 | `LARP_NATIVE_MOUSE` (env: `NATIVE_MOUSE`) | `1` | Set `0` to disable 1:1 raw mouse camera look (mouse buttons/wheel remain active). |
+| `LARP_MOUSE_RAW_THREAD` | `0` | Set `1` (`on`/`true`/`yes`) to spawn a dedicated `HWND_MESSAGE` raw-input mouse thread (`RIDEV_INPUTSINK`) that drains `WM_INPUT` independently of the title's window pump (falls back to the title window pump on failure/timeout). |
 | `LARP_MENU_MOUSE` (env: `MENU_MOUSE`) | `1` | Set `0` to disable menu/map mouse cursor integration. |
 | `LARP_BINDINGS` (env: `BINDINGS`) | `data/bindings.ini` | Path to custom keyboard/mouse bindings file. |
 | `LARP_BINDINGS_ONLY` (env: `BINDINGS_ONLY`) | `0` | Set `1` to disable legacy hardcoded fallback keys. |

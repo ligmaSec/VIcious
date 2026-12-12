@@ -168,7 +168,7 @@ pub fn forget_pads() {
 
 /// Records raw mouse look motion (counts).
 pub fn note_mouse_motion(dx: i32, dy: i32) {
-    if dx.abs().saturating_add(dy.abs()) < MOUSE_JITTER_COUNTS {
+    if dx.unsigned_abs().saturating_add(dy.unsigned_abs()) < MOUSE_JITTER_COUNTS as u32 {
         return;
     }
     note_mouse_secondary_at(true, now_ms());
