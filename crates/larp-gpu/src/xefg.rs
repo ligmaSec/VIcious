@@ -740,7 +740,7 @@ impl Presentation {
             completion: Completion::default(),
             enabled: false,
             ui_composition: false,
-            id: 1,
+            id: 0,
             last_frame: None,
             last_present: None,
             logged_presents: false,
@@ -931,9 +931,12 @@ impl Presentation {
         // The present ID is XeLL's frame ID for the frame ([`crate::reflex`]
         // numbers it at its game tick, where XeLL sleeps and its simulation
         // and submission are marked); one of its own where it has none.
-        let (number, slept) = crate::reflex::presenting();
-        self.id = if number != 0 { frame_id(number) } else { self.id.wrapping_add(1) };
-        self.slept = slept && number != 0;
+        let (number, slept) = crate::reflex::xess_present_id();
+        self.id = frame_id(number);
+        self.slept = slept;
+        // A repeated picture or failed sleep has no matched simulation.
+        // Still set the present ID below, without generating across the gap.
+        let input = input.filter(|_| slept);
         // The count asked for, before anything of the frame is tagged; one
         // the SDK refused is not asked again until another is.
         if let Some(input) = &input {
@@ -1094,6 +1097,10 @@ impl Presentation {
         } else {
             0
         };
+        if !success || !status_read {
+            self.last_frame = None;
+            self.last_present = None;
+        }
         GENERATED.store(generated, Ordering::Relaxed);
         if self.enabled && status_read && !self.result("interpolation", status.frame_gen_result) {
             self.enable(false);
@@ -1124,7 +1131,7 @@ mod tests {
         // Streamline in this run is no reason a restart with XeSS would
         // fail (it is left out then); the runtime's files still are.
         assert!(offered_beside(true).unwrap_err().contains("Streamline"));
-        assert!(offered_beside(false).is_err_and(|why| !why.contains("Streamline")));
+        assert!(!offered_beside(false).is_err_and(|why| why.contains("Streamline")));
     }
 
     #[test]

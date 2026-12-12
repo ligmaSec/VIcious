@@ -227,10 +227,11 @@ pub(crate) fn presenting_frame() -> u64 {
 }
 
 /// The frame the present being made carries, and whether a tick gave it
-/// (XeLL slept before it): for XeSS's present ID and its markers
-/// (`crate::xefg`). (0, false) without one.
-pub(crate) fn presenting() -> (u64, bool) {
-    (PRESENTING.load(Relaxed), PRESENTING_TICKED.load(Relaxed))
+/// (XeLL slept before it). A proxy created during the first Present
+/// still needs an ID from the same sequence, but gets no markers.
+pub(crate) fn xess_present_id() -> (u64, bool) {
+    let frame = presenting_frame();
+    if frame == 0 { (number(), false) } else { (frame, PRESENTING_TICKED.load(Relaxed)) }
 }
 
 static PRESENTING_TICKED: AtomicBool = AtomicBool::new(false);
@@ -417,6 +418,8 @@ fn number() -> u64 {
 
 /// The frame of the tick being run (only the update thread ticks), and the
 /// last one whose heaps flipped.
+// Ticks queued before the proxy was created did not sleep through XeLL.
+static FIRST_XELL: AtomicU64 = AtomicU64::new(u64::MAX);
 static TICK: AtomicU64 = AtomicU64::new(0);
 static FLIPPED: AtomicU64 = AtomicU64::new(0);
 
@@ -433,6 +436,7 @@ type Frame = (u64, bool);
 struct Submitting {
     posted: VecDeque<Frame>,
     current: Option<Frame>,
+    origin: u64,
 }
 
 /// The render thread ends a frame only when the submit thread has made the
@@ -491,6 +495,14 @@ pub fn tick_begin() {
         };
         if !slept_ok {
             REFUSED.fetch_add(1, Relaxed);
+            if matches!(api, Backend::Xell) {
+                // XeLL must accept the sleep before any marker for this ID.
+                TICK.store(0, Relaxed);
+                BUILT.store(0, Relaxed);
+                return;
+            }
+        } else if matches!(api, Backend::Xell) {
+            FIRST_XELL.fetch_min(frame, Relaxed);
         }
         let slept = before.elapsed().as_micros() as u64;
         SLEEPS.fetch_add(1, Relaxed);
@@ -507,7 +519,9 @@ pub fn tick_end() {
     if frame != 0
         && let Some(api) = api()
     {
-        mark(api, frame, Kind::SimulationEnd);
+        if !matches!(api, Backend::Xell) || frame >= FIRST_XELL.load(Relaxed) {
+            mark(api, frame, Kind::SimulationEnd);
+        }
     }
 }
 
@@ -521,14 +535,28 @@ pub fn frame_built() {
     }
 }
 
-/// The render thread posts a frame's token item, with the token the frame's
-/// record has: 0 for a new frame, whose item the submit thread runs as the
-/// origin event. A record that has its token is shown again with no origin
-/// event; its present takes a number of its own.
+impl Submitting {
+    // A blocking ORIGIN can precede the render thread's post. Match that
+    // token exactly. A reused or already consumed token starts no new tick.
+    fn attach_tick(&mut self, token: u64, built: u64) -> bool {
+        if built == 0 || token != self.origin || !matches!(self.current, Some((_, false))) {
+            return false;
+        }
+        self.current = Some((built, true));
+        true
+    }
+}
+
+/// A zero token will acquire an origin on the submit thread. A frame
+/// carrying a token may already have acquired its origin.
 pub fn frame_posted(token: u64) {
     let built = BUILT.swap(0, Relaxed);
     if token != 0 {
-        NOT_BEGUN.fetch_add(u64::from(built != 0), Relaxed);
+        if crate::xefg::live() && built >= FIRST_XELL.load(Relaxed) && submitting().attach_tick(token, built) {
+            mark(Backend::Xell, built, Kind::SubmitStart);
+        } else if built != 0 {
+            NOT_BEGUN.fetch_add(1, Relaxed);
+        }
         return;
     }
     if !ACTIVE.load(Relaxed) && !crate::xefg::live() {
@@ -545,11 +573,14 @@ pub fn frame_posted(token: u64) {
 
 /// The title's submit thread begins a frame at the origin event: the oldest
 /// posted one, or with none posted one of its own.
-pub(crate) fn submit_begin() {
+pub(crate) fn submit_begin(origin: u64) {
     let Some(api) = api() else { return };
     let (frame, ticked) = {
         let mut submitting = submitting();
-        let frame = submitting.posted.pop_front().unwrap_or_else(|| (number(), false));
+        let frame = submitting.posted.pop_front()
+            .filter(|&(id, _)| !matches!(api, Backend::Xell) || id >= FIRST_XELL.load(Relaxed))
+            .unwrap_or_else(|| (number(), false));
+        submitting.origin = origin;
         submitting.current = Some(frame);
         frame
     };
@@ -564,6 +595,7 @@ pub(crate) fn submit_begin() {
 pub(crate) fn present_begin() -> u64 {
     let Some(api) = api() else { return 0 };
     let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
+    let ticked = ticked && (!matches!(api, Backend::Xell) || frame >= FIRST_XELL.load(Relaxed));
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
     // XeSS marks the submission's end and its present itself, around its
     // present's list and its Present (`crate::xefg::Presentation`).
@@ -611,6 +643,17 @@ pub(crate) fn line() {
 #[cfg(test)]
 mod tests {
     use super::{Mode, wanted_on};
+
+    #[test]
+    fn early_origin_only_accepts_its_own_tick_once() {
+        let mut s = super::Submitting { origin: 17, current: Some((20, false)), ..Default::default() };
+        assert!(!s.attach_tick(16, 19));
+        assert!(!s.attach_tick(17, 0));
+        assert!(s.attach_tick(17, 19));
+        assert!(!s.attach_tick(17, 21));
+        assert_eq!(s.current.take(), Some((19, true)));
+        assert!(!s.attach_tick(17, 22));
+    }
 
     #[test]
     fn the_mode_is_off_on_another_makers_card() {

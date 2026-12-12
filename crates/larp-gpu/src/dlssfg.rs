@@ -493,7 +493,9 @@ const GENERATION_PRESENT_LATENCY: &str = "8";
 /// limit. vkd3d-proton reads the variable when it makes the swap chain.
 pub(crate) fn present_latency_for_generation() {
     const NAME: &str = "VKD3D_SWAPCHAIN_LATENCY_FRAMES";
-    if asked() == 0 || !crate::host::on_wine() || std::env::var_os(NAME).is_some() {
+    if !host_generates() || chosen() != Generator::Anr || wanted().1 < 2
+        || !crate::host::on_wine() || std::env::var_os(NAME).is_some()
+    {
         return;
     }
     // SAFETY: on Windows the standard library sets the variable under its
