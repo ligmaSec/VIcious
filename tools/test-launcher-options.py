@@ -1030,6 +1030,7 @@ sys.exit(0)
             (drm_amd_boot / 'card1' / 'device' / 'boot_vga').write_text('0\n')
             (drm_amd_boot / 'card1' / 'device' / 'vendor').write_text('0x10de\n')
             cases = [
+                ('amd-fault', '0', {'VKD3D_CONFIG': 'fault'}, 'fault'),
                 ('amd-default', '0', {}, 'dxr11,no_descriptor_heap'),
                 ('nvidia-default', '1', {}, 'dxr11'),
                 ('explicit-override-amd', '0', {'VKD3D_CONFIG': 'dxr11,fault'}, 'dxr11,fault'),
@@ -1061,6 +1062,27 @@ sys.exit(0)
                     r = subprocess.run(['bash', '-euo', 'pipefail', '-c', script], env=env, text=True, capture_output=True)
                     self.assertEqual(r.returncode, 0, r.stderr)
                     self.assertEqual(r.stdout.strip(), expected)
+
+                    if name in ('amd-fault', 'explicit-override-amd'):
+                        self.assertIn('omits no_descriptor_heap', r.stderr)
+                    if name in ('amd-default', 'nvidia-default'):
+                        self.assertEqual(r.stderr, '')
+
+    def test_device_removal_context_survives_repeated_errors(self):
+        source = (ROOT / 'launch-linux.sh').read_text()
+        start = source.index('key_error_lines() {')
+        block = source[start:source.index('\n}', start) + 2]
+        lines = ['INFO ok', 'ERROR larp_gpu::host: device removal: submission 42', 'panic in render']
+        lines += [f'2026-12-11T12:50:{i:02}.123Z ERROR vr -4' for i in range(50)]
+        def summarize(log):
+            result = subprocess.run(['bash', '-ec', block + '\nkey_error_lines'],
+                                    input='\n'.join(log), capture_output=True, text=True, check=True)
+            return result.stdout.splitlines()
+        self.assertEqual(summarize(lines), [lines[1], lines[2], lines[3]])
+        mixed = summarize(lines + [f'ERROR {i}' for i in range(30)])
+        self.assertEqual(len(mixed), 10)
+        self.assertIn(lines[1], mixed)
+        self.assertEqual(mixed[-1], 'ERROR 29')
 
     def test_perf_overlay_modes(self):
         for raw, expected in [('0', '0'), ('off', '0'), ('1', '1'), ('true', '1'), ('bar', 'bar'), ('compact', 'compact'), ('STANDARD', 'standard'), ('Full', 'full')]:

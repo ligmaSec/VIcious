@@ -305,12 +305,6 @@ else
   echo "warning: $VKD3D_DIR/{d3d12,d3d12core}.dll not present; using Proton's stock vkd3d-proton (AMD RADV users should apply patches/vkd3d-proton-wave32.patch + patches/dxil-spirv-typed-uav-coherence.patch)" >&2
 fi
 
-for vc_dll in msvcp140.dll vcruntime140.dll; do
-  if [ ! -f "$BIN/$vc_dll" ]; then
-    echo "warning: $BIN/$vc_dll not found (base larp extraction may be incomplete; falling back to Wine builtin)" >&2
-  fi
-done
-
 win_path() {
   if [[ $1 =~ ^[A-Za-z]: ]]; then printf '%s' "$1"; else printf 'Z:%s' "${1//\//\\}"; fi
 }
@@ -1384,6 +1378,8 @@ fi
 export VKD3D_CONFIG="${VKD3D_CONFIG:-$DEFAULT_VKD3D_CONFIG}"
 if [ "$VKD3D_USES_NVIDIA" -eq 1 ] && [[ ",${VKD3D_CONFIG,,}," == *",no_descriptor_heap,"* ]]; then
   echo "warning: VKD3D_CONFIG includes no_descriptor_heap on NVIDIA (may cause Xid 13 MMU faults); remove VKD3D_CONFIG from options.ini to use the default (dxr11)" >&2
+elif [ "$VKD3D_USES_NVIDIA" -eq 0 ] && [[ ",${VKD3D_CONFIG,,}," != *",no_descriptor_heap,"* ]]; then
+  echo "warning: VKD3D_CONFIG replaces the default ($DEFAULT_VKD3D_CONFIG) and omits no_descriptor_heap. For diagnostics with the usual heap path, keep the default flags and append your options." >&2
 fi
 # vkd3d-proton reports the card's own wave widths and larp.exe translates for the widest:
 # 64 on AMD RDNA, the console's own width, and 32 on NVIDIA. VKD3D_FORCE_WAVE32=1 forces
@@ -1944,6 +1940,29 @@ if [ -n "$RESTART_MODE" ]; then
   exec env -i "${LARP_START_ENV[@]}" "LARP_F10_RESTARTED=1" "$BASH" "$SELF" "${LARP_RESTART_ARGS[@]}"
 fi
 
+# Keep the first device-removal context even after a flood of follow-on
+# failures. Compare messages without timestamps, retaining the original line.
+key_error_lines() {
+  awk '
+    {
+      key = tolower($0)
+      gsub(/\033\[[0-9;]*m/, "", key)
+      sub(/^[0-9-]+t[0-9:.]+z[[:space:]]+/, "", key)
+      if (key ~ /larp_gpu.*(device remov|device lost|gpu fault)/) {
+        if (n < 4 && !device[key]++) context[++n] = $0
+      } else if (key ~ /err:(module|seh|vulkan|ntdll|winediag):|error|fatal|panic|status c000|not found|failed to|cannot open/) {
+        for (i = 0; i < used; i++) if (recent[i] == key) next
+        recent[count % 10] = key
+        lines[count++ % 10] = $0
+        if (used < 10) used++
+      }
+    }
+    END {
+      for (i = 1; i <= n; i++) print context[i]
+      for (i = count - used; i < count; i++) if (i >= count - (10 - n)) print lines[i % 10]
+    }'
+}
+
 ELAPSED="$(( $(date +%s) - START_TS ))"
 if [ "$rc" -ne 0 ]; then
   RUN_LOG="$(tail -n +"$((LAUNCH_LOG_LINE + 1))" -- "$LOG" || true)"
@@ -1959,7 +1978,7 @@ if [ "$rc" -ne 0 ]; then
     elif [ "$RUN_LINE_COUNT" -le 20 ]; then
       printf '%s\n' "$RUN_LOG"
     else
-      ERR_LINES="$(printf '%s\n' "$RUN_LOG" | grep -E -i 'err:module:|err:seh:|err:vulkan:|err:ntdll:|err:winediag:|ERROR|FATAL|panic|status c000|not found|failed to|cannot open' | tail -n 10 || true)"
+      ERR_LINES="$(key_error_lines <<< "$RUN_LOG" || true)"
       if [ -n "$ERR_LINES" ]; then
         echo "Key error lines:"
         printf '%s\n' "$ERR_LINES"
