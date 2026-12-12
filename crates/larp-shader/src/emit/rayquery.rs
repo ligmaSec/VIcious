@@ -177,6 +177,7 @@ impl<'a> Lower<'a> {
             let v = inst.read(Reg::V(r)).ok_or("an unread ray register")?;
             bits.push(self.i32_of(v)?);
         }
+        bits[0] = traced_tmax(&mut self.s, self.cur, bits[0]);
         let (tmin_bits, tmin_ordered) = match site.tmin {
             Tmin::Const(f) => (self.s.m.i32(traced_tmin_const(f).to_bits()), None),
             Tmin::Reg { reg, .. } => {
@@ -561,8 +562,30 @@ fn traced_tmin(s: &mut Shader, c: usize, bits: V) -> (V, V) {
     (ordered, traced)
 }
 
+/// The t max a query traces to, of a t max the title gives: +0 for zeros and 32-bit
+/// denormals (`|bits| < 0x0080_0000`, matching console `FLOAT_MODE 0xC0` flush-to-zero),
+/// else the title's value unchanged. Positive normals and +infinity stay ordered against
+/// [`traced_tmin`]; negative normals, -infinity, and NaNs are rejected by [`ray_valid`].
+///
+/// Without flushing subnormal t max before [`ray_valid`] and `TraceRayInline`, a host whose
+/// float compare flushes denormals can accept `tmin = +0, tmax = -subnormal` as `0 <= 0`
+/// and hand a negative subnormal `TMax < TMin` (or `-0.0`) to DXR/Vulkan traversal.
+#[cfg(test)]
+fn traced_tmax_const(f: f32) -> f32 {
+    if (f.to_bits() & 0x7FFF_FFFF) < 0x0080_0000 { 0.0 } else { f }
+}
+
+/// [`traced_tmax_const`] of the t max whose bits are `bits` (an i32), in block `c`.
+fn traced_tmax(s: &mut Shader, c: usize, bits: V) -> V {
+    let (magnitude, least, zero) = (s.m.i32(0x7FFF_FFFF), s.m.i32(0x0080_0000), s.m.i32(0));
+    let size = s.m.bin(c, Bin::And, bits, magnitude);
+    let subnormal_or_zero = s.m.cmp(c, pred::IULT, size, least);
+    s.m.select(c, subnormal_or_zero, zero, bits)
+}
+
 /// Whether the ray is valid (in block `c`): every input ordered (t min's by `tmin_ordered`
-/// where it is given), and the t min traced from ([`traced_tmin`]) <= t max.
+/// where it is given), and the t min traced from ([`traced_tmin`]) <= t max traced to
+/// ([`traced_tmax`]).
 fn ray_valid(s: &mut Shader, c: usize, tmin_ordered: Option<V>, tmin: V, tmax: V, origin: [V; 3], direction: [V; 3]) -> V {
     let mut valid = s.m.cmp(c, pred::OLE, tmin, tmax);
     if let Some(ordered) = tmin_ordered {
@@ -577,7 +600,7 @@ fn ray_valid(s: &mut Shader, c: usize, tmin_ordered: Option<V>, tmin: V, tmax: V
 
 #[cfg(test)]
 mod tests {
-    use super::traced_tmin_const;
+    use super::{traced_tmax_const, traced_tmin_const};
 
     /// The t min a query traces from: the title's when it is a positive normal number or
     /// +infinity, else +0 (negative numbers, zeros, denormals); a NaN stays (invalid).
@@ -594,6 +617,107 @@ mod tests {
         assert!(traced_tmin_const(f32::NAN).is_nan());
     }
 
+    /// The t max a query traces to: zeros and 32-bit denormals (positive or negative) flush
+    /// to +0; all normals, infinities, and NaNs keep their exact bit patterns.
+    #[test]
+    fn traced_tmax_flushes_subnormals_and_signed_zero() {
+        let zeroed = [
+            0.0f32,
+            -0.0,
+            f32::from_bits(0x0000_0001),
+            f32::from_bits(0x007F_FFFF),
+            f32::from_bits(0x8000_0001),
+            f32::from_bits(0x807F_FFFF),
+        ];
+        for f in zeroed {
+            assert_eq!(traced_tmax_const(f).to_bits(), 0, "{:#010x}", f.to_bits());
+        }
+        let kept = [
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            1e-3,
+            -1e-3,
+            f32::MAX,
+            -f32::MAX,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            f32::from_bits(0x7F80_0001),
+            f32::from_bits(0xFFC0_0000),
+        ];
+        for f in kept {
+            assert_eq!(traced_tmax_const(f).to_bits(), f.to_bits(), "{:#010x}", f.to_bits());
+        }
+    }
+
+    /// Mirrors the bit-level GPU lowering in `traced_tmin`, `traced_tmax`, and `ray_valid`
+    /// under both FTZ and non-FTZ float compares across every IEEE 754 float class:
+    /// - FTZ and non-FTZ compares always agree on ray validity;
+    /// - every accepted ray has non-negative, non-subnormal, non-(-0.0), ordered endpoints
+    ///   with `traced_tmin <= traced_tmax` (both as f32 and as u32 bits).
+    #[test]
+    fn traced_extents_are_ftz_invariant_and_ordered_when_valid() {
+        let eval_tmin = |bits: u32| -> (bool, u32) {
+            let above = bits.wrapping_sub(0x0080_0000);
+            let kept = above <= (0x7F80_0000 - 0x0080_0000);
+            let traced = if kept { bits } else { 0 };
+            let ordered = (bits & 0x7FFF_FFFF) <= 0x7F80_0000;
+            (ordered, traced)
+        };
+        let eval_tmax = |bits: u32| -> u32 {
+            if (bits & 0x7FFF_FFFF) < 0x0080_0000 { 0 } else { bits }
+        };
+        let ftz = |b: u32| -> f32 {
+            if (b & 0x7FFF_FFFF) < 0x0080_0000 { 0.0 } else { f32::from_bits(b) }
+        };
+        let samples: [u32; 19] = [
+            0xFF80_0000, // -inf
+            (-1.0f32).to_bits(),
+            (-f32::MIN_POSITIVE).to_bits(),
+            0x807F_FFFF, // largest -subnormal
+            0x8000_0001, // smallest -subnormal
+            0x8000_0000, // -0.0
+            0x0000_0000, // +0.0
+            0x0000_0001, // smallest +subnormal
+            0x007F_FFFF, // largest +subnormal
+            f32::MIN_POSITIVE.to_bits(),
+            0.5f32.to_bits(),
+            1.0f32.to_bits(),
+            2.0f32.to_bits(),
+            f32::MAX.to_bits(),
+            0x7F80_0000, // +inf
+            0x7F80_0001, // +sNaN
+            0x7FC0_0000, // +qNaN
+            0xFF80_0001, // -sNaN
+            0xFFC0_0000, // -qNaN
+        ];
+        for &tmin_bits in &samples {
+            let (tmin_ord, tmin_out) = eval_tmin(tmin_bits);
+            assert_eq!(tmin_ord, !f32::from_bits(tmin_bits).is_nan());
+            if tmin_ord {
+                assert_eq!(tmin_out, traced_tmin_const(f32::from_bits(tmin_bits)).to_bits());
+            }
+            for &tmax_bits in &samples {
+                let tmax_out = eval_tmax(tmax_bits);
+                assert_eq!(tmax_out, traced_tmax_const(f32::from_bits(tmax_bits)).to_bits());
+                let valid_ieee = tmin_ord && (f32::from_bits(tmin_out) <= f32::from_bits(tmax_out));
+                let valid_ftz = tmin_ord && (ftz(tmin_out) <= ftz(tmax_out));
+                assert_eq!(
+                    valid_ieee, valid_ftz,
+                    "FTZ mismatch for tmin={tmin_bits:#010x} tmax={tmax_bits:#010x}"
+                );
+                if valid_ieee {
+                    let tmin_f = f32::from_bits(tmin_out);
+                    let tmax_f = f32::from_bits(tmax_out);
+                    assert!(!tmin_f.is_nan() && !tmin_f.is_subnormal() && tmin_out != 0x8000_0000);
+                    assert!(!tmax_f.is_nan() && !tmax_f.is_subnormal() && tmax_out != 0x8000_0000);
+                    assert!(tmin_out >> 31 == 0 && tmax_out >> 31 == 0);
+                    assert!(tmin_f <= tmax_f && tmin_out <= tmax_out);
+                }
+            }
+        }
+    }
+
     /// `traced_tmin` and `ray_valid` as emitted, run on the hardware adapter and WARP (those
     /// there are): per t min and t max, whether the ray is valid and the t min traced from.
     #[cfg(windows)]
@@ -605,11 +729,11 @@ mod tests {
 
         use super::super::super::buffer_tests::gpu::{ONE_AT_A_TIME, buffer, device, transition};
         use super::super::super::{HostShader, UserData, validator};
-        use super::{Attr, Cast, Shader, Term, ray_valid, traced_tmin};
+        use super::{Attr, Cast, Shader, Term, ray_valid, traced_tmax, traced_tmin};
         use crate::native::{HwStage, RootType};
 
-        // Root constants: t min's bits, t max's bits; stores valid (0 or 1) and the t min
-        // traced from to the root view u0.
+        // Root constants: t min's bits, t max's bits; stores valid (0 or 1), the t min
+        // traced from, and the t max traced to, to the root view u0.
         let mut s = Shader::new(false);
         s.threads = Some([1, 1, 1]);
         s.user_data = 4;
@@ -621,15 +745,16 @@ mod tests {
         let row = s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[ud, zero]);
         let tmin_bits = s.m.extract(b, row, 0);
         let tmax_bits = s.m.extract(b, row, 1);
-        let tmax = s.m.cast(b, Cast::Bitcast, tmax_bits, f32t);
+        let traced_max = traced_tmax(&mut s, b, tmax_bits);
+        let tmax = s.m.cast(b, Cast::Bitcast, traced_max, f32t);
         let (ordered, traced) = traced_tmin(&mut s, b, tmin_bits);
         let tmin = s.m.cast(b, Cast::Bitcast, traced, f32t);
         let fzero = s.m.f32(0);
         let (origin, direction) = ([fzero; 3], [fzero, fzero, s.m.f32(1f32.to_bits())]);
         let valid = ray_valid(&mut s, b, Some(ordered), tmin, tmax, origin, direction);
         let valid = s.m.select(b, valid, one, zero);
-        let (undef, mask, align) = (s.m.undef(i32t), s.m.i8(3), s.m.i32(4));
-        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[out, zero, undef, valid, traced, zero, zero, mask, align]);
+        let (undef, mask, align) = (s.m.undef(i32t), s.m.i8(7), s.m.i32(4));
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[out, zero, undef, valid, traced, traced_max, zero, mask, align]);
         s.m.terminate(b, Term::Ret);
         let shader = HostShader {
             stage: HwStage::Cs,
@@ -653,7 +778,7 @@ mod tests {
             v.validate(&mut copy).expect("DXIL validation failed");
         }
 
-        // (t min, t max); t max is never a denormal (a host compare may flush one).
+        // (t min, t max), including subnormal t max endpoints.
         let bits = f32::from_bits;
         let cases: Vec<(f32, f32)> = vec![
             (-1.0, 10.0),
@@ -663,10 +788,16 @@ mod tests {
             (f32::NEG_INFINITY, 1.0),
             (-0.0, 0.0),
             (0.0, 0.0),
+            (0.0, bits(1)),
+            (0.0, bits(0x8000_0001)),
+            (0.0, bits(0x807F_FFFF)),
+            (0.0, -f32::MIN_POSITIVE),
             (bits(1), 0.0),
+            (bits(1), bits(0x8000_0001)),
             (bits(1), 1.0),
             (bits(0x8000_0001), 1.0),
             (bits(0x007F_FFFF), 1.0),
+            (f32::MIN_POSITIVE, bits(0x007F_FFFF)),
             (f32::MIN_POSITIVE, 1.0),
             (0.5, 1.0),
             (1.0, 1.0),
@@ -681,8 +812,9 @@ mod tests {
         ];
         let want = |(tmin, tmax): (f32, f32)| {
             let traced = traced_tmin_const(tmin);
-            let valid = !tmin.is_nan() && traced <= tmax;
-            (u32::from(valid), if tmin.is_nan() { 0 } else { traced.to_bits() })
+            let traced_max = traced_tmax_const(tmax);
+            let valid = !tmin.is_nan() && traced <= traced_max;
+            (u32::from(valid), if tmin.is_nan() { 0 } else { traced.to_bits() }, traced_max.to_bits())
         };
 
         let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
@@ -699,7 +831,7 @@ mod tests {
             let device = &host.device;
             // SAFETY: D3D12 calls on live objects with valid descriptions; the list's
             // resources outlive its execution (waited for below).
-            let got: Vec<[u32; 2]> = unsafe {
+            let got: Vec<[u32; 3]> = unsafe {
                 let queue: ID3D12CommandQueue = device
                     .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
                     .expect("a queue");
@@ -707,7 +839,7 @@ mod tests {
                 let list: ID3D12GraphicsCommandList =
                     device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).expect("a list");
                 let target = buffer(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                let back = buffer(device, 8 * cases.len() as u64, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+                let back = buffer(device, 12 * cases.len() as u64, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
                 list.SetComputeRootSignature(&root);
                 list.SetPipelineState(&pso);
                 list.SetComputeRootUnorderedAccessView(1, target.GetGPUVirtualAddress());
@@ -716,7 +848,7 @@ mod tests {
                     list.SetComputeRoot32BitConstants(0, 4, ud.as_ptr().cast(), 0);
                     list.Dispatch(1, 1, 1);
                     list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                    list.CopyBufferRegion(&back, 8 * i as u64, &target, 0, 8);
+                    list.CopyBufferRegion(&back, 12 * i as u64, &target, 0, 12);
                     list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
                 }
                 list.Close().expect("the list closes");
@@ -733,15 +865,16 @@ mod tests {
                 }
                 let mut p = std::ptr::null_mut();
                 back.Map(0, None, Some(&mut p)).expect("the readback maps");
-                let got = std::slice::from_raw_parts(p.cast::<[u32; 2]>(), cases.len()).to_vec();
+                let got = std::slice::from_raw_parts(p.cast::<[u32; 3]>(), cases.len()).to_vec();
                 back.Unmap(0, None);
                 got
             };
             for (&case, got) in cases.iter().zip(got) {
-                let (valid, traced) = want(case);
+                let (valid, traced, traced_max) = want(case);
                 let (tmin, tmax) = (case.0.to_bits(), case.1.to_bits());
                 assert_eq!(got[0], valid, "{label}: t min {tmin:#010x}, t max {tmax:#010x}: valid");
                 assert_eq!(got[1], traced, "{label}: t min {tmin:#010x}, t max {tmax:#010x}: traced from {:#010x}", got[1]);
+                assert_eq!(got[2], traced_max, "{label}: t min {tmin:#010x}, t max {tmax:#010x}: traced to {:#010x}", got[2]);
             }
             ran += 1;
         }
