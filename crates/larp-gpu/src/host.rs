@@ -9734,11 +9734,18 @@ impl Host {
             let now = now_ms();
             let age = now.saturating_sub(last);
             if age > SWEEP_SETTLE_MS && now >= RECHECK.load(Ordering::Relaxed) {
-                if defer_sweep(age, sweep_trial(), || crate::cardmem::figures().is_some_and(|f| f.used < f.target())) {
+                let mut reason = "deadline";
+                if defer_sweep(age, sweep_trial(), || {
+                    reason = "no budget";
+                    crate::cardmem::figures().is_some_and(|f| {
+                        reason = "memory pressure";
+                        f.used < f.target()
+                    })
+                }) {
                     // The submission lock serializes this decision. Probe the
                     // budget at most once a second during a deferral.
-                    RECHECK.store((now + 1000).min(last + SWEEP_MAX_MS), Ordering::Relaxed);
-                    if age <= SWEEP_SETTLE_MS + 1000 {
+                    let next = (now + 1000).min(last + SWEEP_MAX_MS);
+                    if RECHECK.swap(next, Ordering::Relaxed) == 0 {
                         tracing::info!(age_ms = age, "sweep: waiting for a natural idle point");
                     }
                 } else {
@@ -9761,7 +9768,9 @@ impl Host {
                     }
                     SWEPT.store(now_ms(), Ordering::Relaxed);
                     RECHECK.store(0, Ordering::Relaxed);
-                    tracing::debug!(age_ms = age, wait_us, total_us = waiting.elapsed().as_micros() as u64, "sweep: settled flights");
+                    if sweep_trial() {
+                        tracing::info!(age_ms = age, wait_us, reason, "sweep: trial required a drain");
+                    }
                 }
             }
         }
