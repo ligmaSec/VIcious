@@ -2792,6 +2792,12 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     record(list, jobs, true);
 }
 
+// CopyRaytracingAccelerationStructure requires disjoint source and destination.
+// Compare differences so an address near u64::MAX cannot wrap the end.
+fn copy_overlaps(dest: u64, size: u64, source: u64, source_size: u64) -> bool {
+    if dest <= source { source - dest < size } else { dest - source < source_size }
+}
+
 /// In place of the DLL's `CopyRaytracingAccelerationStructure(list, dest, source, mode)`: a
 /// copy in the compacting mode (D3D12's, 1) of a source built with `ALLOW_COMPACTION`, not kept
 /// whole ([`kept_whole`]), whose compacted size the card has written compacts the host
@@ -2801,6 +2807,10 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     let Some(ready) = ready() else { return };
     const COMPACT: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT.0 as u32;
     C[C_CALL_COPIES].fetch_add(1, Ordering::Relaxed);
+    // Even placement failure would retire the source on a self-copy.
+    if dest == source {
+        return;
+    }
     if mode != COMPACT && mode != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE.0 as u32 {
         C[C_COPY_OTHER_MODE].fetch_add(1, Ordering::Relaxed);
         static SAID: Mutex<Vec<u32>> = Mutex::new(Vec::new());
@@ -2813,7 +2823,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             );
         }
     }
-    // The compacted size when this copy compacts, read once (the card writes it), and the
+    // The compacted size when this copy compacts, rechecked before recording, and the
     // bytes the copy needs: the map is not held over the title's arena entries ([`placed`]).
     let sized = map().as_ref().and_then(|m| m.get(&source)).map(|from| {
         let compact = (mode == COMPACT)
@@ -2853,9 +2863,14 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             gone(m, dest);
             return;
         };
-        // (rebuilt to take updates since its size was read: not compacted, and too small a
-        // range for a clone)
-        if compact.is_some() && keeps_whole(from.updatable) {
+        // The source may have been replaced while placing the destination.
+        // Never submit an overlapping copy or compact into an undersized span.
+        if copy_overlaps(dest, size, from.gpu, from.size) {
+            return;
+        }
+        if compact.is_some()
+            && (!from.compactable || keeps_whole(from.updatable) || from.compacted_size().is_none_or(|n| n > size))
+        {
             gone(m, dest);
             return;
         }
@@ -6088,6 +6103,17 @@ mod live_parts_tests {
 #[cfg(test)]
 mod kept_whole_tests {
     use super::kept_whole;
+
+    #[test]
+    fn copies_need_disjoint_ranges() {
+        use super::copy_overlaps;
+        assert!(copy_overlaps(100, 1, 100, 2));
+        assert!(copy_overlaps(100, 20, 119, 30));
+        assert!(copy_overlaps(119, 20, 100, 30));
+        assert!(!copy_overlaps(100, 20, 120, 30));
+        assert!(!copy_overlaps(130, 20, 100, 30));
+        assert!(copy_overlaps(u64::MAX - 2, 2, u64::MAX - 1, 1));
+    }
 
     #[test]
     fn on_nvidia_under_wine_a_structure_that_takes_updates_is_kept_whole() {
