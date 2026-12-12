@@ -39,7 +39,7 @@ enum Root {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct VertexView {
     address: u64,
     size: u32,
@@ -47,7 +47,7 @@ pub(crate) struct VertexView {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct IndexView {
     address: u64,
     size: u32,
@@ -2561,25 +2561,44 @@ impl State {
         }
     }
 
+    /// Records vertex-buffer views from `start` onward, invalidating
+    /// `input_vertex` only when at least one slot actually changes (adapted
+    /// from `skuza-oss/vodka` `2d1dc514a7`, GPL-3.0-or-later).
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
-        self.input_vertex = None;
+        let mut changed = false;
         for (i, v) in views.iter().enumerate() {
-            if let Some(slot) = self.vertex.get_mut(start as usize + i) {
+            if let Some(slot) = (start as usize).checked_add(i).and_then(|idx| self.vertex.get_mut(idx))
+                && *slot != *v
+            {
                 *slot = *v;
+                changed = true;
             }
+        }
+        if changed {
+            self.input_vertex = None;
         }
     }
 
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
-        self.input_vertex = None;
+        let mut changed = false;
+        let zero = VertexView::default();
         for slot in self.vertex.iter_mut().skip(start as usize).take(count as usize) {
-            *slot = VertexView::default();
+            if *slot != zero {
+                *slot = zero;
+                changed = true;
+            }
+        }
+        if changed {
+            self.input_vertex = None;
         }
     }
 
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
-        self.input_index = None;
-        self.index = view.copied().unwrap_or_default();
+        let next = view.copied().unwrap_or_default();
+        if self.index != next {
+            self.index = next;
+            self.input_index = None;
+        }
     }
 
     /// Render targets and depth, set on the host list at once.
@@ -7787,5 +7806,53 @@ mod vertex_range_tests {
         assert!(!vertices_fit(u32::MAX, u32::MAX, u64::MAX, u64::MAX), "a product that overflows does not fit");
         assert!(vertices_fit(100, 300, 16, 6400), "a range that ends at the buffer's end fits");
         assert!(!vertices_fit(100, 301, 16, 6400));
+    }
+}
+
+#[cfg(test)]
+mod input_dedup_tests {
+    use super::{IndexView, State, VertexView};
+
+    #[test]
+    fn redundant_vertex_and_index_binds_preserve_standing_keys() {
+        let mut state = State::default();
+        let vb0 = VertexView { address: 0x1000, size: 256, stride: 16 };
+        let vb1 = VertexView { address: 0x2000, size: 512, stride: 32 };
+        let ib = IndexView { address: 0x3000, size: 128, format: 57 };
+
+        state.set_vertex_buffers(0, &[vb0]);
+        state.set_index_buffer(Some(&ib));
+        state.input_vertex = Some(((1, 2), 3, 4, 1));
+        state.input_index = Some(((1, 2), 3, 4, 0));
+
+        // Identical rebinds and clearing already-zero slots must keep keys intact.
+        state.set_vertex_buffers(0, &[vb0]);
+        state.clear_vertex_buffers(1, 4);
+        state.set_index_buffer(Some(&ib));
+        assert_eq!(state.input_vertex, Some(((1, 2), 3, 4, 1)));
+        assert_eq!(state.input_index, Some(((1, 2), 3, 4, 0)));
+
+        // Out-of-range start must not panic or invalidate standing vertex state.
+        state.set_vertex_buffers(u32::MAX, &[vb1]);
+        assert_eq!(state.input_vertex, Some(((1, 2), 3, 4, 1)));
+
+        // Mutating a slot invalidates only its corresponding standing key.
+        state.set_vertex_buffers(1, &[vb1]);
+        assert_eq!(state.input_vertex, None);
+        assert_eq!(state.input_index, Some(((1, 2), 3, 4, 0)));
+
+        state.input_vertex = Some(((1, 2), 3, 4, 3));
+        state.clear_vertex_buffers(1, 1);
+        assert_eq!(state.input_vertex, None);
+        assert_eq!(state.vertex[1], VertexView::default());
+
+        state.set_index_buffer(None);
+        assert_eq!(state.input_index, None);
+        assert_eq!(state.index, IndexView::default());
+
+        // Redundant `None` clear after already default stays standing.
+        state.input_index = Some(((1, 2), 3, 4, 0));
+        state.set_index_buffer(None);
+        assert_eq!(state.input_index, Some(((1, 2), 3, 4, 0)));
     }
 }
