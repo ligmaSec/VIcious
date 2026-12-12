@@ -654,6 +654,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "keys" | "kbm" | "keyboard" | "pc" => Some(3.0),
             _ => None,
         },
+        Target::ReflectionStability => None,
         // These have no environment variable of their own; `load` seeds
         // them from the launcher's owned-durables list (`licenses` in
         // `options.ini`).
@@ -687,6 +688,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Fsr3Tuning => larp_gpu::fsr::ask_tuning(value.unwrap_or(0.0) as u32),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
+        Target::ReflectionStability => larp_gpu::set_reflection_stability(value == Some(1.0)),
         Target::SpeakerGain => larp_loader::haptics::ask_speaker_gain(value.map(|v| v as f32)),
         Target::HdrMode => larp_gpu::hdr::ask_mode(value.map(|v| v as u32)),
         Target::HdrTonemapper | Target::HdrPeak | Target::HdrPaperWhite => {
@@ -835,7 +837,8 @@ fn ours_status(target: Target) -> String {
         Target::Vignette => larp_gpu::vignette::status(),
         Target::DlcUltimateEdition => crate::modules::xstore::dlc_status(crate::modules::xstore::Dlc::UltimateEdition),
         Target::DlcViceCityPack => crate::modules::xstore::dlc_status(crate::modules::xstore::Dlc::ViceCityPack),
-        Target::InputMethod
+        Target::ReflectionStability
+        | Target::InputMethod
         | Target::MouseSensitivity
         | Target::MouseInvertY
         | Target::MouseAimAssist
@@ -855,6 +858,32 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
     let new = path.with_extension("ini.new");
     std::fs::write(&new, text)?;
     std::fs::rename(&new, path)
+}
+
+fn safe_mode() -> bool {
+    std::env::var("LARP_SAFE_MODE").is_ok_and(|v| v.trim() == "1")
+}
+
+// As in `load`, the last valid entry wins, including an explicit default.
+fn warm_reflection_stability(text: &str, safe: bool) -> bool {
+    if safe {
+        return false;
+    }
+    let file = file::File::parse(text);
+    let def = SETTINGS.iter().find(|s| s.target == Target::ReflectionStability).unwrap();
+    let pick = file.entries().filter(|e| e.key == def.key).filter_map(|e| parse(def, e.value)).last().flatten();
+    pick.is_some_and(|i| def.choices[i].value == 1.0)
+}
+
+/// Prepare the same shader variant as gameplay without creating settings or
+/// applying unrelated options.
+pub fn warm_shader_settings(path: &Path) {
+    let Ok(text) = std::fs::read_to_string(path) else { return };
+    let enabled = warm_reflection_stability(&text, safe_mode());
+    larp_gpu::set_reflection_stability(enabled);
+    if enabled {
+        println!("warm           reflection_stability=on from {}", path.display());
+    }
 }
 
 /// Reads the settings file at `path`, writing it with its defaults first
@@ -888,7 +917,7 @@ pub fn load(path: PathBuf) {
     let file = file::File::parse(&text);
     // The launcher's safe mode: nothing of the file or the environment is
     // put into the title, so a value that stops the game can be changed.
-    let safe = std::env::var("LARP_SAFE_MODE").is_ok_and(|v| v.trim() == "1");
+    let safe = safe_mode();
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
         .map(|def| Opt {
@@ -1242,6 +1271,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::ReflectionStability
             | Target::SpeakerGain
             | Target::HdrMode
             | Target::HdrTonemapper
@@ -1288,6 +1318,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::ReflectionStability
             | Target::SpeakerGain
             | Target::HdrMode
             | Target::HdrTonemapper
@@ -1698,6 +1729,18 @@ fn thread() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warming_uses_the_last_valid_reflection_setting_unless_safe() {
+        let on = "[picture]\nreflection_stability = off\nreflection_stability = ON ; saved\n";
+        assert!(warm_reflection_stability(on, false));
+        assert!(!warm_reflection_stability(on, true));
+        assert!(!warm_reflection_stability("", false));
+        for (value, enabled) in [("off", false), ("default", false), ("invalid", true)] {
+            let text = format!("{on}reflection_stability = {value}\n");
+            assert_eq!(warm_reflection_stability(&text, false), enabled);
+        }
+    }
 
     /// `target`'s option read from a variable of the test's own, so no
     /// other test or the user's environment races it.

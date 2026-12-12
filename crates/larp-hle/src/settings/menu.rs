@@ -685,9 +685,10 @@ fn change(s: &mut State, o: usize, to: Pick) {
     // ever changed to a live one: the title reads durable licences once,
     // at content start, and a live change would only confuse the run.
     let start_only = matches!(def.target, Target::DlcUltimateEdition | Target::DlcViceCityPack);
-    // A DLC entry does nothing in this run, so one the file did not take
-    // did not change at all: keep the old value to let the next try write.
-    let before = start_only.then(|| (opt.wanted, opt.custom_wanted.clone(), s.file.clone()));
+    // These choices only take effect from the saved file. If the write
+    // fails, leave the old choice in the menu so the player can retry.
+    let file_only = start_only || def.target == Target::ReflectionStability;
+    let before = file_only.then(|| (opt.wanted, opt.custom_wanted.clone(), s.file.clone()));
     opt.wanted = to;
     opt.custom_wanted = None;
     let text = to.map_or("default", |i| def.choices[i].text);
@@ -1869,6 +1870,48 @@ mod tests {
             let lines = wrap(def.about, usize::from(COLUMNS - 2));
             assert!(lines.len() <= ABOUT_ROWS, "{key}: about takes {} lines", lines.len());
         }
+    }
+
+    #[test]
+    fn reflection_stability_saves_for_restart_and_can_be_reverted() {
+        let mut s = fresh("reflection-stability");
+        s.live = true;
+        let o = option(&s, "reflection_stability");
+        let page = PAGES.iter().position(|p| *p == Some(Page::Picture)).unwrap();
+        s.menu.page = page;
+        s.menu.cursor[page] = on_page(&s, page).iter().position(|&i| i == o).unwrap();
+        assert_eq!(texts(&s, "reflection_stability"), ["default (off)", "off", "on"]);
+        assert!(wrap(s.opts[o].def.about, usize::from(COLUMNS - 2)).len() <= ABOUT_ROWS);
+        act_on(&mut s, CONFIRM);
+        act_on(&mut s, LEFT);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(value_text(&s.opts[o]), "on");
+        assert_eq!(when_badge(s.opts[o].when(s.live)).text, "RESTART");
+        assert_eq!(s.opts[o].written(), None);
+        let changes = changed(&s);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].group, "Picture");
+        assert!(changes[0].waits);
+        let saved = std::fs::read_to_string(&s.path).unwrap();
+        assert!(saved.contains("reflection_stability = on"));
+        change(&mut s, o, None);
+        assert!(changed(&s).is_empty());
+        assert!(std::fs::read_to_string(&s.path).unwrap().contains("reflection_stability = default"));
+        let _ = std::fs::remove_file(&s.path);
+    }
+
+    #[test]
+    fn unsaved_reflection_stability_does_not_claim_a_pending_restart() {
+        let mut s = fresh("reflection-stability-missing-parent");
+        s.path = s.path.join("settings.ini");
+        let o = option(&s, "reflection_stability");
+        let on = choice(&s, o, "on");
+        let before = s.file.text();
+        change(&mut s, o, on);
+        assert_eq!(s.opts[o].wanted, None);
+        assert_eq!(s.file.text(), before);
+        assert!(changed(&s).is_empty());
+        assert!(s.menu.note.as_deref().is_some_and(|n| n.contains("Not saved")));
     }
 
     #[test]

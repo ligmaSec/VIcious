@@ -50,6 +50,8 @@ pub enum Target {
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
+    /// Use a wider neighbourhood weighting for opaque reflection statistics.
+    ReflectionStability,
     /// The gain of the controller-speaker sounds on a DualSense's speaker,
     /// in dB on top of the title's mix (`larp_loader::haptics`
     /// `ask_speaker_gain`).
@@ -124,6 +126,7 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
+            Target::ReflectionStability => Some("off"),
             Target::SpeakerGain => Some("10 dB"),
             Target::HdrMode => Some("auto"),
             Target::HdrTonemapper => Some("title"),
@@ -194,6 +197,7 @@ impl Target {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::ReflectionStability
             | Target::SpeakerGain
             | Target::HdrMode
             | Target::HdrTonemapper
@@ -668,6 +672,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("full", 0.0), c("1 level down", 1.0), c("2 levels down", 2.0)],
         when: When::Now,
         env: Some("LARP_TEXTURE_DETAIL"),
+    },
+    Setting {
+        key: "reflection_stability",
+        page: Page::Picture,
+        label: "Reflection stability",
+        about: "Experimental. Give nearby rays more weight in opaque reflections. Shimmer may increase or decrease. Details can soften or leave trails.",
+        target: Target::ReflectionStability,
+        choices: SWITCH,
+        when: When::Start("the reflection shader is compiled for the whole run"),
+        env: None,
     },
     Setting {
         key: "hdr",
@@ -1195,6 +1209,20 @@ mod tests {
         assert_eq!(fp.page, Page::Picture);
         assert_eq!(fp.env, Some("LARP_FIRST_PERSON"));
         assert_eq!(fp.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), [("off", 0.), ("on", 1.)]);
+    }
+
+    #[test]
+    fn reflection_stability_is_opt_in_for_every_vendor_at_startup() {
+        let s = setting("reflection_stability");
+        assert_eq!(s.target, Target::ReflectionStability);
+        assert_eq!(s.target.layer_default(), Some("off"));
+        assert!(!s.target.in_block());
+        assert!(matches!(s.when, When::Start(_)));
+        assert_eq!(s.page, Page::Picture);
+        for host in [AMD, NVIDIA, INTEL, None] {
+            assert!(s.offered(host, false).is_ok());
+            assert_eq!(offered_texts(s.key, host, false), ["off", "on"]);
+        }
     }
 
     #[test]

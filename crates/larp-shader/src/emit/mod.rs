@@ -105,7 +105,7 @@ mod buffer_tests;
 #[cfg(test)]
 mod constant_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, rules_for};
+pub use by_hash::{code_key, rules_for, set_reflection_stability};
 pub mod sites;
 mod container;
 mod counted;

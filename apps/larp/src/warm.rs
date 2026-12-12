@@ -3,6 +3,34 @@ use anyhow::{Context, Result, ensure};
 use larp_shader::{Container, FourCC, HwStage, native_programs};
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
+use std::path::PathBuf;
+
+fn settings_file(cfg: &larp_core::Config) -> Option<PathBuf> {
+    if let Some(game) = &cfg.game_dir {
+        let manifest = std::fs::read_to_string(game.join("MicrosoftGame.config")).unwrap_or_default();
+        let id = larp_hle::runtime::Title::from_manifest(&manifest).id;
+        return Some(cfg.data_dir.join(format!("{id:08X}/settings.ini")));
+    }
+
+    // Recorded recipes can be replayed without the game folder. Only infer
+    // a title when there is exactly one settings file under a title ID.
+    let mut files = std::fs::read_dir(&cfg.data_dir).ok()?.filter_map(|entry| {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let id = name.to_str()?;
+        if id.len() != 8 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let path = entry.path().join("settings.ini");
+        path.is_file().then_some(path)
+    });
+    let first = files.next()?;
+    if files.next().is_some() {
+        eprintln!("warm: multiple titles, using shader defaults. Set LARP_GAME_DIR to select a title.");
+        return None;
+    }
+    Some(first)
+}
 
 fn compute(bytes: &[u8]) -> Option<&[u8]> {
     let c = Container::parse(bytes).ok()?;
@@ -20,6 +48,9 @@ pub fn run(from_game: bool, jobs: NonZeroUsize, limit: Option<NonZeroUsize>) -> 
     use larp_hle::modules::d3d12x;
     ensure!(jobs.get() <= 16, "use at most 16 jobs");
     let cfg = larp_core::Config::load()?;
+    if let Some(path) = settings_file(&cfg) {
+        larp_hle::settings::warm_shader_settings(&path);
+    }
     let mut seeds = Vec::new();
     if from_game {
         let game = cfg.game_dir.as_ref().context("set LARP_GAME_DIR to the local game folder")?;

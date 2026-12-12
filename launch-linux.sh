@@ -1832,6 +1832,7 @@ if [ -n "${MANAGED_RADV_ICD:-}" ]; then
   WINE_ENV_PREFIX=(env "VK_DRIVER_FILES=$MANAGED_RADV_ICD")
 fi
 PREFIX_CMD=("${LAUNCH_CMD[@]}" "${RUNTIME_WRAPPERS[@]}" "${WINE_ENV_PREFIX[@]}" "$WINE" "$EXE_PATH")
+if [ "$SAFE_MODE" = 1 ]; then export LARP_SAFE_MODE=1; fi
 if [ "$WARM_MODE" = 1 ]; then
   LARP_GAME_DIR="$(win_path "$GAME_DIR")"; export LARP_GAME_DIR
   cd "$HERE"
@@ -1866,7 +1867,6 @@ rm -f "$RESTART_REQUEST"
 LARP_RESTART_FILE="$(win_path "$RESTART_REQUEST")"; export LARP_RESTART_FILE
 larp_custom_options_line
 if [ -n "$REPLY" ]; then export LARP_LAUNCH_CUSTOM="$REPLY"; fi
-if [ "$SAFE_MODE" = 1 ]; then export LARP_SAFE_MODE=1; fi
 
 GAMESCOPE_SESSION_DIR=
 GAMESCOPE_STATUS_FILE=

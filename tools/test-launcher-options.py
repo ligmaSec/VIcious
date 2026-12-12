@@ -858,6 +858,22 @@ sys.exit(0)
             self.assertNotEqual(rows[0].split('|')[1], rows[1].split('|')[1])
             self.assertEqual(list((root / 'cache').glob('gamescope-session.*')), [])
 
+    def test_warm_obeys_launcher_safe_mode(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / 'cache/build-work', prefix='warm-safe-') as folder:
+            fake_wine = '''#!/usr/bin/env bash
+if [ "$2" = warm ]; then echo "warm-safe=${LARP_SAFE_MODE:-0}"; fi
+'''
+            root, game, proton, tools = self._make_fake_launcher_root(folder, fake_wine_body=fake_wine)
+            env = {
+                'PATH': f'{tools}:{os.environ["PATH"]}', 'HOME': os.environ['HOME'], 'LANG': 'C.UTF-8',
+                'GAME_DIR': str(game), 'PROTON': str(proton), 'VKD3D_DIR': 'proton', 'LARP_NO_NETNS': '1',
+            }
+            for args, expected in [(['warm'], '0'), (['--safe', 'warm'], '1')]:
+                r = subprocess.run(['bash', str(root / 'launch-linux.sh'), *args],
+                                   env=env, text=True, capture_output=True, timeout=15)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn(f'warm-safe={expected}', r.stdout)
+
     def test_start_probe_ignores_gamescope_and_preserves_wayland_and_resolution(self):
         with tempfile.TemporaryDirectory(dir=ROOT / 'cache/build-work', prefix='gs-probe-') as folder:
             record = Path(folder) / 'probe-record.txt'

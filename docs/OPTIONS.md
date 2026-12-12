@@ -34,6 +34,8 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 
 With `--from-game`, the tool scans the installed shader archive and executable in `LARP_GAME_DIR` for supported native compute programs, then replays any local recipes. Without it, only recorded recipes are replayed. A fresh installation needs one normal run to learn graphics state and draw combinations. The command never imports third-party recipes, marks the world as loaded or skips normal startup validation. Failed creations and missing or unwritten blobs return an error. Re-running can reuse successful entries.
 
+Warming reads `reflection_stability` from the title's `settings.ini`. The Linux launcher supplies `LARP_GAME_DIR` and `--safe warm` uses the stock filter. For standalone replay without `LARP_GAME_DIR`, the tool uses the only title settings file in the data directory. If several titles have settings, it uses defaults and prints a warning.
+
 ## 2. `build.sh` Flags & Variables
 
 ### CLI Flags
@@ -161,6 +163,7 @@ With `--from-game`, the tool scans the installed shader archive and executable i
 | **Picture** | `frame_generator` | `dlss` (NVIDIA cards only), `fsr`, `anr` (Apex Neural Rendering, installed by hand, see `LARP_ANR_PATH`), `xess` (Intel XeSS from `bin/xess/`. it presents through its own swap chain, so a switch to or from it is for the next start: F10 saves it to `settings.ini` and shows it with `(next start)`, the running generator goes on at the same count, and the F10 status line names it; not beside `FSR_FG_PROXY=1`, and Streamline is left out of a run that starts with it); also `1`–`4` in the variable | Live (to or from `xess`: next start) | `LARP_FRAME_GENERATOR` |
 | **Picture** | `reflex` | `off`, `on`, `boost` (NVIDIA cards only) | Live | `LARP_REFLEX` |
 | **Picture** | `texture_detail` | `full`, `1 level down`, `2 levels down` | Live | `LARP_TEXTURE_DETAIL` |
+| **Picture** | `reflection_stability` | `off` (default), `on` (experimental). Gives nearby samples more weight in the opaque reflection filter on all GPUs. Shimmer can increase or decrease, and fine details may soften or leave trails. Water, GI and shadows are unchanged. The two variants use separate cache entries. | Next start | — |
 | **Picture** | `hdr` | `off`, `on`, `auto` | Next start | `LARP_HDR` (env: `HDR`) |
 | **Picture** | `hdr_tonemapper` | `title` (default), `psychov` (experimental scene LUT replacement) | Live | `LARP_HDR_TONEMAP` (env: `HDR_TONEMAP`) |
 | **Picture** | `hdr_peak` | `400`–`10000` nits (default `1000`; `100`–`10000` via env) | Live | `LARP_HDR_PEAK` (env: `HDR_PEAK`) |

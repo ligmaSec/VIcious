@@ -32,6 +32,7 @@
 
 use crate::dxbc::{Container, FourCC};
 use crate::ir::Reg;
+use std::sync::OnceLock;
 
 /// A stretch of one program's code replaced by other code.
 pub(crate) struct Code {
@@ -52,6 +53,17 @@ pub(crate) struct Code {
 /// The table.
 pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 
+static REFLECTION_STABILITY: OnceLock<bool> = OnceLock::new();
+const REFLECTION_WEIGHTS: &[Code] = include!("by_hash/reflection_weights.rs");
+
+/// Select the opaque reflection filter before the first translation or cache lookup.
+/// A running process keeps its compiled pipelines, so the choice is fixed for the run.
+pub fn set_reflection_stability(enabled: bool) {
+    if *REFLECTION_STABILITY.get_or_init(|| enabled) != enabled {
+        eprintln!("reflection_stability already fixed for this run, ignoring late change");
+    }
+}
+
 /// The replacement of CS_DefragHeap_ComputeRelocations' scan (0xcc..0x5dc), for the two builds
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
@@ -61,8 +73,22 @@ const S_NOP: u32 = 0xBF80_0000;
 /// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
 /// order: a program may have several, each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
-    let (len, fnv) = (code.len(), code_key(code));
-    CODE.iter()
+    code_rules_for(code, code_key(code), *REFLECTION_STABILITY.get_or_init(|| false))
+}
+
+fn code_rules_for(code: &[u8], fnv: u64, stabilize: bool) -> impl Iterator<Item = &'static Code> {
+    let len = code.len();
+    // Both the translation and its cache digest use this selection. Require all
+    // five original FP16 literals before changing any of the unrolled taps.
+    let tr2 = &REFLECTION_WEIGHTS[0];
+    let weights = if stabilize && len == tr2.len && fnv == tr2.fnv
+        && REFLECTION_WEIGHTS.iter().all(|r| code.get(r.from..r.to) == Some(&0x4500u32.to_le_bytes()[..]))
+    {
+        REFLECTION_WEIGHTS
+    } else {
+        &[]
+    };
+    CODE.iter().chain(weights)
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
@@ -634,6 +660,28 @@ impl Feed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reflection_weights_require_the_whole_opaque_resolve_and_opt_in() {
+        let key = 0x425f_4f8e_ab8c_7578;
+        let offsets = [0x894, 0x964, 0xa34, 0xb04, 0xbd4];
+        let mut code = vec![0; 8512];
+        for at in offsets {
+            code[at..at + 4].copy_from_slice(&0x4500u32.to_le_bytes());
+        }
+        assert_eq!(code_rules_for(&code, key, false).count(), 0);
+        assert_eq!(code_rules_for(&code, key ^ 1, true).count(), 0);
+        assert_eq!(code_rules_for(&code[..8511], key, true).count(), 0);
+        let rules: Vec<_> = code_rules_for(&code, key, true).collect();
+        assert_eq!(rules.len(), offsets.len());
+        for (rule, at) in rules.iter().zip(offsets) {
+            assert!(rule.every_host);
+            assert_eq!(rule.from..rule.to, at..at + 4);
+            assert_eq!(rule.words, &[0x4000]);
+        }
+        code[offsets[4]] ^= 1;
+        assert_eq!(code_rules_for(&code, key, true).count(), 0);
+    }
 
     /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
     /// twice only the first entry would be read, and a list that names one twice holds a copy
