@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
 
@@ -1817,6 +1817,9 @@ struct ClockState {
     /// watched, oldest first: the signals sent on its fence before the
     /// wait, and the value of the other queue's host fence it waits for.
     waits: [std::collections::VecDeque<(u64, u64)>; 2],
+    /// Per queue: true once its `card_clock_held` consumer is unavailable or
+    /// has exited, preventing unbounded growth of `waits[queue]`.
+    waits_stopped: [bool; 2],
     /// Per queue, while it stands at a wait for the other queue (what was
     /// sent to it before the wait has run, the other has not reached the
     /// wait's value): since when.
@@ -1824,6 +1827,21 @@ struct ClockState {
     /// While both have something sent and not run and neither stands at a
     /// wait for the other: since when.
     both: Option<std::time::Instant>,
+}
+
+impl ClockState {
+    fn push_wait(&mut self, queue: usize, before: u64, value: u64) -> bool {
+        if self.waits_stopped[queue] {
+            return false;
+        }
+        self.waits[queue].push_back((before, value));
+        true
+    }
+
+    fn stop_waits(&mut self, queue: usize) {
+        self.waits_stopped[queue] = true;
+        self.waits[queue].clear();
+    }
 }
 
 /// After a change of a queue's idle or held time: starts or ends the
@@ -1837,22 +1855,56 @@ fn clock_both(state: &mut ClockState) {
     }
 }
 
+/// Waits for `fence` to reach `value` on this clock thread's auto-reset `event`
+/// in 1 s slices, returning `false` if the host GPU device is removed or the
+/// wait fails so background `CardClock` threads exit cleanly rather than
+/// hanging forever on a removed device.
+fn wait_clock_event(event: HANDLE, fence: &ID3D12Fence, value: u64) -> bool {
+    // SAFETY: a D3D12 fence is free-threaded.
+    let completed = unsafe { fence.GetCompletedValue() };
+    if completed == u64::MAX {
+        return false;
+    }
+    if completed >= value {
+        return true;
+    }
+    // SAFETY: the fence and this thread's auto-reset event.
+    if unsafe { fence.SetEventOnCompletion(value, event) }.is_err() {
+        return false;
+    }
+    loop {
+        // SAFETY: an event owned by this thread.
+        match WaitSlice::from_win32(unsafe { WaitForSingleObject(event, 1_000) }) {
+            WaitSlice::Signaled => {
+                // Removal can also signal an outstanding registration.
+                // SAFETY: a plain query of this thread's fence.
+                let done = unsafe { fence.GetCompletedValue() };
+                return done != u64::MAX && done >= value;
+            }
+            WaitSlice::TimedOut => {
+                // SAFETY: plain queries; do not return `true` while the event
+                // may still become signaled, which would leave it set for the
+                // next wait.
+                if unsafe { fence.GetCompletedValue() } == u64::MAX || device_removed() {
+                    return false;
+                }
+            }
+            WaitSlice::Failed(_) => return false,
+        }
+    }
+}
+
 /// The clock's second thread for host queue `queue`: for each wait for the
 /// other queue put on it, in order, notes from when the queue stands at
 /// the wait (what was sent before it has run) until the other queue has
 /// reached the wait's value.
 fn card_clock_held(clock: &'static CardClock, queue: usize) {
-    // SAFETY: a plain event of our own.
+    // SAFETY: a plain event of our own; intentionally kept open for process
+    // lifetime so an outstanding `SetEventOnCompletion` registration can never
+    // signal a recycled handle value if this thread exits on removal/error.
     let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+        clock.state.lock().unwrap_or_else(|e| e.into_inner()).stop_waits(queue);
         return;
-    };
-    let reached = |fence: &ID3D12Fence, value: u64| {
-        // SAFETY: a plain query; the fence and this thread's event.
-        unsafe {
-            if fence.GetCompletedValue() < value && fence.SetEventOnCompletion(value, event).is_ok() {
-                WaitForSingleObject(event, INFINITE);
-            }
-        }
     };
     let other = crate::queues::other(queue);
     loop {
@@ -1866,9 +1918,15 @@ fn card_clock_held(clock: &'static CardClock, queue: usize) {
                 state = clock.waits[queue].wait(state).unwrap_or_else(|e| e.into_inner());
             }
         };
-        reached(&clock.fences[queue], before);
+        if !wait_clock_event(event, &clock.fences[queue], before) {
+            break;
+        }
         // SAFETY: a plain query.
-        if unsafe { clock.host[other].GetCompletedValue() } >= value {
+        let other_done = unsafe { clock.host[other].GetCompletedValue() };
+        if other_done == u64::MAX {
+            break;
+        }
+        if other_done >= value {
             continue;
         }
         {
@@ -1876,13 +1934,17 @@ fn card_clock_held(clock: &'static CardClock, queue: usize) {
             state.held[queue] = Some(std::time::Instant::now());
             clock_both(&mut state);
         }
-        reached(&clock.host[other], value);
+        let ok = wait_clock_event(event, &clock.host[other], value);
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(since) = state.held[queue].take() {
             CARD_CLOCK_US[4 + queue].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         clock_both(&mut state);
+        if !ok {
+            break;
+        }
     }
+    clock.state.lock().unwrap_or_else(|e| e.into_inner()).stop_waits(queue);
 }
 
 // SAFETY: fences (free-threaded) behind a lock.
@@ -1894,7 +1956,9 @@ unsafe impl Sync for CardClock {}
 /// sent to it and notes when the card got there with nothing newer behind
 /// it.
 fn card_clock_watch(clock: &'static CardClock, queue: usize) {
-    // SAFETY: a plain event of our own.
+    // SAFETY: a plain event of our own; intentionally kept open for process
+    // lifetime so an outstanding `SetEventOnCompletion` registration can never
+    // signal a recycled handle value if this thread exits on removal/error.
     let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
         return;
     };
@@ -1909,11 +1973,8 @@ fn card_clock_watch(clock: &'static CardClock, queue: usize) {
             }
             state.sent[queue]
         };
-        // SAFETY: the clock's fence and this thread's event.
-        unsafe {
-            if clock.fences[queue].SetEventOnCompletion(target, event).is_ok() {
-                WaitForSingleObject(event, INFINITE);
-            }
+        if !wait_clock_event(event, &clock.fences[queue], target) {
+            break;
         }
         seen = target;
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -7610,6 +7671,7 @@ impl Host {
                         idle: [Some(now); 2],
                         none: None,
                         waits: Default::default(),
+                        waits_stopped: [false; 2],
                         held: [None; 2],
                         both: None,
                     }),
@@ -7631,6 +7693,7 @@ impl Host {
                 for queue in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
                     let name = format!("larp-card-clock-{}-held", crate::queues::name(queue));
                     if let Err(e) = std::thread::Builder::new().name(name).spawn(move || card_clock_held(clock, queue)) {
+                        clock.state.lock().unwrap_or_else(|e| e.into_inner()).stop_waits(queue);
                         tracing::warn!(error = %e, "card's clock: no thread; its held times stay 0");
                     }
                 }
@@ -9763,9 +9826,11 @@ impl Host {
         {
             let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
             let before = state.sent[queue];
-            state.waits[queue].push_back((before, value));
+            let pushed = state.push_wait(queue, before, value);
             drop(state);
-            clock.waits[queue].notify_one();
+            if pushed {
+                clock.waits[queue].notify_one();
+            }
         }
         true
     }
@@ -10853,21 +10918,37 @@ impl Host {
                         // (the title's watchdog after about 30 s)
                         // and nothing said which lists were on the card.
                         #[cfg(feature = "diagnostics")]
-                        if WaitForSingleObject(self.event, 5000) == windows::Win32::Foundation::WAIT_TIMEOUT {
-                            let held = if timed_groups { &runs[i..=i] } else { &runs[..] };
-                            tracing::warn!(lists = held.len(), submission = this_submission, "host submission: not finished after 5 s; its lists follow");
-                            for (n, run) in held.iter().enumerate() {
-                                let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                                let notes = run.notes.lock().unwrap_or_else(|e| e.into_inner());
-                                tracing::warn!("  unfinished list {n}: {} commands, pipelines {pipelines:?}", notes.len());
-                                // (all of them: the one the card stopped in may be the
-                                // list's first, as vkd3d-proton's breadcrumbs showed)
-                                for note in notes.iter().take(400) {
-                                    tracing::warn!("  unfinished list {n} command: {}", note.0.chars().take(6000).collect::<String>());
-                                }
+                        match wait_card_bounded(
+                            5,
+                            |_| WaitSlice::from_win32(WaitForSingleObject(self.event, 1_000)),
+                            device_removed,
+                            |_| {},
+                        ) {
+                            CardWaitOutcome::Signaled => {}
+                            CardWaitOutcome::DeviceRemoved => {
+                                fail(format_args!("host GPU device removed while a host submission waited for the card"));
                             }
-                            wait_long(self.event, "a host submission");
-                            tracing::warn!(ms = started.elapsed().as_millis(), submission = this_submission, "host submission: finished after all");
+                            CardWaitOutcome::WaitFailed(code) => {
+                                fail(format_args!(
+                                    "WaitForSingleObject failed (status {code:#x}) while a host submission waited for the card"
+                                ));
+                            }
+                            CardWaitOutcome::LongWait => {
+                                let held = if timed_groups { &runs[i..=i] } else { &runs[..] };
+                                tracing::warn!(lists = held.len(), submission = this_submission, "host submission: not finished after 5 s; its lists follow");
+                                for (n, run) in held.iter().enumerate() {
+                                    let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                    let notes = run.notes.lock().unwrap_or_else(|e| e.into_inner());
+                                    tracing::warn!("  unfinished list {n}: {} commands, pipelines {pipelines:?}", notes.len());
+                                    // (all of them: the one the card stopped in may be the
+                                    // list's first, as vkd3d-proton's breadcrumbs showed)
+                                    for note in notes.iter().take(400) {
+                                        tracing::warn!("  unfinished list {n} command: {}", note.0.chars().take(6000).collect::<String>());
+                                    }
+                                }
+                                wait_long(self.event, "a host submission");
+                                tracing::warn!(ms = started.elapsed().as_millis(), submission = this_submission, "host submission: finished after all");
+                            }
                         }
                         #[cfg(not(feature = "diagnostics"))]
                         {
@@ -13587,7 +13668,9 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
 /// when a wait for the card does not end ([`wait_card`]).
 #[cfg(feature = "diagnostics")]
 fn unfinished_flights() {
-    let line = line();
+    // The waiter can already hold the submission lock. Never block its
+    // progress (or the next removal check) behind the relay's line.
+    let Ok(line) = LINE.try_lock() else { return };
     let flights = flights_of(&line);
     if flights.is_empty() {
         tracing::warn!("unfinished: no flight in the line");
@@ -13596,77 +13679,288 @@ fn unfinished_flights() {
     say_flights(&flights, "unfinished", 1, false);
 }
 
-/// The rest of a wait for the card that already took long, in 1 s slices; a
-/// removed host device ends the run here. With vkd3d-proton's fault report or
-/// breadcrumbs on (`VKD3D_CONFIG=fault`, `breadcrumbs`) a removed device's
-/// fences stay where they were (its `command.c`,
+/// Outcome of a single bounded `WaitForSingleObject` slice (adapted from
+/// `larpcity/larp` `11d75f2a` / `#3372`, GPL-3.0-or-later).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitSlice {
+    Signaled,
+    TimedOut,
+    Failed(u32),
+}
+
+impl WaitSlice {
+    fn from_win32(code: windows::Win32::Foundation::WAIT_EVENT) -> Self {
+        use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        if code == WAIT_OBJECT_0 {
+            Self::Signaled
+        } else if code == WAIT_TIMEOUT {
+            Self::TimedOut
+        } else {
+            Self::Failed(code.0)
+        }
+    }
+}
+
+/// Outcome of up to `max_slices` bounded 1 s wait slices on a card event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CardWaitOutcome {
+    Signaled,
+    DeviceRemoved,
+    WaitFailed(u32),
+    LongWait,
+}
+
+fn wait_card_bounded(
+    max_slices: u32,
+    mut wait_slice: impl FnMut(u32) -> WaitSlice,
+    mut device_removed: impl FnMut() -> bool,
+    mut on_live_timeout: impl FnMut(u32),
+) -> CardWaitOutcome {
+    for slice in 0..max_slices {
+        match wait_slice(slice) {
+            WaitSlice::Signaled => return CardWaitOutcome::Signaled,
+            WaitSlice::TimedOut => {
+                if device_removed() {
+                    return CardWaitOutcome::DeviceRemoved;
+                }
+                on_live_timeout(slice);
+            }
+            WaitSlice::Failed(code) => {
+                if device_removed() {
+                    return CardWaitOutcome::DeviceRemoved;
+                }
+                return CardWaitOutcome::WaitFailed(code);
+            }
+        }
+    }
+    CardWaitOutcome::LongWait
+}
+
+#[cfg(not(feature = "diagnostics"))]
+fn log_release_wait_fences(what: &str, msg: &str) {
+    if let Some(host) = host_if_initialized() {
+        // SAFETY: plain queries.
+        let done = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
+        let sent = host.signalled.each_ref().map(|v| v.load(Ordering::Acquire));
+        tracing::warn!(
+            what,
+            graphics_done = done[0],
+            compute_done = done[1],
+            graphics_signalled = sent[0],
+            compute_signalled = sent[1],
+            "{msg}"
+        );
+    }
+}
+
+/// Waits for `event` in 1 s slices; a removed host device ends the run within
+/// 1 s, and `WAIT_FAILED` is never misread as signaled. With vkd3d-proton's
+/// fault report or breadcrumbs on (`VKD3D_CONFIG=fault`, `breadcrumbs`) a
+/// removed device's fences stay where they were (its `command.c`,
 /// `d3d12_device_removed_unblocks_fences`), so an infinite wait would never end.
 fn wait_long(event: HANDLE, what: &str) {
-    // Release builds: a wait still going after 10 more slices with the
-    // device working is said once, with the queues' fences (diagnostics
-    // builds say theirs in `wait_card`).
+    let started = std::time::Instant::now();
     #[cfg(not(feature = "diagnostics"))]
-    let mut slices = 0u32;
+    let mut warned = false;
     loop {
-        // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 1000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
-            return;
-        }
-        // SAFETY: a plain query.
-        if let Some(host) = host()
-            && unsafe { host.device.GetDeviceRemovedReason() }.is_err()
-        {
-            fail(format_args!("host GPU device removed while {what} waited for the card"));
-        }
-        #[cfg(not(feature = "diagnostics"))]
-        {
-            slices += 1;
-            if slices == 10
-                && let Some(host) = host()
-            {
-                // SAFETY: plain queries.
-                let done = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let sent = host.signalled.each_ref().map(|v| v.load(Ordering::Acquire));
+        let outcome = wait_card_bounded(
+            60,
+            |_| {
+                // SAFETY: an event of ours.
+                WaitSlice::from_win32(unsafe { WaitForSingleObject(event, 1_000) })
+            },
+            device_removed,
+            |slice| {
+                #[cfg(not(feature = "diagnostics"))]
+                if slice == 9 && !warned {
+                    warned = true;
+                    log_release_wait_fences(what, "card wait: not ended after 10 s, the device working");
+                }
+                #[cfg(feature = "diagnostics")]
+                let _ = slice;
+            },
+        );
+        match outcome {
+            CardWaitOutcome::Signaled => return,
+            CardWaitOutcome::DeviceRemoved => {
+                fail(format_args!("host GPU device removed while {what} waited for the card"));
+            }
+            CardWaitOutcome::WaitFailed(code) => {
+                #[cfg(feature = "diagnostics")]
+                unfinished_flights();
+                fail(format_args!(
+                    "WaitForSingleObject failed (status {code:#x}) while {what} waited for the card"
+                ));
+            }
+            CardWaitOutcome::LongWait => {
+                #[cfg(feature = "diagnostics")]
+                unfinished_flights();
                 tracing::warn!(
                     what,
-                    graphics_done = done[0],
-                    compute_done = done[1],
-                    graphics_signalled = sent[0],
-                    compute_signalled = sent[1],
-                    "card wait: not ended after 10 s more, the device working"
+                    secs = started.elapsed().as_secs(),
+                    "card wait: still not ended; the device is still present, waiting on"
                 );
             }
         }
     }
 }
 
-/// Waits for `event`, which the card sets at a fence value. With the
-/// debugging aids, a wait of more than 10 s is said (once per wait, and
-/// again when it ends): a title that stops making frames with no other
-/// line then shows whether the card is what it waits for (a shader that
-/// does not end, a fence nothing signals) or not; a removed device found
-/// after that ends the run ([`wait_long`]).
+/// Waits for `event`, which the card sets at a fence value, in 1 s slices so
+/// device removal is detected within 1 s in both release and diagnostics
+/// builds. A wait of more than 10 s is logged once (and again when it ends):
+/// a title that stops making frames with no other line then shows whether the
+/// card is what it waits for (a shader that does not end, a fence nothing
+/// signals) or not.
 fn wait_card(event: HANDLE, what: &'static str) {
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
-    #[cfg(feature = "diagnostics")]
-    {
-        let started = std::time::Instant::now();
-        // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 10_000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
-            return;
+    let started = std::time::Instant::now();
+    let mut warned = false;
+    loop {
+        let outcome = wait_card_bounded(
+            60,
+            |_| {
+                // SAFETY: an event of ours.
+                WaitSlice::from_win32(unsafe { WaitForSingleObject(event, 1_000) })
+            },
+            device_removed,
+            |slice| {
+                if slice == 9 && !warned {
+                    warned = true;
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        tracing::warn!(what, "card wait: not ended after 10 s");
+                        unfinished_flights();
+                    }
+                    #[cfg(not(feature = "diagnostics"))]
+                    log_release_wait_fences(what, "card wait: not ended after 10 s, the device working");
+                }
+            },
+        );
+        match outcome {
+            CardWaitOutcome::Signaled => {
+                if warned {
+                    tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
+                }
+                return;
+            }
+            CardWaitOutcome::DeviceRemoved => {
+                fail(format_args!("host GPU device removed while {what} waited for the card"));
+            }
+            CardWaitOutcome::WaitFailed(code) => {
+                #[cfg(feature = "diagnostics")]
+                unfinished_flights();
+                fail(format_args!(
+                    "WaitForSingleObject failed (status {code:#x}) while {what} waited for the card"
+                ));
+            }
+            CardWaitOutcome::LongWait => {
+                #[cfg(feature = "diagnostics")]
+                unfinished_flights();
+                tracing::warn!(
+                    what,
+                    secs = started.elapsed().as_secs(),
+                    "card wait: still not ended; the device is still present, waiting on"
+                );
+            }
         }
-        tracing::warn!(what, "card wait: not ended after 10 s");
-        unfinished_flights();
-        wait_long(event, what);
-        tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
     }
-    #[cfg(not(feature = "diagnostics"))]
-    {
-        // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 2000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
-            return;
-        }
-        wait_long(event, what);
+}
+
+#[cfg(test)]
+mod card_wait_tests {
+    use super::{CardWaitOutcome, ClockState, WaitSlice, wait_card_bounded};
+
+    #[test]
+    fn signals_without_checking_device_removal() {
+        let mut removed_checks = 0;
+        let mut live_timeouts = 0;
+        let out = wait_card_bounded(
+            60,
+            |_| WaitSlice::Signaled,
+            || {
+                removed_checks += 1;
+                false
+            },
+            |_| live_timeouts += 1,
+        );
+        assert_eq!(out, CardWaitOutcome::Signaled);
+        assert_eq!(removed_checks, 0);
+        assert_eq!(live_timeouts, 0);
+    }
+
+    #[test]
+    fn stops_promptly_when_device_is_removed_before_live_timeout_callback() {
+        let slices = std::cell::Cell::new(0u32);
+        let mut live_timeout_slices = Vec::new();
+        let out = wait_card_bounded(
+            60,
+            |_| {
+                slices.set(slices.get() + 1);
+                WaitSlice::TimedOut
+            },
+            || slices.get() >= 3,
+            |slice| live_timeout_slices.push(slice),
+        );
+        assert_eq!(out, CardWaitOutcome::DeviceRemoved);
+        assert_eq!(slices.get(), 3);
+        // Slice 2 (the 3rd slice) saw device removal, so it must not fire `on_live_timeout`.
+        assert_eq!(live_timeout_slices, vec![0, 1]);
+    }
+
+    #[test]
+    fn reports_long_wait_on_live_device_without_killing_the_run() {
+        let mut slices = 0;
+        let mut live_timeouts = 0;
+        let out = wait_card_bounded(
+            5,
+            |_| {
+                slices += 1;
+                WaitSlice::TimedOut
+            },
+            || false,
+            |_| live_timeouts += 1,
+        );
+        assert_eq!(out, CardWaitOutcome::LongWait);
+        assert_eq!(slices, 5);
+        assert_eq!(live_timeouts, 5);
+    }
+
+    #[test]
+    fn wait_failed_is_never_reported_as_signaled() {
+        use windows::Win32::Foundation::{WAIT_ABANDONED, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+        assert_eq!(WaitSlice::from_win32(WAIT_OBJECT_0), WaitSlice::Signaled);
+        assert_eq!(WaitSlice::from_win32(WAIT_TIMEOUT), WaitSlice::TimedOut);
+        assert_eq!(WaitSlice::from_win32(WAIT_FAILED), WaitSlice::Failed(WAIT_FAILED.0));
+        assert_eq!(WaitSlice::from_win32(WAIT_ABANDONED), WaitSlice::Failed(WAIT_ABANDONED.0));
+
+        let out = wait_card_bounded(60, |_| WaitSlice::from_win32(WAIT_FAILED), || false, |_| {});
+        assert_eq!(out, CardWaitOutcome::WaitFailed(WAIT_FAILED.0));
+
+        let out_removed = wait_card_bounded(60, |_| WaitSlice::from_win32(WAIT_FAILED), || true, |_| {});
+        assert_eq!(out_removed, CardWaitOutcome::DeviceRemoved);
+    }
+
+    #[test]
+    fn clock_state_stop_waits_clears_and_disables_queue_independently() {
+        let mut state = ClockState {
+            sent: [0; 2],
+            idle: [None; 2],
+            none: None,
+            waits: Default::default(),
+            waits_stopped: [false; 2],
+            held: [None; 2],
+            both: None,
+        };
+        assert!(state.push_wait(0, 1, 10));
+        assert!(state.push_wait(1, 2, 20));
+        state.stop_waits(0);
+        assert!(state.waits[0].is_empty());
+        assert!(!state.push_wait(0, 3, 30));
+        assert!(state.waits[0].is_empty());
+        // The other queue remains unaffected.
+        assert_eq!(state.waits[1].len(), 1);
+        assert!(state.push_wait(1, 4, 40));
+        assert_eq!(state.waits[1].len(), 2);
     }
 }
 
