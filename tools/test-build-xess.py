@@ -57,6 +57,18 @@ fetch_archive() { touch "$HERE/fetched"; mkdir -p "$(dirname "$2")"; cp "$HERE/s
         self.assertNotEqual(self.invoke('copy_xess "$XESS_DIR" "$DEST" 0').returncode, 0)
         self.assertFalse(self.deploy.exists())
 
+    def test_runtime_follows_the_selected_executable(self):
+        self.archive()
+        self.assertEqual(self.invoke('fetch_xess 0', True).returncode, 0)
+        for profile in ('release', 'diag'):
+            result = self.invoke(f'REINSTALL=0; DEPLOY_DIR=; OUT_BIN="$HERE/target/{profile}/larp.exe"; deploy_xess')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertCountEqual([p.name for p in (self.root / 'target' / profile / 'xess').iterdir()], FILES)
+        result = self.invoke('REINSTALL=0; DEPLOY_DIR="$HERE/out"; OUT_BIN="$HERE/other/larp.exe"; deploy_xess')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertCountEqual([p.name for p in (self.root / 'out/xess').iterdir()], FILES)
+        self.assertFalse((self.root / 'other/xess').exists())
+
     def test_invalid_pe_leaves_previous_files_alone(self):
         self.archive(bad='libxess_fg.dll')
         self.sdk.mkdir(parents=True)

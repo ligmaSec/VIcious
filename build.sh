@@ -573,6 +573,7 @@ extract_zip_member() {
 # Intel XeSS SDK 3.0.2. Only the three redistributable runtime DLLs
 # and their notices are copied. The archive digest pins all five files.
 XESS_DIR="${XESS_DIR:-$HERE/bin/xess}"
+if [[ "$XESS_DIR" != /* ]]; then XESS_DIR="$PWD/$XESS_DIR"; fi
 XESS_ASSET="XeSS_SDK_3.0.2.zip"
 XESS_URL="https://github.com/intel/xess/releases/download/v3.0.2/$XESS_ASSET"
 XESS_SHA256="88b8a373f30e33f3558a77a93e634f11b8132fc3047ea1a8edeead32b8471990"
@@ -635,6 +636,16 @@ fetch_xess() {
     extract_zip_member "$archive" "$member" "$tmp/$f" || return 1
   done
   copy_xess "$tmp" "$XESS_DIR" "$force"
+}
+
+# SR and FG load only from xess/ next to the executable that will run.
+deploy_xess() {
+  local bin="${DEPLOY_DIR:-${OUT_BIN%/*}}"
+  [ -d "$XESS_DIR" ] || return 0
+  copy_xess "$XESS_DIR" "$bin/xess" "$REINSTALL" || {
+    echo "warning: XeSS deploy needs all three 64-bit DLLs, LICENSE.txt and third-party-programs.txt" >&2
+    return 1
+  }
 }
 
 # Fetches the FSR DLLs into $FSR_DIR. $1=1 replaces an earlier install even
@@ -1040,10 +1051,6 @@ if [ -n "$DEPLOY_DIR" ]; then
     fi
     echo "Deployed to: $DEPLOY_DIR/d3dcompiler_47.dll"
   fi
-  if [ -d "$XESS_DIR" ]; then
-    copy_xess "$XESS_DIR" "$DEPLOY_DIR/xess" "$REINSTALL" \
-      || echo "warning: XeSS deploy needs all three 64-bit DLLs, LICENSE.txt and third-party-programs.txt" >&2
-  fi
   deploy_dlls "$FSR_DIR" "$DEPLOY_DIR/fsr" || echo "warning: could not deploy the FSR files to $DEPLOY_DIR/fsr" >&2
   deploy_dlls "$DLSS_DIR" "$DEPLOY_DIR/dlss" || echo "warning: could not deploy the DLSS files to $DEPLOY_DIR/dlss" >&2
   deploy_dlls "$STREAMLINE_DIR" "$DEPLOY_DIR/streamline" \
@@ -1052,3 +1059,5 @@ elif [ -f "$HERE/bin/larp.exe" ] && ! cmp -s -- "$OUT_BIN" "$HERE/bin/larp.exe";
   # launch-linux.sh runs bin/larp.exe when there is one, not the build in target/.
   echo "note: $HERE/bin/larp.exe is another build, and it is the one launch-linux.sh runs. To run this build: ./build.sh --deploy bin, or ./launch-linux.sh --rebuild" >&2
 fi
+
+deploy_xess || echo "warning: XeSS files were not deployed beside the executable" >&2
