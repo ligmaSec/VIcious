@@ -5101,11 +5101,12 @@ impl ReadSettle {
 /// (copies of windows) that long before they are let go.
 const SWEEP_SETTLE_MS: u64 = 5000;
 const SWEEP_MAX_MS: u64 = 30_000;
+// Accessed under the submission lock. A partial pass changes only the
+// next probe time, never the age of the last full sweep.
+static LAST_FULL_SWEEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SWEEP_RECHECK_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn sweep_trial() -> bool {
-    static TRIAL: OnceLock<bool> = OnceLock::new();
-    *TRIAL.get_or_init(|| std::env::var("LARP_SWEEP_SETTLE").as_deref() == Ok("0"))
-}
+mod cleanup;
 
 /// Look just before a cleanup deadline for a submission where the GPU
 /// has already signalled both queues. The relay can still own CPU-side
@@ -9747,41 +9748,47 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::Sweep);
         tick();
         let behind = late && flying();
-        // Before this submission counts as started: what the sweep lets go
-        // of is named by no list, and nothing runs now (behind flights the
-        // sweep waits for a submission that finds none in the air: there is
-        // one at every present).
-        static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        static RECHECK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let last = SWEPT.load(Ordering::Relaxed);
+        // A quiescent sweep must precede STARTED and wait for every flight.
+        // Only stamp-checked reclamation may run behind outstanding work.
+        let last = LAST_FULL_SWEEP.load(Ordering::Relaxed);
         if !behind {
             {
                 let _sweep = SweepGuard::enter();
                 sweep();
             }
-            SWEPT.store(now_ms(), Ordering::Relaxed);
-            RECHECK.store(0, Ordering::Relaxed);
+            LAST_FULL_SWEEP.store(now_ms(), Ordering::Relaxed);
+            SWEEP_RECHECK_AT.store(0, Ordering::Relaxed);
         } else {
             let now = now_ms();
             let age = now.saturating_sub(last);
-            let due = age > SWEEP_SETTLE_MS && now >= RECHECK.load(Ordering::Relaxed);
-            let gap = !due && sweep_trial() && prefer_sweep_gap() && sweep_gap(age, *submitted, || {
+            let due = age > SWEEP_SETTLE_MS && now >= SWEEP_RECHECK_AT.load(Ordering::Relaxed);
+            let mode = cleanup::mode();
+            let gap = !due && mode == cleanup::Mode::Defer && prefer_sweep_gap() && sweep_gap(age, *submitted, || {
                 // SAFETY: both host fences live for the duration of this submit.
                 self.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() })
             });
             if due || gap {
                 let mut reason = if gap { "signalled queues" } else { "deadline" };
-                if !gap && defer_sweep(age, sweep_trial(), || {
+                let defer_until = if mode == cleanup::Mode::Incremental {
+                    // This path never enters SweepGuard while flights are live.
+                    // A partial pass does not move the full-sweep clock.
+                    cleanup::maintain(age, &mut reason).map(|limit| last + limit)
+                } else if !gap && defer_sweep(age, mode == cleanup::Mode::Defer, || {
                     reason = "no budget";
                     crate::cardmem::figures().is_some_and(|f| {
                         reason = "memory pressure";
                         f.used < f.target()
                     })
                 }) {
+                    Some(last + SWEEP_MAX_MS)
+                } else {
+                    None
+                };
+                if let Some(deadline) = defer_until {
                     // The submission lock serializes this decision. Probe the
                     // budget at most once a second during a deferral.
-                    let next = (now + 1000).min(last + SWEEP_MAX_MS);
-                    if RECHECK.swap(next, Ordering::Relaxed) == 0 {
+                    let next = (now + 1000).min(deadline);
+                    if SWEEP_RECHECK_AT.swap(next, Ordering::Relaxed) == 0 {
                         tracing::info!(age_ms = age, "sweep: waiting for a natural idle point");
                     }
                 } else {
@@ -9802,9 +9809,9 @@ impl Host {
                         let _sweep = SweepGuard::enter();
                         sweep();
                     }
-                    SWEPT.store(now_ms(), Ordering::Relaxed);
-                    RECHECK.store(0, Ordering::Relaxed);
-                    if sweep_trial() {
+                    LAST_FULL_SWEEP.store(now_ms(), Ordering::Relaxed);
+                    SWEEP_RECHECK_AT.store(0, Ordering::Relaxed);
+                    if mode != cleanup::Mode::Settle {
                         tracing::info!(age_ms = age, wait_us, reason, "sweep: trial required a drain");
                     }
                 }

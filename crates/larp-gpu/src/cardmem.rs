@@ -130,7 +130,7 @@ impl Figures {
 }
 
 /// The least margin between the budget and the target.
-const MARGIN_LEAST: u64 = 256 << 20;
+pub(crate) const MARGIN_LEAST: u64 = 256 << 20;
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
@@ -249,6 +249,18 @@ fn look() -> (Option<Figures>, u64) {
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
     look().0
+}
+
+/// Cleanup may run between budget samples. Charge growth and reservations
+/// the same way as placement. Slack within texture heaps can absorb texture
+/// churn but cannot pay for other allocations or extend the driver's budget.
+pub(crate) fn sweep_budget() -> Option<(Figures, u64)> {
+    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    refresh_look(&mut l, crate::frame::current());
+    let mut f = l.figures?;
+    let heaps = crate::texheap::bytes();
+    f.used = current_use(f.used, l.heaps, heaps).saturating_add(PLACED_SINCE.load(Relaxed));
+    Some((f, heaps.map_or(0, |[all, taken]| all.saturating_sub(taken))))
 }
 
 /// The texture detail the player asked for (`larp_game` `settings.rs`
