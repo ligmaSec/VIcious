@@ -2342,29 +2342,36 @@ fn claim_failure() -> bool {
     FAILING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
 }
 
-/// Ends the run on a host GPU failure: what failed, the removal reason and
-/// the debug layer's first error, if any (`LARP_D3D12_DEBUG=1` names
-/// the command, on a D3D12 that has the layer). One thread reports: a
-/// second that fails meanwhile waits for the first to end the process, and
-/// reports after all only if that has not happened in 10 s (the first may
-/// wait 6 s for vkd3d-proton, and must not be left stuck on a lock the
-/// second holds).
-pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
+/// Claim before collecting DRED or logging flights, even on submission
+/// paths that already have the lists at hand. A second failure can hold a
+/// lock the reporter needs. Allow its 6 s fault dump, then end the process
+/// without trying to acquire the same locks or issuing a second report.
+fn claim_or_wait() {
     if !claim_failure() {
         std::thread::sleep(std::time::Duration::from_secs(10));
+        std::process::abort();
     }
-    fail_claimed(what)
+}
+
+/// Ends the run on a host GPU failure, including DRED matched to LINE
+/// when no submission supplied its own lists.
+pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
+    claim_or_wait();
+    fail_claimed(what, true)
 }
 
 /// [`fail`], by the thread that claimed the report ([`claim_failure`]).
-fn fail_claimed(what: std::fmt::Arguments) -> ! {
+fn fail_claimed(what: std::fmt::Arguments, include_dred: bool) -> ! {
     let mut text = what.to_string();
     let mut removed = false;
-    if let Some(host) = host() {
+    if let Some(host) = host_if_initialized() {
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             removed = true;
             text.push_str(&format!("; device removed: {e}"));
+            if include_dred && dred_on() {
+                text.push_str(&host.removal_data_in_line());
+            }
             log_removal_context();
         }
         match host.log_messages() {
@@ -2435,19 +2442,12 @@ pub(crate) fn end_if_removed(stalled: std::time::Duration) {
         return;
     }
     // The device-removed data names the commands of the lists still in
-    // the line; the line is let go before `fail`, which says its flights.
-    let data = match LINE.try_lock() {
-        Ok(line) => {
-            let flights = flights_of(&line);
-            let runs: Vec<&HostList> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
-            host.removal_data(&runs)
-        }
-        Err(_) => host.removal_data(&[]),
-    };
-    fail_claimed(format_args!(
-        "host GPU device removed while no frame began for {:.1} s{data}",
-        stalled.as_secs_f64()
-    ));
+    // the line; the line is let go before `fail_claimed`, which says its flights.
+    let data = host.removal_data_in_line();
+    fail_claimed(
+        format_args!("host GPU device removed while no frame began for {:.1} s{data}", stalled.as_secs_f64()),
+        false,
+    );
 }
 
 #[cfg(test)]
@@ -9490,15 +9490,16 @@ impl Host {
                     // not known here, so all are named. (With the fault
                     // report on, fences stay blocked and the wait for the
                     // first unfinished flight names it, [`wait_card`].)
+                    claim_or_wait();
                     say_flights(&flights, "landing at the removal", 3, true);
                     let runs: Vec<&HostList> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
-                    fail(format_args!(
+                    fail_claimed(format_args!(
                         "host GPU device removed after {} submissions sent ahead of {} lists{}{}",
                         flights.len(),
                         runs.len(),
                         self.removal_data(&runs),
                         last_notes(&runs)
-                    ));
+                    ), false);
                 }
                 let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
                 self.relay_card_back(&plans, fetch);
@@ -10942,18 +10943,19 @@ impl Host {
         }
         // SAFETY: a plain query.
         if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+            claim_or_wait();
             // Flights sent ahead were settled before this submission was
             // sent: the card stood in one of these lists.
             for (n, run) in runs.iter().enumerate() {
                 let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 tracing::error!("the submission at the removal, list {n} of {}: pipelines {pipelines:?}", runs.len());
             }
-            fail(format_args!(
+            fail_claimed(format_args!(
                 "host GPU device removed after a submission of {} lists{}{}",
                 runs.len(),
                 self.removal_data(runs),
                 last_notes(runs)
-            ));
+            ), false);
         }
         submitting(3, runs.len());
         crate::vmcalls::set(crate::vmcalls::Phase::Back);
@@ -11014,6 +11016,24 @@ impl Host {
         drop(submitted);
         bury(this_submission);
         None
+    }
+
+    /// [`Host::removal_data`] for a thread that finds device removal outside a
+    /// submission ([`fail`], [`end_if_removed`]): matches stopped command lists
+    /// against flights still in `LINE` without blocking if another thread holds
+    /// `LINE` (adapted from `Androtim/MiniXS` `398c650` / `#566`, GPL-3.0-or-later).
+    fn removal_data_in_line(&self) -> String {
+        let line = match LINE.try_lock() {
+            Ok(line) => Some(line),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+        let flights = line.as_deref().map(flights_of).unwrap_or_default();
+        let runs: Vec<&HostList> = flights
+            .iter()
+            .flat_map(|f| f.order.iter().filter_map(|&i| f.lists.get(i).map(crate::list::Detached::host)))
+            .collect();
+        self.removal_data(&runs)
     }
 
     /// With `LARP_D3D12_DRED`: the faulting address and the allocations
@@ -15682,11 +15702,14 @@ fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
 
 /// The commands that may have been running where a list stopped at
 /// command `done`: those between the barriers around it (work between
-/// barriers overlaps on the GPU), by kind, and what the markers just
-/// before them say (`HostList::note_op`, `HostList::note_program`: with
-/// device-removed data on).
+/// barriers overlaps on the GPU; either legacy `ResourceBarrier` or enhanced
+/// `Barrier`, as host lists record enhanced barriers), by kind, and what the
+/// markers just before them say (`HostList::note_op`, `HostList::note_program`:
+/// with device-removed data on).
 fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], done: usize) -> String {
-    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER;
+    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| {
+        *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER || *op == D3D12_AUTO_BREADCRUMB_OP_BARRIER
+    };
     let from = history[..done].iter().rposition(barrier).map_or(0, |b| b + 1);
     let to = history[done..]
         .iter()
@@ -16278,3 +16301,54 @@ mod fullscreen_tests {
 
 #[cfg(test)]
 pub(crate) mod wait_test_support;
+
+#[cfg(test)]
+mod in_flight_tests {
+    use super::*;
+
+    /// A compute list as the host records one: a marker, the command, an
+    /// enhanced barrier (`D3D12_AUTO_BREADCRUMB_OP_BARRIER`).
+    #[test]
+    fn enhanced_barrier_bounds_commands_in_flight() {
+        const MARKER: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_SETMARKER;
+        const BARRIER: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_BARRIER;
+        let history = [
+            MARKER,
+            D3D12_AUTO_BREADCRUMB_OP_DISPATCH,
+            BARRIER,
+            MARKER,
+            D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT,
+            BARRIER,
+            MARKER,
+            D3D12_AUTO_BREADCRUMB_OP_DISPATCH,
+            BARRIER,
+        ];
+        let markers = [(0, "first".to_owned()), (3, "second".to_owned()), (6, "third".to_owned())];
+        // Stopped at the enhanced barrier behind the indirect execution.
+        let text = in_flight(&history, &markers, 5);
+        assert!(text.starts_with(", commands 3..6 between its barriers:"), "{text}");
+        let expected_op = format!("command 4 (op {}): second", D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT.0);
+        assert!(text.contains(&expected_op), "{text}");
+        assert!(!text.contains("first") && !text.contains("third"), "{text}");
+    }
+
+    #[test]
+    fn legacy_and_enhanced_barriers_both_bound_window() {
+        const MARKER: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_SETMARKER;
+        let history = [
+            MARKER,
+            D3D12_AUTO_BREADCRUMB_OP_DISPATCH,
+            D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER,
+            MARKER,
+            D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED,
+            D3D12_AUTO_BREADCRUMB_OP_BARRIER,
+            MARKER,
+            D3D12_AUTO_BREADCRUMB_OP_DISPATCH,
+        ];
+        let markers = [(0, "before".to_owned()), (3, "middle".to_owned()), (6, "after".to_owned())];
+        let text = in_flight(&history, &markers, 4);
+        assert!(text.starts_with(", commands 3..5 between its barriers:"), "{text}");
+        assert!(text.contains("middle"), "{text}");
+        assert!(!text.contains("before") && !text.contains("after"), "{text}");
+    }
+}
