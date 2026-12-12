@@ -2430,6 +2430,7 @@ const HOOKS: &[Hooks] = &[Hooks {
             unlock_mutex: 0x4D9_DAB0,
             condition_is_active: 0x00F_CE80,
             get_ms_per_game_min: 0x036_39B0,
+            effective_ms_per_game_min: 0x103_44A0,
             eval_dynamic_at_date: 0x158_12E0,
             set_weather_cycle_season: 0x237_0890,
             clear_forced_weather: 0x237_0E70,
@@ -2468,6 +2469,7 @@ const HOOKS: &[Hooks] = &[Hooks {
             script_trans_prev: 0xAB4_61E8,
             script_trans_next: 0xAB4_61EC,
             override_type_idx: 0xAB4_6418,
+            catalog: 0xAB4_5E80,
             current: 0xAB4_6190,
             rain_level: 0xAB4_6204,
             wetness: 0xAB4_6220,
@@ -2553,6 +2555,8 @@ pub struct WeatherCalls {
     pub unlock_mutex: usize,
     pub condition_is_active: usize,
     pub get_ms_per_game_min: usize,
+    /// Clock tick period including time-of-day, script scale and the scale bypass.
+    pub effective_ms_per_game_min: usize,
     pub eval_dynamic_at_date: usize,
     pub set_weather_cycle_season: usize,
     pub clear_forced_weather: usize,
@@ -2595,6 +2599,8 @@ pub struct WeatherGlobals {
     pub script_trans_prev: usize,
     pub script_trans_next: usize,
     pub override_type_idx: usize,
+    /// Weather type, sky preset and forecast tables. Read only for the state log.
+    pub catalog: usize,
     /// The weather shown this frame: previous type (u32), next type (u32),
     /// blend between them (f32).
     pub current: usize,

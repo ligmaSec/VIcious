@@ -209,7 +209,7 @@ Game, Render and Submit show each sampled thread's CPU time per rendered frame. 
 | `LARP_CORES` | `fast` | CPU thread placement mode: `fast` (default), `title`, or `free` (unbound). |
 | `LARP_SUBRENDER_WORKERS` | auto (host max, `6`–`8`) | Number of command-list recording worker threads (`5` up to the host maximum of `6`–`8`; `5` leaves the title's default unchanged). |
 | `LARP_WEATHER_FIX` | on | Set `0` to turn off the dynamic weather fixes (stuck or rapidly switching weather after missions). |
-| `LARP_WEATHER_LOG` | `0` | Set `1` to log the weather state at info level: a line whenever it changes (the types shown, forced or frozen weather, timed changes, holds, season, mission, wetness overrides) and a report every 60 s with the game time, what the schedule says, when its current slot ends in game and real minutes, and the rain level and wetness. Also lists what the weather fixes do. Works with `LARP_WEATHER_FIX=0` too. |
+| `LARP_WEATHER_LOG` | `0` | Set `1` to log the weather state at info level: a line whenever it changes (the types shown, forced or frozen weather, timed changes, holds, season, mission, wetness overrides) and a report every 60 s with the game time, what the schedule says, when its current slot ends in game and real minutes, and measured rain and wetness. Forecast names and sky preset hashes come from the loaded weather catalog where available. A gap of 5 s in schedule updates is reported separately from a clock that stays still while updates continue. Also lists what the weather fixes do. Works with `LARP_WEATHER_FIX=0` too. |
 | `LARP_WEATHER_SEASON_SYNC` | `0` | Set `1` to move a save's weather season forward to match story progress. The next save keeps the new season. |
 
 ### Display, GPU, Upscaling & Shaders

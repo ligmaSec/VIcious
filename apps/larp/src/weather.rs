@@ -255,6 +255,12 @@ impl At {
         f()
     }
 
+    unsafe fn effective_ms_per_game_min(&self) -> i32 {
+        let f: extern "system" fn() -> i32 =
+            unsafe { std::mem::transmute(self.f(self.w.calls.effective_ms_per_game_min)) };
+        f()
+    }
+
     unsafe fn eval_dynamic_at_date(&self, dt: *mut DateTime, sd: *mut SeasonDayState, out: *mut WeatherEvalOut) {
         let f: extern "system" fn(*mut DateTime, *mut SeasonDayState, *mut WeatherEvalOut) -> u64 =
             unsafe { std::mem::transmute(self.f(self.w.calls.eval_dynamic_at_date)) };
@@ -1261,19 +1267,92 @@ unsafe fn snapshot(t: &At) -> Snapshot {
     }
 }
 
-/// `#45 (like #8)`: the index, and the generic type the day patterns pair it
-/// with when there is one.
-fn type_name(idx: i64) -> String {
-    if idx < 0 {
-        return "none".into();
-    }
-    let like = SEASON_MAP
-        .get()
-        .and_then(|m| m.b_to_a.get(idx as usize).copied())
-        .filter(|&a| a >= 0 && i64::from(a) != idx);
-    match like {
-        Some(a) => format!("#{idx} (like #{a})"),
-        None => format!("#{idx}"),
+// The paired day-pattern index used for seasonal lookups can describe a
+// different forecast. Read the actual forecast and sky keys only when logging.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Catalog {
+    type_count: u32,
+    sky_count: u32,
+    info_count: u32,
+    _pad: [u8; 8],
+    sky_len: u32,
+    skies: usize,
+    _info_capacity: u32,
+    info_len: u32,
+    infos: usize,
+    _type_capacity: u32,
+    type_len: u32,
+    types: usize,
+}
+
+const _: () = assert!(std::mem::offset_of!(Catalog, types) == 0x38);
+
+/// Lower-case name hashes. These labels describe the forecast, not measured precipitation.
+fn forecast(hash: u32) -> Option<&'static str> {
+    Some(match hash {
+        0x614a_1f91 => "Sunny",
+        0x36a8_3d84 => "Clear",
+        0x30fd_af5c => "Clouds",
+        0x7e85_4040 => "Scattered clouds",
+        0xbb89_8d2d => "Overcast",
+        0x2547_e9ac => "Mist",
+        0xd61b_de01 => "Fog",
+        0xae73_7644 => "Foggy",
+        0x995c_7f44 => "Drizzle",
+        0xe726_79d5 => "Shower",
+        0x54a6_9840 => "Rain",
+        0x7d71_0bf6 => "Heavy rain",
+        0xb677_829f => "Thunder",
+        0x7c1c_4a13 => "Thunderstorm",
+        0x606d_fa69 => "Thunder and lightning",
+        0x6515_d1fa => "Tropical storm",
+        0x320d_0951 => "Hurricane",
+        _ => return None,
+    })
+}
+
+fn in_table(ptr: usize, start: usize, count: u32, stride: usize) -> bool {
+    start != 0 && ptr.checked_sub(start).is_some_and(|offset| {
+        offset % stride == 0 && offset / stride < count as usize
+    })
+}
+
+impl Catalog {
+    /// # Safety
+    /// The loaded title owns these tables for the duration of the update callback.
+    unsafe fn describe(&self, idx: i64) -> String {
+        if idx < 0 {
+            return "none".into();
+        }
+        let mut text = format!("#{idx}");
+        let counts = (self.type_count, self.sky_count, self.info_count);
+        if counts != (168, 25, 26)
+            || counts != (self.type_len, self.sky_len, self.info_len)
+            || idx >= i64::from(self.type_count)
+            || self.types == 0
+        {
+            return text;
+        }
+        // The title builds a 0x38-byte entry with two optional pointers.
+        // Only follow them if they point at a record in the respective table.
+        let entry = self.types + idx as usize * 0x38;
+        let sky = unsafe { get::<usize>(entry + 0x28) };
+        let info = unsafe { get::<usize>(entry + 0x30) };
+        let key = if in_table(info, self.infos, self.info_count, 0x28) {
+            unsafe { get::<u32>(info) }
+        } else {
+            // Base weather types have a name key of their own and no info.
+            unsafe { get::<u32>(entry) }
+        };
+        match forecast(key) {
+            Some(label) => text.push_str(&format!(" {label}")),
+            None => text.push_str(&format!(" key={key:08x}")),
+        }
+        if in_table(sky, self.skies, self.sky_count, 0x170) {
+            text.push_str(&format!(" [sky={:08x}]", unsafe { get::<u32>(sky) }));
+        }
+        text
     }
 }
 
@@ -1336,6 +1415,8 @@ fn changes(a: &Snapshot, b: &Snapshot) -> String {
 /// The state in one line, without the per-frame values.
 unsafe fn state_text(t: &At, s: &Snapshot) -> String {
     let g = &t.w.globals;
+    let catalog = unsafe { get::<Catalog>(t.g(g.catalog)) };
+    let type_name = |idx| unsafe { catalog.describe(idx) };
     let interp = unsafe { get::<WeatherEvalOut>(t.g(g.current)) }.interp;
     let timed = if s.over_type == -1 {
         "none".to_string()
@@ -1408,6 +1489,8 @@ unsafe fn schedule_text(t: &At) -> String {
         if !clock_is_valid(&clk) || !weather_tables_ready(t) {
             return "schedule not loaded".into();
         }
+        let catalog = get::<Catalog>(t.g(g.catalog));
+        let type_name = |idx| catalog.describe(idx);
         let time_off = get::<f32>(t.g(g.time_offset));
         let mut probe = clk;
         t.add_seconds(&mut probe, (time_off * 86_400.0) as i32);
@@ -1428,15 +1511,15 @@ unsafe fn schedule_text(t: &At) -> String {
             left += 1.0;
         }
         let left_game_min = left * 1440.0;
-        let ms_per_min = t.get_ms_per_game_min();
+        let ms_per_min = t.effective_ms_per_game_min();
         let scale = get::<f32>(t.g(g.clock_time_scale));
-        let real = if ms_per_min > 0 && scale > 0.0 {
-            format!(" (about {:.1} min real)", left_game_min * ms_per_min as f32 / 60_000.0 / scale)
+        let real = if ms_per_min > 0 {
+            format!(" (about {:.1} min real)", left_game_min * ms_per_min as f32 / 60_000.0)
         } else {
             String::new()
         };
         format!(
-            "game time {:04}-{:02}-{:02} {:02}:{:02}, {} ms per game minute, clock speed x{scale:.2}; \
+            "game time {:04}-{:02}-{:02} {:02}:{:02}, {} effective ms per game minute, time-of-day scale x{scale:.2}; \
              schedule day {} at {}: {} -> {} at {:.0}%, slot {}-{} blending until {}, slot ends in {:.0} game min{real}",
             clk.year,
             clk.month + 1,
@@ -1470,9 +1553,6 @@ unsafe fn log_state(t: &At) {
         st.last_report = None;
     }
     let snap = unsafe { snapshot(t) };
-    if unsafe { weather_tables_ready(t) } {
-        let _ = unsafe { ensure_season_map(t) };
-    }
     match st.last {
         None => tracing::info!("weather: state at start: {}", unsafe { state_text(t, &snap) }),
         Some(last) if last != snap => {
@@ -1765,6 +1845,49 @@ mod log_text_tests {
         assert!(tick(1, 7).unwrap().contains("clock changed"));
         assert!(tick(1, 97).unwrap().contains("without a callback"));
         assert_eq!(tick(1, 98), None);
+    }
+
+    #[test]
+    fn forecast_and_sky_are_independent_and_missing_tables_are_safe() {
+        let mut types = vec![0usize; 168 * 7];
+        let mut info = vec![0u32; 26 * 10];
+        let mut skies = vec![0u32; 25 * 92];
+        info[10] = 0x36a8_3d84;
+        info[20] = 0xe726_79d5;
+        skies[92] = 0x1234;
+        let mut c = Catalog {
+            type_count: 168,
+            sky_count: 25,
+            info_count: 26,
+            type_len: 168,
+            sky_len: 25,
+            info_len: 26,
+            types: types.as_mut_ptr() as usize,
+            infos: info.as_ptr() as usize,
+            skies: skies.as_ptr() as usize,
+            ..Default::default()
+        };
+        types[5] = c.skies + 0x170;
+        types[6] = c.infos + 0x28;
+        types[12] = types[5];
+        types[13] = c.infos + 0x50;
+        // SAFETY: the three buffers above outlive all reads below.
+        unsafe {
+            assert_eq!(c.describe(0), "#0 Clear [sky=00001234]");
+            assert_eq!(c.describe(1), "#1 Shower [sky=00001234]");
+            assert_eq!(c.describe(-1), "none");
+            assert_eq!(c.describe(168), "#168");
+            types[5] = c.skies + 1;
+            types[6] = c.infos + 26 * 0x28;
+            types[0] = 0x614a_1f91;
+            assert_eq!(c.describe(0), "#0 Sunny");
+            c.type_len = 0;
+            assert_eq!(c.describe(0), "#0");
+            c.type_len = 168;
+            c.type_count = 1;
+            assert_eq!(c.describe(0), "#0");
+            assert_eq!(Catalog::default().describe(0), "#0");
+        }
     }
 
     #[test]
