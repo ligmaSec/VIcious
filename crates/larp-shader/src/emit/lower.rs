@@ -3850,6 +3850,13 @@ impl<'a> Lower<'a> {
             Some(threads) if split_lds && lds_one_thread_on() => lds_one_thread(p, x.st, threads),
             _ => HashSet::new(),
         };
+        // A single-thread chain relies on keeping its first meeting.
+        // Disjoint writes rely on the same property for their own runs.
+        // Use only one proof per block, even where the runs partly overlap.
+        if !lds_one.is_empty() && !lds_left.writes.is_empty() {
+            let single: HashSet<_> = lds_one.iter().map(|&(b, _)| b).collect();
+            lds_left.writes.retain(|(b, _)| !single.contains(b));
+        }
         Lower {
             s,
             x,
@@ -18243,6 +18250,21 @@ mod split_lds_disjoint_tests {
             })
             .expect("lower")
         })
+    }
+
+    #[test]
+    fn disjoint_and_single_lane_writes_do_not_lose_both_meetings() {
+        // Lane 32 writes [0]. Then lane 0 writes [4] and [0]. The middle
+        // write is disjoint and the last two share a lane, but the two
+        // writes to [0] still need ordering across the host wave halves.
+        let mut p = vec![0x7E04_0280, 0x7D84_00A0, 0xBE82_246A]; // v2=0, exec &= v0==32
+        p.extend(ds(0x00d, 0, 0, 2, 0, 0, 0));
+        p.extend([0xBEFE_0402, 0x7D84_0080, 0xBE82_246A]); // restore, exec &= v0==0
+        p.extend(ds(0x00d, 4, 0, 2, 0, 0, 0));
+        p.extend(ds(0x00d, 0, 0, 2, 0, 0, 0));
+        p.push(0xBEFE_0402);
+        let counts = lower_split_cs(&p).lds_meetings;
+        assert!(counts[0] >= 2, "unordered cross-wave writes: {counts:?}");
     }
 
     #[test]
