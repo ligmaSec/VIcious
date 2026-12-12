@@ -22,7 +22,7 @@ const POST_MISSION_GRACE_SEC: f32 = 15.0;
 const POST_SAVE_GRACE_SEC: f32 = 30.0;
 const FREEROAM_TIMEOUT_SEC: f32 = 120.0;
 const RECENT_WINDOW: Duration = Duration::from_secs(600);
-const CLOCK_RUNNING_WINDOW: Duration = Duration::from_secs(5);
+const LOG_GAP: Duration = Duration::from_secs(5);
 const LOG_REPORT_EVERY: Duration = Duration::from_secs(60);
 
 /// Whether the fixes are installed; when only the state log is on, the
@@ -102,9 +102,7 @@ struct WatchdogState {
     prev_active_presets: u32,
     mission_ended_at: Option<Instant>,
     last_save_at: Option<Instant>,
-    last_clock_sec_key: i32,
-    last_clock_adv_at: Option<Instant>,
-    last_tick_at: Option<Instant>,
+    clock_sample: Option<(ClockTick, Instant)>,
     lock_accum_sec: f32,
     tracked_lock_type: i32,
     tracked_frozen: u8,
@@ -118,9 +116,7 @@ impl Default for WatchdogState {
             prev_active_presets: 0,
             mission_ended_at: None,
             last_save_at: None,
-            last_clock_sec_key: -1,
-            last_clock_adv_at: None,
-            last_tick_at: None,
+            clock_sample: None,
             lock_accum_sec: 0.0,
             tracked_lock_type: -2,
             tracked_frozen: 0,
@@ -892,6 +888,7 @@ extern "system" fn hook_weather_clock_load(save_buf: usize) -> u64 {
     let ret = orig(save_buf);
     PENDING_SEASON_SYNC.store(true, Ordering::Release);
     if let Ok(mut wd) = watchdog().lock() {
+        wd.clock_sample = None;
         wd.lock_accum_sec = 0.0;
         wd.mission_ended_at = None;
     }
@@ -998,6 +995,35 @@ unsafe fn clear_stale_hold(t: &At) {
     }
 }
 
+/// The master clock writes whole seconds to DateTime and advances this
+/// millisecond remainder even between those seconds. Pausing preserves it.
+#[derive(Clone, Copy, PartialEq)]
+struct ClockTick {
+    minute: i32,
+    remainder: u32,
+}
+
+impl ClockTick {
+    unsafe fn read(t: &At, clk: &DateTime) -> Self {
+        Self {
+            minute: clk.hour * 60 + clk.minute,
+            remainder: unsafe { get::<u32>(t.g(t.w.globals.clock_remainder)) },
+        }
+    }
+}
+
+/// Credit only observed clock progress. Discard gaps, reverse steps and
+/// clock jumps. The saved cheat-use bit is unrelated to the clock.
+fn advancing_seconds(last: &mut Option<(ClockTick, Instant)>, tick: ClockTick, now: Instant) -> f32 {
+    let Some((prev, at)) = last.replace((tick, now)) else { return 0.0 };
+    let elapsed = now.saturating_duration_since(at);
+    let minutes = (tick.minute - prev.minute).rem_euclid(1440);
+    if minutes > 1 || (minutes == 0 && tick.remainder <= prev.remainder) || elapsed >= Duration::from_secs(1) {
+        return 0.0;
+    }
+    elapsed.as_secs_f32().min(0.25)
+}
+
 /// Fix 6 and Fix 7, after the title's schedule update.
 unsafe fn after_update_dynamic(t: &At) {
     unsafe {
@@ -1016,7 +1042,6 @@ unsafe fn after_update_dynamic(t: &At) {
         let now = Instant::now();
         let on_mission = get::<u8>(t.g(g.on_mission_flag));
         let active_presets = get_active_preset_count(t);
-        let clock_paused = get::<u8>(t.g(g.clock_paused_flag));
         let force_type = get::<i32>(t.g(g.force_type_idx));
         let over_type = get::<i32>(t.g(g.over_type_idx));
         let pers_after = get::<u8>(t.g(g.persist_after_over));
@@ -1036,21 +1061,7 @@ unsafe fn after_update_dynamic(t: &At) {
         let mut sync_target: Option<i32> = None;
 
         if let Ok(mut wd) = watchdog().lock() {
-            let elapsed_sec = wd
-                .last_tick_at
-                .map(|prev| now.saturating_duration_since(prev).as_secs_f32().min(0.25))
-                .unwrap_or(0.0);
-            wd.last_tick_at = Some(now);
-
-            let sec_key = clk.hour * 3600 + clk.minute * 60 + clk.second;
-            if sec_key != wd.last_clock_sec_key {
-                wd.last_clock_sec_key = sec_key;
-                wd.last_clock_adv_at = Some(now);
-            }
-            let clock_running = clock_paused == 0
-                && wd
-                    .last_clock_adv_at
-                    .is_some_and(|t0| now.saturating_duration_since(t0) < CLOCK_RUNNING_WINDOW);
+            let elapsed_sec = advancing_seconds(&mut wd.clock_sample, ClockTick::read(t, &clk), now);
 
             if (wd.prev_on_mission != 0 && on_mission == 0)
                 || (wd.prev_active_presets > 0 && active_presets == 0)
@@ -1107,7 +1118,7 @@ unsafe fn after_update_dynamic(t: &At) {
                 } else {
                     (FREEROAM_TIMEOUT_SEC, "free-roam timeout elapsed")
                 };
-                if clock_running {
+                if elapsed_sec > 0.0 {
                     wd.lock_accum_sec += elapsed_sec;
                     if wd.lock_accum_sec >= target_sec {
                         wd.lock_accum_sec = 0.0;
@@ -1164,7 +1175,51 @@ struct Snapshot {
     wet_b_override_bits: u32,
 }
 
+#[derive(Default)]
+struct ClockLog {
+    last_update: Option<Instant>,
+    last_change: Option<(ClockTick, Instant)>,
+    stalled: bool,
+}
+
+impl ClockLog {
+    fn observe(&mut self, now: Instant, tick: Option<ClockTick>) -> Option<String> {
+        if let Some(prev) = self.last_update.replace(now) {
+            let gap = now.saturating_duration_since(prev);
+            if gap >= LOG_GAP {
+                self.last_change = None;
+                self.stalled = false;
+                return Some(format!("schedule updates resumed after {:.1} s without a callback", gap.as_secs_f32()));
+            }
+        }
+        let Some(tick) = tick else {
+            self.last_change = None;
+            self.stalled = false;
+            return None;
+        };
+        if let Some((prev, at)) = self.last_change {
+            let dur = now.saturating_duration_since(at);
+            if prev == tick {
+                if dur >= LOG_GAP && !self.stalled {
+                    self.stalled = true;
+                    return Some(format!("clock unchanged for {:.1} s during schedule updates", dur.as_secs_f32()));
+                }
+                return None;
+            }
+            if self.stalled {
+                self.stalled = false;
+                self.last_change = Some((tick, now));
+                return Some(format!("clock changed after {:.1} s", dur.as_secs_f32()));
+            }
+        }
+        self.last_change = Some((tick, now));
+        None
+    }
+}
+
+#[derive(Default)]
 struct LogState {
+    clock: ClockLog,
     last: Option<Snapshot>,
     last_report: Option<Instant>,
     /// Change lines in the current second, and those left out because a
@@ -1176,8 +1231,7 @@ struct LogState {
 
 const MAX_CHANGE_LINES_PER_SEC: u32 = 10;
 
-static LOG_STATE: Mutex<LogState> =
-    Mutex::new(LogState { last: None, last_report: None, second_start: None, second_lines: 0, skipped: 0 });
+static LOG_STATE: std::sync::LazyLock<Mutex<LogState>> = std::sync::LazyLock::new(Mutex::default);
 
 unsafe fn snapshot(t: &At) -> Snapshot {
     let g = &t.w.globals;
@@ -1409,6 +1463,12 @@ unsafe fn schedule_text(t: &At) -> String {
 unsafe fn log_state(t: &At) {
     let Ok(mut st) = LOG_STATE.lock() else { return };
     let now = Instant::now();
+    let clock = unsafe { get::<DateTime>(t.g(t.w.globals.clock)) };
+    let tick = clock_is_valid(&clock).then(|| unsafe { ClockTick::read(t, &clock) });
+    if let Some(message) = st.clock.observe(now, tick) {
+        tracing::info!("weather: {message}");
+        st.last_report = None;
+    }
     let snap = unsafe { snapshot(t) };
     if unsafe { weather_tables_ready(t) } {
         let _ = unsafe { ensure_season_map(t) };
@@ -1654,6 +1714,57 @@ mod log_text_tests {
             wet_override_bits: (-0.01f32).to_bits(),
             wet_b_override_bits: (-0.01f32).to_bits(),
         }
+    }
+
+    #[test]
+    fn only_advancing_time_counts_towards_weather_release() {
+        let start = Instant::now();
+        let mut sample = None;
+        let mut tick = |minute, remainder, wall_ms| {
+            let time = ClockTick { minute, remainder };
+            advancing_seconds(&mut sample, time, start + Duration::from_millis(wall_ms))
+        };
+        assert_eq!(tick(1439, 100, 0), 0.0);
+        assert_eq!(tick(1439, 100, 75), 0.0);
+        assert_eq!(tick(1439, 125, 100), 0.025);
+        assert_eq!(tick(0, 0, 500), 0.25);
+        assert_eq!(tick(0, 25, 5_000), 0.0);
+        assert_eq!(tick(0, 125, 5_100), 0.1);
+        assert_eq!(tick(0, 20, 5_200), 0.0);
+        assert_eq!(tick(10, 0, 5_300), 0.0);
+        assert_eq!(tick(8, 0, 5_400), 0.0);
+    }
+
+    #[test]
+    fn slow_game_seconds_still_advance_the_watchdog_each_frame() {
+        let start = Instant::now();
+        for ms_per_sec in [500, 1000] {
+            let mut last = None;
+            let mut total = 0.0;
+            for ms in (0..=ms_per_sec).step_by(25) {
+                let tick = ClockTick { minute: 5, remainder: ms };
+                let now = start + Duration::from_millis(ms as u64);
+                total += advancing_seconds(&mut last, tick, now);
+            }
+            assert!((total - ms_per_sec as f32 / 1000.0).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn debug_distinguishes_stopped_clock_from_missing_updates() {
+        let mut log = ClockLog::default();
+        let start = Instant::now();
+        let mut tick = |remainder, wall| {
+            let clock = ClockTick { minute: 1, remainder };
+            log.observe(start + Duration::from_secs(wall), Some(clock))
+        };
+        assert_eq!(tick(0, 0), None);
+        assert_eq!(tick(0, 3), None);
+        assert!(tick(0, 5).unwrap().contains("clock unchanged"));
+        assert_eq!(tick(0, 6), None);
+        assert!(tick(1, 7).unwrap().contains("clock changed"));
+        assert!(tick(1, 97).unwrap().contains("without a callback"));
+        assert_eq!(tick(1, 98), None);
     }
 
     #[test]
