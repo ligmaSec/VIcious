@@ -1747,6 +1747,49 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
+/// At a size or provider change, the previous targets can still be alive
+/// when the first frame's new targets and scratch buffers are allocated.
+/// Estimate that overlap from the outgoing host allocations. Free space
+/// inside a streaming heap cannot be used to create a render target.
+fn reset_trim_bytes(used: u64, target: u64, textures: u64, alias: u64, kept: u64) -> u64 {
+    used.saturating_add(textures).saturating_add(alias).saturating_sub(target).min(kept)
+}
+
+/// Give up unused cached mip textures before the renderer rebuilds, once
+/// per live switch. The ordinary submission trim runs after allocations can
+/// already have fallen back to system memory. Dropping a cache reference
+/// leaves live handles and submission retirement intact.
+pub(crate) fn prepare_for_reset() {
+    use crate::hostmem::{Place, Pool};
+
+    let Some(f) = crate::cardmem::figures() else { return };
+    let account = crate::hostmem::now();
+    let card = |pool: Pool| account.pools[pool as usize][Place::Card as usize];
+    let frame = crate::frame::current();
+    let (asked, dropped) = {
+        // A busy store can still trim at submission. Do not wait for a
+        // streaming worker in the render thread's reset callback.
+        let Ok(mut guard) = MIPS.try_lock() else { return };
+        let Some(m) = guard.as_mut() else { return };
+        let store = &mut m.store;
+        let asked = reset_trim_bytes(f.used, f.target(), card(Pool::Textures), card(Pool::AliasPool), store.kept_bytes);
+        let mut dropped = 0;
+        while dropped < asked {
+            let Some(bytes) = store.drop_oldest(frame) else { break };
+            dropped += bytes;
+        }
+        (asked, dropped)
+    };
+    if crate::hostmem::vram_log() {
+        // A dropped piece returns its heap to the device only when empty.
+        tracing::info!(
+            frame, asked_mib = asked >> 20, dropped_mib = dropped >> 20,
+            "upscaler reset: unused mip cache references dropped"
+        );
+        crate::hostmem::upscaler_event("after mip cache trim");
+    }
+}
+
 /// The store's look at the card's memory once a submission
 /// (`Host::mips_send`).
 pub(crate) fn submission() {
@@ -2788,6 +2831,22 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_trim_preserves_the_cache_when_the_new_targets_fit() {
+        assert_eq!(reset_trim_bytes(9000, 13504, 1451, 1013, 2223), 0);
+        assert_eq!(reset_trim_bytes(11040, 13504, 1451, 1013, 2223), 0);
+    }
+
+    #[test]
+    fn reset_trim_covers_only_the_shortfall_and_is_bounded_by_unused_textures() {
+        // MiB at a 4K Performance to Balanced reset. The old alias heap
+        // and the title's other textures are accounted separately.
+        assert_eq!(reset_trim_bytes(12667, 13504, 1451, 1013, 2223), 1627);
+        assert_eq!(reset_trim_bytes(12667, 13504, 2464, 0, 2223), 1627);
+        assert_eq!(reset_trim_bytes(12667, 13504, 1451, 1013, 500), 500);
+        assert_eq!(reset_trim_bytes(14659, 13504, 1451, 1013, 0), 0);
+    }
 
     #[test]
     fn trim_rechecks_after_50ms_on_same_frame() {
