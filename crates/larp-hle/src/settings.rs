@@ -688,7 +688,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Fsr3Tuning => larp_gpu::fsr::ask_tuning(value.unwrap_or(0.0) as u32),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
-        Target::ReflectionStability => larp_gpu::set_reflection_stability(value == Some(1.0)),
+        Target::ReflectionStability => larp_gpu::set_reflection_stability(value != Some(0.0)),
         Target::SpeakerGain => larp_loader::haptics::ask_speaker_gain(value.map(|v| v as f32)),
         Target::HdrMode => larp_gpu::hdr::ask_mode(value.map(|v| v as u32)),
         Target::HdrTonemapper | Target::HdrPeak | Target::HdrPaperWhite => {
@@ -864,26 +864,34 @@ fn safe_mode() -> bool {
     std::env::var("LARP_SAFE_MODE").is_ok_and(|v| v.trim() == "1")
 }
 
+// Keep the stock reflection filter available even with no settings file.
+// The restart menu uses this same choice when previewing safe mode.
+fn safe_pick(def: &Setting) -> Pick {
+    match def.target {
+        Target::ReflectionStability => parse(def, "off").expect("reflection stability has an off choice"),
+        _ => None,
+    }
+}
+
 // As in `load`, the last valid entry wins, including an explicit default.
 fn warm_reflection_stability(text: &str, safe: bool) -> bool {
-    if safe {
-        return false;
-    }
-    let file = file::File::parse(text);
     let def = SETTINGS.iter().find(|s| s.target == Target::ReflectionStability).unwrap();
-    let pick = file.entries().filter(|e| e.key == def.key).filter_map(|e| parse(def, e.value)).last().flatten();
-    pick.is_some_and(|i| def.choices[i].value == 1.0)
+    let pick = if safe {
+        safe_pick(def)
+    } else {
+        let file = file::File::parse(text);
+        file.entries().filter(|e| e.key == def.key).filter_map(|e| parse(def, e.value)).last().flatten()
+    };
+    pick.is_none_or(|i| def.choices[i].value != 0.0)
 }
 
 /// Prepare the same shader variant as gameplay without creating settings or
 /// applying unrelated options.
-pub fn warm_shader_settings(path: &Path) {
-    let Ok(text) = std::fs::read_to_string(path) else { return };
+pub fn warm_shader_settings(path: Option<&Path>) {
+    let text = path.and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
     let enabled = warm_reflection_stability(&text, safe_mode());
     larp_gpu::set_reflection_stability(enabled);
-    if enabled {
-        println!("warm           reflection_stability=on from {}", path.display());
-    }
+    println!("warm           reflection_stability={}", if enabled { "on" } else { "off" });
 }
 
 /// Reads the settings file at `path`, writing it with its defaults first
@@ -982,7 +990,9 @@ pub fn load(path: PathBuf) {
         // A DLC entry at `default` stays `None` here, so xstore follows the
         // launcher's allowlist (`options.ini` `licenses`/`owned_durables`)
         // and an `on` chosen from the menu is still written to the file.
-        if !safe {
+        if safe {
+            o.running = safe_pick(o.def);
+        } else {
             o.running = o.wanted;
             o.custom_running = o.custom_wanted.clone();
         }
@@ -1064,7 +1074,7 @@ pub fn load(path: PathBuf) {
         "settings       {}: {}{}",
         path.display(),
         if set.is_empty() {
-            "every option at default (the title's own values)".to_owned()
+            "every option at default".to_owned()
         } else {
             format!(
                 "{} of {} options set: {}",
@@ -1735,8 +1745,13 @@ mod tests {
         let on = "[picture]\nreflection_stability = off\nreflection_stability = ON ; saved\n";
         assert!(warm_reflection_stability(on, false));
         assert!(!warm_reflection_stability(on, true));
-        assert!(!warm_reflection_stability("", false));
-        for (value, enabled) in [("off", false), ("default", false), ("invalid", true)] {
+        assert!(warm_reflection_stability("", false));
+        assert!(!warm_reflection_stability("", true));
+        assert!(warm_reflection_stability("reflection_stability = invalid", false));
+        let off = "reflection_stability = 0\n";
+        assert!(!warm_reflection_stability(&format!("{off}reflection_stability = invalid"), false));
+        assert!(warm_reflection_stability(&format!("{off}reflection_stability = default"), false));
+        for (value, enabled) in [("off", false), ("default", true), ("invalid", true)] {
             let text = format!("{on}reflection_stability = {value}\n");
             assert_eq!(warm_reflection_stability(&text, false), enabled);
         }

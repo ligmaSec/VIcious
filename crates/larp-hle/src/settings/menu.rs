@@ -516,10 +516,7 @@ fn changed(s: &State) -> Vec<Change> {
     out
 }
 
-/// What the launcher's safe mode leaves out, each going to its default:
-/// the launcher's options beyond its defaults in the launcher's order, then
-/// every option of the settings file that is not at default, in the
-/// menu's. The bindings stay in use.
+/// What safe mode changes, in launcher order then menu order. Bindings stay in use.
 fn custom(s: &State) -> Vec<Change> {
     let mut out: Vec<Change> = s
         .launch
@@ -539,14 +536,15 @@ fn custom(s: &State) -> Vec<Change> {
         }
         for o in on_page(s, page) {
             let opt = &s.opts[o];
-            if opt.wanted.is_none() && opt.custom_wanted.is_none() {
+            let safe = super::safe_pick(opt.def);
+            if opt.wanted == safe && opt.custom_wanted.is_none() {
                 continue;
             }
             out.push(Change {
                 group: PAGE_NAMES[page],
                 label: opt.def.label.to_owned(),
                 from: opt.wanted_text(),
-                to: opt.text(None),
+                to: opt.text(safe),
                 waits: false,
             });
         }
@@ -1880,12 +1878,12 @@ mod tests {
         let page = PAGES.iter().position(|p| *p == Some(Page::Picture)).unwrap();
         s.menu.page = page;
         s.menu.cursor[page] = on_page(&s, page).iter().position(|&i| i == o).unwrap();
-        assert_eq!(texts(&s, "reflection_stability"), ["default (off)", "off", "on"]);
+        assert_eq!(texts(&s, "reflection_stability"), ["default (on)", "off", "on"]);
         assert!(wrap(s.opts[o].def.about, usize::from(COLUMNS - 2)).len() <= ABOUT_ROWS);
         act_on(&mut s, CONFIRM);
-        act_on(&mut s, LEFT);
+        act_on(&mut s, RIGHT);
         act_on(&mut s, CONFIRM);
-        assert_eq!(value_text(&s.opts[o]), "on");
+        assert_eq!(value_text(&s.opts[o]), "off");
         assert_eq!(when_badge(s.opts[o].when(s.live)).text, "RESTART");
         assert_eq!(s.opts[o].written(), None);
         let changes = changed(&s);
@@ -1893,7 +1891,7 @@ mod tests {
         assert_eq!(changes[0].group, "Picture");
         assert!(changes[0].waits);
         let saved = std::fs::read_to_string(&s.path).unwrap();
-        assert!(saved.contains("reflection_stability = on"));
+        assert!(saved.contains("reflection_stability = off"));
         change(&mut s, o, None);
         assert!(changed(&s).is_empty());
         assert!(std::fs::read_to_string(&s.path).unwrap().contains("reflection_stability = default"));
@@ -1905,9 +1903,9 @@ mod tests {
         let mut s = fresh("reflection-stability-missing-parent");
         s.path = s.path.join("settings.ini");
         let o = option(&s, "reflection_stability");
-        let on = choice(&s, o, "on");
+        let off = choice(&s, o, "off");
         let before = s.file.text();
-        change(&mut s, o, on);
+        change(&mut s, o, off);
         assert_eq!(s.opts[o].wanted, None);
         assert_eq!(s.file.text(), before);
         assert!(changed(&s).is_empty());
@@ -2041,6 +2039,16 @@ mod tests {
     #[test]
     fn safe_mode_lists_the_launchers_options_then_the_files() {
         let mut s = fresh("restart-safe");
+        let reflection = option(&s, "reflection_stability");
+        let preview = restart_list(&s, Exit::Safe).1;
+        assert_eq!(preview.len(), 1);
+        assert_eq!(preview[0].label, s.opts[reflection].def.label);
+        assert_eq!((preview[0].from.as_str(), preview[0].to.as_str()), ("default (on)", "off"));
+        s.launch.safe = true;
+        let back = restart_list(&s, Exit::Keep).1;
+        assert_eq!((back[0].from.as_str(), back[0].to.as_str()), ("off", "default (on)"));
+        s.launch.safe = false;
+        s.opts[reflection].wanted = choice(&s, reflection, "off");
         assert!(restart_list(&s, Exit::Safe).1.is_empty());
         s.launch.launcher = super::super::launcher_options("gamescope=1\tVKD3D_CONFIG=dxr11\tbroken\t");
         let untested = s.opts.iter().position(|o| o.def.page == Page::Untested).unwrap();

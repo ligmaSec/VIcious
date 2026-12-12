@@ -48,9 +48,7 @@ pub fn run(from_game: bool, jobs: NonZeroUsize, limit: Option<NonZeroUsize>) -> 
     use larp_hle::modules::d3d12x;
     ensure!(jobs.get() <= 16, "use at most 16 jobs");
     let cfg = larp_core::Config::load()?;
-    if let Some(path) = settings_file(&cfg) {
-        larp_hle::settings::warm_shader_settings(&path);
-    }
+    larp_hle::settings::warm_shader_settings(settings_file(&cfg).as_deref());
     let mut seeds = Vec::new();
     if from_game {
         let game = cfg.game_dir.as_ref().context("set LARP_GAME_DIR to the local game folder")?;

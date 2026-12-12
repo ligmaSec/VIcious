@@ -126,7 +126,7 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
-            Target::ReflectionStability => Some("off"),
+            Target::ReflectionStability => Some("on"),
             Target::SpeakerGain => Some("10 dB"),
             Target::HdrMode => Some("auto"),
             Target::HdrTonemapper => Some("title"),
@@ -1212,10 +1212,10 @@ mod tests {
     }
 
     #[test]
-    fn reflection_stability_is_opt_in_for_every_vendor_at_startup() {
+    fn reflection_stability_defaults_on_for_every_vendor_at_startup() {
         let s = setting("reflection_stability");
         assert_eq!(s.target, Target::ReflectionStability);
-        assert_eq!(s.target.layer_default(), Some("off"));
+        assert_eq!(s.target.layer_default(), Some("on"));
         assert!(!s.target.in_block());
         assert!(matches!(s.when, When::Start(_)));
         assert_eq!(s.page, Page::Picture);
