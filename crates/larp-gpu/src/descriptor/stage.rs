@@ -2303,10 +2303,17 @@ pub(crate) mod ways {
     /// A thread's counts go to the totals after this many.
     pub(crate) const TOGETHER: u32 = 256;
 
+    #[inline(always)]
     pub(crate) fn add(way: Way) {
         if !(cfg!(feature = "diagnostics") || crate::cardzones::times()) {
             return;
         }
+        add_local(way);
+    }
+
+    #[cfg_attr(not(feature = "diagnostics"), cold)]
+    #[inline(never)]
+    fn add_local(way: Way) {
         LOCAL.with(|l| {
             let c = &l.counts[way as usize];
             c.set(c.get() + 1);

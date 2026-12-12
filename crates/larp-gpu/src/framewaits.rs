@@ -93,10 +93,17 @@ fn now() -> u64 {
 }
 
 /// `what` happens now.
+#[inline(always)]
 pub(crate) fn happened(what: Then) {
     if !crate::cardzones::times() {
         return;
     }
+    happened_slow(what);
+}
+
+#[cold]
+#[inline(never)]
+fn happened_slow(what: Then) {
     let ms = now().saturating_sub(PRESENT_AT.load(Relaxed)) / 1_000_000;
     AFTER_PRESENT[what as usize][(ms as usize).min(SLICES - 1)].fetch_add(1, Relaxed);
 }
@@ -126,13 +133,23 @@ pub(crate) struct Timed(Option<(Call, Instant)>);
 
 /// The title made the call `what` on this thread: timed until what this
 /// returns is dropped.
+#[inline(always)]
 pub(crate) fn call(what: Call) -> Timed {
-    if (!crate::cardzones::times() && !crate::hitch::enabled()) || INSIDE.replace(true) {
+    if !crate::cardzones::times() && !crate::hitch::enabled() {
+        return Timed(None);
+    }
+    call_slow(what)
+}
+
+#[cold]
+#[inline(never)]
+fn call_slow(what: Call) -> Timed {
+    if INSIDE.replace(true) {
         return Timed(None);
     }
     match what {
         Call::Present => PRESENT_AT.store(now(), Relaxed),
-        Call::Execute => happened(Then::Execute),
+        Call::Execute => happened_slow(Then::Execute),
         _ => {}
     }
     let since = Instant::now();
@@ -143,32 +160,46 @@ pub(crate) fn call(what: Call) -> Timed {
 }
 
 impl Drop for Timed {
+    #[inline(always)]
     fn drop(&mut self) {
         let Some((what, since)) = self.0 else { return };
-        INSIDE.set(false);
-        let us = since.elapsed().as_micros() as u64;
-        if matches!(what, Call::Present) {
-            PRESENT_ENTRY.set(None);
-        }
-        if crate::hitch::enabled() {
-            crate::hitch::call(what, us);
-        }
-        if !crate::cardzones::times() {
-            return;
-        }
-        let sum = &IN[what as usize];
-        sum[0].fetch_add(1, Relaxed);
-        sum[1].fetch_add(us, Relaxed);
-        sum[2].fetch_max(us, Relaxed);
+        drop_timed(what, since);
     }
 }
 
+#[cold]
+#[inline(never)]
+fn drop_timed(what: Call, since: Instant) {
+    INSIDE.set(false);
+    let us = since.elapsed().as_micros() as u64;
+    if matches!(what, Call::Present) {
+        PRESENT_ENTRY.set(None);
+    }
+    if crate::hitch::enabled() {
+        crate::hitch::call(what, us);
+    }
+    if !crate::cardzones::times() {
+        return;
+    }
+    let sum = &IN[what as usize];
+    sum[0].fetch_add(1, Relaxed);
+    sum[1].fetch_add(us, Relaxed);
+    sum[2].fetch_max(us, Relaxed);
+}
+
 /// A wait for a frame event slept `us` microseconds.
+#[inline(always)]
 pub(crate) fn slept(us: u64) {
     if us > 0 && crate::cardzones::times() {
-        SLEPT[0].fetch_add(1, Relaxed);
-        SLEPT[1].fetch_add(us, Relaxed);
+        slept_slow(us);
     }
+}
+
+#[cold]
+#[inline(never)]
+fn slept_slow(us: u64) {
+    SLEPT[0].fetch_add(1, Relaxed);
+    SLEPT[1].fetch_add(us, Relaxed);
 }
 
 /// The title's signals of fences that have not reached their value, and
@@ -188,10 +219,17 @@ static FENCES: Mutex<Fences> = Mutex::new(Fences { pending: Vec::new(), sums: Ve
 const PENDING_MOST: usize = 4096;
 
 /// The title called a queue's `Signal` of `fence` to `value`.
+#[inline(always)]
 pub(crate) fn signalled(fence: usize, value: u64) {
     if !crate::cardzones::times() {
         return;
     }
+    signalled_slow(fence, value);
+}
+
+#[cold]
+#[inline(never)]
+fn signalled_slow(fence: usize, value: u64) {
     let mut fences = FENCES.lock().unwrap_or_else(|e| e.into_inner());
     if fences.pending.len() >= PENDING_MOST {
         fences.pending.clear();
@@ -201,10 +239,17 @@ pub(crate) fn signalled(fence: usize, value: u64) {
 
 /// `fence` has taken `value`: the title's signals of it up to there have
 /// what they asked for.
+#[inline(always)]
 pub(crate) fn reached(fence: usize, value: u64) {
     if !crate::cardzones::times() {
         return;
     }
+    reached_slow(fence, value);
+}
+
+#[cold]
+#[inline(never)]
+fn reached_slow(fence: usize, value: u64) {
     let mut fences = FENCES.lock().unwrap_or_else(|e| e.into_inner());
     let Fences { pending, sums } = &mut *fences;
     pending.retain(|&(f, v, since)| {

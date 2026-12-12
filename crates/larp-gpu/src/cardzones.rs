@@ -104,9 +104,26 @@ pub(crate) const START: &str = "list start, before a draw or dispatch";
 
 /// Whether the card's time is summed by what ran (`LARP_CARD_TIMES`
 /// set and not 0).
+#[inline(always)]
 pub(crate) fn times() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
+    // 0 = unset, 1 = off, 2 = on.
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_times(&ON),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn init_times(on: &AtomicU8) -> bool {
+    static ONCE: OnceLock<bool> = OnceLock::new();
+    let enabled = *ONCE.get_or_init(|| {
+        std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0")
+    });
+    on.store(if enabled { 2 } else { 1 }, Ordering::Relaxed);
+    enabled
 }
 
 /// Whether lists take timestamps at all in this run.
@@ -208,10 +225,17 @@ impl OnList {
     }
 
     /// For a list taken into use again.
+    #[inline(always)]
     pub(crate) fn reset(&self) {
         if !on() {
             return;
         }
+        self.reset_slow();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reset_slow(&self) {
         self.key.store(0, Ordering::Relaxed);
         let mut m = self.marks();
         m.marks.clear();
@@ -277,6 +301,8 @@ pub(crate) fn own(list: &HostList, name: &'static str) {
 }
 
 /// A mark of `zones`, the marks of `list`, open.
+#[cold]
+#[inline(never)]
 fn marked(
     list: &ID3D12GraphicsCommandList,
     zones: &OnList,
@@ -310,6 +336,7 @@ fn marked(
 
 /// At the close of `list`, behind everything recorded into it: the last
 /// timestamp, and all of them into the list's buffer.
+#[inline(always)]
 pub(crate) fn close(list: &HostList) {
     if !on() {
         return;
@@ -318,6 +345,8 @@ pub(crate) fn close(list: &HostList) {
 }
 
 /// [`close`] of `list`, whose marks are `zones`.
+#[cold]
+#[inline(never)]
 fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
     let mut m = zones.marks();
     let count = m.marks.len() as u32;
@@ -391,8 +420,18 @@ static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 /// right before it): its first timestamp, under `name`. `ahead`: the list
 /// goes to the graphics queue at once, ahead of the submission's lists;
 /// else it runs among them. [`layer_close`] takes its last.
+#[inline(always)]
 pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
-    if !on() || !(times() || larp_tracy::connected()) {
+    if !on() {
+        return;
+    }
+    layer_slow(list, ahead, name);
+}
+
+#[cold]
+#[inline(never)]
+fn layer_slow(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
+    if !(times() || larp_tracy::connected()) {
         return;
     }
     let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
@@ -408,7 +447,7 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
             Layer { list: 0, zones, queue: 0, ahead: false, at: None, sent: Sending::default() }
         }
     };
-    layer.zones.reset();
+    layer.zones.reset_slow();
     (layer.list, layer.queue, layer.ahead, layer.at) = (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, None);
     layer.sent = Sending::default();
     marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name));
@@ -417,10 +456,17 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
 
 /// Before `list`, a list of the layer's own that [`layer`] began, is
 /// closed: [`close`] for it.
+#[inline(always)]
 pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
     if !on() {
         return;
     }
+    layer_close_slow(list);
+}
+
+#[cold]
+#[inline(never)]
+fn layer_close_slow(list: &ID3D12GraphicsCommandList) {
     let at = list.as_raw() as usize;
     LAYERS.with(|layers| {
         if let Some(layer) = layers.borrow_mut().iter_mut().rev().find(|x| x.list == at && x.zones.marks().closed == 0) {
@@ -450,10 +496,17 @@ static WAITS: [AtomicU8; 2] = [const { AtomicU8::new(0) }; 2];
 
 /// Host queue `queue` was told to make the wait `what` (a `WAIT_`): the
 /// next submission sent to it stands behind it. With the sums on only.
+#[inline(always)]
 pub(crate) fn behind(queue: usize, what: u8) {
     if times() {
-        WAITS[queue].fetch_or(what, Ordering::Relaxed);
+        behind_slow(queue, what);
     }
+}
+
+#[cold]
+#[inline(never)]
+fn behind_slow(queue: usize, what: u8) {
+    WAITS[queue].fetch_or(what, Ordering::Relaxed);
 }
 
 /// What a submission stood behind, for the report: the waits `behind`
@@ -500,10 +553,17 @@ thread_local! {
 /// Before lists of the submission this thread prepares go to host queue
 /// `queue`: noted at the first of them, for the time between lists
 /// ([`between`]). With the sums on only.
+#[inline(always)]
 pub(crate) fn sending(host: &crate::host::Host, queue: usize) {
     if !times() {
         return;
     }
+    sending_slow(host, queue);
+}
+
+#[cold]
+#[inline(never)]
+fn sending_slow(host: &crate::host::Host, queue: usize) {
     if SENT.get().submission == 0 {
         SENT.set(Sending::now(host, queue));
     } else {
@@ -515,17 +575,28 @@ pub(crate) fn sending(host: &crate::host::Host, queue: usize) {
 
 /// What [`sending`] noted for the submission this thread prepared, for its
 /// flight, which lands its lists with it ([`landed`]).
+#[inline(always)]
 pub(crate) fn sent_at() -> Sending {
+    if !times() {
+        return Sending::default();
+    }
     SENT.take()
 }
 
 /// In a submission's preparing on host queue `queue`, once the lists of
 /// the layer's own that run before its title list of place `run` (in the
 /// order they run) are recorded: those not placed yet are placed there.
+#[inline(always)]
 pub(crate) fn layers_before(run: usize, queue: usize) {
     if !on() {
         return;
     }
+    layers_before_slow(run, queue);
+}
+
+#[cold]
+#[inline(never)]
+fn layers_before_slow(run: usize, queue: usize) {
     LAYERS.with(|layers| {
         for layer in layers.borrow_mut().iter_mut().filter(|x| !x.ahead && x.at.is_none()) {
             (layer.at, layer.queue) = (Some(run), queue);
@@ -538,11 +609,18 @@ pub(crate) fn layers_before(run: usize, queue: usize) {
 /// placed yet behind every title list, in the order the queues run them
 /// (the sends ahead first). For its flight, which lands them
 /// ([`layers_landed`]).
+#[inline(always)]
 pub(crate) fn layers_sent(runs: usize, queue: usize) -> Vec<Layer> {
     if !on() {
         return Vec::new();
     }
-    layers_before(runs, queue);
+    layers_sent_slow(runs, queue)
+}
+
+#[cold]
+#[inline(never)]
+fn layers_sent_slow(runs: usize, queue: usize) -> Vec<Layer> {
+    layers_before_slow(runs, queue);
     let mut layers = LAYERS.with(|l| std::mem::take(&mut *l.borrow_mut()));
     layers.sort_by_key(|l| (l.at.unwrap_or(0), !l.ahead));
     layers
@@ -551,10 +629,17 @@ pub(crate) fn layers_sent(runs: usize, queue: usize) -> Vec<Layer> {
 /// At the end of a submission waited for at once, once it has run: the
 /// lists of the layer's own it recorded are not read, as its title lists
 /// are not.
+#[inline(always)]
 pub(crate) fn layers_unread() {
     if !on() {
         return;
     }
+    layers_unread_slow();
+}
+
+#[cold]
+#[inline(never)]
+fn layers_unread_slow() {
     SENT.take();
     let layers = LAYERS.with(|l| std::mem::take(&mut *l.borrow_mut()));
     SPARE.lock().unwrap_or_else(|e| e.into_inner()).extend(layers);
@@ -564,10 +649,17 @@ pub(crate) fn layers_unread() {
 /// they ran (`usize::MAX`: behind the last): its lists of the layer's own
 /// that ran before it ([`layers_sent`]), each as [`landed`] lands a list.
 /// `sent`: the flight's [`sent_at`].
+#[inline(always)]
 pub(crate) fn layers_landed(layers: &mut Vec<Layer>, run: usize, sent: Sending) {
     if layers.is_empty() {
         return;
     }
+    layers_landed_slow(layers, run, sent);
+}
+
+#[cold]
+#[inline(never)]
+fn layers_landed_slow(layers: &mut Vec<Layer>, run: usize, sent: Sending) {
     let n = layers.iter().take_while(|l| l.at.unwrap_or(0) <= run).count();
     let done: Vec<Layer> = layers.drain(..n).collect();
     for layer in &done {
@@ -613,6 +705,7 @@ fn row(queue: usize) -> Option<&'static larp_tracy::CardRow> {
 /// After the card ran `list` on host queue `queue`, lists in the order it
 /// ran them: the list's zones, to the profiler. `sent`: how the list's
 /// submission was sent ([`sent_at`]).
+#[inline(always)]
 pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending) {
     if !on() {
         return;
@@ -621,6 +714,8 @@ pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending) {
 }
 
 /// [`landed`] for a list whose marks are `zones`.
+#[cold]
+#[inline(never)]
 fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     let m = zones.marks();
     let Some(stamps) = m.stamps.as_ref().filter(|_| m.closed == m.marks.len() + 1) else {
