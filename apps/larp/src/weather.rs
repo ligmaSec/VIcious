@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 use larp_game::hooks::{Function, Weather};
 
+mod sky;
+
 const MAX_WEATHER_TYPES: usize = 256;
 const MAX_SUBSEASONS: usize = 8;
 
@@ -892,6 +894,7 @@ extern "system" fn hook_weather_clock_load(save_buf: usize) -> u64 {
     let orig: extern "system" fn(usize) -> u64 =
         unsafe { std::mem::transmute(original(&ORIG_WEATHER_CLOCK_LOAD, at().w.weather_clock_load)) };
     let ret = orig(save_buf);
+    sky::reset();
     PENDING_SEASON_SYNC.store(true, Ordering::Release);
     if let Ok(mut wd) = watchdog().lock() {
         wd.clock_sample = None;
@@ -1042,6 +1045,10 @@ unsafe fn after_update_dynamic(t: &At) {
             return;
         }
 
+        if sky::enabled() {
+            sky::step(t);
+        }
+
         // Prime the runtime `DayPattern` map once tables are populated.
         let _ = ensure_season_map(t);
 
@@ -1179,6 +1186,15 @@ struct Snapshot {
     presets: u32,
     wet_override_bits: u32,
     wet_b_override_bits: u32,
+}
+
+impl Snapshot {
+    fn free_roam(&self) -> bool {
+        self.on_mission == 0 && self.presets == 0 && self.force == -1 && self.frozen == 0
+            && self.override_type == -1 && self.script_prev == -1 && self.script_next == -1
+            && self.over_type == -1 && self.release_pending == 0 && self.hold <= 0
+            && f32::from_bits(self.wet_override_bits) < 0.0 && f32::from_bits(self.wet_b_override_bits) < 0.0
+    }
 }
 
 #[derive(Default)]
@@ -1794,6 +1810,23 @@ mod log_text_tests {
             wet_override_bits: (-0.01f32).to_bits(),
             wet_b_override_bits: (-0.01f32).to_bits(),
         }
+    }
+
+    #[test]
+    fn skip_occupied_or_controlled_weather() {
+        let mut s = snap();
+        assert!(sky::inactive(&s));
+        s.next = 61;
+        assert!(!sky::inactive(&s));
+        s.next = 8;
+        s.prev = 60;
+        assert!(!sky::inactive(&s));
+        s.prev = 1;
+        s.on_mission = 1;
+        assert!(!sky::inactive(&s));
+        s.on_mission = 0;
+        s.force = 2;
+        assert!(!sky::inactive(&s));
     }
 
     #[test]
