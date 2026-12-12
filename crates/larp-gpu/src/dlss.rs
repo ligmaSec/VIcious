@@ -106,7 +106,7 @@ const GRID: i32 = 16;
 fn ready(upscaler: u32) -> bool {
     match upscaler {
         DLSS => NGX.get().is_some() && MISSING[DLSS as usize - 1].get().is_none(),
-        FSR => crate::fsr::ready(),
+        FSR => crate::fsr::ready() && MISSING[FSR as usize - 1].get().is_none(),
         // Until a context of its own is refused ([`create_context`]).
         XESS => crate::xess::ready() && MISSING[XESS as usize - 1].get().is_none(),
         _ => true,
@@ -976,7 +976,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         return FFX_UNKNOWN_DESCTYPE;
     }
     let mut upscaler = match upscaler_of(taken()) {
-        OWN => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(DLSS),
+        OWN => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
         u => u,
     };
     let flags: u32 = read(desc, 0x10);

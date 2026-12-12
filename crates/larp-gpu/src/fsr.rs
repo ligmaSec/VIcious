@@ -464,6 +464,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     let title = unsafe { desc.cast::<CreateUpscale>().read_unaligned() };
     let refused = |why: &str, result: u32| {
         REFUSED.fetch_add(1, Relaxed);
+        crate::dlss::missing(crate::dlss::FSR, why);
         tracing::error!(
             result,
             "FSR: the title's upscaler context was not made: {why}; its dispatches record nothing and the output keeps \
@@ -531,6 +532,10 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
                 unsafe { (api.destroy)(&mut context, std::ptr::null()) };
             }
             (result, context) = make(None);
+        }
+        if result != ffx::OK && !context.is_null() {
+            // SAFETY: release a partial context while still inside the creation guard.
+            unsafe { (api.destroy)(&mut context, std::ptr::null()) };
         }
         (result, context, pin)
     };
