@@ -533,6 +533,8 @@ pub(crate) fn lock_closing(object: &Object) -> bool {
 pub(crate) enum Closed {
     /// They went up to its copy.
     Sent,
+    /// Bytes were identical to the copy (or upload memory unavailable): skipped.
+    Skipped,
     /// No copy yet: its first use reads title memory.
     BeforeUse,
 }
@@ -540,7 +542,7 @@ pub(crate) enum Closed {
 /// A close of a write lock on `object` was handled.
 pub(crate) fn closed(object: &Object, how: Closed) {
     match how {
-        Closed::Sent => {}
+        Closed::Sent | Closed::Skipped => {}
         Closed::BeforeUse => {
             add(CLOSES_BEFORE_USE, 1);
             #[cfg(feature = "diagnostics")]
@@ -549,6 +551,14 @@ pub(crate) fn closed(object: &Object, how: Closed) {
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = object;
+}
+
+/// Diagnostics: `object`'s bytes matched what its copy already held, so the
+/// close upload was skipped (`crate::sameup`); keep the sweep check's event
+/// generation synchronized without incrementing upload counters.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn unchanged(object: &Object, bytes: &[u8]) {
+    check::sent(object, bytes);
 }
 
 /// Why an object's bytes went up.

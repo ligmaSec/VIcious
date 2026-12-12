@@ -2725,6 +2725,9 @@ fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
     if !gpu.is_multiple_of(256) {
         return refuse(C_SCRATCH_UNALIGNED);
     }
+    // Acceleration-structure builds write scratch directly without `gpu_writes`:
+    // permanently disable same-bytes upload skipping for this copy.
+    copy.disable_same_upload();
     COPIES.with(|c| c.borrow_mut().push((copy, at, range)));
     Some((gpu, range))
 }

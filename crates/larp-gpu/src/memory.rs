@@ -885,6 +885,9 @@ pub(crate) fn ready(
                 Some(Slot::Live(c)) => {
                     let (_, len) = c.span();
                     let at = c.section.map_or(0, |s| s.0);
+                    // Exposed as a writable raw UAV through the by-address directory:
+                    // any storing shader can mutate it independently of copyback/class rules.
+                    c.shadow.disable_same_upload();
                     heap.raw_uav_at(run.base + 1 + n as u32, &c.shadow.buffer, at, len);
                     run.shown[n] = id;
                 }
@@ -944,6 +947,9 @@ pub(crate) fn ready(
         for c in m.copies.iter().flatten().filter_map(Slot::as_live) {
             if !list.first_use(key(each, c.id)) {
                 continue;
+            }
+            if each == 3 {
+                c.shadow.disable_same_upload();
             }
             let (start, len) = c.span();
             if c.used.get() + IDLE_FRAMES <= now {

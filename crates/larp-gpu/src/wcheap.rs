@@ -551,8 +551,11 @@ pub(crate) struct Buf {
     pub(crate) write_locks: u64,
     /// The GPU's from its creation ([`taking`]).
     pub(crate) taken: bool,
-    /// Of a taken buffer: write locks closed, each sending it up whole.
+    /// Of a taken buffer: write locks closed that actually queued an upload.
     pub(crate) lock_uploads: u64,
+    /// Of a taken buffer: all write locks closed (diagnostic event generation).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) write_closes: u64,
     /// Made inside `gbuf_ring_fill`: a ring member.
     pub(crate) ring: bool,
     #[cfg(feature = "diagnostics")]
@@ -792,7 +795,13 @@ pub fn unlocking(lock: Lock) {
         if registry_on()
             && let Some(b) = registry().get_mut(&resource.memory)
         {
-            b.lock_uploads += 1;
+            #[cfg(feature = "diagnostics")]
+            {
+                b.write_closes += 1;
+            }
+            if matches!(now, Some(crate::shadow::TakenWritten::Uploaded)) {
+                b.lock_uploads += 1;
+            }
         }
         // The member's bytes as the close leaves them (diagnostics).
         #[cfg(feature = "diagnostics")]
@@ -871,6 +880,8 @@ pub fn created(resource: Resource, initial_data: bool) {
                 write_locks: 0,
                 taken,
                 lock_uploads: 0,
+                #[cfg(feature = "diagnostics")]
+                write_closes: 0,
                 ring,
                 #[cfg(feature = "diagnostics")]
                 chain: crate::writers::title_chain(),
@@ -1420,6 +1431,26 @@ fn report_taken(frames: f64, w: &[u64; counts::N]) {
         registry().values().filter(|b| b.taken && b.ring).count(),
     );
     check::report(frames);
+    {
+        static LAST_SAME: Mutex<[u64; 4]> = Mutex::new([0; 4]);
+        let now: [u64; 4] = std::array::from_fn(|i| crate::sameup::SKIPPED[i].load(Relaxed));
+        let d: [u64; 4] = {
+            let mut last = LAST_SAME.lock().unwrap_or_else(|e| e.into_inner());
+            let delta = std::array::from_fn(|i| now[i] - last[i]);
+            *last = now;
+            delta
+        };
+        if d[0] != 0 || d[2] != 0 {
+            tracing::debug!(
+                "  owned uploads deduplicated per frame (LARP_SKIP_SAME_UPLOADS): skipped {:.1} ({:.2} MB) of {:.1} \
+                 hashed ({:.2} MB)",
+                d[0] as f64 / frames,
+                d[1] as f64 / 1e6 / frames,
+                d[2] as f64 / frames,
+                d[3] as f64 / 1e6 / frames,
+            );
+        }
+    }
     // The live taken buffers sent up most at write locks' close.
     let mut top: Vec<(usize, usize, u16, u64, String)> = registry()
         .iter()
@@ -1482,7 +1513,7 @@ pub(crate) mod check {
     /// hashed now.
     pub(super) fn now(memory: usize) {
         let Some((len, events)) =
-            registry().get(&memory).filter(|b| b.taken && b.ring).map(|b| (b.len, b.write_locks + b.lock_uploads))
+            registry().get(&memory).filter(|b| b.taken && b.ring).map(|b| (b.len, b.write_locks + b.write_closes))
         else {
             return;
         };
@@ -1513,7 +1544,7 @@ pub(crate) mod check {
             }
             let sum = read(memory, len);
             CHECKS.fetch_add(1, Relaxed);
-            let same = registry().get(&memory).is_some_and(|b| b.write_locks + b.lock_uploads == events);
+            let same = registry().get(&memory).is_some_and(|b| b.write_locks + b.write_closes == events);
             if !same || locked(memory, len) {
                 continue;
             }

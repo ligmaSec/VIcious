@@ -110,6 +110,7 @@ mod shader_cache_gc;
 pub mod shader_replace;
 pub mod sharpen;
 mod memory;
+mod sameup;
 mod shadow;
 mod safecopy;
 mod staging;

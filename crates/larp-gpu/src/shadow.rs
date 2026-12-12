@@ -144,6 +144,9 @@ pub(crate) struct Shadow {
     /// write-combined heap's buffers), and at which generation
     /// (`crate::finals`).
     held: crate::finals::Held,
+    /// Digest of the last bytes uploaded to this copy, for skipping identical
+    /// write-lock close uploads (`crate::sameup`).
+    same: crate::sameup::Same,
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -1991,6 +1994,7 @@ impl Shadow {
             uploaded: None,
             readback: None,
             held: Default::default(),
+            same: Default::default(),
         }
     }
 
@@ -2036,6 +2040,7 @@ impl Shadow {
             }
             buffer
         });
+        let shared = pooled.is_some();
         let buffer = match pooled {
             Some(buffer) => buffer,
             None => host()?.owned_title_buffer(size, None)?,
@@ -2044,6 +2049,10 @@ impl Shadow {
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        if shared {
+            // Alias-pool memory is shared with other resources: never skip uploads.
+            shadow.same.never();
+        }
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
@@ -2231,6 +2240,13 @@ impl Shadow {
         (from - start, (address + len).clamp(from, end) - start)
     }
 
+    /// Permanently disables same-bytes upload skipping (`crate::sameup`) for
+    /// this copy when GPU work writes it outside [`Shadow::gpu_writes`] (e.g.,
+    /// acceleration-structure scratch or writable raw-address directory views).
+    pub(crate) fn disable_same_upload(&self) {
+        self.same.gpu_wrote();
+    }
+
     /// Shaders of `list` may write `[address, address + len)` of the copy
     /// (unordered access): after the list's submission has run, the range
     /// is copied back into title memory, where the title reads it; until
@@ -2243,6 +2259,8 @@ impl Shadow {
     #[track_caller]
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let _zone = larp_tracy::zone_fine!("mirror: shader writes declared");
+        // The copy no longer holds the last upload (`crate::sameup`).
+        self.same.gpu_wrote();
         // The fed heap: what shaders write stays in its card buffer, and
         // nothing comes back (the title's CPU reads none of it). The list
         // holds it, as any copy it uses.
@@ -3726,19 +3744,32 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
     };
     match shadow {
         Some(shadow) => {
-            owned_upload(&shadow, Upload::Written);
-            crate::bufobj::Closed::Sent
+            if owned_upload(&shadow, Upload::Written) {
+                crate::bufobj::Closed::Sent
+            } else {
+                crate::bufobj::Closed::Skipped
+            }
         }
         None => crate::bufobj::Closed::BeforeUse,
     }
 }
 
+/// Outcome of handling a write-lock close on a registered taken buffer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TakenWritten {
+    /// Bytes were queued for upload to the existing copy now.
+    Uploaded,
+    /// Bytes matched the copy already (or upload memory was unavailable).
+    Skipped,
+    /// No copy exists yet; marked so the first copy uploads title memory.
+    Deferred,
+}
+
 /// The taken buffer at `start` (`crate::wcheap`) closed a write lock: the
 /// whole buffer goes up from title memory to its copy, ordered before the
 /// next submission ([`owned_sends`]), or when the copy is made if it is not
-/// yet. Some(true) if it went up now, Some(false) if it waits for the copy,
-/// None if no taken buffer is registered there.
-pub(crate) fn taken_written(start: u64) -> Option<bool> {
+/// yet. `None` if no taken buffer is registered there.
+pub(crate) fn taken_written(start: u64) -> Option<TakenWritten> {
     // Its copy made, as at most closes: found with the table left as it is.
     let made = buffers()
         .range((start, 0)..=(start, usize::MAX))
@@ -3746,8 +3777,11 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
         .find(|e| e.taken)
         .and_then(|e| e.shadow.clone().filter(|s| s.taken));
     if let Some(shadow) = made {
-        owned_upload(&shadow, Upload::Written);
-        return Some(true);
+        return Some(if owned_upload(&shadow, Upload::Written) {
+            TakenWritten::Uploaded
+        } else {
+            TakenWritten::Skipped
+        });
     }
     let shadow = {
         let mut map = buffers_mut();
@@ -3756,12 +3790,15 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
             Some(shadow) if shadow.taken => shadow.clone(),
             _ => {
                 entry.upload = true;
-                return Some(false);
+                return Some(TakenWritten::Deferred);
             }
         }
     };
-    owned_upload(&shadow, Upload::Written);
-    Some(true)
+    Some(if owned_upload(&shadow, Upload::Written) {
+        TakenWritten::Uploaded
+    } else {
+        TakenWritten::Skipped
+    })
 }
 
 /// The readback object at `start` (`crate::copyback`) holds a CPU write
@@ -3909,6 +3946,48 @@ fn first_sends(
     Ok((sends, piece))
 }
 
+/// Whether `shadow`'s upload for `why` is hashed (`crate::sameup`): on, a
+/// buffer object's or taken buffer's copy (not a window, fed heap, pieces
+/// buffer, readback object, readback upload, or a copy already written by the
+/// GPU / alias pool).
+fn hashed(shadow: &Shadow, why: Upload) -> bool {
+    crate::sameup::on()
+        && shadow.owned
+        && !shadow.window
+        && !shadow.fed
+        && !shadow.pieces
+        && shadow.readback.is_none()
+        && !matches!(why, Upload::Readback)
+        && !shadow.same.disabled()
+}
+
+/// Reads title memory under `shadow` into a pooled buffer (zeros where
+/// unreadable) and computes its 128-bit BLAKE3 digest (`crate::sameup`).
+/// Read beside so write-combined upload memory is never read back.
+fn read_hashed(shadow: &Shadow) -> (Vec<u8>, crate::sameup::Hash) {
+    let mut bytes = pooled(shadow.len as usize);
+    bytes.resize(shadow.len as usize, 0);
+    if !crate::host::read_title(shadow.start as *const u8, &mut bytes) {
+        bytes.fill(0);
+    }
+    let hash = crate::sameup::hash(&bytes);
+    (bytes, hash)
+}
+
+/// Records one completed hashed-upload decision (`crate::sameup`), counted
+/// once per logical upload rather than per staging allocation retry.
+fn hashed_counted(shadow: &Shadow) {
+    crate::sameup::SKIPPED[2].fetch_add(1, Ordering::Relaxed);
+    crate::sameup::SKIPPED[3].fetch_add(shadow.len, Ordering::Relaxed);
+}
+
+/// Records a skipped write-lock close upload (`crate::sameup`).
+fn skipped(shadow: &Shadow) {
+    crate::sameup::SKIPPED[0].fetch_add(1, Ordering::Relaxed);
+    crate::sameup::SKIPPED[1].fetch_add(shadow.len, Ordering::Relaxed);
+    hashed_counted(shadow);
+}
+
 /// The bytes of title memory under the copy `shadow` (a taken buffer's, a
 /// buffer object's), now, into upload memory that goes to the copy on the
 /// card ahead of the next submission's lists ([`owned_sends`];
@@ -3916,25 +3995,47 @@ fn first_sends(
 /// queued in one section of [`OWNED_SENDS`]: a later upload holds later
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
-fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+/// Returns `true` if an upload was queued, `false` if skipped or out of memory.
+fn owned_upload(shadow: &Arc<Shadow>, why: Upload) -> bool {
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        let up = hashed(shadow, why).then(|| read_hashed(shadow));
+        if let Some((bytes, hash)) = &up
+            && matches!(why, Upload::Written)
+            && shadow.same.holds(hash)
+        {
+            #[cfg(feature = "diagnostics")]
+            if let Some(object) = &shadow.uploaded {
+                crate::bufobj::unchanged(object, bytes);
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = bytes;
+            drop(sends);
+            skipped(shadow);
+            if let Some((bytes, _)) = up {
+                give_back(bytes);
+            }
+            return false;
+        }
         match sends.staging.cut_from(shadow.len, &mut made) {
             Ok(piece) => {
-                owned_upload_held(sends, piece, shadow, why);
+                owned_upload_held(sends, piece, shadow, why, up);
                 // (Made for another length: dropped unlocked.)
                 drop(made);
-                return;
+                return true;
             }
             Err(want) => {
                 drop(sends);
+                if let Some((bytes, _)) = up {
+                    give_back(bytes);
+                }
                 drop(made.take());
                 match want.make() {
                     Some(m) => made = Some(m),
                     None => {
                         no_upload(shadow);
-                        return;
+                        return false;
                     }
                 }
             }
@@ -3964,59 +4065,90 @@ fn owned_upload_held(
     piece: crate::staging::Piece,
     shadow: &Arc<Shadow>,
     why: Upload,
+    up: Option<(Vec<u8>, crate::sameup::Hash)>,
 ) {
     let len = shadow.len;
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
     // SAFETY: the upload memory's mapping, `len` bytes at least.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
-    match &shadow.uploaded {
-        Some(object) => {
-            let why = match why {
-                Upload::First => crate::bufobj::Sent::First,
-                Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
-            };
-            // Diagnostics builds' check hashes what goes up: read beside,
-            // not from the upload memory (write-combined).
-            #[cfg(feature = "diagnostics")]
-            {
-                let mut beside = vec![0u8; len as usize];
-                if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
-                    beside.fill(0);
-                }
-                into.copy_from_slice(&beside);
-                crate::bufobj::sent(object, why, &beside);
+    let up = up.or_else(|| hashed(shadow, why).then(|| read_hashed(shadow)));
+    let recycle = if let Some((bytes, hash)) = up {
+        into.copy_from_slice(&bytes);
+        match &shadow.uploaded {
+            Some(object) => {
+                let sent_why = match why {
+                    Upload::First => crate::bufobj::Sent::First,
+                    Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
+                };
+                crate::bufobj::sent(object, sent_why, &bytes);
             }
-            #[cfg(not(feature = "diagnostics"))]
-            {
-                if !crate::host::read_title(shadow.start as *const u8, into) {
+            None => {
+                if !matches!(why, Upload::Readback) {
+                    let i = why as usize * 2;
+                    OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
+                    OWNED_UPLOADS[i + 1].fetch_add(len, Ordering::Relaxed);
+                }
+            }
+        }
+        shadow.same.sent(hash);
+        hashed_counted(shadow);
+        Some(bytes)
+    } else {
+        shadow.same.forget();
+        match &shadow.uploaded {
+            Some(object) => {
+                let sent_why = match why {
+                    Upload::First => crate::bufobj::Sent::First,
+                    Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
+                };
+                // Diagnostics builds' check hashes what goes up: read beside,
+                // not from the upload memory (write-combined).
+                #[cfg(feature = "diagnostics")]
+                {
+                    let mut beside = vec![0u8; len as usize];
+                    if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
+                        beside.fill(0);
+                    }
+                    into.copy_from_slice(&beside);
+                    crate::bufobj::sent(object, sent_why, &beside);
+                }
+                #[cfg(not(feature = "diagnostics"))]
+                {
+                    if !crate::host::read_title(shadow.start as *const u8, into) {
+                        into.fill(0);
+                    }
+                    crate::bufobj::sent(object, sent_why, into);
+                }
+            }
+            None => {
+                // A readback object: what goes up is what the layer left on the
+                // card, hashed beside (the upload memory is write-combined).
+                if let Some(rb) = &shadow.readback {
+                    let mut beside = vec![0u8; len as usize];
+                    if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
+                        beside.fill(0);
+                    }
+                    into.copy_from_slice(&beside);
+                    crate::copyback::readbacks::sent_up(rb, &beside);
+                } else if !crate::host::read_title(shadow.start as *const u8, into) {
+                    // A page not readable reads as zeros.
                     into.fill(0);
                 }
-                crate::bufobj::sent(object, why, into);
-            }
-        }
-        None => {
-            // A readback object: what goes up is what the layer left on the
-            // card, hashed beside (the upload memory is write-combined).
-            if let Some(rb) = &shadow.readback {
-                let mut beside = vec![0u8; len as usize];
-                if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
-                    beside.fill(0);
+                if !matches!(why, Upload::Readback) {
+                    let i = why as usize * 2;
+                    OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
+                    OWNED_UPLOADS[i + 1].fetch_add(len, Ordering::Relaxed);
                 }
-                into.copy_from_slice(&beside);
-                crate::copyback::readbacks::sent_up(rb, &beside);
-            } else if !crate::host::read_title(shadow.start as *const u8, into) {
-                // A page not readable reads as zeros.
-                into.fill(0);
-            }
-            if !matches!(why, Upload::Readback) {
-                let i = why as usize * 2;
-                OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
-                OWNED_UPLOADS[i + 1].fetch_add(len, Ordering::Relaxed);
             }
         }
-    }
+        None
+    };
     sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
     OWNED_WAITING.store(true, Ordering::Release);
+    drop(sends);
+    if let Some(bytes) = recycle {
+        give_back(bytes);
+    }
 }
 
 /// Whether uploads of taken buffers or buffer objects wait for a
@@ -4659,7 +4791,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             entry.shadow = Some(copy.clone());
             drop(map);
             match sends {
-                Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
+                Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First, None),
                 None if first => no_upload(&copy),
                 None => {}
             }

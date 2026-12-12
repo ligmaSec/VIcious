@@ -3287,6 +3287,9 @@ fn buffer_uav(
         return None;
     }
     let host = host()?;
+    // Creating a writable UAV exposes this host copy to shader stores
+    // (including dynamically indexed heap views that bypass `Shadow::gpu_writes`).
+    shadow.disable_same_upload();
     // SAFETY: a live buffer and a slot of our heap.
     unsafe {
         host.device
