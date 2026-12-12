@@ -337,7 +337,7 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     }
     // Only while the card has room by the layer's budget
     // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
-    if !crate::cardmem::may_place(size) {
+    if !crate::cardmem::may_place(size, "a title buffer's copy") {
         return None;
     }
     if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
@@ -379,6 +379,13 @@ const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
 /// windows left in the PC's memory for room, and declarations of shader
 /// writes to them (each makes the CPU read the copy over the bus).
 pub(crate) static MAPPED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Mapped windows alive ([`MAPPED`] counts their bytes).
+pub(crate) static MAPPED_ALIVE: AtomicU64 = AtomicU64::new(0);
+
+/// Windows outside buffers alive in the PC's memory (not mapped in the
+/// card's, not the GPU's own): how many, and their bytes.
+pub(crate) static WINDOWS_IN_PC: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Bytes the CPU read from copies mapped in the card's memory (`data` of a
 /// copy with `mapped`, write-combined over the bus) since the last
@@ -436,7 +443,7 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 /// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
-    let room = crate::cardmem::may_place(size);
+    let room = crate::cardmem::may_place(size, "a window outside buffers");
     if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
@@ -1487,6 +1494,10 @@ impl Drop for Shadow {
         let window = self.window;
         if self.mapped {
             MAPPED[0].fetch_sub(self.len, Ordering::Relaxed);
+            MAPPED_ALIVE.fetch_sub(1, Ordering::Relaxed);
+        } else if window && !self.owned {
+            WINDOWS_IN_PC[0].fetch_sub(1, Ordering::Relaxed);
+            WINDOWS_IN_PC[1].fetch_sub(self.len, Ordering::Relaxed);
         }
         if self.uploaded.is_some() {
             UPLOADED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
@@ -4810,6 +4821,12 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.mapped = is_mapped;
+    if is_mapped {
+        MAPPED_ALIVE.fetch_add(1, Ordering::Relaxed);
+    } else {
+        WINDOWS_IN_PC[0].fetch_add(1, Ordering::Relaxed);
+        WINDOWS_IN_PC[1].fetch_add(len, Ordering::Relaxed);
+    }
     let shadow = Arc::new(shadow);
     note(&shadow);
     map.insert((start, len), shadow.clone());

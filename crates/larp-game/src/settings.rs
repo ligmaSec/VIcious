@@ -31,14 +31,17 @@ pub enum Target {
     /// a part of the output size (`apps/larp` `fsr_render_size`).
     UpscalerScale,
     /// The driver's low latency mode (`larp_gpu::reflex`): 0 off, 1 on,
-    /// 2 on with boost.
+    /// 2 on with boost. NVIDIA cards only ([`Target::only`]).
     Reflex,
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
-    /// title's own, 1 DLSS, 2 FSR.
+    /// title's own, 1 DLSS, 2 FSR, 3 XeSS.
     Upscaler,
     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
+    /// FSR 3.1's tuning (`larp_gpu::fsr` `ask_tuning`): 0 off, 1
+    /// stability, 2 motion.
+    Fsr3Tuning,
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
     FrameGeneration,
@@ -106,6 +109,7 @@ impl Target {
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
+            Target::Fsr3Tuning => Some("off"),
             Target::Reflex => Some("on"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
@@ -129,6 +133,29 @@ impl Target {
         }
     }
 
+    /// The one maker whose cards have the whole option, if one alone does:
+    /// on another's it is not in the menu ([`offered_on`]). A choice of an
+    /// option can be one maker's too ([`Choice::only`]).
+    pub const fn only(self) -> Option<Vendor> {
+        match self {
+            // NVAPI's low latency mode: NVIDIA's driver (under Proton,
+            // dxvk-nvapi over vkd3d-proton's VK_NV_low_latency2).
+            Target::Reflex => Some(Vendor::Nvidia),
+            _ => None,
+        }
+    }
+
+    /// [`layer_default`](Self::layer_default) on a card that is not
+    /// offered every choice (`every_choice_offered` false; DLSS, the one
+    /// maker's choice there is, is not in the menu): the default then names
+    /// what it falls to.
+    pub const fn layer_default_on(self, every_choice_offered: bool) -> Option<&'static str> {
+        match self {
+            Target::Upscaler | Target::FrameGenerator if !every_choice_offered => Some("FSR"),
+            _ => self.layer_default(),
+        }
+    }
+
     /// Whether the layer's default is itself one of the option's modes:
     /// the menu names it alone (`auto`, not `default (auto)`) and
     /// `settings.ini` takes that name for `default`, so it is not listed
@@ -146,6 +173,7 @@ impl Target {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::Fsr3Tuning
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -314,6 +342,65 @@ pub enum Page {
 pub struct Choice {
     pub text: &'static str,
     pub value: f64,
+    /// The one maker whose cards have it, if one alone does: on another's
+    /// it is not in the menu, and a saved value of it is not used
+    /// ([`offered_on`]). `None`: any card (XeSS, FSR and ANR run on any).
+    pub only: Option<Vendor>,
+}
+
+/// A maker of graphics cards, as far as a feature is one maker's alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Vendor {
+    Nvidia,
+    Amd,
+    Intel,
+}
+
+impl Vendor {
+    /// The maker of a card by its PCI vendor ID (the adapter's
+    /// `DXGI_ADAPTER_DESC1::VendorId`); `None` for any other.
+    pub const fn of_pci(id: u32) -> Option<Vendor> {
+        match id {
+            0x10DE => Some(Vendor::Nvidia),
+            0x1002 | 0x1022 => Some(Vendor::Amd),
+            0x8086 => Some(Vendor::Intel),
+            _ => None,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Vendor::Nvidia => "NVIDIA",
+            Vendor::Amd => "AMD",
+            Vendor::Intel => "Intel",
+        }
+    }
+}
+
+/// Whether a feature of `only`'s cards (`None`: any card's) is offered on
+/// the card the game plays on, by its PCI vendor ID (`host`; `None` while
+/// no device is made, when nothing is held back), else why not.
+/// `show_all` (`LARP_SHOW_ALL_VENDOR_FEATURES=1`) offers every maker's.
+pub fn offered_on(only: Option<Vendor>, host: Option<u32>, show_all: bool) -> Result<(), String> {
+    match (only, host) {
+        (None, _) | (_, None) => Ok(()),
+        _ if show_all => Ok(()),
+        (Some(only), Some(id)) if Vendor::of_pci(id) == Some(only) => Ok(()),
+        (Some(only), Some(_)) => Err(format!("{} cards only", only.name())),
+    }
+}
+
+impl Setting {
+    /// Whether the option is offered on the card `host` ([`offered_on`]).
+    pub fn offered(&self, host: Option<u32>, show_all: bool) -> Result<(), String> {
+        offered_on(self.target.only(), host, show_all)
+    }
+
+    /// Whether its choice `i` is offered on the card `host`.
+    pub fn choice_offered(&self, i: usize, host: Option<u32>, show_all: bool) -> Result<(), String> {
+        self.offered(host, show_all)?;
+        offered_on(self.choices[i].only, host, show_all)
+    }
 }
 
 /// One option of the file and the menu.
@@ -334,7 +421,12 @@ pub struct Setting {
 }
 
 const fn c(text: &'static str, value: f64) -> Choice {
-    Choice { text, value }
+    Choice { text, value, only: None }
+}
+
+/// A choice of `vendor`'s cards alone ([`Choice::only`]).
+const fn only(vendor: Vendor, text: &'static str, value: f64) -> Choice {
+    Choice { text, value, only: Some(vendor) }
 }
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
@@ -428,9 +520,10 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "What upscales the picture: NVIDIA DLSS or AMD FSR (FSR 4 where the card has it, else 3.1); by default DLSS on NVIDIA, else FSR. Off: the title's own, at two thirds of the output size, which needs TAA on.",
+        about: "What upscales the picture: NVIDIA DLSS (NVIDIA cards), AMD FSR (any card: FSR 4 on the AMD cards that have it, else FSR 3.1), or Intel XeSS (xess: any card, installed by hand into bin/xess; FSR answers where it cannot start); by default DLSS on NVIDIA, else FSR. Off: the title's own, at two thirds of the output size, which needs TAA on.",
         target: Target::Upscaler,
-        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0)],
+        // DLSS: NVIDIA's NGX, from NVIDIA's driver. XeSS: any card.
+        choices: &[c("off", 0.0), only(Vendor::Nvidia, "dlss", 1.0), c("fsr", 2.0), c("xess", 3.0)],
         when: When::Reset,
         env: Some("LARP_UPSCALER"),
     },
@@ -473,10 +566,21 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_SHARPENING"),
     },
     Setting {
+        key: "fsr3_tuning",
+        page: Page::Picture,
+        label: "FSR 3.1 tuning",
+        about: "FSR 3.1's balance between a steady picture and ghosting: stability holds fine detail steadier, motion leaves fewer trails behind what moves. Only FSR 3.1 takes it: FSR 4 and FSR 2 run as they are.",
+        target: Target::Fsr3Tuning,
+        // The five values of each: `larp_gpu::fsr` `Tuning`.
+        choices: &[c("off", 0.0), c("stability", 1.0), c("motion", 2.0)],
+        when: When::Now,
+        env: Some("LARP_FSR3_TUNING"),
+    },
+    Setting {
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one, two or three to each (2x to 4x; FSR makes one). Needs DLSS or FSR upscaling.",
+        about: "Pictures generated between the title's frames: one, two or three to each (2x to 4x), as many as the running generator makes (FSR one). Needs DLSS or FSR upscaling.",
         target: Target::FrameGeneration,
         choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0)],
         when: When::Now,
@@ -486,9 +590,10 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, or AMD FSR's. Either works with either upscaler.",
+        about: "What generates the pictures between frames: DLSS (NVIDIA cards), FSR, ANR or XeSS (anr, xess: installed by hand, any card). XeSS has a swap chain of its own: a switch to or from it is for the next start.",
         target: Target::FrameGenerator,
-        choices: &[c("dlss", 1.0), c("fsr", 2.0)],
+        // DLSS: NVIDIA's Streamline and DLSS-G, on NVIDIA's driver.
+        choices: &[only(Vendor::Nvidia, "dlss", 1.0), c("fsr", 2.0), c("anr", 3.0), c("xess", 4.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
     },
@@ -496,7 +601,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "reflex",
         page: Page::Picture,
         label: "NVIDIA Reflex",
-        about: "The driver starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. Boost also holds the card at its highest clock. NVIDIA cards.",
+        about: "The driver starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. Boost also holds the card at its highest clock. NVIDIA cards only.",
         target: Target::Reflex,
         choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],
         when: When::Now,
@@ -585,7 +690,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "taa",
         page: Page::Picture,
         label: "Temporal anti-aliasing",
-        about: "The title's temporal anti-aliasing: 0 off, 1 or 2 on. Default: 0 while DLSS or FSR upscales (they smooth edges themselves), else the title's. Upscaler off needs it on.",
+        about: "The title's temporal anti-aliasing: 0 off, 1 or 2 on. Default: 0 while DLSS, FSR or XeSS upscales (they smooth edges themselves), else the title's. Upscaler off needs it on.",
         // graphics.taa: frame_settings_apply_sharpen_taa_fsr (> 0, == 1).
         target: field(0x4CC, Kind::I32),
         choices: &[c("0", 0.0), c("1", 1.0), c("2", 2.0)],
@@ -882,6 +987,103 @@ pub const SETTINGS: &[Setting] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anr_and_xess_are_named_generators_and_the_defaults_stay() {
+        let generator = SETTINGS.iter().find(|s| s.key == "frame_generator").unwrap();
+        let values: Vec<_> = generator.choices.iter().map(|c| (c.text, c.value)).collect();
+        assert_eq!(values, [("dlss", 1.0), ("fsr", 2.0), ("anr", 3.0), ("xess", 4.0)]);
+        assert_eq!(Target::FrameGenerator.layer_default(), Some("DLSS where the card has it, else FSR"));
+        assert_eq!(Target::FrameGeneration.layer_default(), Some("off"));
+    }
+
+    fn setting(key: &str) -> &'static Setting {
+        SETTINGS.iter().find(|s| s.key == key).unwrap()
+    }
+
+    fn offered_texts(key: &str, host: Option<u32>, show_all: bool) -> Vec<&'static str> {
+        let s = setting(key);
+        (0..s.choices.len()).filter(|&i| s.choice_offered(i, host, show_all).is_ok()).map(|i| s.choices[i].text).collect()
+    }
+
+    const NVIDIA: Option<u32> = Some(0x10DE);
+    const AMD: Option<u32> = Some(0x1002);
+    const INTEL: Option<u32> = Some(0x8086);
+
+    #[test]
+    fn nvidia_only_features_are_offered_on_nvidia_cards_alone_unless_all_are_shown() {
+        for (host, show_all, upscalers, generators, reflex) in [
+            (NVIDIA, false, vec!["off", "dlss", "fsr", "xess"], vec!["dlss", "fsr", "anr", "xess"], true),
+            (AMD, false, vec!["off", "fsr", "xess"], vec!["fsr", "anr", "xess"], false),
+            (INTEL, false, vec!["off", "fsr", "xess"], vec!["fsr", "anr", "xess"], false),
+            (Some(0x1414), false, vec!["off", "fsr", "xess"], vec!["fsr", "anr", "xess"], false),
+            (NVIDIA, true, vec!["off", "dlss", "fsr", "xess"], vec!["dlss", "fsr", "anr", "xess"], true),
+            (AMD, true, vec!["off", "dlss", "fsr", "xess"], vec!["dlss", "fsr", "anr", "xess"], true),
+            (INTEL, true, vec!["off", "dlss", "fsr", "xess"], vec!["dlss", "fsr", "anr", "xess"], true),
+            // No device made yet: nothing held back.
+            (None, false, vec!["off", "dlss", "fsr", "xess"], vec!["dlss", "fsr", "anr", "xess"], true),
+        ] {
+            let at = format!("{host:x?} show_all={show_all}");
+            assert_eq!(offered_texts("upscaler", host, show_all), upscalers, "{at}");
+            assert_eq!(offered_texts("frame_generator", host, show_all), generators, "{at}");
+            assert_eq!(setting("reflex").offered(host, show_all).is_ok(), reflex, "{at}");
+            // Whole options of no maker's stay on every card.
+            assert!(setting("frame_generation").offered(host, show_all).is_ok(), "{at}");
+        }
+        assert_eq!(setting("reflex").offered(AMD, false), Err("NVIDIA cards only".to_owned()));
+        assert_eq!(
+            setting("upscaler").choice_offered(1, INTEL, false),
+            Err("NVIDIA cards only".to_owned())
+        );
+        // Every choice of Reflex goes with the option.
+        assert!(setting("reflex").choice_offered(0, AMD, false).is_err());
+    }
+
+    #[test]
+    fn vendors_by_pci_id_and_one_makers_lock() {
+        assert_eq!(Vendor::of_pci(0x10DE), Some(Vendor::Nvidia));
+        assert_eq!(Vendor::of_pci(0x1002), Some(Vendor::Amd));
+        assert_eq!(Vendor::of_pci(0x8086), Some(Vendor::Intel));
+        assert_eq!(Vendor::of_pci(0x1414), None, "Microsoft's software adapter");
+        assert_eq!(offered_on(Some(Vendor::Amd), AMD, false), Ok(()));
+        assert_eq!(offered_on(Some(Vendor::Amd), NVIDIA, false), Err("AMD cards only".to_owned()));
+        assert_eq!(offered_on(Some(Vendor::Intel), INTEL, false), Ok(()));
+        assert_eq!(offered_on(Some(Vendor::Intel), AMD, true), Ok(()));
+        assert_eq!(offered_on(None, AMD, false), Ok(()));
+        assert_eq!(Target::Upscaler.layer_default_on(false), Some("FSR"));
+        assert_eq!(Target::FrameGenerator.layer_default_on(true), Target::FrameGenerator.layer_default());
+        assert_eq!(Target::Reflex.layer_default_on(false), Some("on"));
+    }
+
+    #[test]
+    fn fsr3_tuning_is_a_live_option_of_the_layers_off_by_default() {
+        let tuning = setting("fsr3_tuning");
+        let values: Vec<_> = tuning.choices.iter().map(|c| (c.text, c.value)).collect();
+        assert_eq!(values, [("off", 0.0), ("stability", 1.0), ("motion", 2.0)]);
+        assert_eq!(tuning.target, Target::Fsr3Tuning);
+        assert_eq!(tuning.when, When::Now);
+        assert_eq!(tuning.page, Page::Picture);
+        assert_eq!(tuning.env, Some("LARP_FSR3_TUNING"));
+        assert_eq!(Target::Fsr3Tuning.layer_default(), Some("off"));
+        assert!(!Target::Fsr3Tuning.in_block());
+        // Any card's: FSR 3.1 runs on all of them.
+        for host in [NVIDIA, AMD, INTEL, None] {
+            assert!(tuning.offered(host, false).is_ok(), "{host:x?}");
+        }
+        // Beside the upscaler's other options, after its sharpening.
+        let keys: Vec<_> = SETTINGS.iter().map(|s| s.key).collect();
+        let at = keys.iter().position(|k| *k == "fsr3_tuning").unwrap();
+        assert_eq!(keys[at - 1], "upscaler_sharpening");
+        assert_eq!(keys[at + 1], "frame_generation");
+    }
+
+    #[test]
+    fn xess_is_a_named_upscaler_and_the_default_stays() {
+        let upscaler = SETTINGS.iter().find(|s| s.key == "upscaler").unwrap();
+        let values: Vec<_> = upscaler.choices.iter().map(|c| (c.text, c.value)).collect();
+        assert_eq!(values, [("off", 0.0), ("dlss", 1.0), ("fsr", 2.0), ("xess", 3.0)]);
+        assert_eq!(Target::Upscaler.layer_default(), Some("DLSS where the card has it, else FSR"));
+    }
 
     #[test]
     fn parse_and_validate_output_sizes() {

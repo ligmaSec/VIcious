@@ -69,7 +69,8 @@ class OptionsTests(unittest.TestCase):
                'PAD_EFFECTS_LOG':('0','on','1'),'DUALSENSE_ICONS':('0','auto','auto'),
                'DUALSENSE_ICONS_PATH':('/ini/icons','/env/icons','/env/icons'),'PHONE_PHOTO_BACK':('1','false','0'),
                'DSP_PASS':('4','0','0'),'DSP_PASS_GAIN':('5.0','2.5','2.5'),'DSP_PASS_MAX_IR':('65536','4096','4096'),
-               'DSP_PHONE':('300,3400','0','0'),'DSP_LOG':('0','1','1')}
+               'DSP_PHONE':('300,3400','0','0'),'DSP_LOG':('0','1','1'),
+               'SHOW_ALL_VENDOR_FEATURES':('1','off','0')}
     def test_forwarded_options_cover_the_launcher_list(self):
         script='source "$1/launcher-options.sh"; printf "%s\\n" "${LARP_FORWARDED_OPTIONS[@]}"'
         r=subprocess.run(['bash','-euo','pipefail','-c',script,'test',str(ROOT)],env={'PATH':os.environ['PATH']},capture_output=True,text=True)
@@ -103,27 +104,101 @@ class OptionsTests(unittest.TestCase):
         source=(ROOT/'launch-linux.sh').read_text()
         start=source.index('# Save supported user overrides before cleaning inherited LARP_* variables')
         end=source.index('\nTITLE_WIN=',start)
-        names=['LARP_SONY_PAD','LARP_SHADER_OPT','LARP_DSP_LOG','LARP_DUALSENSE_ICONS','LARP_DUALSENSE_ICONS_PATH','LARP_FSR_PATH','LARP_DLSS_PATH','LARP_STREAMLINE_DIR']
+        names=['LARP_SONY_PAD','LARP_SHADER_OPT','LARP_DSP_LOG','LARP_DUALSENSE_ICONS','LARP_DUALSENSE_ICONS_PATH','LARP_FSR_PATH','LARP_DLSS_PATH','LARP_STREAMLINE_DIR','LARP_ANR_PATH']
         with tempfile.TemporaryDirectory(dir=ROOT/'cache/build-work') as folder:
             icons=Path(folder)/'icons';icons.mkdir()
             cfg=Path(folder)/'options.ini'
             cfg.write_text('sony_pad = 0\nshader_opt = fast\ndsp_log = 0\ndualsense_icons = 0\ndualsense_icons_path = /ini/icons\n'
-                           'fsr_path = /ini/fsr\ndlss_path = /ini/dlss\nstreamline_dir = /ini/sl\n')
+                           'fsr_path = /ini/fsr\ndlss_path = /ini/dlss\nstreamline_dir = /ini/sl\nanr_path = /ini/anr\n')
             script=('source "$1/launcher-options.sh"; HERE="$1"; larp_read_options "$2"; larp_validate_options; '
                     'win_path() { printf "Z:%s" "$1"; }; BIN=/nonexistent; NVIDIA_ON=1; MESA_SELECT=; PROBE_MODE=0; WAYLAND_MODE=x11; GAME_DIR=/game; '
                     +source[start:end]+'\nfor v in '+' '.join(names)+'; do printf "%s=<%s>\\n" "$v" "${!v-unset}"; done')
             base={'PATH':os.environ['PATH'],'HOME':os.environ['HOME']}
             cases=[({'LARP_SONY_PAD':'1','LARP_SHADER_OPT':'none','LARP_DUALSENSE_ICONS':'on','LARP_DUALSENSE_ICONS_PATH':str(icons),
-                     'FSR_PATH':'/env/fsr','DLSS_PATH':'rel/dlss','STREAMLINE_DIR':'/env/sl'},
-                    ['<1>','<none>','<0>','<1>',f'<Z:{icons}>','<Z:/env/fsr>',f'<Z:{folder}/rel/dlss>','<Z:/env/sl>']),
-                   ({'LARP_FSR_PATH':'/larp/fsr','LARP_DUALSENSE_ICONS':''},
-                    ['<0>','<fast>','<0>','<auto>','<unset>','<Z:/larp/fsr>','<Z:/ini/dlss>','<Z:/ini/sl>']),
-                   ({},['<0>','<fast>','<0>','<0>','<unset>','<Z:/ini/fsr>','<Z:/ini/dlss>','<Z:/ini/sl>'])]
+                     'FSR_PATH':'/env/fsr','DLSS_PATH':'rel/dlss','STREAMLINE_DIR':'/env/sl','ANR_PATH':'/env/anr'},
+                    ['<1>','<none>','<0>','<1>',f'<Z:{icons}>','<Z:/env/fsr>',f'<Z:{folder}/rel/dlss>','<Z:/env/sl>','<Z:/env/anr>']),
+                   ({'LARP_FSR_PATH':'/larp/fsr','LARP_DUALSENSE_ICONS':'','LARP_ANR_PATH':'/larp/anr'},
+                    ['<0>','<fast>','<0>','<auto>','<unset>','<Z:/larp/fsr>','<Z:/ini/dlss>','<Z:/ini/sl>','<Z:/larp/anr>']),
+                   ({},['<0>','<fast>','<0>','<0>','<unset>','<Z:/ini/fsr>','<Z:/ini/dlss>','<Z:/ini/sl>','<Z:/ini/anr>'])]
             for env,expected in cases:
                 with self.subTest(env=env):
                     r=subprocess.run(['bash','-euo','pipefail','-c',script,'test',str(ROOT),str(cfg)],env={**base,**env},cwd=folder,capture_output=True,text=True)
                     self.assertEqual(r.returncode,0,r.stderr)
                     self.assertEqual(r.stdout,''.join(f'{n}={e}\n' for n,e in zip(names,expected)))
+    def test_anr_asked_without_its_provider_says_where_to_get_it(self):
+        source=(ROOT/'launch-linux.sh').read_text()
+        start=source.index('# ANR or XeSS named as the frame generator in the environment')
+        end=source.index('\nif [ -n "$USER_DSP_PASS" ]',start)
+        with tempfile.TemporaryDirectory(dir=ROOT/'cache/build-work') as folder:
+            bin_dir=Path(folder)/'bin'
+            script='PROBE_MODE=0; LOG=/dev/null; BIN="$1"; USER_ANR_PATH="${2:-}"; '+source[start:end]
+            base={'PATH':os.environ['PATH'],'HOME':os.environ['HOME']}
+            def run(generator,anr_path=''):
+                env={**base,**({'LARP_FRAME_GENERATOR':generator} if generator is not None else {})}
+                return subprocess.run(['bash','-euo','pipefail','-c',script,'test',str(bin_dir),anr_path],env=env,capture_output=True,text=True)
+            for generator in ('anr','ANR','3'):
+                r=run(generator)
+                self.assertEqual(r.returncode,0,r.stderr)
+                self.assertIn('anr-fg-V.B20-addon.zip',r.stderr)
+                self.assertIn(f'{bin_dir}/anr/dlssg/nvngx_dlssg.dll is missing',r.stderr)
+            for generator in (None,'fsr','dlss','1'):
+                r=run(generator)
+                self.assertEqual((r.returncode,r.stderr),(0,''),generator)
+            provider=bin_dir/'anr'/'dlssg';provider.mkdir(parents=True);(provider/'nvngx_dlssg.dll').write_bytes(b'MZ')
+            self.assertEqual(run('anr').stderr,'')
+            self.assertIn('/elsewhere/nvngx_dlssg.dll is missing',run('anr','/elsewhere').stderr)
+            self.assertEqual(run('anr','C:\\anr').stderr,'','a Windows path is not checked from Linux')
+    def test_xess_asked_without_its_runtime_says_where_to_get_it(self):
+        source=(ROOT/'launch-linux.sh').read_text()
+        start=source.index('# ANR or XeSS named as the frame generator in the environment')
+        end=source.index('\nif [ -n "$USER_DSP_PASS" ]',start)
+        with tempfile.TemporaryDirectory(dir=ROOT/'cache/build-work') as folder:
+            bin_dir=Path(folder)/'bin'
+            script='PROBE_MODE=0; LOG=/dev/null; BIN="$1"; EXE_PATH="$2"; USER_ANR_PATH=; '+source[start:end]
+            base={'PATH':os.environ['PATH'],'HOME':os.environ['HOME']}
+            def run(generator,exe=None):
+                env={**base,**({'LARP_FRAME_GENERATOR':generator} if generator is not None else {})}
+                exe=exe or str(bin_dir/'larp.exe')
+                return subprocess.run(['bash','-euo','pipefail','-c',script,'test',str(bin_dir),exe],env=env,capture_output=True,text=True)
+            for generator in ('xess','XeSS','4'):
+                r=run(generator)
+                self.assertEqual(r.returncode,0,r.stderr)
+                self.assertIn('XeSS_SDK_3.0.2.zip',r.stderr)
+                self.assertIn(f'{bin_dir}/xess/libxess_fg.dll is missing',r.stderr)
+                self.assertEqual(r.stderr.count('warning:'),1)
+            for generator in (None,'fsr','anr','5'):
+                self.assertNotIn('XeSS',run(generator).stderr,generator)
+            runtime=bin_dir/'xess';runtime.mkdir(parents=True);(runtime/'libxess_fg.dll').write_bytes(b'MZ')
+            self.assertIn(f'{runtime}/libxell.dll is missing',run('xess').stderr)
+            (runtime/'libxell.dll').write_bytes(b'MZ')
+            self.assertEqual(run('xess').stderr,'')
+            # The runtime is looked for beside the larp.exe that is run (LARP_EXE), not in bin/.
+            other=Path(folder)/'other'/'larp-test.exe'
+            self.assertIn(f'{other.parent}/xess/libxess_fg.dll is missing',run('xess',str(other)).stderr)
+    def test_xess_upscaler_asked_without_its_runtime_says_where_to_get_it(self):
+        source=(ROOT/'launch-linux.sh').read_text()
+        start=source.index('# XeSS named as the upscaler in the environment')
+        end=source.index('# ANR or XeSS named as the frame generator in the environment',start)
+        with tempfile.TemporaryDirectory(dir=ROOT/'cache/build-work') as folder:
+            bin_dir=Path(folder)/'bin'
+            script='PROBE_MODE=0; LOG=/dev/null; EXE_PATH="$1"; USER_UPSCALER="${2:-}"; '+source[start:end]
+            base={'PATH':os.environ['PATH'],'HOME':os.environ['HOME']}
+            def run(upscaler,exe=None):
+                exe=exe or str(bin_dir/'larp.exe')
+                return subprocess.run(['bash','-euo','pipefail','-c',script,'test',exe,upscaler],env=base,capture_output=True,text=True)
+            for upscaler in ('xess','XeSS','3'):
+                r=run(upscaler)
+                self.assertEqual(r.returncode,0,r.stderr)
+                self.assertIn('XeSS_SDK_3.0.2.zip',r.stderr)
+                self.assertIn(f'{bin_dir}/xess/libxess.dll is missing',r.stderr)
+                self.assertIn('FSR upscales in its place',r.stderr)
+            for upscaler in ('','fsr','dlss','off','4'):
+                self.assertEqual(run(upscaler).stderr,'',upscaler)
+            runtime=bin_dir/'xess';runtime.mkdir(parents=True);(runtime/'libxess.dll').write_bytes(b'MZ')
+            self.assertEqual(run('xess').stderr,'')
+            # Looked for beside the larp.exe that is run (LARP_EXE), not in bin/.
+            other=Path(folder)/'other'/'larp-test.exe'
+            self.assertIn(f'{other.parent}/xess/libxess.dll is missing',run('xess',str(other)).stderr)
     def test_forwarded_ini_keys_do_not_depend_on_ifs(self):
         with tempfile.TemporaryDirectory(dir=ROOT/'cache/build-work') as folder:
             cfg=Path(folder)/'options.ini';cfg.write_text('sony_pad = 1\ndualsense_icons_path = /icons\n')
@@ -839,6 +914,7 @@ sys.exit(0)
             ('present_default', True, {}, False),
             ('missing_dlss_explicit', False, {'UPSCALER': 'dlss'}, False),
             ('missing_off_explicit', False, {'UPSCALER': 'off'}, False),
+            ('missing_xess_explicit', False, {'UPSCALER': 'xess'}, False),
         ]
         for name, with_fsr, extra_env, expect_warn in cases:
             with self.subTest(case=name):

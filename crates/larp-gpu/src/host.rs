@@ -2169,8 +2169,17 @@ fn create() -> windows::core::Result<Host> {
         let mut device: Option<ID3D12Device> = None;
         D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
         let device = device.ok_or_else(windows::core::Error::empty)?;
-        // Before any swap chain is made.
-        crate::streamline::init(&device);
+        // Before any swap chain is made. Not in a run that starts with XeSS
+        // frame generation, whose swap chain is its own (`crate::xefg`).
+        if crate::dlssfg::xess_asked() {
+            crate::streamline::left_out(
+                "XeSS frame generation was the frame generator at the start: its swap chain is its own; restart \
+                 with another frame generator for DLSS frame generation"
+                    .to_owned(),
+            );
+        } else {
+            crate::streamline::init(&device);
+        }
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
         enhanced_barriers(&device)?;
@@ -2254,6 +2263,9 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
         let adapter_desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
+        if let Some(desc) = &adapter_desc {
+            crate::vendor::set_host(desc.VendorId);
+        }
         let is_amd = adapter_desc.is_some_and(|d| d.VendorId == 0x1002);
         larp_shader::emit::set_host_amd(is_amd);
         larp_shader::emit::set_host_nvidia(adapter_desc.is_some_and(|d| d.VendorId == 0x10DE));
@@ -3260,7 +3272,7 @@ pub(crate) static SCRATCH_ON_CARD: [std::sync::atomic::AtomicU64; 2] = [const { 
 #[track_caller]
 fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     if host.card_mapped_supported()
-        && let Some(reservation) = crate::cardmem::try_place(size)
+        && let Some(reservation) = crate::cardmem::try_place(size, "a scratch chunk")
         && let Some(made) = host.card_mapped_buffer(Pool::Bind, size)
     {
         reservation.commit();
@@ -9519,6 +9531,14 @@ impl Host {
         drop(submitted);
     }
 
+    /// Puts the graphics queue behind everything sent to the compute queue
+    /// so far: frame generation's next list (ANR's, `crate::dlssfg`) reads
+    /// depth and motion copies a title list may have written there.
+    pub(crate) fn graphics_after_compute(&self) {
+        use crate::queues::{COMPUTE, GRAPHICS};
+        self.order(GRAPHICS, self.signalled[COMPUTE].load(Ordering::Acquire), crate::queues::WHY_SHARED);
+    }
+
     /// Runs `list`, a closed list of frame generation's
     /// (`crate::dlssfg`), on the graphics queue, behind everything sent to
     /// it so far, and signals `fence` with `value` behind it. The list
@@ -13250,6 +13270,9 @@ pub(crate) fn present_flags() -> DXGI_PRESENT {
 
 struct Presenter {
     swap_chain: IDXGISwapChain3,
+    /// XeSS frame generation under the swap chain, which is then its proxy
+    /// (`crate::xefg`): after `swap_chain`, which drops first.
+    xefg: Option<crate::xefg::Presentation>,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -13737,8 +13760,18 @@ impl Meter {
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
-                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
+                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions; copies of \
+                 title memory alive: windows outside buffers {card_windows} on the card {card_windows_mb} MB, \
+                 {pc_windows} in the PC's memory {pc_windows_mb} MB; big title buffers' {card_buffers} on the card \
+                 {card_buffers_mb} MB; left in the PC's memory for room since the start {refused}",
                 making = crate::pipeline::making(),
+                card_windows = crate::shadow::MAPPED_ALIVE.load(Ordering::Relaxed),
+                card_windows_mb = crate::shadow::MAPPED[0].load(Ordering::Relaxed) >> 20,
+                pc_windows = crate::shadow::WINDOWS_IN_PC[0].load(Ordering::Relaxed),
+                pc_windows_mb = crate::shadow::WINDOWS_IN_PC[1].load(Ordering::Relaxed) >> 20,
+                card_buffers = card[7],
+                card_buffers_mb = card[8] >> 20,
+                refused = crate::cardmem::REFUSED.load(Ordering::Relaxed),
             );
             crate::cardzones::report();
             if let Some(report) = ON_EVERY_REPORT.get() {
@@ -13885,10 +13918,27 @@ impl Host {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
-            // SAFETY: no back buffer is held; every submission was waited for.
-            let resized = unsafe {
-                p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, swap_chain_flags())
+            // SAFETY: no back buffer is held; every submission was waited
+            // for. Under XeSS's proxy once its own queue work is done too.
+            let swap_chain = &p.swap_chain;
+            let resize = || unsafe { swap_chain.ResizeBuffers(BUFFERS, width, height, format, swap_chain_flags()) };
+            let resized = match p.xefg.as_mut() {
+                Some(xefg) => match xefg.resize(resize) {
+                    Some(resized) => resized,
+                    None => {
+                        // Retrying would hold every present back: XeSS goes
+                        // for the run, with its swap chain (released once the
+                        // card's work is done, else kept), and the next
+                        // present makes a plain one.
+                        crate::xefg::give_up(
+                            "the card did not finish the work on its swap chain in time for its buffers to be made \
+                             again for another size",
+                        );
+                        *presenter = None;
+                        return None;
+                    }
+                },
+                None => resize(),
             };
             match resized {
                 Ok(()) => {
@@ -13923,7 +13973,8 @@ impl Host {
         // The colour spaces of what is laid: the picture's, then the planes'.
         let laid_in: Vec<u32> = std::iter::once(space_of(0)).chain(over.iter().map(|plane| plane.4)).collect();
         crate::overlay::perf::set_output_size(width, height);
-        if crate::dlssfg::present(
+        // XeSS's swap chain shows its frames itself (`crate::xefg`).
+        if p.xefg.is_none() && crate::dlssfg::present(
             self,
             &p.swap_chain,
             shown,
@@ -14012,12 +14063,33 @@ impl Host {
                 *state = next;
             };
             let booting = crate::overlay::boot::active();
+            // XeSS frame generation (`crate::xefg`) is given the frame's
+            // inputs once the scene is in the back buffer, before the title's
+            // planes over it are drawn: the back buffer then is the scene
+            // without the interface (HUD-less colour), and the interface is
+            // laid over the generated frame, not generated. Once a frame; a
+            // frame read back at once, or stretched to the window's shape,
+            // or the boot screen, is given none.
+            let stretched = u64::from(own.0) * u64::from(height) != u64::from(own.1) * u64::from(width);
+            let plain = read_now || stretched || booting;
+            // The scene drawn alone first, only for a frame XeSS generates to.
+            let scene_for_xess = p.xefg.is_some() && !plain && crate::dlssfg::xess_inputs_waiting();
+            let mut xess = p.xefg.as_mut().map(|x| (x, plain));
+            // An interface plane is laid over the picture: a frame tagged
+            // without the scene before it gets no generated frame.
+            let hud = !over.is_empty();
+            let mut tag = |hudless: Option<crate::dlssfg::Hudless<'_>>| {
+                if let Some((x, plain)) = xess.take() {
+                    crate::dlssfg::tag_xess(self, x, copy, frame, [width, height], plain, hud, hudless);
+                }
+            };
             let mut boot_buf = None;
             let capture = if booting {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 crate::overlay::boot::clear_black(self, list, &back);
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                 boot_buf = crate::overlay::boot::record(self, list, &back, format, width, height);
+                tag(None);
                 None
             } else {
                 if whole {
@@ -14026,10 +14098,19 @@ impl Host {
                 }
                 if drawn {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    let scene = || crate::dlssfg::Hudless { back: &back, state: D3D12_RESOURCE_STATE_RENDER_TARGET };
                     let by_hdr = hdr && {
                         let planes: Vec<crate::hdr::Plane> = std::iter::once((texture, picture_format, space_of(0)))
                             .chain(over.iter().map(|plane| (&plane.0.texture, plane.1, plane.4)))
                             .collect();
+                        // The HDR pass draws all planes at once: for XeSS the
+                        // scene alone first, then all of them over it.
+                        if !over.is_empty()
+                            && scene_for_xess
+                            && crate::hdr::record_hudless(self, list, &back, [width, height], format, planes[0])
+                        {
+                            tag(Some(scene()));
+                        }
                         crate::hdr::record(self, list, &back, [width, height], format, &planes)
                     };
                     // Without HDR output, and where its pass drew nothing (it
@@ -14039,11 +14120,14 @@ impl Host {
                         if !whole {
                             crate::planes::record(self, list, &back, [width, height], format, texture, picture_format, false);
                         }
+                        tag((!over.is_empty()).then(scene));
                         for plane in &over {
                             crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
                         }
                     }
                 }
+                // No planes over the picture: nothing to keep out.
+                tag(None);
                 crate::capture::wanted(frame)
                     .then(|| {
                         if drawn {
@@ -14087,6 +14171,11 @@ impl Host {
                     0
                 }
             };
+            // The frame's submission ends with the present's list (XeLL's
+            // marker, `crate::xefg`).
+            if let Some(xefg) = p.xefg.as_mut() {
+                xefg.submitted();
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
             if let Some(buf) = boot_buf {
@@ -14102,7 +14191,19 @@ impl Host {
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
-                presented(p.swap_chain.Present(0, present_flags()));
+                match p.xefg.as_mut() {
+                    Some(xefg) => {
+                        xefg.present_starting();
+                        let flags = present_flags();
+                        let mut result = p.swap_chain.Present(0, flags);
+                        if flags == DXGI_PRESENT_ALLOW_TEARING && result == DXGI_ERROR_INVALID_CALL {
+                            result = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                        }
+                        xefg.presented(result == windows::Win32::Foundation::S_OK);
+                        presented(result);
+                    }
+                    None => presented(p.swap_chain.Present(0, present_flags())),
+                }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                 }
@@ -14161,15 +14262,40 @@ impl Host {
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            // The present's list first: nothing fallible is left between
+            // XeSS's proxy being made and the presenter that retires it.
+            let copy = self.new_list()?;
+            copy.close();
+            // XeSS frame generation's proxy, when it is the generator asked
+            // for (`crate::xefg`): it then presents and paces the frames. Not
+            // over Streamline's proxy (left out of such a run) or under AMD's
+            // swap chain (`FSR_FG_PROXY=1`: XeSS is not offered beside it).
+            let xess = (crate::dlssfg::xess_asked() && !streamline)
+                .then(|| {
+                    crate::xefg::Presentation::create(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc)
+                })
+                .flatten();
+            crate::xefg::swap_chain_made(xess.is_some());
+            if xess.is_none() {
+                crate::dlssfg::present_latency_for_generation();
+            }
+            let (swap_chain, xefg) = match xess {
+                Some((proxy, xefg)) => (proxy, Some(xefg)),
+                None => (
+                    factory
+                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                        .cast::<IDXGISwapChain3>()?,
+                    None,
+                ),
+            };
             // AMD's frame generation swap chain over ours, when asked for
             // (`crate::fsrfg::wrap`): FSR frame generation then shows and
             // paces its frames itself. Not over Streamline's proxy: each of
             // the two presents and paces generated frames of its own, and
             // neither is made to sit under the other.
-            let swap_chain = if streamline {
+            let swap_chain = if xefg.is_some() {
+                swap_chain
+            } else if streamline {
                 if crate::fsrfg::proxy_asked() {
                     tracing::warn!(
                         "FSR frame generation: AMD's swap chain was asked for (FSR_FG_PROXY=1), but the swap chain is \
@@ -14194,19 +14320,19 @@ impl Host {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
-            let copy = self.new_list()?;
-            copy.close();
             tracing::info!(
                 width,
                 height,
                 format = format.0,
                 tearing = TEARING.load(Ordering::Relaxed),
                 hdr10,
+                xess = xefg.is_some(),
                 "swap chain: presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
+                xefg,
                 width,
                 height,
                 format,

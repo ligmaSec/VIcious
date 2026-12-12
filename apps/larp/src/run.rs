@@ -256,11 +256,12 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
 }
 
 /// Unless `LARP_UPSCALER=off`: the title's FidelityFX upscaler is answered
-/// by DLSS or FSR (`larp_gpu::dlss`, `larp_gpu::fsr`): the four
+/// by DLSS, FSR or XeSS (`larp_gpu::dlss`, `larp_gpu::fsr`,
+/// `larp_gpu::xess`): the four
 /// FidelityFX imports go to the layer and the title's upscaler pick is
 /// detoured to the FidelityFX path. Everything is checked first (the build's
-/// hooks, the imports, NGX and AMD's runtime on the host device); each of
-/// the two missing is said, and with neither the title is left as it is.
+/// hooks, the imports, NGX, AMD's and Intel's runtimes on the host device);
+/// each missing is said, and with none the title is left as it is.
 fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     use larp_hle::dlss;
     if !dlss::wanted() {
@@ -287,7 +288,11 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     }
     // Each upscaler readied by itself: one missing leaves the other.
     let mut ready = false;
-    for (upscaler, name, prepared) in [(dlss::DLSS, "DLSS", dlss::prepare()), (dlss::FSR, "FSR", larp_hle::fsr::prepare())] {
+    for (upscaler, name, prepared) in [
+        (dlss::DLSS, "DLSS", dlss::prepare()),
+        (dlss::FSR, "FSR", larp_hle::fsr::prepare()),
+        (dlss::XESS, "XeSS", larp_hle::xess::prepare()),
+    ] {
         match prepared {
             Ok(line) => {
                 println!("dlss           {name}: {line}");
@@ -299,8 +304,12 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
             }
         }
     }
+    // Readying them made the host device: the card is known, and the
+    // settings of other makers' cards are set aside before the frame
+    // generators are readied from them.
+    larp_hle::settings::card_known();
     if !ready {
-        not_used("neither DLSS nor FSR is there");
+        not_used("none of DLSS, FSR and XeSS is there");
         return Ok(());
     }
     // The imports first: only the FidelityFX path calls them, and it is not

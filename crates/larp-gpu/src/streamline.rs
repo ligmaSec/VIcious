@@ -334,6 +334,13 @@ pub fn status() -> Option<String> {
     }
 }
 
+/// Leaves Streamline out of the run (`why`, for [`status`]): another owner
+/// of the swap chain was asked for at the start (`crate::xefg`).
+pub(crate) fn left_out(why: String) {
+    tracing::info!("Streamline: left out ({why})");
+    let _ = API.set(Err(why));
+}
+
 /// Sets Streamline up for `device`: right after the host device is made,
 /// before any swap chain.
 pub(crate) fn init(device: &ID3D12Device) {

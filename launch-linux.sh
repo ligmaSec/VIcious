@@ -48,7 +48,7 @@ Optional environment variables:
   CONSOLE=series-x|series-s            Target console profile (default: series-x)
   RESOLUTION=auto|3440x1440|...        Override output resolution (LARP_RESOLUTION; auto or even WxH, 4:3..32:9)
   FOV_SCALE=1.0                        Override camera FOV multiplier 0.5-2.0 (LARP_FOV_SCALE)
-  UPSCALER=off|dlss|fsr                Override upscaler selection (LARP_UPSCALER)
+  UPSCALER=off|dlss|fsr|xess           Override upscaler selection (LARP_UPSCALER)
   FRAME_RATE=30|40|60|90|120           Override options.ini frame_rate cap
   STREAM_BUDGET=default|<MB>           Override options.ini stream_budget
   LICENSES=ultimate,vice_city         Named offline add-ons from options.ini licenses (also LARP_LICENSES)
@@ -94,6 +94,8 @@ Optional environment variables:
   BINDINGS=/path/to/bindings.ini       Custom keyboard/mouse bindings file
   BINDINGS_ONLY=1|0                    Disable legacy hardcoded fallback keys (default: 0)
   PHONE_PHOTO_BACK=0                   Disable 960x536 phone-camera GPU->CPU copy-back
+  SHOW_ALL_VENDOR_FEATURES=1           F10 offers every GPU maker's features on any card (default: 0,
+                                       DLSS and Reflex on NVIDIA cards only)
   RT_COPY_SRV=1                        Experimental workaround for wrong ray tracing on AMD RDNA2
                                        (RX 6000) with RADV: read copies of positions through an SRV
                                        (default: 0; unset on such a card, the launcher names it
@@ -1451,6 +1453,7 @@ USER_PAD_EFFECTS_LOG="${PAD_EFFECTS_LOG:-${LARP_PAD_EFFECTS_LOG:-}}"
 USER_DUALSENSE_ICONS="${DUALSENSE_ICONS:-${LARP_DUALSENSE_ICONS:-auto}}"
 USER_DUALSENSE_ICONS_PATH="${DUALSENSE_ICONS_PATH:-${LARP_DUALSENSE_ICONS_PATH:-}}"
 USER_PHONE_PHOTO_BACK="${PHONE_PHOTO_BACK:-${LARP_PHONE_PHOTO_BACK:-}}"
+USER_SHOW_ALL_VENDOR_FEATURES="${SHOW_ALL_VENDOR_FEATURES:-${LARP_SHOW_ALL_VENDOR_FEATURES:-}}"
 USER_RT_COPY_SRV="${RT_COPY_SRV:-${LARP_RT_COPY_SRV:-}}"
 USER_BARRIER_PFP_SYNC="${BARRIER_PFP_SYNC:-${LARP_BARRIER_PFP_SYNC:-}}"
 RDNA2_F10_RESTARTED="${LARP_F10_RESTARTED:-0}"
@@ -1475,13 +1478,14 @@ USER_BINDINGS="${BINDINGS:-${LARP_BINDINGS:-}}"
 USER_BINDINGS_ONLY="${BINDINGS_ONLY:-${LARP_BINDINGS_ONLY:-}}"
 USER_SDL_PATH="${SDL_PATH:-${LARP_SDL_PATH:-}}"
 USER_FSR_PATH="${FSR_PATH:-${LARP_FSR_PATH:-}}"
+USER_ANR_PATH="${ANR_PATH:-${LARP_ANR_PATH:-}}"
 USER_DLSS_PATH="${DLSS_PATH:-${LARP_DLSS_PATH:-}}"
 USER_STREAMLINE_DIR="${STREAMLINE_DIR:-${LARP_STREAMLINE_DIR:-}}"
 
 # Clear only what the launcher sets below (paths it converts to Windows form, values it
 # decides, and the internal relaunch handle), so a stale one cannot win. Every other
 # LARP_* override reaches the title unless overridden by a short-name option.
-unset LARP_CACHE_DIR LARP_DATA_DIR LARP_DLSS_PATH LARP_STREAMLINE_DIR LARP_FSR_PATH LARP_SDL_PATH \
+unset LARP_CACHE_DIR LARP_DATA_DIR LARP_DLSS_PATH LARP_STREAMLINE_DIR LARP_FSR_PATH LARP_ANR_PATH LARP_SDL_PATH \
   LARP_FRAME_RATE LARP_OWNED_DURABLES LARP_BINDINGS LARP_DUALSENSE_ICONS LARP_DUALSENSE_ICONS_PATH \
   LARP_RELAUNCHED_FROM LARP_RELAUNCH_ARGS_FILE LARP_RELAUNCH_CWD LARP_RESTART_FILE LARP_SAFE_MODE LARP_LAUNCH_CUSTOM \
   LARP_F10_RESTARTED LARP_BARRIER_PFP_SYNC
@@ -1494,6 +1498,10 @@ if [ -n "$USER_STREAMLINE_DIR" ]; then LARP_STREAMLINE_DIR="$(win_path "$USER_ST
 elif [ -d "$BIN/streamline" ]; then LARP_STREAMLINE_DIR="$(win_path "$BIN/streamline")"; export LARP_STREAMLINE_DIR; fi
 if [ -n "$USER_FSR_PATH" ]; then LARP_FSR_PATH="$(win_path "$USER_FSR_PATH")"; export LARP_FSR_PATH;
 elif [ -d "$BIN/fsr" ]; then LARP_FSR_PATH="$(win_path "$BIN/fsr")"; export LARP_FSR_PATH; fi
+# Apex Neural Rendering's frame generation, installed by hand (never fetched):
+# the folder of its nvngx_dlssg.dll. Without it larp.exe looks in anr/dlssg beside itself.
+if [ -n "$USER_ANR_PATH" ]; then LARP_ANR_PATH="$(win_path "$USER_ANR_PATH")"; export LARP_ANR_PATH;
+elif [ -d "$BIN/anr/dlssg" ]; then LARP_ANR_PATH="$(win_path "$BIN/anr/dlssg")"; export LARP_ANR_PATH; fi
 if [ -n "$USER_SDL_PATH" ]; then LARP_SDL_PATH="$(win_path "$USER_SDL_PATH")"; export LARP_SDL_PATH;
 elif [ -f "$BIN/SDL3.dll" ]; then LARP_SDL_PATH="$(win_path "$BIN")"; export LARP_SDL_PATH; fi
 if [ -n "$USER_RESOLUTION" ]; then export LARP_RESOLUTION="$USER_RESOLUTION"; fi
@@ -1517,6 +1525,8 @@ if [ -n "$USER_SPEAKER_GAIN_DB" ]; then export LARP_SPEAKER_GAIN_DB="$USER_SPEAK
 if [ -n "$USER_SPEAKER_SCANNER" ]; then export LARP_SPEAKER_SCANNER="$USER_SPEAKER_SCANNER"; fi
 if [ -n "$USER_PAD_EFFECTS_LOG" ]; then export LARP_PAD_EFFECTS_LOG="$USER_PAD_EFFECTS_LOG"; fi
 if [ -n "$USER_PHONE_PHOTO_BACK" ]; then export LARP_PHONE_PHOTO_BACK="$USER_PHONE_PHOTO_BACK"; fi
+# F10 offers every GPU maker's features (DLSS, Reflex) on any card: SHOW_ALL_VENDOR_FEATURES=1
+if [ -n "$USER_SHOW_ALL_VENDOR_FEATURES" ]; then export LARP_SHOW_ALL_VENDOR_FEATURES="$USER_SHOW_ALL_VENDOR_FEATURES"; fi
 if [ -n "$USER_RT_COPY_SRV" ]; then export LARP_RT_COPY_SRV="$USER_RT_COPY_SRV"; fi
 if [ -n "$USER_BARRIER_PFP_SYNC" ]; then
   case "$USER_BARRIER_PFP_SYNC" in
@@ -1687,7 +1697,7 @@ fi
 if [ "$PROBE_MODE" = 0 ]; then
   FSR_WANTED=1
   case "${USER_UPSCALER,,}" in
-    off|0|dlss|1) FSR_WANTED=0 ;;
+    off|0|dlss|1|xess|3) FSR_WANTED=0 ;;
     fsr|2) FSR_WANTED=1 ;;
     *) if [ "$NVIDIA_ON" -ne 0 ]; then FSR_WANTED=0; fi ;;
   esac
@@ -1697,6 +1707,40 @@ if [ "$PROBE_MODE" = 0 ]; then
       echo "warning: FSR is off: $FSR_CHECK_DIR/amd_fidelityfx_loader_dx12.dll is missing, so the game has no FSR upscaling or frame generation. Run ./build.sh and accept AMD's FidelityFX SDK licence to download it (add --prompt-licenses if you declined it before), or set LARP_FSR_PATH to a folder with amd_fidelityfx_loader_dx12.dll." | tee -a "$LOG" >&2
     fi
   fi
+fi
+# XeSS named as the upscaler in the environment, but its runtime is not in xess/ beside the
+# larp.exe that is run (the layer looks there): say where it comes from. FSR answers in its place.
+if [ "$PROBE_MODE" = 0 ]; then
+  case "${USER_UPSCALER:-}" in
+    [Xx][Ee][Ss][Ss]|3)
+      XESS_SR_CHECK_DIR="$(dirname "$EXE_PATH")/xess"
+      if [ ! -f "$XESS_SR_CHECK_DIR/libxess.dll" ]; then
+        echo "warning: XeSS upscaling is asked for (LARP_UPSCALER=$USER_UPSCALER), but $XESS_SR_CHECK_DIR/libxess.dll is missing, so FSR upscales in its place. It is not downloaded for you: get XeSS_SDK_3.0.2.zip from https://github.com/intel/xess/releases/tag/v3.0.2, and copy libxess.dll from its bin folder, unchanged, with its LICENSE.txt, to $XESS_SR_CHECK_DIR." | tee -a "$LOG" >&2
+      fi
+      ;;
+  esac
+fi
+# ANR or XeSS named as the frame generator in the environment, but not installed: say where it comes from.
+if [ "$PROBE_MODE" = 0 ]; then
+  case "${LARP_FRAME_GENERATOR:-}" in
+    [Aa][Nn][Rr]|3)
+      ANR_CHECK_DIR="${USER_ANR_PATH:-$BIN/anr/dlssg}"
+      if [[ ! "$ANR_CHECK_DIR" =~ ^[A-Za-z]:\\ ]] && [ ! -f "$ANR_CHECK_DIR/nvngx_dlssg.dll" ]; then
+        echo "warning: ANR frame generation is asked for (LARP_FRAME_GENERATOR=$LARP_FRAME_GENERATOR), but $ANR_CHECK_DIR/nvngx_dlssg.dll is missing. It is not downloaded for you: get anr-fg-V.B20-addon.zip from https://github.com/apex-compute/ANR/releases/tag/FG-V.B20 (SHA-256 750885d982b0e58e815004da698999f3b85f20c84a28c33cc15ae54e555f70ae), and copy the 'Apex Neural Rendering FG/dlssg' folder from it, unchanged, to $ANR_CHECK_DIR." | tee -a "$LOG" >&2
+      fi
+      ;;
+    # XeSS: Intel's runtime in xess/ beside the larp.exe that is run (the
+    # runtime looks there), installed by hand.
+    [Xx][Ee][Ss][Ss]|4)
+      XESS_CHECK_DIR="$(dirname "$EXE_PATH")/xess"
+      for XESS_DLL in libxess_fg.dll libxell.dll; do
+        if [ ! -f "$XESS_CHECK_DIR/$XESS_DLL" ]; then
+          echo "warning: XeSS frame generation is asked for (LARP_FRAME_GENERATOR=$LARP_FRAME_GENERATOR), but $XESS_CHECK_DIR/$XESS_DLL is missing. It is not downloaded for you: get XeSS_SDK_3.0.2.zip from https://github.com/intel/xess/releases/tag/v3.0.2, and copy libxess_fg.dll and libxell.dll from its bin folder, unchanged, with its LICENSE.txt, to $XESS_CHECK_DIR." | tee -a "$LOG" >&2
+          break
+        fi
+      done
+      ;;
+  esac
 fi
 if [ -n "$USER_DSP_PASS" ]; then export LARP_DSP_PASS="$USER_DSP_PASS"; fi
 if [ -n "$USER_DSP_PASS_GAIN" ]; then export LARP_DSP_PASS_GAIN="$USER_DSP_PASS_GAIN"; fi

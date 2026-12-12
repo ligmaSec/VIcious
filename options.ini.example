@@ -13,6 +13,9 @@ licenses=
 ; Raw Xbox Store durable IDs, in addition to licenses=.
 owned_durables=
 intro=0
+; 1 offers every GPU maker's features in the F10 menu on any card. Default 0: DLSS upscaling,
+; DLSS frame generation and Reflex only on an NVIDIA card (XeSS, FSR and ANR on any).
+show_all_vendor_features=0
 gamemode=0
 mangohud=0
 ; 1 logs the card's memory to logs/play-*.log: a "vram:" line every 10 seconds and the
@@ -50,6 +53,13 @@ vkd3d_dir=vkd3d-proton
 
 [fsr]
 fsr_path=bin/fsr
+; Apex Neural Rendering frame generation (F10 frame generator "anr"), installed by hand:
+; the folder holding its nvngx_dlssg.dll. Default bin/anr/dlssg (docs/LINUX-GUIDE.md).
+; anr_path=bin/anr/dlssg
+; Intel XeSS frame generation (F10 frame generator "xess", 2x): libxess_fg.dll and libxell.dll
+; from Intel's XeSS SDK 3.0.2, copied by hand into bin/xess/ (docs/LINUX-GUIDE.md). No key here.
+; Intel XeSS upscaling (F10 upscaler "xess", or UPSCALER=xess): libxess.dll from the same SDK,
+; copied by hand into bin/xess/; FSR upscales in its place where it is missing. No key here.
 ; FSR4_MODEL=int8_lite
 ; FSR4_UPGRADE=1
 ; MLFG_UPGRADE=1

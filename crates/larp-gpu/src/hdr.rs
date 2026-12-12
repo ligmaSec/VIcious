@@ -722,7 +722,8 @@ pub(crate) fn record(
 }
 
 /// Like [`record`] for an auxiliary single-plane HUD-less render target (e.g.
-/// DLSS-G's `hudless` buffer): skips [`spaces_said`] logging so alternating
+/// DLSS-G's `hudless` buffer, or XeSS frame generation's HUD-less colour in
+/// `crate::xefg`): skips [`spaces_said`] logging so alternating
 /// `[base]` and `[base, ui...]` presents do not log twice every frame.
 pub(crate) fn record_hudless(
     host: &crate::host::Host,

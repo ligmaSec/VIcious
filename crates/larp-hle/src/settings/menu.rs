@@ -18,7 +18,7 @@ use larp_gpu::overlay::{self, Badge, Band, Panel, Row, Span, Tone};
 
 use crate::modules::gameinput::bindings;
 
-use super::{Pick, QUEUED, State, file, save, state};
+use super::{Opt, Pick, QUEUED, State, file, save, state};
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -171,20 +171,27 @@ const GROUP_AT: u16 = 4;
 const OPTION_AT: u16 = 14;
 const CHANGE_AT: u16 = 40;
 
-/// The options of page `page`, by index into the state's.
+/// The options of page `page`, by index into the state's: not one of
+/// another maker's cards alone (`super::shown`).
 fn on_page(s: &State, page: usize) -> Vec<usize> {
     (0..s.opts.len())
-        .filter(|&i| Some(s.opts[i].def.page) == PAGES[page])
+        .filter(|&i| Some(s.opts[i].def.page) == PAGES[page] && super::shown(s.opts[i].def))
         .collect()
 }
 
-/// Where `pick` stands in an option's picks: the default first.
-fn index(pick: Pick) -> usize {
-    pick.map_or(0, |i| i + 1)
+/// The picks the menu offers for option `o`, in its order: the default,
+/// then each choice this card is offered (`super::choice_shown`).
+fn picks(o: &Opt) -> Vec<Pick> {
+    std::iter::once(None)
+        .chain((0..o.def.choices.len()).filter(|&i| super::choice_shown(o.def, i)).map(Some))
+        .collect()
 }
 
-fn pick(index: usize) -> Pick {
-    index.checked_sub(1)
+/// The pick at place `e` of the editor of option `o`: its picks, after its
+/// custom value where it has one (`None` there: the custom value stays).
+fn pick_at(o: &Opt, e: usize) -> Option<Pick> {
+    let e = if o.custom_wanted.is_some() { e.checked_sub(1)? } else { e };
+    picks(o).get(e).copied()
 }
 
 /// The menu's share of a poll of the input: `held`, the actions held now,
@@ -203,6 +210,9 @@ pub fn input(held: u32, anything: bool, raw: &[u8]) -> bool {
             close(s);
         } else {
             s.menu.open = true;
+            // Opened before the title's first settings apply: other makers'
+            // features are set aside first where the card is known.
+            super::gate(s);
             if s.launch.bindings.is_none()
                 && let Some(text) = bindings::file_text()
             {
@@ -352,21 +362,17 @@ fn act_on(s: &mut State, act: u32) {
     s.menu.note = None;
     if let Some(e) = s.menu.edit {
         let has_custom = s.opts[o].custom_wanted.is_some();
-        let n = s.opts[o].def.choices.len() + 1 + usize::from(has_custom);
+        let n = picks(&s.opts[o]).len() + usize::from(has_custom);
         if act & (UP | LEFT) != 0 {
             s.menu.edit = Some((e + n - 1) % n);
         } else if act & (DOWN | RIGHT) != 0 {
             s.menu.edit = Some((e + 1) % n);
         } else if act & CONFIRM != 0 {
             s.menu.edit = None;
-            if has_custom {
-                // Slot 0 keeps the current custom value untouched; slots >= 1
-                // explicitly replace it with `default` or a listed preset.
-                if let Some(idx) = e.checked_sub(1) {
-                    change(s, o, pick(idx));
-                }
-            } else {
-                change(s, o, pick(e));
+            // Slot 0 of an option with a custom value keeps it untouched; the
+            // others replace it with `default` or a listed preset.
+            if let Some(to) = pick_at(&s.opts[o], e) {
+                change(s, o, to);
             }
         } else if act & BACK != 0 {
             s.menu.edit = None;
@@ -392,7 +398,11 @@ fn act_on(s: &mut State, act: u32) {
                 let start = if s.opts[o].custom_wanted.is_some() {
                     0
                 } else {
-                    index(s.opts[o].wanted)
+                    let picks = picks(&s.opts[o]);
+                    // A value above what this run's generator makes starts
+                    // at the most it offers (`super::capped`).
+                    let capped = s.opts[o].wanted.is_some_and(|i| super::capped(s.opts[o].def, s.opts[o].def.choices[i].value).is_some());
+                    picks.iter().position(|&p| p == s.opts[o].wanted).unwrap_or(if capped { picks.len() - 1 } else { 0 })
                 };
                 s.menu.edit = Some(start);
             }
@@ -686,7 +696,10 @@ fn change(s: &mut State, o: usize, to: Pick) {
         }
     };
     let opt = &mut s.opts[o];
-    let when = match (start_only, opt.when(s.live)) {
+    // A frame generator of the other kind than this run's swap chain is for
+    // the next start only (`super::restart_bound`): this run keeps its own,
+    // and the restart page lists the change.
+    let when = match (start_only, opt.when_for(s.live, to)) {
         (true, _) => When::Start("the title asks for durable licences once, when its content starts"),
         (false, when) => when,
     };
@@ -718,6 +731,57 @@ fn change(s: &mut State, o: usize, to: Pick) {
     }
     s.menu.note =
         start_only.then(|| "Saved for next start; restart before loading a save with DLCs enabled.".to_owned());
+}
+
+/// Where the editor of option `o` is at place `e`: `3/4`, of as many
+/// places as it cycles through ([`act_on`]: its picks, after its custom
+/// value where it has one).
+fn edit_step(o: &Opt, e: usize) -> String {
+    format!("{}/{}", e + 1, picks(o).len() + usize::from(o.custom_wanted.is_some()))
+}
+
+/// The value of option `o` on its row: the file's, and where it is for the
+/// next start only and this run keeps another (`super::restart_bound`),
+/// `next start` after it, the value clipped to leave it room up to the
+/// timing column.
+fn value_text(o: &Opt) -> String {
+    let next = o.differs_from_running()
+        && super::restart_bound(o.def.target, o.wanted.map(|i| o.def.choices[i].value)).is_some();
+    if next {
+        const NEXT: &str = " (next start)";
+        format!("{}{NEXT}", clip(&o.wanted_text(), usize::from(WHEN_AT - VALUE_AT) - NEXT.len()))
+    } else {
+        clip(&o.wanted_text(), 24)
+    }
+}
+
+/// The rows under an option's description: `effect`, when its value
+/// takes effect, on up to [`EFFECT_ROWS`] rows, then `state`, how it
+/// stands, ending on the last row. A state longer than one row also takes
+/// the rows the effect leaves free, and is cut short (`...`) only past
+/// them: the overlay clips a row at the panel's edge. Each row's text, and
+/// whether it is the state's.
+fn effect_and_state(effect: &str, state: &str) -> Vec<(String, bool)> {
+    let width = (COLUMNS - 2) as usize;
+    let mut effect: Vec<String> = wrap(effect, width).into_iter().filter(|l| !l.is_empty()).collect();
+    effect.truncate(EFFECT_ROWS);
+    let room = EFFECT_ROWS + 1 - effect.len();
+    let mut state = wrap(state, width);
+    if state.len() > room {
+        state.truncate(room);
+        let last = state.last_mut().expect("one line at least");
+        while last.len() + 3 > width {
+            last.pop();
+        }
+        last.push_str("...");
+    }
+    let blank = EFFECT_ROWS + 1 - effect.len() - state.len();
+    effect
+        .into_iter()
+        .map(|l| (l, false))
+        .chain(std::iter::repeat_n((String::new(), false), blank))
+        .chain(state.into_iter().map(|l| (l, true)))
+        .collect()
 }
 
 /// Words of `text` in lines of at most `width` characters.
@@ -1127,36 +1191,36 @@ fn show(s: &State) {
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let mut spans = vec![span(LABEL_AT, opt.def.label, label_tone)];
         let badge = match (&opt.env, s.menu.edit.filter(|_| selected)) {
-            (Some((text, _)), _) => {
-                spans.push(span(VALUE_AT, clip(text, 24), Tone::Fixed));
+            (Some((text, v)), _) => {
+                let text = match super::capped(opt.def, *v) {
+                    Some(here) => format!("{text} ({here})"),
+                    None => text.clone(),
+                };
+                spans.push(span(VALUE_AT, clip(&text, 24), Tone::Fixed));
                 Some(BADGE_ENV)
             }
             (None, Some(e)) => {
-                let edit_text = if opt.custom_wanted.is_some() {
-                    match e.checked_sub(1) {
-                        None => opt.wanted_text(),
-                        Some(idx) => opt.text(pick(idx)),
-                    }
-                } else {
-                    opt.text(pick(e))
+                let edited = pick_at(opt, e);
+                let edit_text = match edited {
+                    None => opt.wanted_text(),
+                    Some(p) => opt.text(p),
                 };
-                let total_choices = opt.def.choices.len() + 1 + usize::from(opt.custom_wanted.is_some());
                 let val_clipped = clip(&edit_text, 18);
                 let val_len = val_clipped.chars().count() as u16;
                 spans.push(span(VALUE_AT, "<", Tone::Rgb([239, 68, 68])));
                 spans.push(span(VALUE_AT + 2, val_clipped, Tone::Heading));
                 spans.push(span(VALUE_AT + 3 + val_len, ">", Tone::Rgb([239, 68, 68])));
-                let step = format!(" {}/{}", e + 1, total_choices);
+                let step = format!(" {}", edit_step(opt, e));
                 let step_at = VALUE_AT + 4 + val_len;
                 if step_at + step.len() as u16 <= WHEN_AT + 2 {
                     spans.push(span(step_at, step, Tone::Dim));
                 }
-                Some(when_badge(opt.when(s.live)))
+                Some(when_badge(opt.when_for(s.live, edited.unwrap_or(opt.wanted))))
             }
             (None, None) => {
                 let val_tone = if modified { Tone::Value } else { Tone::Dim };
-                spans.push(span(VALUE_AT, clip(&opt.wanted_text(), 24), val_tone));
-                Some(when_badge(opt.when(s.live)))
+                spans.push(span(VALUE_AT, value_text(opt), val_tone));
+                Some(when_badge(opt.when_for(s.live, opt.wanted)))
             }
         };
         rows.push(row(
@@ -1178,46 +1242,54 @@ fn show(s: &State) {
     }
     let (effect, effect_tone, state_line) = match selected {
         Some(o) => match (&o.env, o.def.env) {
-            (Some((text, _)), Some(var)) => (
-                format!("Fixed by {var}={text} in the environment; the file's value is not used."),
+            (Some((text, v)), Some(var)) => (
+                match super::capped(o.def, *v) {
+                    Some(here) => format!("Fixed by {var}={text} in the environment ({here}); the file's value is not used."),
+                    None => format!("Fixed by {var}={text} in the environment; the file's value is not used."),
+                },
                 Tone::Fixed,
                 super::opt_status(&s.opts, o),
             ),
             _ => {
-                let when = o.when(s.live);
-                let tone = match when {
+                let when = o.when_for(s.live, o.wanted);
+                // When the value being chosen takes effect, as its badge
+                // says ([`when_badge`]); the file's while nothing is.
+                let edited = s.menu.edit.and_then(|e| pick_at(o, e)).unwrap_or(o.wanted);
+                let shown = o.when_for(s.live, edited);
+                let tone = match shown {
                     When::Now => Tone::Now,
                     When::Reset => Tone::Later,
                     When::Start(_) => Tone::Fixed,
                 };
+                // In safe mode not even a value that takes effect at once
+                // was given to the title. A frame generator for the next
+                // start only says what this run keeps meanwhile.
                 let held = s.launch.safe || !matches!(when, When::Now | When::Reset);
+                let wanted = o.wanted.map(|i| o.def.choices[i].value);
                 let running = if o.differs_from_running() && held {
-                    format!("This run: {}.", o.running_text())
+                    match super::restart_bound(o.def.target, wanted) {
+                        Some(_) if !s.launch.safe => super::next_start_status(o.def.target, wanted),
+                        _ => format!("This run: {}.", o.running_text()),
+                    }
                 } else {
                     super::opt_status(&s.opts, o)
                 };
-                (file::when(when), tone, running)
+                (file::when(shown), tone, running)
             }
         },
         None => (String::new(), Tone::Dim, String::new()),
     };
-    let mut effect = wrap(&effect, (COLUMNS - 2) as usize);
-    effect.resize(EFFECT_ROWS, String::new());
-    for line in effect.into_iter().take(EFFECT_ROWS) {
-        rows.push(row(Band::Inspector { top: false, bottom: false }, vec![span(1, line, effect_tone)]));
-    }
-    let line = s.menu.note.clone().unwrap_or(state_line);
-    rows.push(row(Band::Inspector { top: false, bottom: true }, vec![span(1, line, Tone::Value)]));
-    if s.manager.is_none() && selected.is_some_and(|o| o.def.target.in_block()) {
-        let last = rows.len() - 1;
-        rows[last] = row(
-            Band::Inspector { top: false, bottom: true },
-            vec![span(
-                1,
-                "No hooks for this build: the title's settings are not changed.",
-                Tone::Fixed,
-            )],
-        );
+    let no_hooks = s.manager.is_none() && selected.is_some_and(|o| o.def.target.in_block());
+    let (line, line_tone) = if no_hooks {
+        ("No hooks for this build: the title's settings are not changed.".to_owned(), Tone::Fixed)
+    } else {
+        (s.menu.note.clone().unwrap_or(state_line), Tone::Value)
+    };
+    let lines = effect_and_state(&effect, &line);
+    let last = lines.len() - 1;
+    for (i, (text, of_state)) in lines.into_iter().enumerate() {
+        let tone = if of_state { line_tone } else { effect_tone };
+        rows.push(row(Band::Inspector { top: false, bottom: i == last }, vec![span(1, text, tone)]));
     }
     rows.push(rule());
     let hints = if s.menu.edit.is_some() {
@@ -1234,6 +1306,7 @@ fn show(s: &State) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::gate;
     use super::*;
 
     #[test]
@@ -1278,6 +1351,7 @@ mod tests {
             live: false,
             applied: false,
             launch: Default::default(),
+            gated: false,
         };
         let o = s.opts.iter().position(|o| o.def.key == "ultimate_edition").unwrap();
         change(&mut s, o, Some(1));
@@ -1326,7 +1400,7 @@ mod tests {
             title: None,
             env: None,
         };
-        let picks: Vec<String> = (0..=def.choices.len()).map(|i| opt.text(pick(i))).collect();
+        let picks: Vec<String> = picks(&opt).into_iter().map(|p| opt.text(p)).collect();
         assert_eq!(picks, ["auto", "controller", "mouse and keyboard"]);
         for text in &picks {
             let editing = format!("< {text} >");
@@ -1385,11 +1459,350 @@ mod tests {
             manager: None,
             live: false,
             applied: false,
+            gated: false,
         }
     }
 
     fn option(s: &State, key: &str) -> usize {
         s.opts.iter().position(|o| o.def.key == key).unwrap()
+    }
+
+    /// Plays the menu on a card of PCI vendor `host`, every maker's features
+    /// shown or not.
+    fn on_card(host: u32, all: bool) {
+        super::super::TEST_CARD.set(Some((Some(host), all)));
+    }
+
+    const NVIDIA: u32 = 0x10DE;
+    const AMD: u32 = 0x1002;
+    const INTEL: u32 = 0x8086;
+
+    fn texts(s: &State, key: &str) -> Vec<String> {
+        let o = &s.opts[option(s, key)];
+        picks(o).into_iter().map(|p| o.text(p)).collect()
+    }
+
+    fn picture_keys(s: &State) -> Vec<&'static str> {
+        let page = PAGES.iter().position(|p| *p == Some(Page::Picture)).unwrap();
+        on_page(s, page).into_iter().map(|o| s.opts[o].def.key).collect()
+    }
+
+    #[test]
+    fn another_makers_features_are_not_in_the_menu_unless_all_are_shown() {
+        let s = fresh("vendor-menu");
+        for (host, all, reflex, upscalers, generators) in [
+            (NVIDIA, false, true, vec!["default (DLSS where the card has it, else FSR)", "off", "dlss", "fsr", "xess"],
+             vec!["default (DLSS where the card has it, else FSR)", "dlss", "fsr", "anr", "xess"]),
+            (AMD, false, false, vec!["default (FSR)", "off", "fsr", "xess"], vec!["default (FSR)", "fsr", "anr", "xess"]),
+            (INTEL, false, false, vec!["default (FSR)", "off", "fsr", "xess"], vec!["default (FSR)", "fsr", "anr", "xess"]),
+            (AMD, true, true, vec!["default (DLSS where the card has it, else FSR)", "off", "dlss", "fsr", "xess"],
+             vec!["default (DLSS where the card has it, else FSR)", "dlss", "fsr", "anr", "xess"]),
+            (INTEL, true, true, vec!["default (DLSS where the card has it, else FSR)", "off", "dlss", "fsr", "xess"],
+             vec!["default (DLSS where the card has it, else FSR)", "dlss", "fsr", "anr", "xess"]),
+        ] {
+            on_card(host, all);
+            let at = format!("{host:#06x} all={all}");
+            assert_eq!(picture_keys(&s).contains(&"reflex"), reflex, "{at}");
+            assert!(picture_keys(&s).contains(&"frame_generation"), "{at}");
+            assert_eq!(texts(&s, "upscaler"), upscalers, "{at}");
+            assert_eq!(texts(&s, "frame_generator"), generators, "{at}");
+        }
+    }
+
+    #[test]
+    fn the_editor_cycles_only_through_what_the_card_is_offered() {
+        on_card(AMD, false);
+        let mut s = fresh("vendor-cycle");
+        let page = PAGES.iter().position(|p| *p == Some(Page::Picture)).unwrap();
+        s.menu.page = page;
+        let list = on_page(&s, page);
+        let o = option(&s, "upscaler");
+        s.menu.cursor[page] = list.iter().position(|&i| i == o).unwrap();
+        act_on(&mut s, CONFIRM);
+        assert_eq!(s.menu.edit, Some(0));
+        assert_eq!(edit_step(&s.opts[o], 0), "1/4", "of the picks it cycles, not of every choice");
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            seen.push(s.opts[o].text(pick_at(&s.opts[o], s.menu.edit.unwrap()).unwrap()));
+            act_on(&mut s, RIGHT);
+        }
+        assert_eq!(seen, ["default (FSR)", "off", "fsr", "xess"]);
+        assert_eq!(s.menu.edit, Some(0), "four picks, then round again");
+        // Left from the default goes to XeSS, the last; Enter takes it.
+        act_on(&mut s, LEFT);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(s.opts[o].wanted_text(), "xess");
+        let _ = std::fs::remove_file(&s.path);
+    }
+
+    /// A state whose file set DLSS upscaling and generation, Reflex boost and
+    /// FSR's own choice, as a run read it.
+    fn with_vendor_values(name: &str) -> State {
+        let mut s = fresh(name);
+        s.gated = false;
+        for (key, text) in [("upscaler", "dlss"), ("frame_generator", "dlss"), ("reflex", "boost"), ("upscaler_mode", "quality")] {
+            let o = option(&s, key);
+            let i = s.opts[o].def.choices.iter().position(|c| c.text == text).unwrap();
+            s.opts[o].wanted = Some(i);
+            s.opts[o].running = Some(i);
+            s.launch.wanted[o] = (Some(i), None);
+        }
+        s
+    }
+
+    #[test]
+    fn a_saved_value_of_another_makers_feature_falls_back_to_the_default() {
+        on_card(AMD, false);
+        let mut s = with_vendor_values("vendor-gate-amd");
+        gate(&mut s);
+        for key in ["upscaler", "frame_generator", "reflex"] {
+            let o = &s.opts[option(&s, key)];
+            assert_eq!((o.wanted, o.running), (None, None), "{key}");
+            assert_eq!(s.launch.wanted[option(&s, key)], (None, None), "{key}: no change of the menu's");
+        }
+        let mode = &s.opts[option(&s, "upscaler_mode")];
+        assert_eq!(mode.wanted_text(), "quality", "any card's option stays");
+        assert!(changed(&s).is_empty(), "the restart page lists nothing");
+        // Once: a later value is the menu's own.
+        assert!(s.gated);
+
+        // On NVIDIA's card, or with every maker's shown, nothing is set aside.
+        for (host, all) in [(NVIDIA, false), (AMD, true), (INTEL, true)] {
+            on_card(host, all);
+            let mut s = with_vendor_values("vendor-gate-kept");
+            gate(&mut s);
+            assert!(s.gated);
+            for (key, text) in [("upscaler", "dlss"), ("frame_generator", "dlss"), ("reflex", "boost")] {
+                assert_eq!(s.opts[option(&s, key)].wanted_text(), text, "{host:#06x} all={all} {key}");
+            }
+        }
+
+        // Before the card is known nothing is decided.
+        super::super::TEST_CARD.set(Some((None, false)));
+        let mut s = with_vendor_values("vendor-gate-unknown");
+        gate(&mut s);
+        assert!(!s.gated);
+        assert_eq!(s.opts[option(&s, "upscaler")].wanted_text(), "dlss");
+    }
+
+    #[test]
+    fn an_environment_value_of_another_makers_feature_is_not_used() {
+        on_card(INTEL, false);
+        let mut s = fresh("vendor-gate-env");
+        let o = option(&s, "upscaler");
+        s.opts[o].env = Some(("dlss".to_owned(), 1.0));
+        let fsr = option(&s, "frame_generator");
+        s.opts[fsr].env = Some(("fsr".to_owned(), 2.0));
+        gate(&mut s);
+        assert!(s.opts[o].env.is_none());
+        assert_eq!(s.opts[fsr].env.as_ref().map(|e| e.0.as_str()), Some("fsr"));
+    }
+
+    #[test]
+    fn an_environment_value_set_aside_leaves_the_default_not_the_files_value() {
+        on_card(AMD, false);
+        let mut s = fresh("vendor-gate-env-over-file");
+        // The file says ANR, the environment DLSS frame generation.
+        let o = option(&s, "frame_generator");
+        let anr = s.opts[o].def.choices.iter().position(|c| c.text == "anr").unwrap();
+        s.opts[o].wanted = Some(anr);
+        s.opts[o].running = Some(anr);
+        s.launch.wanted[o] = (Some(anr), None);
+        s.opts[o].env = Some(("dlss".to_owned(), 1.0));
+        gate(&mut s);
+        let opt = &s.opts[o];
+        assert!(opt.env.is_none());
+        assert_eq!(opt.written(), None, "the default, not ANR");
+        assert_eq!(opt.wanted_text(), opt.running_text(), "the menu shows what runs");
+        assert!(changed(&s).is_empty(), "the restart page lists nothing");
+        let _ = std::fs::remove_file(&s.path);
+    }
+
+    /// Puts the layer's stand-ins (`TEST_XESS_RUN`, `TEST_MOST`) back to
+    /// none when dropped, so a test that sets them leaves nothing behind
+    /// for the next one on its thread, even when it fails.
+    struct StandIns;
+
+    impl Drop for StandIns {
+        fn drop(&mut self) {
+            super::super::TEST_XESS_RUN.set(None);
+            super::super::TEST_MOST.set(None);
+        }
+    }
+
+    /// Option `key`'s choice `text` as the file's value and this run's.
+    fn set(s: &mut State, key: &str, text: &str) -> usize {
+        let o = option(s, key);
+        let i = s.opts[o].def.choices.iter().position(|c| c.text == text).unwrap();
+        s.opts[o].wanted = Some(i);
+        s.opts[o].running = Some(i);
+        s.launch.wanted[o] = (Some(i), None);
+        o
+    }
+
+    fn choice(s: &State, o: usize, text: &str) -> Pick {
+        Some(s.opts[o].def.choices.iter().position(|c| c.text == text).unwrap())
+    }
+
+    #[test]
+    fn a_generator_switch_to_or_from_xess_is_saved_for_the_next_start() {
+        let _stand_ins = StandIns;
+        on_card(AMD, false);
+        // A run that started with FSR: XeSS is saved, FSR goes on.
+        super::super::TEST_XESS_RUN.set(Some(Some(false)));
+        let mut s = fresh("next-start-plain");
+        s.live = true;
+        let o = set(&mut s, "frame_generator", "fsr");
+        let xess = choice(&s, o, "xess");
+        assert_eq!(s.opts[o].when_for(s.live, xess), When::Start("XeSS presents through a swap chain of its own, made at the start"));
+        change(&mut s, o, xess);
+        assert_eq!(s.opts[o].wanted_text(), "xess");
+        assert_eq!(s.opts[o].running_text(), "fsr", "this run keeps FSR");
+        assert!(s.file.text().contains("frame_generator = xess"), "{}", s.file.text());
+        assert_eq!(value_text(&s.opts[o]), "xess (next start)");
+        assert!(changed(&s)[0].waits, "the restart page lists it");
+        // Another generator of the host's is taken at once.
+        let anr = choice(&s, o, "anr");
+        change(&mut s, o, anr);
+        assert_eq!(s.opts[o].running_text(), "anr");
+        assert_eq!(value_text(&s.opts[o]), "anr");
+        let _ = std::fs::remove_file(&s.path);
+
+        // A run that started with XeSS: the others are saved, XeSS goes on.
+        super::super::TEST_XESS_RUN.set(Some(Some(true)));
+        let mut s = fresh("next-start-xess");
+        s.live = true;
+        let o = set(&mut s, "frame_generator", "xess");
+        for text in ["fsr", "anr"] {
+            let pick = choice(&s, o, text);
+            change(&mut s, o, pick);
+            assert_eq!(s.opts[o].running_text(), "xess", "{text}");
+            assert_eq!(value_text(&s.opts[o]), format!("{text} (next start)"));
+        }
+        change(&mut s, o, None);
+        assert_eq!(s.opts[o].running_text(), "xess");
+        assert_eq!(value_text(&s.opts[o]), "default (FSR) (next start)");
+        // Back to XeSS: nothing waits.
+        let xess = choice(&s, o, "xess");
+        change(&mut s, o, xess);
+        assert!(!s.opts[o].differs_from_running());
+        assert_eq!(value_text(&s.opts[o]), "xess");
+        assert!(changed(&s).is_empty());
+        let _ = std::fs::remove_file(&s.path);
+
+        // Before the swap chain is made every generator is taken at once.
+        super::super::TEST_XESS_RUN.set(Some(None));
+        let s = fresh("next-start-none");
+        let o = option(&s, "frame_generator");
+        assert_eq!(s.opts[o].when_for(true, choice(&s, o, "xess")), When::Now);
+    }
+
+    #[test]
+    fn frame_generation_offers_no_more_than_the_running_generator_makes() {
+        let _stand_ins = StandIns;
+        on_card(AMD, false);
+        let mut s = fresh("most-generated");
+        // Before the generator is known: every count.
+        super::super::TEST_MOST.set(Some(None));
+        assert_eq!(texts(&s, "frame_generation"), ["default (off)", "off", "2x", "3x", "4x"]);
+        // XeSS off Intel's cards, or FSR: one generated frame.
+        super::super::TEST_MOST.set(Some(Some(1)));
+        assert_eq!(texts(&s, "frame_generation"), ["default (off)", "off", "2x"]);
+        super::super::TEST_MOST.set(Some(Some(2)));
+        assert_eq!(texts(&s, "frame_generation"), ["default (off)", "off", "2x", "3x"]);
+        // A saved 4x is kept, shown with what it gives here.
+        super::super::TEST_MOST.set(Some(Some(1)));
+        let o = set(&mut s, "frame_generation", "4x");
+        gate(&mut s);
+        assert_eq!(s.opts[o].wanted_text(), "4x (2x here)");
+        assert_eq!(s.opts[o].def.choices[s.opts[o].wanted.unwrap()].text, "4x", "the file's value stays");
+        // The editor starts at the most there is, and cycles through no more.
+        let page = PAGES.iter().position(|p| *p == Some(Page::Picture)).unwrap();
+        s.menu.page = page;
+        s.menu.cursor[page] = on_page(&s, page).iter().position(|&i| i == o).unwrap();
+        act_on(&mut s, CONFIRM);
+        assert_eq!(s.opts[o].text(pick_at(&s.opts[o], s.menu.edit.unwrap()).unwrap()), "2x");
+        assert_eq!(edit_step(&s.opts[o], s.menu.edit.unwrap()), "3/3");
+        act_on(&mut s, RIGHT);
+        assert_eq!(s.menu.edit, Some(0), "three picks, then round again");
+        act_on(&mut s, BACK);
+        // The environment's value is shown capped the same way.
+        assert_eq!(super::super::capped(s.opts[o].def, 3.0).as_deref(), Some("2x here"));
+        assert_eq!(super::super::capped(s.opts[o].def, 1.0), None);
+        // Other options are not capped.
+        let generator = &s.opts[option(&s, "frame_generator")];
+        assert_eq!(super::super::capped(generator.def, 4.0), None);
+    }
+
+    #[test]
+    fn the_frame_generation_descriptions_fit_their_rows() {
+        for key in ["frame_generation", "frame_generator"] {
+            let def = larp_game::settings::SETTINGS.iter().find(|d| d.key == key).unwrap();
+            let lines = wrap(def.about, usize::from(COLUMNS - 2));
+            assert!(lines.len() <= ABOUT_ROWS, "{key}: about takes {} lines", lines.len());
+        }
+    }
+
+    #[test]
+    fn fsr3_tuning_is_on_the_picture_page_and_fits_its_rows() {
+        let def = larp_game::settings::SETTINGS.iter().find(|d| d.key == "fsr3_tuning").expect("fsr3_tuning setting");
+        let lines = wrap(def.about, usize::from(COLUMNS - 2));
+        assert!(lines.len() <= ABOUT_ROWS, "fsr3_tuning about takes {} lines", lines.len());
+        // On every card's Picture page, after the upscaler's sharpening.
+        let s = fresh("fsr3-tuning");
+        for host in [NVIDIA, AMD, INTEL] {
+            on_card(host, false);
+            let keys = picture_keys(&s);
+            let at = keys.iter().position(|k| *k == "fsr3_tuning").expect("in the menu");
+            assert_eq!(keys[at - 1], "upscaler_sharpening", "{host:#x}");
+        }
+        assert_eq!(texts(&s, "fsr3_tuning"), ["default (off)", "off", "stability", "motion"]);
+        for text in texts(&s, "fsr3_tuning") {
+            let editing = format!("< {text} >");
+            assert!(VALUE_AT as usize + editing.len() < WHEN_AT as usize, "{editing:?} runs into the timing");
+        }
+        // Live: no frame reset and no restart.
+        let o = &s.opts[option(&s, "fsr3_tuning")];
+        assert_eq!(o.def.when, When::Now);
+        assert!(!o.def.target.in_block());
+        // `settings.ini` takes each by its name.
+        assert_eq!(super::super::parse(def, "default"), Some(None));
+        assert_eq!(super::super::parse(def, "Stability"), Some(Some(1)));
+        assert_eq!(super::super::parse(def, "motion"), Some(Some(2)));
+        assert_eq!(super::super::parse(def, "custom"), None);
+        // Its status lines fit the rows under the option.
+        let width = usize::from(COLUMNS - 2);
+        for status in [
+            "Not in effect: FSR 4.1.2 runs, and only FSR 3.1 takes it.",
+            "Sent when FSR 3.1 makes the title's context.",
+            "FSR 3.1.2 takes the velocity factor of it only.",
+        ] {
+            assert!(status.len() <= width, "{status:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_status_wraps_into_the_rows_the_effect_leaves_free() {
+        let width = (COLUMNS - 2) as usize;
+        // Short: the effect on top, the status on the last row.
+        let rows = effect_and_state("Takes effect at once.", "XeSS: taken at the title's next present.");
+        assert_eq!(rows.len(), EFFECT_ROWS + 1);
+        assert_eq!(rows[0], ("Takes effect at once.".to_owned(), false));
+        assert_eq!(rows[EFFECT_ROWS], ("XeSS: taken at the title's next present.".to_owned(), true));
+        // A status of two rows' length: whole, on the rows the effect leaves.
+        let long = "Not there: XeSS: no libxess_fg.dll in C:\\games\\bin\\xess: copy it from Intel's SDK. Nothing generates.";
+        assert!(long.len() > width);
+        let rows = effect_and_state("Takes effect at once.", long);
+        let state: Vec<_> = rows.iter().filter(|r| r.1).map(|r| r.0.as_str()).collect();
+        assert_eq!(state.join(" "), long);
+        assert!(rows.iter().all(|r| r.0.len() <= width), "{rows:?}");
+        // Longer than every free row: cut short, never past the edge.
+        let rows = effect_and_state("Takes effect at once.", &long.repeat(3));
+        assert_eq!(rows.len(), EFFECT_ROWS + 1);
+        assert!(rows.iter().all(|r| r.0.len() <= width), "{rows:?}");
+        assert!(rows[EFFECT_ROWS].0.ends_with("..."));
+        // No effect: the status may take every row.
+        assert_eq!(effect_and_state("", "x"), [(String::new(), false), (String::new(), false), ("x".to_owned(), true)]);
     }
 
     #[test]
@@ -1623,6 +2036,7 @@ mod tests {
             live: false,
             applied: false,
             launch: Default::default(),
+            gated: false,
         };
         // Open edit picker on the custom value (slot 0) and confirm immediately.
         act_on(&mut s, CONFIRM);
