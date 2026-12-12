@@ -5093,7 +5093,7 @@ impl ReadSettle {
     }
 }
 
-/// With the present sent ahead ([`late`]): at least this many
+/// With the present sent ahead ([`late`]): normally at least this many
 /// milliseconds between the settles made so that the sweep finds nothing
 /// in the air. Each settles every flight, with the card's work and the
 /// copy-back still to wait for: one run (3.6 frames a second) made 0.2 a
@@ -5105,6 +5105,37 @@ const SWEEP_MAX_MS: u64 = 30_000;
 fn sweep_trial() -> bool {
     static TRIAL: OnceLock<bool> = OnceLock::new();
     *TRIAL.get_or_init(|| std::env::var("LARP_SWEEP_SETTLE").as_deref() == Ok("0"))
+}
+
+/// Look just before a cleanup deadline for a submission where the GPU
+/// has already signalled both queues. The relay can still own CPU-side
+/// landing work. This is a scheduling hint only, never permission to free.
+fn sweep_gap(age: u64, submitted: [u64; 2], completed: impl FnOnce() -> [u64; 2]) -> bool {
+    const LOOK_AHEAD_MS: u64 = 500;
+    if !(SWEEP_SETTLE_MS - LOOK_AHEAD_MS..=SWEEP_SETTLE_MS).contains(&age)
+        && !(SWEEP_MAX_MS - LOOK_AHEAD_MS..SWEEP_MAX_MS).contains(&age)
+    {
+        return false;
+    }
+    completed().into_iter().zip(submitted).all(|(done, sent)| done != u64::MAX && done >= sent)
+}
+
+fn prefer_sweep_gap() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SWEEP_GAP").as_deref() == Ok("1"))
+}
+
+#[test]
+fn sweep_gap_needs_both_queues_and_a_near_deadline() {
+    for age in [0, 4499, 5001, 29499, 30000] {
+        assert!(!sweep_gap(age, [1, 2], || panic!("no probe outside the window")));
+    }
+    for age in [4500, 5000, 29500, 29999] {
+        assert!(sweep_gap(age, [3, 0], || [3, 0]));
+        assert!(!sweep_gap(age, [3, 2], || [3, 1]));
+        assert!(!sweep_gap(age, [3, 2], || [2, 2]));
+        assert!(!sweep_gap(age, [3, 2], || [u64::MAX, 2]));
+    }
 }
 
 /// Only called when busy and the normal five-second deadline has passed.
@@ -6452,7 +6483,7 @@ fn late_line(frames: f64) {
              relay's waits for fetches of card copies' pieces ended inside them (a fetch runs behind every flight \
              sent before it, so pieces come down inside their own flight where they can); \
              of the settling submissions' steps, {:.0} of {:.0} came before the first one the flights block (those \
-             could be done while waiting); settles for the sweep (at least {} ms apart): {:.2} a frame, {:.1} \
+             could be done while waiting); settles for the sweep (nominal interval {} ms): {:.2} a frame, {:.1} \
              ms a frame",
             r[0] as f64 / frames,
             r[3] as f64 / 1e3 / n,
@@ -9733,9 +9764,14 @@ impl Host {
         } else {
             let now = now_ms();
             let age = now.saturating_sub(last);
-            if age > SWEEP_SETTLE_MS && now >= RECHECK.load(Ordering::Relaxed) {
-                let mut reason = "deadline";
-                if defer_sweep(age, sweep_trial(), || {
+            let due = age > SWEEP_SETTLE_MS && now >= RECHECK.load(Ordering::Relaxed);
+            let gap = !due && sweep_trial() && prefer_sweep_gap() && sweep_gap(age, *submitted, || {
+                // SAFETY: both host fences live for the duration of this submit.
+                self.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() })
+            });
+            if due || gap {
+                let mut reason = if gap { "signalled queues" } else { "deadline" };
+                if !gap && defer_sweep(age, sweep_trial(), || {
                     reason = "no budget";
                     crate::cardmem::figures().is_some_and(|f| {
                         reason = "memory pressure";
