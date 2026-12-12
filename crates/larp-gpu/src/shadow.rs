@@ -336,10 +336,8 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     // Only while the card has room by the layer's budget
-    // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
-    if !crate::cardmem::may_place(size, "a title buffer's copy") {
-        return None;
-    }
+    // (`crate::cardmem::try_place`), and [`CARD_MOST`] at most.
+    let reservation = crate::cardmem::try_place(size, "a title buffer's copy")?;
     if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         return None;
@@ -347,6 +345,8 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, size);
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+    } else {
+        reservation.commit();
     }
     buffer
 }
@@ -443,11 +443,12 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 /// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
-    let room = crate::cardmem::may_place(size, "a window outside buffers");
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
-        if room {
-            MAPPED[0].fetch_sub(size, Ordering::Relaxed);
-        }
+    let Some(reservation) = crate::cardmem::try_place(size, "a window outside buffers") else {
+        MAPPED[2].fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    if MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
+        MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         MAPPED[2].fetch_add(1, Ordering::Relaxed);
         return None;
     }
@@ -455,6 +456,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     if made.is_none() {
         MAPPED[0].fetch_sub(size, Ordering::Relaxed);
     } else {
+        reservation.commit();
         MAPPED[1].fetch_add(1, Ordering::Relaxed);
     }
     made

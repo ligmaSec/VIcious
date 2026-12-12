@@ -28,7 +28,7 @@
 //! - a cache is dropped (the kept mip textures, `crate::mips` `Store::trim`;
 //!   free space of the layer's heaps);
 //! - what can be placed in the PC's memory instead is placed there
-//!   ([`may_place`], asked when a copy is made);
+//!   ([`try_place`], asked when a copy is made);
 //! - the title's own demand is left to the title, which bounds it by its
 //!   stream budget: that budget stepped down while the world ran had the
 //!   title retry refused loads tens of thousands of times a frame and shed
@@ -299,9 +299,17 @@ pub fn texture_drop_status() -> String {
 /// what those heaps grew by since the frame's look, stays at or under the
 /// target. With no figures, they may.
 pub(crate) fn may_grow(bytes: u64) -> bool {
-    let (Some(f), at_look) = look() else { return true };
-    let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    refresh_look(&mut l, crate::frame::current());
+    let Some(f) = l.figures else { return true };
+    // Copies and textures share the same headroom between budget samples.
+    current_use(f.used, l.heaps, crate::texheap::bytes())
+        .saturating_add(PLACED_SINCE.load(Relaxed))
+        .saturating_add(bytes) <= f.target()
+}
+
+fn current_use(used: u64, at_look: u64, textures: Option<[u64; 2]>) -> u64 {
+    used.saturating_add(textures.map_or(0, |[heaps, _]| heaps.saturating_sub(at_look)))
 }
 
 /// A tentative reservation of card-memory placement budget from [`try_place`].
@@ -343,10 +351,11 @@ fn try_place_locked(l: &Look, bytes: u64, what: &'static str) -> Option<Placemen
     // Construct `Placement` only after `reserve_placement` succeeds: eager
     // construction (e.g. `bool::then_some`) drops `Placement` on refusal while
     // `LOOK` is held, self-deadlocking in `Placement::drop`.
-    if reserve_placement(&PLACED_SINCE, f.used, limit, bytes) {
+    let used = current_use(f.used, l.heaps, crate::texheap::bytes());
+    if reserve_placement(&PLACED_SINCE, used, limit, bytes) {
         Some(Placement { bytes, epoch: l.epoch })
     } else {
-        refused(what, bytes, &f, PLACED_SINCE.load(Relaxed), limit);
+        refused(what, bytes, &Figures { used, ..f }, PLACED_SINCE.load(Relaxed), limit);
         None
     }
 }
@@ -363,19 +372,6 @@ pub(crate) fn try_place(bytes: u64, what: &'static str) -> Option<Placement> {
     try_place_locked(&l, bytes, what)
 }
 
-/// Whether a copy of title memory of `bytes` may be made in the card's
-/// memory instead of the PC's (`crate::shadow`): with it the use stays
-/// under [`place_limit`]. With no figures, it may. What was allowed since
-/// the frame's look is counted with the use: a load makes many copies
-/// between two looks.
-///
-/// `what` names the copy for the line that says a refusal ([`refused`]).
-pub(crate) fn may_place(bytes: u64, what: &'static str) -> bool {
-    let Some(reservation) = try_place(bytes, what) else { return false };
-    reservation.commit();
-    true
-}
-
 fn reserve_placement(placed: &AtomicU64, used: u64, limit: u64, bytes: u64) -> bool {
     placed.fetch_update(Relaxed, Relaxed, |current| {
         let next = current.checked_add(bytes)?;
@@ -387,7 +383,7 @@ fn release_placement(placed: &AtomicU64, bytes: u64) {
     let _ = placed.fetch_update(Relaxed, Relaxed, |current| Some(current.saturating_sub(bytes)));
 }
 
-/// The use a copy of title memory may bring the card's to ([`may_place`]).
+/// The use a copy of title memory may bring the card's to ([`try_place`]).
 ///
 /// Until the world has run settled (`settled`, [`settled`]): four fifths
 /// of the budget. The first copies are made as the world loads, before its
@@ -411,10 +407,10 @@ fn place_limit(f: &Figures, settled: bool, [streamed, most]: [u64; 2]) -> u64 {
     load.max(f.target().saturating_sub(most.saturating_sub(streamed)))
 }
 
-/// Copies [`may_place`] left in the PC's memory for room, since the start.
+/// Copies [`try_place`] left in the PC's memory for room, since the start.
 pub(crate) static REFUSED: AtomicU64 = AtomicU64::new(0);
 
-/// Says a copy [`may_place`] left in the PC's memory for room: the first
+/// Says a copy [`try_place`] left in the PC's memory for room: the first
 /// [`REFUSED_SAID`] one by one, then each that doubles the count. A copy
 /// there stays there for the run, and the card reads it over the bus.
 #[cold]
@@ -469,7 +465,7 @@ pub(crate) fn share_pool() -> bool {
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
 
-/// The bytes [`may_place`] allowed since the last look at the system.
+/// The bytes [`try_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
 
 // What was given up and what went past the target, since the last line.
@@ -612,6 +608,17 @@ mod placement_budget_tests {
         assert!(!reserve_placement(&placed, 25, 24, 0));
         assert!(!reserve_placement(&placed, 0, u64::MAX, u64::MAX));
         assert_eq!(placed.load(Relaxed), 8);
+    }
+
+    #[test]
+    fn texture_growth_and_pending_copies_share_the_budget() {
+        let placed = AtomicU64::new(4);
+        let used = current_use(70, 30, Some([35, 18]));
+        assert!(!reserve_placement(&placed, used, 80, 2));
+        assert!(reserve_placement(&placed, used, 80, 1));
+        assert_eq!(current_use(70, 30, Some([20, 10])), 70);
+        assert_eq!(current_use(70, 30, None), 70);
+        assert_eq!(current_use(u64::MAX, 30, Some([35, 18])), u64::MAX);
     }
 
     #[test]
