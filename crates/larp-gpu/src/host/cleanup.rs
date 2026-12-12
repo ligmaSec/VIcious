@@ -1,4 +1,4 @@
-//! Optional maintenance while earlier submissions are still running.
+//! Maintenance while earlier submissions are still running.
 //! The caller owns the submission lock and PrepareGuard, never SweepGuard.
 use crate::cardmem::{Figures, MARGIN_LEAST};
 use std::sync::OnceLock;
@@ -12,11 +12,23 @@ pub(super) enum Mode {
 
 pub(super) fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("LARP_SWEEP_SETTLE").as_deref() {
-        Ok("0") => Mode::Defer,
-        Ok("incremental") => Mode::Incremental,
-        _ => Mode::Settle,
-    })
+    *MODE.get_or_init(|| configured_mode(std::env::var_os("LARP_SWEEP_SETTLE").as_deref()))
+}
+
+fn configured_mode(value: Option<&std::ffi::OsStr>) -> Mode {
+    match value {
+        None => Mode::Incremental,
+        Some(v) if v == "incremental" => Mode::Incremental,
+        Some(v) if v == "0" => Mode::Defer,
+        // Explicit 1 and unrecognised values retain the original behaviour.
+        Some(_) => Mode::Settle,
+    }
+}
+
+impl Mode {
+    pub(super) fn log_decisions(self) -> bool {
+        self == Self::Defer || (self == Self::Incremental && crate::hitch::enabled())
+    }
 }
 
 // Limit retention of the caches whose descriptor rewrites still require
@@ -105,6 +117,16 @@ mod tests {
     const MIB: u64 = 1 << 20;
     const RAM: Option<u64> = Some(8 << 30);
 
+    #[test]
+    fn default_is_incremental_and_explicit_modes_are_preserved() {
+        assert_eq!(configured_mode(None), Mode::Incremental);
+        assert_eq!(configured_mode(Some("incremental".as_ref())), Mode::Incremental);
+        assert_eq!(configured_mode(Some("0".as_ref())), Mode::Defer);
+        for value in ["1", "", "invalid"] {
+            assert_eq!(configured_mode(Some(value.as_ref())), Mode::Settle);
+        }
+    }
+
     fn sample(room: u64, free: u64) -> Option<(Figures, u64)> {
         let budget = 14 << 30;
         Some((Figures { budget, system: budget, used: budget - room * MIB }, free * MIB))
@@ -152,7 +174,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires an isolated D3D12 process with LARP_SWEEP_SETTLE=incremental and headroom"]
+    #[ignore = "requires an isolated D3D12 process with incremental cleanup and headroom"]
     fn incremental_submit_defers_a_due_sweep_without_waiting() {
         use crate::host::{self, wait_test_support::QueueGate};
         use std::{sync::atomic::Ordering::Relaxed, time::Duration};
@@ -199,6 +221,47 @@ mod tests {
         assert_eq!(swept, last);
         assert!(recheck > last + due);
         assert_eq!(lease_count(next), 0);
+        assert!(host::LAST_FULL_SWEEP.load(Relaxed) > last);
+        assert_eq!(host::SWEEP_RECHECK_AT.load(Relaxed), 0);
+    }
+
+    #[test]
+    #[ignore = "requires an isolated D3D12 process with incremental cleanup, changes the card budget"]
+    fn incremental_submit_settles_under_critical_pressure() {
+        use crate::host::{self, wait_test_support::QueueGate};
+        use std::{sync::atomic::Ordering::Relaxed, time::Duration};
+
+        assert!(host::late());
+        assert_eq!(mode(), Mode::Incremental);
+        let gpu = host::host().expect("D3D12 host");
+        let lists = [(); 2].map(|_| {
+            let list = gpu.new_list().unwrap();
+            list.close();
+            list
+        });
+        // Constrain the layer's budget without consuming device memory.
+        // Let the budget sample expire and the clock reach a due age.
+        crate::cardmem::ask(Some(128 * MIB));
+        let due = host::SWEEP_SETTLE_MS + 1;
+        std::thread::sleep(Duration::from_millis(due.saturating_sub(host::now_ms()) + 100));
+        let budget = crate::cardmem::sweep_budget();
+        assert_eq!(deadline(due, budget, RAM), Err("critical memory pressure"));
+        let gate = QueueGate::new(gpu, crate::queues::GRAPHICS, Duration::from_secs(1));
+        let sent = gpu.execute_own(&lists[0]);
+        assert!(gate.is_closed() && host::finished() < sent);
+        let last = host::now_ms() - due;
+        host::LAST_FULL_SWEEP.store(last, Relaxed);
+        // The second submission must wait for the watchdog to open the gate.
+        let next = gpu.execute_own(&lists[1]);
+        let settled = !gate.is_closed() && host::finished() >= sent;
+        drop(gate);
+        host::settle_now(host::WHY_SYNC);
+        crate::cardmem::ask(None);
+        for list in lists {
+            list.release();
+        }
+        assert!(next > sent && host::finished() >= next);
+        assert!(settled, "critical pressure left the earlier submission in flight");
         assert!(host::LAST_FULL_SWEEP.load(Relaxed) > last);
         assert_eq!(host::SWEEP_RECHECK_AT.load(Relaxed), 0);
     }

@@ -9788,7 +9788,7 @@ impl Host {
                     // The submission lock serializes this decision. Probe the
                     // budget at most once a second during a deferral.
                     let next = (now + 1000).min(deadline);
-                    if SWEEP_RECHECK_AT.swap(next, Ordering::Relaxed) == 0 {
+                    if SWEEP_RECHECK_AT.swap(next, Ordering::Relaxed) == 0 && mode.log_decisions() {
                         tracing::info!(age_ms = age, "sweep: waiting for a natural idle point");
                     }
                 } else {
@@ -9811,7 +9811,7 @@ impl Host {
                     }
                     LAST_FULL_SWEEP.store(now_ms(), Ordering::Relaxed);
                     SWEEP_RECHECK_AT.store(0, Ordering::Relaxed);
-                    if mode != cleanup::Mode::Settle {
+                    if mode.log_decisions() {
                         tracing::info!(age_ms = age, wait_us, reason, "sweep: trial required a drain");
                     }
                 }
