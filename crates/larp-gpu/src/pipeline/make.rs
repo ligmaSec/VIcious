@@ -167,7 +167,7 @@ impl Pending {
         // asked for already ([`drawn_before`]).
         let drawn = !self.computes() && drawn_before(&self.key);
         let warming = !self.computes() && !drawn && self.asked.load(Ordering::Relaxed) == u64::MAX;
-        let host = || match &self.base {
+        let host = |warming: bool| match &self.base {
             None => {
                 // A pipeline with a stage that reads constant buffers
                 // (`super::constant_buffers_for`): it is made so, or, compared, made
@@ -175,10 +175,11 @@ impl Pending {
                 // (Nothing to make or compare where no stage has such a translation;
                 // and not where a program has a second version of its code to compare
                 // (`LARP_SHADER_AB`), which is made for the plain translation's bindings;
-                // nor for a graphics pipeline made only for its blob: the menu's warming
-                // would compile every listed pipeline anew; asked since, it is. One asked
-                // while its warming compile runs stays without for the run.)
-                let constant = !(warming && self.asked.load(Ordering::Relaxed) == u64::MAX)
+                // nor for a graphics pipeline warmed in a comparing run, which makes both.)
+                // (A pipeline warmed is made as its draw will make it, so the blob is the
+                // one that reads: warmed without constant buffers, a draw of it compiled it
+                // anew in the world.)
+                let constant = !(warming && super::constant_buffers_compared().is_some())
                     && self.shaders.iter().all(|s| crate::shader_replace::second(&s.hash).is_none())
                     && self
                         .shaders
@@ -187,7 +188,8 @@ impl Pending {
                 let compared = super::constant_buffers_compared().filter(|_| constant);
                 let with = constant && compared.is_none();
                 let mut made = HostPipeline::new(&self.shaders, self.graphics.as_deref(), false, with);
-                if made.is_none() && with {
+                // (Passed over: its blob is there, nothing failed.)
+                if made.is_none() && with && !super::blobs::passed_over() {
                     tracing::debug!(shaders = ?self.shaders, "constant buffers: no host pipeline with them, made without");
                     made = HostPipeline::new(&self.shaders, self.graphics.as_deref(), false, false);
                 }
@@ -209,7 +211,7 @@ impl Pending {
                 made
             }
         };
-        let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
+        let (mut made, passed) = super::blobs::unless_on_disk(warming, || host(warming));
         if passed {
             let released = {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -226,7 +228,7 @@ impl Pending {
                 done.notify_all();
                 return;
             }
-            made = host();
+            made = host(false);
         }
         let compute = made.is_some() && self.computes();
         if drawn && made.is_some() {
