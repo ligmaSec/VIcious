@@ -14513,17 +14513,11 @@ impl<'a> Lower<'a> {
             let spatial = coords - usize::from(kind == 6 || kind == 7);
             // A cube's gradients are the two of its face coordinates.
             let grads = if kind == 5 { 2 } else { spatial };
-            let deriv_regs = if op == 63 {
-                if *a16 {
-                    grads.div_ceil(2)
-                } else {
-                    grads
-                }
-            } else {
-                0
-            };
+            // On GFX10.3, `a16` packs coordinates and LOD/clamp, not gradients;
+            // 16-bit gradients use the separate `_g16` opcodes (not lowered here).
+            let deriv_regs = if op == 63 { grads } else { 0 };
             let coord_base = first + 2 * deriv_regs;
-            // With a16, sampling coordinates, gradients, LOD and clamp are f16.
+            // With a16, sampling coordinates, LOD and clamp are f16.
             let to_float = |l: &mut Self, x: V| {
                 if *a16 {
                     let f = l.s.t.f32;
@@ -14752,8 +14746,8 @@ impl<'a> Lower<'a> {
                     for (axis, slot) in len.iter_mut().enumerate() {
                         let mut sum = self.s.m.f32(0);
                         for k in 0..2 {
-                            let x = addr_packed(self, first + axis * deriv_regs, k)?;
-                            let x = to_float(self, x);
+                            let x = addr_u32(self, first + axis * deriv_regs + k)?;
+                            let x = self.as_float(x);
                             let sq = self.s.m.bin(c, Bin::Mul, x, x);
                             sum = self.s.m.bin(c, Bin::Add, sum, sq);
                         }
@@ -14788,10 +14782,10 @@ impl<'a> Lower<'a> {
                 63 => {
                     let mut g = vec![fu; 6];
                     for k in 0..spatial {
-                        let x = addr_packed(self, first, k)?;
-                        g[k] = to_float(self, x);
-                        let y = addr_packed(self, first + deriv_regs, k)?;
-                        g[3 + k] = to_float(self, y);
+                        let x = addr_u32(self, first + k)?;
+                        g[k] = self.as_float(x);
+                        let y = addr_u32(self, first + deriv_regs + k)?;
+                        g[3 + k] = self.as_float(y);
                     }
                     args.extend(&os);
                     args.extend(g);
@@ -17366,7 +17360,9 @@ mod cube_least_level_tests {
 
     const SAMPLE_D: u32 = 0xF088_0118;
     const SAMPLE_D_CL: u32 = 0xF08C_0118;
+    const SAMPLE_D_2D: u32 = 0xF088_0108;
     const A32: u32 = 0x0082_0405;
+    const A16: u32 = A32 | (1 << 30);
 
     /// Calls in the emitted function (FUNCTION_BLOCK `INST_CALL` records).
     fn calls(dxil: &[u8]) -> usize {
@@ -17391,6 +17387,133 @@ mod cube_least_level_tests {
             // SampleLevel; every other call is the plain sample's.
             let (plain, clamped) = (calls(&sample(SAMPLE_D, 13)), calls(&sample(SAMPLE_D_CL, 13)));
             assert_eq!(clamped, plain + 1, "calls with and without _cl, wave64={wave64}");
+        }
+    }
+
+    /// On GFX10.3, `image_sample_d` with `a16` keeps 32-bit gradients (4 VGPRs
+    /// for 2D/cube) and packs only coordinates and clamp as f16.
+    #[test]
+    fn a16_sample_d_keeps_32bit_gradients() {
+        let lower_sample = |opcode: u32, w1: u32, v9: u32, v10: u32, wave64: bool| -> Vec<u8> {
+            let root = |user_data, slot| RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data,
+                slot,
+            };
+            let range = |kind, table_offset_dwords, dwords, user_data, slot| UsedResource {
+                kind,
+                root: RootType::Table,
+                table_offset_dwords,
+                lower_bound: 0,
+                stride: 0,
+                dwords,
+                user_data,
+                slot,
+            };
+            let words = [
+                0xBE84_0300u32, // s_mov_b32 s4, s0
+                0xBE85_0380,    // s_mov_b32 s5, 0
+                0xBE86_0301,    // s_mov_b32 s6, s1
+                0xBE87_0380,    // s_mov_b32 s7, 0
+                0xF40C_0202,
+                0xFA00_0000, // s_load_dwordx8 s[8:15], s[4:5], 0
+                0xF408_0403,
+                0xFA00_0000, // s_load_dwordx4 s[16:19], s[6:7], 0
+                0xF408_0502,
+                0xFA00_0040, // s_load_dwordx4 s[20:23], s[4:5], 64
+                0x7E0A_0300, // v_mov_b32 v5, v0 (non-constant 32-bit gradient)
+                0x7E0C_0300, // v_mov_b32 v6, v0
+                0x7E0E_0300, // v_mov_b32 v7, v0
+                0x7E10_0300, // v_mov_b32 v8, v0
+                0x7E12_02FF,
+                v9, // v9: packed (s, t) under a16
+                0x7E14_02FF,
+                v10, // v10: packed (face, clamp) under a16
+                0x7E16_02FF,
+                2.0f32.to_bits(), // v11: face under a32
+                0x7E18_02FF,
+                1.0f32.to_bits(), // v12: clamp under a32
+                opcode,
+                w1,
+                0xE070_0000,
+                0x8005_0400, // buffer_store_dword v4, off, s[20:23], 0
+                0xBF81_0000, // s_endpgm
+            ];
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64,
+                vgprs: 16,
+                layout: vec![root(0, 0), root(1, 1)],
+                used: vec![
+                    range(ResourceType::Srv, 0, 8, 0, 0),
+                    range(ResourceType::Sampler, 0, 4, 1, 1),
+                    range(ResourceType::Uav, 16, 4, 0, 0),
+                ],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 2 << 1,
+                    threads: [1, 1, 1],
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+                .expect("resource::track");
+            let stage_io = io::raise(&p, &native).expect("io::raise");
+            super::lower(&super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower")
+            .dxil
+        };
+
+        // Four distinct f16 halves so none are deduplicated by CSE.
+        let v9_a = 0x3C00_3800; // (0.5, 1.0)
+        let v9_b = 0x3E00_3800; // (0.5, 1.5)
+        let v10_lo = 0x4200_4000; // (2.0, 3.0)
+        let v10_hi = 0x4400_4000; // (2.0, 4.0) - only clamp half changes
+        for wave64 in [false, true] {
+            // 2D `image_sample_d`: a16 adds 2 `legacyF16ToF32` calls (u, v), not 6,
+            // and reads coordinates from v9 (after 4 full 32-bit gradient VGPRs v5..v8).
+            let a32_2d = lower_sample(SAMPLE_D_2D, A32, v9_a, v10_lo, wave64);
+            let a16_2d_a = lower_sample(SAMPLE_D_2D, A16, v9_a, v10_lo, wave64);
+            let a16_2d_b = lower_sample(SAMPLE_D_2D, A16, v9_b, v10_lo, wave64);
+            assert_eq!(
+                calls(&a16_2d_a),
+                calls(&a32_2d) + 2,
+                "2D a16 sample_d should unpack only its 2 f16 coords, wave64={wave64}"
+            );
+            assert_ne!(a16_2d_a, a16_2d_b, "2D a16 sample_d must read v9 coords, wave64={wave64}");
+
+            // Cube `image_sample_d` / `image_sample_d_cl`: a16 adds 3 calls (s, t, face)
+            // for plain and 4 calls (s, t, face, clamp) for `_cl`; gradients stay f32.
+            let a32_cube_plain = lower_sample(SAMPLE_D, A32, v9_a, v10_lo, wave64);
+            let a16_cube_plain = lower_sample(SAMPLE_D, A16, v9_a, v10_lo, wave64);
+            assert_eq!(
+                calls(&a16_cube_plain),
+                calls(&a32_cube_plain) + 3,
+                "plain cube a16 sample_d should unpack only 3 f16 coords, wave64={wave64}"
+            );
+            let a32_cube_cl = lower_sample(SAMPLE_D_CL, A32, v9_a, v10_lo, wave64);
+            let a16_cube_lo = lower_sample(SAMPLE_D_CL, A16, v9_a, v10_lo, wave64);
+            let a16_cube_hi = lower_sample(SAMPLE_D_CL, A16, v9_a, v10_hi, wave64);
+            assert_eq!(
+                calls(&a16_cube_lo),
+                calls(&a32_cube_cl) + 4,
+                "cube a16 sample_d_cl should unpack only coords+clamp, wave64={wave64}"
+            );
+            assert_ne!(a16_cube_lo, a16_cube_hi, "cube a16 clamp half ignored, wave64={wave64}");
         }
     }
 }
