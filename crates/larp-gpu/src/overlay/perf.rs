@@ -1093,6 +1093,31 @@ mod sampler {
         }
     }
 
+    pub(super) fn upscaler_label(kind: UpscalerKind, version: Option<String>) -> String {
+        match kind {
+            UpscalerKind::BuiltIn => "Built-in".to_owned(),
+            UpscalerKind::Dlss => "DLSS".to_owned(),
+            UpscalerKind::Xess => version.map_or_else(|| "XeSS".to_owned(), |v| format!("XeSS {v}")),
+            UpscalerKind::Fsr => match version {
+                Some(v) => format!("FSR {}", v.trim_end_matches(" *").trim()),
+                None => "FSR".to_owned(),
+            },
+        }
+    }
+
+    pub(super) fn generator_label(xess: u32, host: Option<(Generator, u32, Option<String>)>) -> Option<String> {
+        if xess > 0 {
+            return Some(format!("FG{}x XeSS", xess + 1));
+        }
+        let (kind, mult, ver) = host?;
+        Some(match (kind, ver) {
+            (Generator::Fsr, Some(v)) => format!("FG{mult}x {v}"),
+            (Generator::Fsr, None) => format!("FG{mult}x FSR"),
+            (Generator::Dlss, _) => format!("FG{mult}x DLSS"),
+            (Generator::Anr, _) => format!("FG{mult}x ANR"),
+        })
+    }
+
     /// Builds the Render Pipeline tokens prefixed by the compact console pill:
     /// `[XSX]  [Resolution] [(scale)] · [Upscaler+ver] · [FGx#+ver] · [SDR/HDR+tonemap]`.
     fn pipeline_tokens(detailed_scale: bool) -> (Vec<HudToken>, String) {
@@ -1100,7 +1125,7 @@ mod sampler {
         let mut sig = String::new();
         let mut has_stat = false;
 
-        let (kind, fsr_ver, _scale) = crate::dlss::active_upscaler();
+        let (kind, version, _scale) = crate::dlss::active_upscaler();
         if let Some((ow, oh)) = output_size() {
             let out_s = short_res(ow, oh);
             sig.push_str(&out_s);
@@ -1111,7 +1136,7 @@ mod sampler {
                     let rh = ((oh * 2 / 3) / 16).max(1) * 16;
                     (rw, rh)
                 }
-                UpscalerKind::Dlss | UpscalerKind::Fsr => {
+                UpscalerKind::Dlss | UpscalerKind::Fsr | UpscalerKind::Xess => {
                     let (w, h) = crate::dlss::render_size(ow as i32, oh as i32);
                     (w.max(0) as u32, h.max(0) as u32)
                 }
@@ -1123,14 +1148,7 @@ mod sampler {
             has_stat = true;
         }
 
-        let up_text = match kind {
-            UpscalerKind::BuiltIn => "Built-in".to_owned(),
-            UpscalerKind::Dlss => "DLSS".to_owned(),
-            UpscalerKind::Fsr => match fsr_ver {
-                Some(v) => format!("FSR {}", v.trim_end_matches(" *").trim()),
-                None => "FSR".to_owned(),
-            },
-        };
+        let up_text = upscaler_label(kind, version);
         sig.push('|');
         sig.push_str(&up_text);
         if has_stat {
@@ -1143,13 +1161,7 @@ mod sampler {
         });
         has_stat = true;
 
-        if let Some((gen_kind, mult, ver)) = crate::dlssfg::fg_summary() {
-            let fg_text = match (gen_kind, ver) {
-                (Generator::Fsr, Some(v)) => format!("FG{mult}x {v}"),
-                (Generator::Fsr, None) => format!("FG{mult}x FSR"),
-                (Generator::Dlss, _) => format!("FG{mult}x DLSS"),
-                (Generator::Anr, _) => format!("FG{mult}x ANR"),
-            };
+        if let Some(fg_text) = generator_label(crate::xefg::generated_each(), crate::dlssfg::fg_summary()) {
             sig.push('|');
             sig.push_str(&fg_text);
             if has_stat {
@@ -1401,17 +1413,15 @@ mod sampler {
 
         /// Computes current `(avg_fps, avg_ms, fg_shown_fps)`.
         fn current_pacing(&self) -> (Option<f32>, Option<f32>, Option<f64>) {
-            // XeSS's swap chain (`crate::xefg`) shows its generated frames
-            // itself, as AMD's does.
+            // XeSS contributes the SDK's actual extra frames at each
+            // successful present, including zero on a skipped frame.
             let xess = crate::xefg::generated_each();
             let each = crate::dlssfg::generated_each().max(xess);
             let shown = match (self.presents.front(), self.presents.back()) {
                 (Some(&(t0, c0)), Some(&(t1, c1))) if each > 0 && t1 > t0 => {
                     let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
-                    // Under AMD's or XeSS's swap chain only the title's own
-                    // pictures are presented by the layer; the swap chain
-                    // shows the generated ones besides.
-                    let amd = xess > 0 || (crate::fsrfg::proxy() && crate::dlssfg::running() == Some(Generator::Fsr));
+                    // Only the AMD proxy still needs a multiplier estimate.
+                    let amd = crate::fsrfg::proxy() && crate::dlssfg::running() == Some(Generator::Fsr);
                     Some(if amd { rate * f64::from(each + 1) } else { rate })
                 }
                 _ => None,
@@ -1979,6 +1989,18 @@ mod sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pipeline_labels_identify_xess_independently() {
+        use crate::dlss::UpscalerKind;
+        use crate::dlssfg::Generator;
+        assert_eq!(sampler::upscaler_label(UpscalerKind::Xess, Some("2.0.2".into())), "XeSS 2.0.2");
+        assert_eq!(sampler::upscaler_label(UpscalerKind::Xess, None), "XeSS");
+        assert_eq!(sampler::generator_label(1, None).as_deref(), Some("FG2x XeSS"));
+        assert_eq!(sampler::generator_label(3, None).as_deref(), Some("FG4x XeSS"));
+        assert_eq!(sampler::generator_label(0, None), None);
+        assert_eq!(sampler::generator_label(0, Some((Generator::Fsr, 2, None))).as_deref(), Some("FG2x FSR"));
+    }
 
     #[test]
     fn mode_cycles_in_order() {

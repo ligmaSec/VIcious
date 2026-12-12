@@ -267,9 +267,10 @@ pub(crate) enum UpscalerKind {
     BuiltIn,
     Dlss,
     Fsr,
+    Xess,
 }
 
-/// Active upscaler backend, optional runtime version string (for FSR), and
+/// Active upscaler backend, optional runtime version string (for FSR and XeSS), and
 /// render scale fraction (`None` when the title's own TAA2 answers).
 pub(crate) fn active_upscaler() -> (UpscalerKind, Option<String>, Option<f32>) {
     let packed = match TAKEN.load(Relaxed) {
@@ -280,6 +281,7 @@ pub(crate) fn active_upscaler() -> (UpscalerKind, Option<String>, Option<f32>) {
     match upscaler_of(packed) {
         DLSS => (UpscalerKind::Dlss, None, Some(s)),
         FSR => (UpscalerKind::Fsr, crate::fsr::version(), Some(s)),
+        XESS => (UpscalerKind::Xess, crate::xess::version(), Some(s)),
         _ => (UpscalerKind::BuiltIn, None, None),
     }
 }

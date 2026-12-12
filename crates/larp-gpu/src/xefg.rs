@@ -636,6 +636,8 @@ pub(crate) struct Presentation {
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     completion: Completion,
+    // Keep the last proxy reference until the initialization queue retires.
+    proxy: Option<IDXGISwapChain4>,
     enabled: bool,
     ui_composition: bool,
     id: u32,
@@ -667,7 +669,10 @@ impl Drop for Presentation {
     fn drop(&mut self) {
         // The host keeps its presenter for the run; this covers a context
         // dropped during setup, and the end of the process.
-        if self.shutdown(|| ()).is_none() {
+        let mut proxy = self.proxy.take();
+        if self.shutdown(|| drop(proxy.take())).is_none() {
+            // A timeout must not release the last in-flight proxy reference.
+            std::mem::forget(proxy);
             tracing::warn!("XeSS frame generation: keeping the context and its queue until the process exits");
             std::mem::forget((self.queue.clone(), self.fence.clone()));
         }
@@ -738,6 +743,7 @@ impl Presentation {
             queue: queue.clone(),
             fence,
             completion: Completion::default(),
+            proxy: None,
             enabled: false,
             ui_composition: false,
             id: 0,
@@ -785,15 +791,14 @@ impl Presentation {
             };
             if code >= SUCCESS { (api.swap_chain_ptr)(fg, &IDXGISwapChain4::IID, &mut chain) } else { code }
         };
-        if code < SUCCESS || chain.is_null() {
-            if !chain.is_null() {
-                // SAFETY: a non-null interface the SDK returned is ours to release.
-                drop(unsafe { IDXGISwapChain4::from_raw(chain) });
-            }
-            return Err(format!("the SDK could not make its swap chain (code {code})"));
+        if !chain.is_null() {
+            // SAFETY: the returned interface is an owned COM reference.
+            made.proxy = Some(unsafe { IDXGISwapChain4::from_raw(chain) });
         }
-        // SAFETY: the SDK returned an owned COM reference.
-        let proxy = unsafe { IDXGISwapChain4::from_raw(chain) }
+        let Some(chain) = made.proxy.as_ref().filter(|_| succeeded(code)) else {
+            return Err(format!("the SDK could not make its swap chain (code {code})"));
+        };
+        let proxy = chain
             .cast::<IDXGISwapChain3>()
             .map_err(|e| format!("its swap chain is no IDXGISwapChain3 ({e})"))?;
         let applied = api.init_params.and_then(|get| {
@@ -886,8 +891,7 @@ impl Presentation {
 
     /// Runs `resize_proxy` (the proxy's ResizeBuffers) once the queue work
     /// that involves it has completed; None if that could not be confirmed
-    /// (the card did not finish it in time): the caller then gives XeSS-FG
-    /// up ([`give_up`]) and makes a swap chain without it.
+    /// in time. Keep the proxy alive and retry the pending wait next time.
     pub(crate) fn resize<T>(&mut self, resize_proxy: impl FnOnce() -> T) -> Option<T> {
         let result = self.after_queue_completion(resize_proxy)?;
         self.completion.work_added();

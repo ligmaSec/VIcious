@@ -879,6 +879,29 @@ fn make_copies(
     Some(made)
 }
 
+// A reset or a new recording supersedes an unsubmitted dispatch. Release
+// its pending reference before searching for a free ring pair. In-flight
+// lists retain their own references until their fences complete.
+pub(crate) fn discard_recording(list: This) {
+    if PENDING_ANY.load(Relaxed) {
+        let mut pending = held(&PENDING);
+        pending.retain(|(key, _)| *key != list as usize);
+        PENDING_ANY.store(!pending.is_empty(), Relaxed);
+    }
+}
+
+fn make_room<T>(pending: &mut Vec<(usize, T)>) {
+    if pending.len() >= RING_MOST {
+        pending.remove(0);
+        UNSUBMITTED.fetch_add(1, Relaxed);
+    }
+}
+
+/// A present with no usable picture must not lend its inputs to the next.
+pub(crate) fn finish_present() {
+    held(&SUBMITTED).take();
+}
+
 /// The title's upscaler dispatch was answered on `list`, the host side of
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
@@ -889,6 +912,10 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
+    discard_recording(title_list);
+    if PENDING_ANY.load(Relaxed) {
+        make_room(&mut held(&PENDING));
+    }
     let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
         return;
     };
@@ -938,13 +965,8 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     };
     let key = title_list as usize;
     let mut pending = held(&PENDING);
-    // A list recorded again without having been submitted, and lists the
-    // title threw away.
-    pending.retain(|(k, _)| *k != key);
-    if pending.len() >= 8 {
-        pending.remove(0);
-        UNSUBMITTED.fetch_add(1, Relaxed);
-    }
+    // Other recording threads may have filled the queue meanwhile.
+    make_room(&mut pending);
     pending.push((key, inputs));
     PENDING_ANY.store(true, Relaxed);
 }
@@ -1792,8 +1814,11 @@ fn give_up(generator: Generator, why: std::fmt::Arguments) {
 
 /// Inputs gathered so far are let go: no present takes them.
 fn forget_inputs() {
-    held(&PENDING).clear();
-    PENDING_ANY.store(false, Relaxed);
+    {
+        let mut pending = held(&PENDING);
+        pending.clear();
+        PENDING_ANY.store(false, Relaxed);
+    }
     *held(&SUBMITTED) = None;
     *held(&COPIES) = None;
     held(&RING).clear();
@@ -2958,6 +2983,18 @@ mod tests {
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
     };
+
+    #[test]
+    fn abandoned_recordings_release_the_oldest_pair_before_allocation() {
+        let ring: Vec<_> = (0..RING_MOST).map(Arc::new).collect();
+        let mut pending: Vec<_> = ring.iter().cloned().enumerate().collect();
+        assert!(ring.iter().all(|p| Arc::strong_count(p) == 2));
+        make_room(&mut pending);
+        assert_eq!(Arc::strong_count(&ring[0]), 1);
+        assert_eq!(pending[0].0, 1);
+        make_room(&mut pending);
+        assert_eq!(pending.len(), RING_MOST - 1);
+    }
 
     #[test]
     fn sl_hudless_plan_selects_hdr_back_format_and_preserves_sdr_paths() {

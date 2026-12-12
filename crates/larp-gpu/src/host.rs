@@ -13921,15 +13921,10 @@ impl Host {
                 Some(xefg) => match xefg.resize(resize) {
                     Some(resized) => resized,
                     None => {
-                        // Retrying would hold every present back: XeSS goes
-                        // for the run, with its swap chain (released once the
-                        // card's work is done, else kept), and the next
-                        // present makes a plain one.
-                        crate::xefg::give_up(
-                            "the card did not finish the work on its swap chain in time for its buffers to be made \
-                             again for another size",
-                        );
-                        *presenter = None;
+                        // A pending fence is not a failed ResizeBuffers.
+                        // Keep the entire proxy and retry the same fence.
+                        static SLOW: std::sync::Once = std::sync::Once::new();
+                        SLOW.call_once(|| tracing::warn!("XeSS: waiting for its queue before resizing the swap chain"));
                         return None;
                     }
                 },
@@ -13952,6 +13947,12 @@ impl Host {
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, width, height, "swap chain: not resized");
+                    if p.xefg.is_some() {
+                        // ResizeBuffers itself failed after a completed wait.
+                        // Fall back once instead of failing every present.
+                        crate::xefg::give_up("the proxy refused ResizeBuffers");
+                        *presenter = None;
+                    }
                     return None;
                 }
             }
@@ -14072,7 +14073,8 @@ impl Host {
             let mut xess = p.xefg.as_mut().map(|x| (x, plain));
             // An interface plane is laid over the picture: a frame tagged
             // without the scene before it gets no generated frame.
-            let hud = !over.is_empty();
+            let overlay_shown = crate::overlay::shown();
+            let hud = !over.is_empty() || overlay_shown;
             let mut tag = |hudless: Option<crate::dlssfg::Hudless<'_>>| {
                 if let Some((x, plain)) = xess.take() {
                     crate::dlssfg::tag_xess(self, x, copy, frame, [width, height], plain, hud, hudless);
@@ -14115,14 +14117,16 @@ impl Host {
                         if !whole {
                             crate::planes::record(self, list, &back, [width, height], format, texture, picture_format, false);
                         }
-                        tag((!over.is_empty()).then(scene));
+                        tag(hud.then(scene));
                         for plane in &over {
                             crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
                         }
                     }
                 }
-                // No planes over the picture: nothing to keep out.
-                tag(None);
+                // With only our own panel the current back buffer is the
+                // clean scene, including on the direct copy and HDR paths.
+                // A failed HDR scene pass with title planes has no such copy.
+                tag((overlay_shown && over.is_empty()).then_some(crate::dlssfg::Hudless { back: &back, state }));
                 crate::capture::wanted(frame)
                     .then(|| {
                         if drawn {
@@ -14136,7 +14140,7 @@ impl Host {
             };
             // The layer's panel over the frame, if one shows (only transition
             // `back` to COPY_DEST when the overlay actually draws).
-            let overlay = if crate::overlay::shown() {
+            let overlay = if overlay_shown {
                 if state != D3D12_RESOURCE_STATE_COPY_DEST {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                 }
@@ -14194,7 +14198,8 @@ impl Host {
                         if flags == DXGI_PRESENT_ALLOW_TEARING && result == DXGI_ERROR_INVALID_CALL {
                             result = p.swap_chain.Present(0, DXGI_PRESENT(0));
                         }
-                        xefg.presented(result == windows::Win32::Foundation::S_OK);
+                        let generated = xefg.presented(result == windows::Win32::Foundation::S_OK);
+                        crate::overlay::perf::presented_more(u64::from(generated));
                         presented(result);
                     }
                     None => presented(p.swap_chain.Present(0, present_flags())),
@@ -14410,8 +14415,8 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
 /// said once for each result, since a swap chain that shows nothing says
 /// why only there.
 pub(crate) fn presented(result: windows::core::HRESULT) {
-    crate::overlay::perf::presented();
     if result.0 == 0 {
+        crate::overlay::perf::presented();
         return;
     }
     static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());
