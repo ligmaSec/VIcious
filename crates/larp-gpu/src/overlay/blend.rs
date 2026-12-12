@@ -20,7 +20,11 @@ float4 corner(uint i : SV_VertexID) : SV_Position {
     return float4(float(i & 1) * 4 - 1, 1 - float(i >> 1) * 4, 0, 1);
 }
 float4 texel(float4 pos : SV_Position) : SV_Target {
-    uint2 p = uint2(pos.xy) - origin;
+    // Clamped: pixels are shaded in 2x2 quads, so this also runs for pixels
+    // just outside the scissor. With an odd origin, the offset of one above
+    // the panel (or left of its first row) wraps to almost 4 GB past the
+    // buffer, a root view without bounds checks.
+    uint2 p = uint2(clamp(int2(pos.xy) - int2(origin), 0, int2(extent) - 1));
     uint at = p.y * pitch + p.x * (kind == 3 ? 8 : 4);
     uint2 packed = uint2(pixels.Load(at), 0);
     float3 colour;
