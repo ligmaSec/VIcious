@@ -645,6 +645,7 @@ pub(crate) struct Presentation {
     last_present: Option<Instant>,
     logged_presents: bool,
     logged_inputs: bool,
+    pub(crate) no_tearing: bool,
     last_diagnostic: Option<(&'static str, i32)>,
     /// The warning codes said.
     warned: Vec<i32>,
@@ -751,6 +752,7 @@ impl Presentation {
             last_present: None,
             logged_presents: false,
             logged_inputs: false,
+            no_tearing: false,
             last_diagnostic: None,
             warned: Vec::new(),
             hud_skipped: None,
@@ -1042,6 +1044,12 @@ impl Presentation {
         } else {
             self.enable(false);
         }
+        self.set_present_id();
+    }
+
+    /// The SDK needs the ID before every Present, including a retry of the
+    /// same picture without DXGI_PRESENT_ALLOW_TEARING.
+    pub(crate) fn set_present_id(&mut self) {
         // SAFETY: the frame ID of the resources tagged above.
         let code = unsafe { (self.api.set_present_id)(self.fg, self.id) };
         if !self.result("present ID", code) {

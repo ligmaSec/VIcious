@@ -218,6 +218,11 @@ fn xess_generates() -> bool {
     xess_asked() && crate::xefg::live()
 }
 
+/// The proxy is active even when the SDK skipped the latest frame.
+pub(crate) fn xess_active() -> bool {
+    xess_generates() && asked() > 0
+}
+
 /// This module's generators may generate: XeSS is neither asked for nor
 /// presenting.
 fn host_generates() -> bool {
@@ -907,7 +912,7 @@ pub(crate) fn finish_present() {
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // XeSS's swap chain (`crate::xefg`) is given the same copies at the present.
-    let xess = xess_generates() && asked() != 0;
+    let xess = xess_active();
     if generated_each() == 0 && !xess {
         return;
     }
@@ -1108,7 +1113,7 @@ pub(crate) struct Hudless<'a> {
 /// ([`tag_xess`]): frames are asked for and a dispatch's are waiting. Only
 /// then is the scene drawn without the interface for it.
 pub(crate) fn xess_inputs_waiting() -> bool {
-    xess_generates() && asked() > 0 && held(&SUBMITTED).is_some()
+    xess_active() && held(&SUBMITTED).is_some()
 }
 
 /// At a present through XeSS's swap chain: hands `presenter` the inputs of
@@ -1130,7 +1135,7 @@ pub(crate) fn tag_xess(
     hudless: Option<Hudless<'_>>,
 ) {
     let inputs = held(&SUBMITTED).take();
-    let fitting = inputs.filter(|_| xess_generates() && asked() > 0 && !plain).and_then(|input| {
+    let fitting = inputs.filter(|_| xess_active() && !plain).and_then(|input| {
         if !input.depth_inverted
             || input.vectors_jittered
             || input.vectors_size != input.render

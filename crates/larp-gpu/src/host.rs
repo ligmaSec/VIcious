@@ -14193,10 +14193,14 @@ impl Host {
                 match p.xefg.as_mut() {
                     Some(xefg) => {
                         xefg.present_starting();
-                        let flags = present_flags();
+                        let flags = if xefg.no_tearing { DXGI_PRESENT(0) } else { present_flags() };
                         let mut result = p.swap_chain.Present(0, flags);
                         if flags == DXGI_PRESENT_ALLOW_TEARING && result == DXGI_ERROR_INVALID_CALL {
+                            xefg.set_present_id();
                             result = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                            // Remember a working flag set for this proxy only. ResizeBuffers
+                            // still needs the flags used at swap chain creation.
+                            xefg.no_tearing = result.is_ok();
                         }
                         let generated = xefg.presented(result == windows::Win32::Foundation::S_OK);
                         crate::overlay::perf::presented_more(u64::from(generated));

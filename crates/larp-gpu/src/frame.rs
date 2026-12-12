@@ -241,6 +241,10 @@ mod tests {
             set_interval(std::ptr::null(), std::ptr::null(), us, 3, 0);
             clock_interval()
         };
+        for (fps, us) in [(60, 16_667), (40, 25_000), (30, 33_333), (60, 16_667)] {
+            set_cap(fps);
+            assert_eq!(asked(16_667), Duration::from_micros(us));
+        }
         set_cap(90);
         assert_eq!(asked(8_333), Duration::from_micros(11_111));
         assert_eq!(asked(16_667), Duration::from_micros(16_667));
