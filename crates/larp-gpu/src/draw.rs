@@ -674,6 +674,9 @@ pub(crate) struct State {
     scratch: Scratch,
     /// Host copies the list's draws found by address ([`Memo`]).
     memo: Memo,
+    /// Table-entry words memoized by 32-byte record and class within a list
+    /// (`LARP_ENTRY_MEMO`, [`EntryMemo`]).
+    entry_memo: EntryMemo,
     /// What the host list's vertex buffers and its index buffer were recorded
     /// from ([`InputKey`]); none: the next draw that reads them records them.
     input_vertex: Option<InputKey>,
@@ -1028,6 +1031,7 @@ impl State {
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
         self.memo.clear();
+        self.entry_memo.forget();
         self.input_vertex = None;
         self.input_index = None;
         self.input_copies.clear();
@@ -1325,6 +1329,139 @@ struct Entry {
     owed: bool,
     lasts: Lasts,
     own: Own,
+}
+
+/// Whether per-list table entry memoization is enabled (`LARP_ENTRY_MEMO`,
+/// on by default; set `0` or `off` to disable).
+fn parse_entry_memo(raw: Option<&str>) -> bool {
+    raw.is_none_or(|v| {
+        let v = v.trim();
+        v != "0" && !v.eq_ignore_ascii_case("off")
+    })
+}
+
+fn entry_memo_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_entry_memo(std::env::var("LARP_ENTRY_MEMO").ok().as_deref());
+        tracing::info!(on, "table entries memoized by record within a list (LARP_ENTRY_MEMO)");
+        on
+    })
+}
+
+/// The bits of an entry of [`Built::entries`] a walk sets: its [`Own`], [`OWED`], its [`Lasts`].
+const ENTRY_FLAGS: u32 = 3 << OWN_SHIFT | OWED | 3 << LASTS_SHIFT;
+/// The bits of an entry of [`Built::entries`] that give its class (`SRV`/`UAV`/`CBV`).
+const ENTRY_CLASS: u32 = 3 << crate::tablefill::CLASS_SHIFT;
+
+/// Conditions under which an entry's resolved word stands for another entry
+/// with the same 32-byte record within a list ([`EntryMemo`]): title-list part,
+/// host list id, live serial, view heap, whether staged views belong to this
+/// heap, and `stage::moved` generation.
+type MemoKey = (u64, u64, u64, usize, bool, u64);
+
+/// Maximum entries retained per [`EntryMemo`] before clearing to bound memory.
+const ENTRY_MEMO_MOST: usize = 1 << 16;
+
+/// Fast integer hasher for `(r0, r1, r2, r3, class)` descriptor-record keys.
+#[derive(Default)]
+struct EntryKeyHasher(u64);
+
+impl std::hash::Hasher for EntryKeyHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.rotate_left(5).wrapping_add(u64::from(b)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = self.0.rotate_left(5).wrapping_add(u64::from(i)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = self.0.rotate_left(5).wrapping_add(i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+type EntryMemoKey = (u64, u64, u64, u64, u32);
+type EntryMemoMap = std::collections::HashMap<EntryMemoKey, (u32, u32, bool, Counts), std::hash::BuildHasherDefault<EntryKeyHasher>>;
+
+/// Per-list memo of resolved descriptor-table entries by 32-byte record and
+/// class (`LARP_ENTRY_MEMO`, ported from VictoryArch `VA-2.0.4-P` `9aaef24`,
+/// GPL-3.0-or-later).
+///
+/// Transient tables are rebuilt for nearly every draw, often reusing records
+/// seen earlier in the same command list at other root slots. Entries are
+/// cached and reused under the exact same validity rules as `from_before`
+/// carrying: same [`MemoKey`], position-independent word (staged view slot,
+/// null slot, carried bytes, or `CONSTANTS_IN_HEAP` inline constants), and
+/// `OWED` re-armed whenever `Lasts::Counts` or `Lasts::Opening` counts moved.
+#[derive(Default)]
+struct EntryMemo {
+    key: Option<MemoKey>,
+    map: EntryMemoMap,
+}
+
+impl EntryMemo {
+    fn pack_key(record: [u64; 4], class: u32) -> EntryMemoKey {
+        (record[0], record[1], record[2], record[3], class)
+    }
+
+    /// Before building a table under `key`: drops entries from another key or
+    /// once the map reaches [`ENTRY_MEMO_MOST`].
+    fn at(&mut self, key: MemoKey) {
+        if self.key != Some(key) || self.map.len() >= ENTRY_MEMO_MOST {
+            self.map.clear();
+            self.key = Some(key);
+        }
+    }
+
+    /// Whether an entry's word stands for its 32-byte record at any slot.
+    /// Excludes `null_slot` so transient constant-buffer scratch allocation
+    /// failures (which fall back to `host.title_null()` with `Own::None`)
+    /// never poison the memo for later retries.
+    fn keeps(flags: u32, word: u32, is_bytes: bool, null_slot: u32) -> bool {
+        match Own::of(flags) {
+            Own::None => word != null_slot,
+            Own::Place => is_bytes || word & larp_shader::emit::CONSTANTS_IN_HEAP != 0,
+            Own::View | Own::Refused => false,
+        }
+    }
+
+    /// Records a resolved entry if its word is position-independent.
+    fn put(&mut self, record: [u64; 4], class: u32, word: u32, flags: u32, is_bytes: bool, null_slot: u32, now: Counts) {
+        if self.key.is_some() && Self::keeps(flags, word, is_bytes, null_slot) {
+            self.map.insert(Self::pack_key(record, class), (word, flags & ENTRY_FLAGS, is_bytes, now));
+        }
+    }
+
+    /// Looks up a previously resolved entry, re-arming [`OWED`] if any count
+    /// that its [`Lasts`] depended on moved since `then`.
+    fn get(&self, record: [u64; 4], class: u32, now: Counts) -> Option<(u32, u32, bool)> {
+        let &(word, flags, is_bytes, then) = self.map.get(&Self::pack_key(record, class))?;
+        let emptied = (then.buffers, then.textures) != (now.buffers, now.textures);
+        let opened = then.objects != now.objects;
+        let flags = match Lasts::of(flags) {
+            Lasts::Counts if emptied => flags | OWED,
+            Lasts::Opening if opened => flags | OWED,
+            _ => flags,
+        };
+        Some((word, flags, is_bytes))
+    }
+
+    /// Drops all memoized entries (list reset or dynamic slots released).
+    fn forget(&mut self) {
+        self.map.clear();
+        self.key = None;
+    }
 }
 
 /// Where a table's list is, for [`State::built_mut`]: in the root slot,
@@ -2413,6 +2550,7 @@ impl State {
             part,
             scratch,
             memo,
+            entry_memo,
             input_vertex,
             input_index,
             input_copies,
@@ -2474,6 +2612,7 @@ impl State {
         *part = 0;
         scratch.clear();
         memo.clear();
+        entry_memo.forget();
         *input_vertex = None;
         *input_index = None;
         input_copies.clear();
@@ -2660,12 +2799,16 @@ impl State {
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
+        let previous = self.heaps;
         self.heaps = [0; 2];
         for &h in heaps {
             if !h.is_null() {
                 let samplers = crate::descriptor::heap(h).samplers();
                 self.heaps[usize::from(samplers)] = h as usize;
             }
+        }
+        if self.heaps != previous {
+            self.entry_memo.forget();
         }
     }
 
@@ -3052,6 +3195,7 @@ impl State {
     /// root signatures (and heaps when `LARP_HEAPS_EARLY=0`) are set by the
     /// next bind, the rest here.
     fn set_again(&mut self, list: &HostList) {
+        self.entry_memo.forget();
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = None;
@@ -5937,7 +6081,11 @@ impl State {
         let in_heap = entries_in(heap, table);
         let title = |k: u32| (k < in_heap).then_some(first + k);
         let handle = |k: u32| table + u64::from(k) * 32;
+        let memo_on = entry_memo_on();
         if !stands {
+            if memo_on {
+                self.entry_memo.at((self.part, list.id(), self.live.serial(), heap_key, staged_here, now.moved));
+            }
             // Built from the list of the fill before at this root slot
             // ([`Built`]), where that list would stand now but for the new
             // fill: it stood when this fill was bound, in the same part of
@@ -5981,10 +6129,11 @@ impl State {
             let opened = built.counts.objects != now.objects;
             // Whether a word is another than the list before had there (the
             // draws recorded before read that list where it lies).
+            let null_slot = host.title_null();
             let mut changed = !from_before;
-            let (mut carried, mut next_bytes) = (0u64, 0);
+            let (mut carried, mut memo_hits, mut next_bytes) = (0u64, 0u64, 0);
             built.found.clear();
-            if from_before {
+            if from_before || memo_on {
                 built.found.resize(built.words.len().div_ceil(64), 0);
             }
             for i in 0..built.entries.len() {
@@ -6019,6 +6168,9 @@ impl State {
                         if was_bytes {
                             built.bytes.push(k);
                         }
+                        if memo_on && let Some(r) = record {
+                            self.entry_memo.put(r, e & ENTRY_CLASS, built.words[k as usize], built.entries[i], was_bytes, null_slot, now);
+                        }
                         carried += 1;
                         continue;
                     }
@@ -6028,16 +6180,53 @@ impl State {
                     Some(old) if Own::of(old) != Own::Place => Some((Own::of(old), built.words[k as usize])),
                     _ => None,
                 };
-                if from_before {
+                // Found earlier in this list from the same 32-byte record
+                // ([`EntryMemo`]): carried from there, leaving `built.found`
+                // unset so any owed work runs below.
+                if memo_on
+                    && kept.is_none()
+                    && let Some(r) = record
+                    && let Some((word, flags, is_bytes)) = self.entry_memo.get(r, e & ENTRY_CLASS, now)
+                {
+                    #[cfg(feature = "diagnostics")]
+                    self.carry_checked(list, title(k), host, heap_key, staged_here, handle(k), e & !ENTRY_FLAGS | flags, word, is_bytes);
+                    changed |= word != built.words[k as usize];
+                    built.words[k as usize] = word;
+                    built.at[k as usize] = i as u16 + 1;
+                    if layout != 0 {
+                        built.records[i] = record;
+                    }
+                    built.entries[i] = e & !ENTRY_FLAGS | flags;
+                    if is_bytes {
+                        built.bytes.push(k);
+                    }
+                    memo_hits += 1;
+                    continue;
+                }
+                if from_before || memo_on {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
-                let entry = match title(k).and_then(|_| bytes_word(list, host, handle(k))) {
+                let (entry, is_bytes) = match title(k).and_then(|_| bytes_word(list, host, handle(k))) {
                     Some(word) => {
                         built.bytes.push(k);
-                        Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
+                        (Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }, true)
                     }
                     None => {
-                        self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(e), reads.has(k), kept)?
+                        let Some(entry) = self.list_entry(
+                            list,
+                            title(k),
+                            host,
+                            heap_key,
+                            staged_here,
+                            handle(k),
+                            entry_kind(e),
+                            reads.has(k),
+                            kept,
+                        ) else {
+                            built.found.clear();
+                            return None;
+                        };
+                        (entry, false)
                     }
                 };
                 changed |= entry.word != built.words[k as usize];
@@ -6047,10 +6236,17 @@ impl State {
                     built.records[i] = record;
                 }
                 built.entries[i] = walked(e, &entry);
+                if memo_on && let Some(r) = record {
+                    self.entry_memo.put(r, e & ENTRY_CLASS, entry.word, built.entries[i], is_bytes, null_slot, now);
+                }
             }
             built.owe();
             if changed {
-                (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
+                let Some(place) = self.put(list, heap_key, host, &built.words) else {
+                    built.found.clear();
+                    return None;
+                };
+                (built.chunk, built.offset) = place;
             }
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
@@ -6059,11 +6255,17 @@ impl State {
             tablefill::add(N::Entries, built.entries.len() as u64);
             tablefill::add(N::Bytes, built.bytes.len() as u64);
             if !from_before {
-                return Some(());
+                // A fresh build did the work of every entry it found; entries
+                // taken from `entry_memo` owe theirs where the stage reads them.
+                if memo_hits == 0 {
+                    built.found.clear();
+                    return Some(());
+                }
+            } else {
+                tablefill::add(N::Carries, 1);
+                tablefill::add(N::Carried, carried);
+                tablefill::add(N::CarriesInPlace, u64::from(!changed));
             }
-            tablefill::add(N::Carries, 1);
-            tablefill::add(N::Carried, carried);
-            tablefill::add(N::CarriesInPlace, u64::from(!changed));
             // (The work owed by the carried entries this stage reads: below,
             // as a standing list's; not that of the entries found anew,
             // whose work this build did.)
@@ -7588,6 +7790,68 @@ mod descriptor_table_reuse_tests {
 
         let empty = Built { words: vec![0], at: vec![0], ..Default::default() };
         assert!(empty.can_reuse_previous(0));
+    }
+
+    #[test]
+    fn entry_memo_respects_key_class_ownership_and_count_invalidation() {
+        use super::{Counts, ENTRY_CLASS, EntryMemo, LASTS_SHIFT, Lasts, OWED, OWN_SHIFT, Own, parse_entry_memo};
+        use crate::tablefill::{CBV, SRV};
+
+        assert!(parse_entry_memo(None));
+        assert!(parse_entry_memo(Some("1")));
+        assert!(!parse_entry_memo(Some("0")));
+        assert!(!parse_entry_memo(Some(" OFF ")));
+
+        let mut memo = EntryMemo::default();
+        let rec = [0x11, 0x22, 0x33, 0x44];
+        let c0 = Counts { buffers: 1, textures: 2, objects: 3, moved: 4 };
+        let k1 = (0, 10, 1, 0x1000, true, 4);
+        let srv = SRV << CLASS_SHIFT;
+        let cbv = CBV << CLASS_SHIFT;
+        let null_slot = 999_999u32;
+
+        // Nothing stored before `at()` sets a key.
+        memo.put(rec, srv, 42, (Lasts::Counts as u32) << LASTS_SHIFT, false, null_slot, c0);
+        assert!(memo.get(rec, srv, c0).is_none());
+
+        memo.at(k1);
+        // Own::View, Own::Refused, non-heap Own::Place, and title_null are never cached.
+        memo.put(rec, srv, 42, (Own::View as u32) << OWN_SHIFT, false, null_slot, c0);
+        memo.put(rec, srv, 42, (Own::Refused as u32) << OWN_SHIFT, false, null_slot, c0);
+        memo.put(rec, cbv, 42, (Own::Place as u32) << OWN_SHIFT, false, null_slot, c0);
+        memo.put(rec, cbv, null_slot, (Lasts::List as u32) << LASTS_SHIFT, false, null_slot, c0);
+        assert!(memo.get(rec, srv, c0).is_none());
+        assert!(memo.get(rec, cbv, c0).is_none());
+
+        // Own::None (non-null staged view) and CONSTANTS_IN_HEAP Own::Place ARE cached, separated by class.
+        let srv_flags = (Lasts::Counts as u32) << LASTS_SHIFT;
+        memo.put(rec, srv, 77, srv_flags, false, null_slot, c0);
+        let cbv_word = larp_shader::emit::CONSTANTS_IN_HEAP | 12;
+        let cbv_flags = (Own::Place as u32) << OWN_SHIFT | (Lasts::List as u32) << LASTS_SHIFT;
+        memo.put(rec, cbv, cbv_word, cbv_flags, false, null_slot, c0);
+        assert_eq!(memo.get(rec, srv, c0), Some((77, srv_flags, false)));
+        assert_eq!(memo.get(rec, cbv, c0), Some((cbv_word, cbv_flags, false)));
+        assert!(memo.get(rec, (UAV << CLASS_SHIFT) & ENTRY_CLASS, c0).is_none());
+
+        // Moving buffers/textures re-arms OWED on Lasts::Counts, not Lasts::List.
+        let c_buf = Counts { buffers: 2, ..c0 };
+        assert_eq!(memo.get(rec, srv, c_buf), Some((77, srv_flags | OWED, false)));
+        assert_eq!(memo.get(rec, cbv, c_buf), Some((cbv_word, cbv_flags, false)));
+
+        // Moving objects re-arms OWED on Lasts::Opening, not Lasts::Counts.
+        let rec2 = [0x55, 0x66, 0x77, 0x88];
+        let obj_flags = (Lasts::Opening as u32) << LASTS_SHIFT;
+        memo.put(rec2, srv, 88, obj_flags, false, null_slot, c0);
+        let c_obj = Counts { objects: 4, ..c0 };
+        assert_eq!(memo.get(rec, srv, c_obj), Some((77, srv_flags, false)));
+        assert_eq!(memo.get(rec2, srv, c_obj), Some((88, obj_flags | OWED, false)));
+
+        // Changing MemoKey or calling forget() invalidates everything.
+        memo.at((0, 10, 1, 0x1000, true, 5));
+        assert!(memo.get(rec, srv, c0).is_none());
+        memo.put(rec, srv, 77, srv_flags, false, null_slot, c0);
+        memo.forget();
+        assert!(memo.get(rec, srv, c0).is_none());
     }
 }
 
