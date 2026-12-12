@@ -818,6 +818,18 @@ class TerminalTest(BranchHarness):
         self.assertNotIn("Enter menu", out)
         self.assert_terminal_left_tidy(out)
 
+    def test_failed_build_says_where_the_folder_is_and_what_to_do(self):
+        self.commits["R2"] = self.commit("R", {"build.sh": "#!/bin/sh\necho 'error: boom' >&2\nexit 3\n"})
+        self.publish_all("main", "R2")
+        code, out = self.run_update("--yes")
+        self.assertEqual(code, 3, out)
+        self.assertIn(f"the build failed. This folder is on main at {self.commits['R2'][:7]}", out)
+        self.assertIn("./update.sh --rebuild", out)
+        code, out = self.run_terminal((), [("Enter choose", DOWN * 6 + ENTER), ("Enter menu", "q")])
+        self.assertEqual(code, 3, out)
+        self.assertIn("choose Rebuild from the menu", out)
+        self.assertNotIn("./update.sh --rebuild", out)
+
     def test_check_from_the_menu_offers_the_update(self):
         self.commits["R2"] = self.commit("R", {"build.sh": FAKE_BUILD})
         self.publish_all("main", "R2")

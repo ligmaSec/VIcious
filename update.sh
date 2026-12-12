@@ -663,8 +663,19 @@ main() {
 
   # The headings mark where build.sh's own output starts and ends.
   step "Building larp.exe"
-  local began=$SECONDS took
-  ./build.sh "${deploy[@]}"
+  local began=$SECONDS took failed=0
+  ./build.sh "${deploy[@]}" || failed=$?
+  if [ "$failed" != 0 ]; then
+    # build.sh said why. What it cannot say is where that leaves this folder.
+    echo
+    err "the build failed. This folder is on $target at ${head:0:7}, but larp.exe is not built from it."
+    if [ "$menu_mode" = 1 ]; then
+      info "When what build.sh reported above is fixed, choose Rebuild from the menu." >&2
+    else
+      tip "When what build.sh reported above is fixed:" "./update.sh --rebuild" >&2
+    fi
+    return "$failed"
+  fi
   if ! LC_ALL=C grep -aqF "$stamp" "$exe"; then
     err "$exe is not a build of ${head:0:7}"
     return 1
