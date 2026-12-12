@@ -603,7 +603,7 @@ pub(crate) fn present_begin() -> u64 {
         mark(api, frame, Kind::SubmitEnd);
         mark(api, frame, Kind::PresentStart);
     }
-    PRESENTING_TICKED.store(ticked, Relaxed);
+    PRESENTING_TICKED.store(ticked && matches!(api, Backend::Xell), Relaxed);
     PRESENTING.store(frame, Relaxed);
     frame
 }
