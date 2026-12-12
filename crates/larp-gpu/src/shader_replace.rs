@@ -822,6 +822,7 @@ fn incompatible_reason(hash: &str, stage: &str, portable_heap: bool, wave32: boo
     let needs = match (hash, stage) {
         ("b1317a69b11072be", "compute") => Needs::Heap,
         ("eae3498e6553afa8", "compute") => Needs::Wave32,
+        ("2dc364df5d3278b8" | "940c2635dc1312f4" | "34fb51b8a0312e82", "compute") => Needs::Wave32,
         ("0908c3a85098c08c" | "a25ed0e3d4d521ba", "compute") => Needs::Wave32,
         _ => return None,
     };
@@ -1274,6 +1275,16 @@ mod tests {
     #[test]
     fn volumetric_compute_replacements_gate_on_portable_heap_and_wave32() {
         for hash in ["0908c3a85098c08c", "a25ed0e3d4d521ba"] {
+            assert_eq!(incompatible_reason(hash, "compute", true, true), None);
+            assert!(incompatible_reason(hash, "compute", true, false).is_some());
+            assert!(incompatible_reason(hash, "compute", false, true).is_some());
+            assert_eq!(incompatible_reason(hash, "pixel", false, false), None);
+        }
+    }
+
+    #[test]
+    fn gi_probe_replacements_gate_on_portable_heap_and_wave32() {
+        for hash in ["2dc364df5d3278b8", "940c2635dc1312f4", "34fb51b8a0312e82"] {
             assert_eq!(incompatible_reason(hash, "compute", true, true), None);
             assert!(incompatible_reason(hash, "compute", true, false).is_some());
             assert!(incompatible_reason(hash, "compute", false, true).is_some());
