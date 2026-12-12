@@ -336,3 +336,7 @@ Game, Render and Submit show each sampled thread's CPU time per rendered frame. 
 | `LARP_ASK_WHY`, `LARP_ALIAS_POOL_DUMP`, `LARP_HEAP_CHECK`, `LARP_KEPT_CHECK`, `LARP_NOTE_BUFFERS`, `LARP_STREAMED_FINAL_CHECK`, `LARP_WCHEAP_FINAL_CHECK`, `LARP_WATCH_PICKS`, `LARP_WRITERS` | Deep GPU memory, view-heap, mip-level, streamed/write-combined final-range checksums, and resource-writer diagnostics. |
 | `LARP_DSP_LOG` (env/ini: `DSP_LOG` / `dsp_log`), `LARP_PAD_EFFECTS_LOG` (env/ini: `PAD_EFFECTS_LOG` / `pad_effects_log`), `LARP_HAPTICS_LOG` (env/ini: `HAPTICS_LOG` / `haptics_log`) | Log audio DSP levels, controller trigger/light-bar changes, and initial USB haptics frames. |
 | `LARP_TRACY_WAIT`, `LARP_TRACY_FINE` | **`tracy`:** Wait `<seconds>` for a Tracy profiler on `127.0.0.1` before running; `LARP_TRACY_FINE=1` enables fine-grained zones. |
+
+### BCPack reference test
+
+The ignored `larp-formats` test `bcpack::tests::reference_chunks` loads the table file named by `LARP_BCPACK_TABLES` and looks in `LARP_BCPACK_CASES` for paired `<name>.bc<n>` and `<name>.out` files. Set both paths outside the repository. Only the test reads these variables.
