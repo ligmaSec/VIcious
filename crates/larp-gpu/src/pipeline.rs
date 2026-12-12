@@ -1024,8 +1024,8 @@ pub(crate) fn removal_note() -> String {
 }
 
 /// `dump` prints every thread's stack (`larp_loader::dump_stacks`); the
-/// stall observer calls it once a run, at its first report of a stall
-/// (`crate::stall`).
+/// stall observer calls it at the first report of each of the first
+/// `LARP_STALL_STACKS` stalls (one by default).
 pub fn stacks_at_stall(dump: fn()) {
     crate::stall::stacks_with(dump);
 }
