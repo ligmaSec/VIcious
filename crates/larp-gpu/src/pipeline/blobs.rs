@@ -637,6 +637,7 @@ fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
         .insert(name.to_owned(), blob.clone());
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     if !send(Job::Entry { name: name.to_owned(), blob, replace }) {
+        COUNTS.write_failed.fetch_add(1, Relaxed);
         forget(name);
     }
 }
@@ -746,6 +747,41 @@ pub(crate) fn save_soon() {
     LAST.store(now, Relaxed);
     WRITTEN.store(written, Relaxed);
     send(Job::Created);
+}
+
+/// Keep the offline compiler from outrunning the disk. In-flight workers
+/// can still add one result each. Gameplay never waits on this threshold.
+pub(super) fn offline_room() -> bool {
+    const LIMIT: usize = 128 * 1024 * 1024;
+    let start = Instant::now();
+    loop {
+        let queued = QUEUED.lock().unwrap_or_else(|e| e.into_inner());
+        if queued.as_ref().is_none_or(|q| q.values().map(|b| b.len()).sum::<usize>() < LIMIT) {
+            return true;
+        }
+        drop(queued);
+        if start.elapsed() >= Duration::from_secs(60) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// No producers remain after the offline workers have joined. Do not
+/// report success with writes outstanding, rejected or missing blobs.
+pub(super) fn finish_offline() -> Result<(), String> {
+    let start = Instant::now();
+    while COUNTS.queue.load(Relaxed) > 0 && start.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    end();
+    let pending = COUNTS.queue.load(Relaxed);
+    let writes = COUNTS.write_failed.load(Relaxed);
+    let absent = COUNTS.blob_failed.load(Relaxed);
+    if pending != 0 || writes != 0 || absent != 0 {
+        return Err(format!("pipeline cache incomplete: {pending} pending, {writes} write failures, {absent} missing blobs"));
+    }
+    Ok(())
 }
 
 /// At the end (`end_title`): waits up to 2 s for the

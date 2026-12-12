@@ -10,6 +10,7 @@ usage() {
 Usage:
   GAME_DIR="/path/to/game" ./launch-linux.sh
   ./launch-linux.sh --game-dir "/path/to/game"
+  ./launch-linux.sh warm [--from-game] [--jobs N] [--limit N]   Prepare pipelines without loading the title
   ./launch-linux.sh --rebuild          Build larp.exe from the source first (build.sh), then run that build
   ./launch-linux.sh --options /path/to/options.ini --check-config
   ./start.sh probe [help|env|dxgi|wave|copy|copy-queue|fsr|fg|controller] [args...]
@@ -140,17 +141,19 @@ fi
 larp_capture_launch "$@"
 SAFE_MODE=0
 for ARG in "$@"; do
-  case "$ARG" in probe) break ;; --safe) SAFE_MODE=1 ;; esac
+  case "$ARG" in probe|warm) break ;; --safe) SAFE_MODE=1 ;; esac
 done
 LARP_CLI_OPTIONS=()
 OPTIONS_INI="$HERE/options.ini"
 CHECK_CONFIG=0
 OPTIONS_EXPLICIT=0
 PROBE_MODE=0
+WARM_MODE=0
 PROBE_ARGS=()
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    warm) WARM_MODE=1; shift; PROBE_ARGS=("$@"); break ;;
     probe) PROBE_MODE=1; shift; PROBE_ARGS=("$@"); break ;;
     --options)
       [ $# -ge 2 ] || { echo "error: --options requires a path" >&2; exit 1; }
@@ -215,7 +218,7 @@ GAMESCOPE_GAME_SIZE=
 USE_GAMESCOPE=0
 # Probe runs larp-probe.exe directly outside gamescope; construct the gamescope
 # wrapper (and require gamescope / gamescope-session.sh) only for a game launch.
-if [ "$PROBE_MODE" = 0 ] && [ "${GAMESCOPE:-0}" = 1 ]; then
+if [ "$PROBE_MODE" = 0 ] && [ "$WARM_MODE" = 0 ] && [ "${GAMESCOPE:-0}" = 1 ]; then
   larp_gamescope_command
   if [ ${#GAMESCOPE_CMD[@]} -gt 0 ]; then
     if [ ! -f "$HERE/gamescope-session.sh" ]; then
@@ -645,9 +648,10 @@ fi
 
 CONSOLE="${CONSOLE:-series-x}"
 STAMP="$(date +%Y%m%d-%H%M%S)"
-if [ "$PROBE_MODE" = 1 ]; then
-  LOG="$HERE/logs/probe-$STAMP.log"
-  if [ -e "$LOG" ]; then LOG="$(mktemp "$HERE/logs/probe-$STAMP.XXXXXX.log")"; else : > "$LOG"; fi
+if [ "$PROBE_MODE" = 1 ] || [ "$WARM_MODE" = 1 ]; then
+  if [ "$WARM_MODE" = 1 ]; then LOG_KIND=warm; else LOG_KIND=probe; fi
+  LOG="$HERE/logs/$LOG_KIND-$STAMP.log"
+  if [ -e "$LOG" ]; then LOG="$(mktemp "$HERE/logs/$LOG_KIND-$STAMP.XXXXXX.log")"; else : > "$LOG"; fi
 else
   if [ -f "$HERE/logs/play.log" ] && [ ! -L "$HERE/logs/play.log" ]; then
     mv "$HERE/logs/play.log" "$HERE/logs/play-prev-$STAMP.log"
@@ -1690,7 +1694,7 @@ if [ -z "${VKD3D_STRIX_HALO_UMA:-}" ] && [ "$NVIDIA_ON" -eq 0 ] && has_strix_hal
 fi
 # Warn when FSR upscaling/FG would be used (explicitly requested, or default on non-NVIDIA)
 # but the FidelityFX loader DLL is missing from LARP_FSR_PATH / bin/fsr/.
-if [ "$PROBE_MODE" = 0 ]; then
+if [ "$PROBE_MODE" = 0 ] && [ "$WARM_MODE" = 0 ]; then
   FSR_WANTED=1
   case "${USER_UPSCALER,,}" in
     off|0|dlss|1|xess|3) FSR_WANTED=0 ;;
@@ -1706,7 +1710,7 @@ if [ "$PROBE_MODE" = 0 ]; then
 fi
 # XeSS named as the upscaler in the environment, but its runtime is not in xess/ beside the
 # larp.exe that is run (the layer looks there): say where it comes from. The runtime chooses the first available fallback.
-if [ "$PROBE_MODE" = 0 ]; then
+if [ "$PROBE_MODE" = 0 ] && [ "$WARM_MODE" = 0 ]; then
   case "${USER_UPSCALER:-}" in
     [Xx][Ee][Ss][Ss]|3)
       XESS_SR_CHECK_DIR="$(dirname "$EXE_PATH")/xess"
@@ -1717,7 +1721,7 @@ if [ "$PROBE_MODE" = 0 ]; then
   esac
 fi
 # ANR or XeSS named as the frame generator in the environment, but not installed: say where it comes from.
-if [ "$PROBE_MODE" = 0 ]; then
+if [ "$PROBE_MODE" = 0 ] && [ "$WARM_MODE" = 0 ]; then
   case "${LARP_FRAME_GENERATOR:-}" in
     [Aa][Nn][Rr]|3)
       ANR_CHECK_DIR="${USER_ANR_PATH:-$BIN/anr/dlssg}"
@@ -1823,6 +1827,22 @@ if [ "${GAMEMODE:-0}" = 1 ] && [ "$NETNS_MODE" = isolated ]; then
   LAUNCH_CMD=(gamemoderun bash "$HERE/gamemode-session.sh" "${LAUNCH_CMD[@]}")
 fi
 
+WINE_ENV_PREFIX=()
+if [ -n "${MANAGED_RADV_ICD:-}" ]; then
+  WINE_ENV_PREFIX=(env "VK_DRIVER_FILES=$MANAGED_RADV_ICD")
+fi
+PREFIX_CMD=("${LAUNCH_CMD[@]}" "${RUNTIME_WRAPPERS[@]}" "${WINE_ENV_PREFIX[@]}" "$WINE" "$EXE_PATH")
+if [ "$WARM_MODE" = 1 ]; then
+  LARP_GAME_DIR="$(win_path "$GAME_DIR")"; export LARP_GAME_DIR
+  cd "$HERE"
+  echo "Preparing pipelines with $(basename "$PROTON"). Log at $LOG" >&2
+  set +e
+  "${PREFIX_CMD[@]}" warm "${PROBE_ARGS[@]}" 2>&1 | tee -a "$LOG"
+  warm_rc=${PIPESTATUS[0]}
+  set -e
+  exit "$warm_rc"
+fi
+
 if [ "$PROBE_MODE" = 1 ]; then
   if [ ! -f "$BIN/larp-probe.exe" ]; then
     echo "error: $BIN/larp-probe.exe not found; run bash tools/probe/build.sh" >&2
@@ -1848,11 +1868,6 @@ larp_custom_options_line
 if [ -n "$REPLY" ]; then export LARP_LAUNCH_CUSTOM="$REPLY"; fi
 if [ "$SAFE_MODE" = 1 ]; then export LARP_SAFE_MODE=1; fi
 
-WINE_ENV_PREFIX=()
-if [ -n "${MANAGED_RADV_ICD:-}" ]; then
-  WINE_ENV_PREFIX=(env "VK_DRIVER_FILES=$MANAGED_RADV_ICD")
-fi
-PREFIX_CMD=("${LAUNCH_CMD[@]}" "${RUNTIME_WRAPPERS[@]}" "${WINE_ENV_PREFIX[@]}" "$WINE" "$EXE_PATH")
 GAMESCOPE_SESSION_DIR=
 GAMESCOPE_STATUS_FILE=
 cleanup_gamescope_session() {

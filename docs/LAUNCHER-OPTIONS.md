@@ -14,6 +14,12 @@ These extensions apply to the Linux launcher, not an external Windows launcher.
 Wine, copy runtime DLLs, request GameMode, validate GPU execution, or run the game.
 Missing game/Proton paths are checked by normal startup, after configuration.
 
+To prepare pipelines without starting the title, use `./start.sh warm --from-game`
+for compute discovery plus recorded state or `./start.sh warm` for recorded state alone.
+Place launcher options before `warm`. The optional `--jobs N` and `--limit N`
+follow it. Close any running session using the same cache first. See
+[offline pipeline preparation](OPTIONS.md#offline-pipeline-preparation).
+
 Priority: command-line arguments (such as `--game-dir`) > inherited environment >
 INI > defaults. For example `GAMEMODE=1 ./start.sh` overrides `gamemode=0`.
 `FRAME_RATE` and the legacy `LARP_FRAME_RATE` environment alias remain supported.

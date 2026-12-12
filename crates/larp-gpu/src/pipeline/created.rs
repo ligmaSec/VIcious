@@ -509,6 +509,11 @@ fn parse_shaders(bytes: &[u8]) -> (HashMap<String, Vec<u8>>, u64) {
     (stored, whole)
 }
 
+pub(super) fn has_recipe_file() -> std::io::Result<bool> {
+    let Some(dir) = super::blobs::dir() else { return Ok(false) };
+    dir.join(FILE).try_exists()
+}
+
 /// Raw bytes of `SHADERS_FILE` from the blob directory (empty if missing).
 pub(crate) fn container_bytes() -> Vec<u8> {
     let Some(dir) = super::blobs::dir() else {

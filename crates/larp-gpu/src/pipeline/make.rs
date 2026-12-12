@@ -127,6 +127,15 @@ impl Pending {
         self.guarded(|| self.make_unguarded());
     }
 
+    /// A private pending recipe, never published to the live queue. Use
+    /// gameplay bindings (including constant buffers) and verify existing
+    /// blobs by loading them. Drop the driver object after this recipe.
+    pub(super) fn offline(&self) -> bool {
+        self.asked.store(0, Ordering::Relaxed);
+        self.make();
+        self.made.get().is_some_and(Option::is_some)
+    }
+
     /// Runs `make`; if it panics, the pipeline is refused (made as `None`,
     /// as one the host cannot make) and its waiters are woken. Without this
     /// the panic ended the worker thread (or unwound into the title's
@@ -1467,7 +1476,7 @@ fn worker_count() -> usize {
 /// overflow on a worker ends the process. `LARP_WORKER_STACK_MB=<n>` sets
 /// the size (`0`: the default); unset, 64 MiB under Wine and the default
 /// elsewhere. It is reserved, not committed: address space, not memory.
-fn worker_stack() -> Option<usize> {
+pub(super) fn worker_stack() -> Option<usize> {
     let mb = std::env::var("LARP_WORKER_STACK_MB").ok().and_then(|v| v.trim().parse::<usize>().ok());
     match mb {
         Some(0) => None,

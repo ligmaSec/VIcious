@@ -28,6 +28,12 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 
 ---
 
+### Offline pipeline preparation
+
+`larp.exe warm [--from-game] [--jobs 4] [--limit N]` uses the selected host adapter and gameplay cache without launching the title. Use `./start.sh warm --from-game` on Linux. Unset `LARP_SKIP_PIPELINES`. The command prepares first-draw bindings. Ordinary startup may also prepare plain variants when constant buffers are enabled. Run with the same driver, D3D12 libraries, shader replacements, environment and cache directory as gameplay. Close any running session using that cache first. Use 1–16 workers. A limit counts unique recipes, including quad variants.
+
+With `--from-game`, the tool scans the installed shader archive and executable in `LARP_GAME_DIR` for supported native compute programs, then replays any local recipes. Without it, only recorded recipes are replayed. A fresh installation needs one normal run to learn graphics state and draw combinations. The command never imports third-party recipes, marks the world as loaded or skips normal startup validation. Failed creations and missing or unwritten blobs return an error. Re-running can reuse successful entries.
+
 ## 2. `build.sh` Flags & Variables
 
 ### CLI Flags

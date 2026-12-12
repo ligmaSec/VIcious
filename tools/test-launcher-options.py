@@ -111,7 +111,7 @@ class OptionsTests(unittest.TestCase):
             cfg.write_text('sony_pad = 0\nshader_opt = fast\ndsp_log = 0\ndualsense_icons = 0\ndualsense_icons_path = /ini/icons\n'
                            'fsr_path = /ini/fsr\ndlss_path = /ini/dlss\nstreamline_dir = /ini/sl\nanr_path = /ini/anr\n')
             script=('source "$1/launcher-options.sh"; HERE="$1"; larp_read_options "$2"; larp_validate_options; '
-                    'win_path() { printf "Z:%s" "$1"; }; BIN=/nonexistent; NVIDIA_ON=1; MESA_SELECT=; PROBE_MODE=0; WAYLAND_MODE=x11; GAME_DIR=/game; '
+                    'win_path() { printf "Z:%s" "$1"; }; BIN=/nonexistent; NVIDIA_ON=1; MESA_SELECT=; PROBE_MODE=0; WARM_MODE=0; WAYLAND_MODE=x11; GAME_DIR=/game; '
                     +source[start:end]+'\nfor v in '+' '.join(names)+'; do printf "%s=<%s>\\n" "$v" "${!v-unset}"; done')
             base={'PATH':os.environ['PATH'],'HOME':os.environ['HOME']}
             cases=[({'LARP_SONY_PAD':'1','LARP_SHADER_OPT':'none','LARP_DUALSENSE_ICONS':'on','LARP_DUALSENSE_ICONS_PATH':str(icons),
@@ -131,7 +131,7 @@ class OptionsTests(unittest.TestCase):
         end=source.index('\nif [ -n "$USER_DSP_PASS" ]',start)
         with tempfile.TemporaryDirectory(dir=ROOT/'cache/build-work') as folder:
             bin_dir=Path(folder)/'bin'
-            script='PROBE_MODE=0; LOG=/dev/null; BIN="$1"; USER_ANR_PATH="${2:-}"; '+source[start:end]
+            script='PROBE_MODE=0; WARM_MODE=0; LOG=/dev/null; BIN="$1"; USER_ANR_PATH="${2:-}"; '+source[start:end]
             base={'PATH':os.environ['PATH'],'HOME':os.environ['HOME']}
             def run(generator,anr_path=''):
                 env={**base,**({'LARP_FRAME_GENERATOR':generator} if generator is not None else {})}
@@ -154,7 +154,7 @@ class OptionsTests(unittest.TestCase):
         end=source.index('\nif [ -n "$USER_DSP_PASS" ]',start)
         with tempfile.TemporaryDirectory(dir=ROOT/'cache/build-work') as folder:
             bin_dir=Path(folder)/'bin'
-            script='PROBE_MODE=0; LOG=/dev/null; BIN="$1"; EXE_PATH="$2"; USER_ANR_PATH=; '+source[start:end]
+            script='PROBE_MODE=0; WARM_MODE=0; LOG=/dev/null; BIN="$1"; EXE_PATH="$2"; USER_ANR_PATH=; '+source[start:end]
             base={'PATH':os.environ['PATH'],'HOME':os.environ['HOME']}
             def run(generator,exe=None):
                 env={**base,**({'LARP_FRAME_GENERATOR':generator} if generator is not None else {})}
@@ -181,7 +181,7 @@ class OptionsTests(unittest.TestCase):
         end=source.index('# ANR or XeSS named as the frame generator in the environment',start)
         with tempfile.TemporaryDirectory(dir=ROOT/'cache/build-work') as folder:
             bin_dir=Path(folder)/'bin'
-            script='PROBE_MODE=0; LOG=/dev/null; EXE_PATH="$1"; USER_UPSCALER="${2:-}"; '+source[start:end]
+            script='PROBE_MODE=0; WARM_MODE=0; LOG=/dev/null; EXE_PATH="$1"; USER_UPSCALER="${2:-}"; '+source[start:end]
             base={'PATH':os.environ['PATH'],'HOME':os.environ['HOME']}
             def run(upscaler,exe=None):
                 exe=exe or str(bin_dir/'larp.exe')
