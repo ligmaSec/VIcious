@@ -97,7 +97,9 @@
 //! reads them (a build, a structure copy, the passes that write a copy of positions or an
 //! instance array).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+#[cfg(feature = "diagnostics")]
+use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -2026,11 +2028,11 @@ struct PendingEnded {
 /// and what it shows (`None`: a null view, made before [`Ready`]).
 #[derive(Default)]
 struct Slots {
-    by_handle: HashMap<u64, (u64, Option<Shown>, u64)>,
+    by_handle: crate::host::FastMap<u64, (u64, Option<Shown>, u64)>,
     // A handle, title address and GPU address can all be reused.
     serial: u64,
     /// By title address, the newest top level whose build has finished: what a slot shows.
-    built: HashMap<u64, Shown>,
+    built: crate::host::FastMap<u64, Shown>,
     /// Slots whose top level ended and are waiting for `REUSE_FRAMES` + GPU
     /// fence before their host descriptor is remade to `empty` (or nulled)
     /// and their `Shown` retired.

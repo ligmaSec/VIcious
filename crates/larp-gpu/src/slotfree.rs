@@ -159,7 +159,7 @@ static EARLY_SAID: AtomicU64 = AtomicU64::new(0);
 /// [`crate::descriptor::host`] does not overwrite live GPU descriptor slots
 /// (buffer views, non-registry textures, RTAS views) with null while earlier
 /// GPU flights can still index them.
-static WAITING: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+static WAITING: Mutex<Option<crate::host::FastSet<u64>>> = Mutex::new(None);
 /// Number of slots currently in [`WAITING`]: fast-path zero check without locking.
 static WAITING_COUNT: AtomicU64 = AtomicU64::new(0);
 

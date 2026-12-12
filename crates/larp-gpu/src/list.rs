@@ -446,7 +446,7 @@ fn cut(this: This, wait: ValueWait) {
 /// slot is named by the first frame's waits; a write into a slot no wait
 /// has named yet counts when its flight has run, later than its place,
 /// never earlier.
-static WAITED: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+static WAITED: std::sync::Mutex<Option<crate::host::FastSet<u64>>> = std::sync::Mutex::new(None);
 
 /// Notes the memory `wait` reads ([`WAITED`]).
 fn waited_at(wait: &ValueWait) {

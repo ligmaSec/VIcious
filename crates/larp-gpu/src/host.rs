@@ -4452,7 +4452,7 @@ fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
 /// 64 KiB piece; the compare hashes the whole piece for each and stores
 /// the hash, so the second of them may find it stored already and not
 /// flag it.
-fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(usize, u32)> {
+fn flagged_pieces(flags: &[(usize, u32, bool)]) -> FastSet<(usize, u32)> {
     flags.iter().filter(|f| f.2).map(|f| (f.0, f.1)).collect()
 }
 
@@ -7285,7 +7285,7 @@ impl Host {
         crate::cardzones::layer(&list, true, "layer: readback objects' bytes up");
         // Drop any earlier upload completely overwritten by a later upload to
         // the exact same destination buffer in this batch (O(N) backward scan).
-        let mut max_later: std::collections::HashMap<usize, u64> = std::collections::HashMap::new();
+        let mut max_later: FastMap<usize, u64> = FastMap::default();
         let mut keep = vec![true; owned.len()];
         for (i, send) in owned.iter().enumerate().rev() {
             let ptr = std::sync::Arc::as_ptr(&send.copy) as usize;
@@ -7303,7 +7303,7 @@ impl Host {
                 // Flush earlier shader/copy reads and writes on the graphics
                 // queue before overwriting destination buffers.
                 crate::barriers::copy_before_on(&list);
-                let mut touched: std::collections::HashSet<usize> = std::collections::HashSet::new();
+                let mut touched: FastSet<usize> = FastSet::default();
                 // In the order they were made: a later one holds later bytes.
                 for (send, &emit) in owned.iter().zip(&keep) {
                     if !emit {
@@ -8664,7 +8664,7 @@ impl Host {
             // plans have run, and their dwords are given to no other plan
             // before these are done with (`card_done`).
             let differs = unsafe { std::slice::from_raw_parts(differs as *const u32, dwords) };
-            let mut seen = std::collections::HashSet::new();
+            let mut seen: FastSet<(usize, usize, usize)> = FastSet::default();
             for plan in plans {
                 let flags: Vec<(usize, u32, bool)> = plan
                     .ranges
@@ -8883,7 +8883,7 @@ impl Host {
                     return false;
                 }
                 // Pieces (copy, number) the compare flagged, with their ticket.
-                let mut tickets: std::collections::HashMap<(usize, u32), u32> = std::collections::HashMap::new();
+                let mut tickets: FastMap<(usize, u32), u32> = FastMap::default();
                 let mut flags: Vec<(usize, u32, bool)> = Vec::new();
                 for r in &plan.ranges {
                     let copy = Arc::as_ptr(&r.shadow) as usize;
@@ -8906,7 +8906,7 @@ impl Host {
                     }
                 }
                 let fetched = flagged_pieces(&flags);
-                let mut seen = std::collections::HashSet::new();
+                let mut seen: FastSet<(usize, usize, usize)> = FastSet::default();
                 for r in &plan.ranges {
                     let copy = Arc::as_ptr(&r.shadow) as usize;
                     for p in 0..r.span.pieces {
@@ -9138,7 +9138,7 @@ impl Host {
         &self,
         plan: &CardPlan,
         submitted: &mut [u64; 2],
-        seen: &mut std::collections::HashSet<(usize, usize, usize)>,
+        seen: &mut FastSet<(usize, usize, usize)>,
     ) {
         let _zone = larp_tracy::zone!("card copies back");
         if plan.ranges.is_empty() {
@@ -10180,7 +10180,7 @@ impl Host {
         // console's GPU reads them when the list runs.
         // Each object goes up once a submission however many of its lists used it: every
         // upload lands ahead of all of them and reads the same title memory.
-        let mut sent_objects = std::collections::HashSet::new();
+        let mut sent_objects: FastSet<*const crate::bufobj::Object> = FastSet::default();
         for l in runs.iter() {
             // Diagnostics: the list's uses of textures against the title's
             // barriers, in the order of submission.
@@ -10467,7 +10467,7 @@ impl Host {
         // For copies in the card's memory the compare has run there: the
         // pieces that differ are fetched and merged.
         if let Some(card) = &card {
-            self.card_back(card, &mut submitted, &mut std::collections::HashSet::new());
+            self.card_back(card, &mut submitted, &mut FastSet::default());
         }
         let back = declared_writes(runs);
         hand_back(&back);

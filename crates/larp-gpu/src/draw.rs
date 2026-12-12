@@ -1732,7 +1732,7 @@ struct Picked {
 
 /// Per host view heap: cached buffer-view picks (`Picks`), keyed by `HostHeap`
 /// address; removed on `crate::descriptor::Heap::drop` via [`forget_heap`].
-static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> = std::sync::Mutex::new(None);
+static HEAP_PICKS: std::sync::Mutex<Option<crate::host::FastMap<usize, Picks>>> = std::sync::Mutex::new(None);
 
 /// Drops the per-heap buffer-view cache when a title descriptor heap's
 /// `HostHeap` is destroyed (`crate::descriptor::Heap::drop`).

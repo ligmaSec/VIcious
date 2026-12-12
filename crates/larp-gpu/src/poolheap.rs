@@ -56,7 +56,7 @@
 //! is reserved by asking: a copy made and let go unused (another thread's
 //! was stored first) leaves nothing behind.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -98,7 +98,7 @@ struct Layout {
     /// (`crate::regions::pool_placements`).
     placement: u64,
     heaps: Vec<ID3D12Heap>,
-    places: HashMap<usize, Place>,
+    places: crate::host::FastMap<usize, Place>,
 }
 
 #[derive(Default)]
@@ -316,12 +316,12 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     .is_ok()
         && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
     let mut ones: Vec<One> = Vec::new();
-    let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+    let mut by_page: crate::host::FastMap<(usize, usize), Vec<usize>> = Default::default();
     for (&address, m) in members.range(range.0..range.1) {
         // One the title gave no pages has no memory of the pool's.
         let mut any = false;
-        for page in under(address, m.end) {
-            by_page.entry(page).or_default().push(ones.len());
+        for [section, index] in under(address, m.end) {
+            by_page.entry((section, index)).or_default().push(ones.len());
             any = true;
         }
         if !any {
@@ -510,8 +510,8 @@ fn castable_info(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC, casts: &[
 /// returning total shared bytes between `a` and `b` without double-counting
 /// if a member maps the same physical page more than once.
 fn common_bytes(a: &[([usize; 2], usize, usize)], b: &[([usize; 2], usize, usize)]) -> u64 {
-    let merged = |spans: &[([usize; 2], usize, usize)]| -> HashMap<[usize; 2], Vec<(usize, usize)>> {
-        let mut by_page: HashMap<[usize; 2], Vec<(usize, usize)>> = HashMap::new();
+    let merged = |spans: &[([usize; 2], usize, usize)]| -> crate::host::FastMap<[usize; 2], Vec<(usize, usize)>> {
+        let mut by_page: crate::host::FastMap<[usize; 2], Vec<(usize, usize)>> = Default::default();
         for &(page, lo, hi) in spans {
             if hi > lo {
                 by_page.entry(page).or_default().push((lo, hi));
