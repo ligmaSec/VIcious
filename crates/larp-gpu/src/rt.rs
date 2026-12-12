@@ -2050,6 +2050,7 @@ struct SlotKey {
 
 impl Slots {
     fn replace(&mut self, handle: u64, title: u64, now: Option<Shown>) -> Option<Shown> {
+        HEAP_SLOTS_GEN.fetch_add(1, Ordering::AcqRel);
         self.serial = self.serial.wrapping_add(1);
         self.by_handle.insert(handle, (title, now, self.serial)).and_then(|(_, old, _)| old)
     }
@@ -2058,6 +2059,8 @@ impl Slots {
         if let std::collections::hash_map::Entry::Occupied(slot) = self.by_handle.entry(handle)
             && expected.is_none_or(|serial| serial == slot.get().2)
         {
+            // Removing an unmade slot changes the snapshot but returns None.
+            HEAP_SLOTS_GEN.fetch_add(1, Ordering::AcqRel);
             return slot.remove().1;
         }
         None
@@ -2065,6 +2068,10 @@ impl Slots {
 }
 
 static HEAP_SLOTS: Mutex<Option<Slots>> = Mutex::new(None);
+/// Whole snapshot epoch, distinct from the serial identifying one slot.
+/// Writers bump it under HEAP_SLOTS before publishing a descriptor or
+/// changing its backing. An overlapping re-walk takes that same lock.
+static HEAP_SLOTS_GEN: AtomicU64 = AtomicU64::new(0);
 /// Current number of entries in `Slots::pending_ended` (O(1) fast-path check).
 static PENDING_ENDED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -2281,12 +2288,13 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
         },
     };
     let host = host()?;
+    let resource = shown.resource.clone();
+    let old = s.replace(handle, title, Some(shown));
     // SAFETY: a slot of our heap; a structure view names no resource.
     unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at) };
     crate::shows::wrote(at, None, "as a structure's view");
-    let resource = shown.resource.clone();
     // What it showed before goes once the submissions running now have finished.
-    if let Some(old) = s.replace(handle, title, Some(shown)) {
+    if let Some(old) = old {
         crate::host::retire(old);
     }
     HEAP_SLOTS_COUNT.store(s.by_handle.len(), Ordering::Relaxed);
@@ -2313,6 +2321,7 @@ fn shown_built(
             // Built in place: the slots show this buffer already, and keep what it holds now
             // (the bottom levels of before go once the submissions running now have finished;
             // a list that binds the slots keeps them too, `heap_structures`).
+            HEAP_SLOTS_GEN.fetch_add(1, Ordering::AcqRel);
             let shown = s.built.get_mut(&dest).into_iter().chain(
                 s.by_handle.values_mut().filter(|(t, _, _)| *t == dest).filter_map(|(_, now, _)| now.as_mut()),
             );
@@ -2433,8 +2442,10 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
     let mut entries: Vec<(SlotKey, u64, bool)> = Vec::new();
     let mut titles: BTreeSet<u64> = BTreeSet::new();
     let mut shown = 0usize;
+    let snapshot;
     {
         let s = heap_slots();
+        snapshot = HEAP_SLOTS_GEN.load(Ordering::Acquire);
         if let Some(s) = s.as_ref() {
             entries.reserve(s.by_handle.len());
             for (&handle, (title, now, serial)) in &s.by_handle {
@@ -2456,7 +2467,9 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
     // coupled until `slotfree::send()` releases them).
     let (stale, unmade) =
         classify_heap_slots(&entries, crate::slotfree::waits, crate::descriptor::structure_view_at);
-    if !stale.is_empty() || !unmade.is_empty() {
+    // Keep both generations on the list. A concurrent replacement can
+    // validate against the same title without producing any stale keys.
+    if !stale.is_empty() || !unmade.is_empty() || HEAP_SLOTS_GEN.load(Ordering::Acquire) != snapshot {
         for key in stale {
             remake_stale(key);
         }
@@ -6065,10 +6078,15 @@ mod live_parts_tests {
         let mut slots = super::Slots::default();
         slots.replace(1, 42, None);
         let before = slots.serial;
+        let epoch = || super::HEAP_SLOTS_GEN.load(std::sync::atomic::Ordering::Acquire);
+        let first = epoch();
         slots.replace(1, 42, None);
+        assert_ne!(first, epoch());
         slots.remove(1, Some(before));
         assert!(slots.by_handle.contains_key(&1));
-        slots.remove(1, Some(slots.serial));
+        let replaced = epoch();
+        assert!(slots.remove(1, Some(slots.serial)).is_none());
+        assert_ne!(replaced, epoch());
         assert!(slots.by_handle.is_empty());
     }
 
