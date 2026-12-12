@@ -13334,6 +13334,7 @@ struct Presenter {
 struct Plots {
     hitch: crate::hitch::Meter,
     last: [u64; PLOTTED],
+    carry: [u64; PLOTTED],
 }
 
 /// [`Plots::read`]'s figures, and those of them the one-second lines take.
@@ -13344,7 +13345,7 @@ const TAKEN_BY_LINES: [usize; 7] = [10, 11, 12, 13, 14, 15, 16];
 
 impl Plots {
     fn new() -> Plots {
-        Plots { hitch: crate::hitch::Meter::default(), last: Plots::read() }
+        Plots { hitch: crate::hitch::Meter::default(), last: Plots::read(), carry: [0; PLOTTED] }
     }
 
     fn read() -> [u64; PLOTTED] {
@@ -13382,8 +13383,7 @@ impl Plots {
             return;
         }
         let now = Plots::read();
-        let d: [f64; PLOTTED] = std::array::from_fn(|i| now[i].saturating_sub(self.last[i]) as f64);
-        self.last = now;
+        let d = self.deltas(now);
         if crate::hitch::enabled() {
             self.hitch.frame(at, interval, frame, &d);
         }
@@ -13416,12 +13416,42 @@ impl Plots {
         }
     }
 
+    fn deltas(&mut self, now: [u64; PLOTTED]) -> [f64; PLOTTED] {
+        let d = std::array::from_fn(|i| {
+            (now[i].saturating_sub(self.last[i]) + std::mem::take(&mut self.carry[i])) as f64
+        });
+        self.last = now;
+        d
+    }
+
+    /// The relay and recording threads can add work between the last
+    /// sample and each swap. That work belongs to the next interval.
+    fn taken_second(&mut self, totals: [u64; 7]) {
+        for (i, total) in TAKEN_EACH_SECOND.into_iter().zip(totals) {
+            self.carry[i] = total.saturating_sub(self.last[i]);
+            self.last[i] = 0;
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
     /// The counters `which` were taken (set to 0) by a line.
     fn taken(&mut self, which: &[usize]) {
         for &i in which {
             self.last[i] = 0;
         }
     }
+}
+
+#[test]
+fn work_after_the_plots_sample_survives_the_counter_reset() {
+    let mut plots = Plots::new();
+    plots.deltas([10; PLOTTED]);
+    plots.taken_second([13; 7]);
+    let delta = plots.deltas([2; PLOTTED]);
+    for i in TAKEN_EACH_SECOND {
+        assert_eq!(delta[i], 5.0);
+    }
+    assert_eq!(plots.deltas([3; PLOTTED])[8], 1.0);
 }
 
 /// The build of the program, for the window's caption ([`name_build`]).
@@ -13536,18 +13566,17 @@ impl Meter {
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
-        let [cpu, gpu] = [0, 1].map(|i| {
-            SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
-        });
-        let [copy_ms, copy_mb] = [0, 1].map(|i| {
-            let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
-            PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
-        });
-        let [back_ms, back_mb] = [0, 1].map(|i| {
-            COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
-        });
-        let dropped = crate::draw::take_dropped() as f64 / frames;
-        self.plots.taken(&TAKEN_EACH_SECOND);
+        let take = |counter: &std::sync::atomic::AtomicU64| counter.swap(0, Ordering::Relaxed);
+        let submit = SUBMISSION_US.each_ref().map(take);
+        let copy = PREPARING.each_ref().map(take);
+        let back = COPY_BACK.each_ref().map(take);
+        let dropped = crate::draw::take_dropped();
+        self.plots.taken_second([dropped, submit[0], submit[1], copy[0], copy[1], back[0], back[1]]);
+        let [cpu, gpu] = submit.map(|us| us as f64 / 1000.0 / frames);
+        let per_frame = |[us, bytes]: [u64; 2]| [us as f64 / 1e3 / frames, bytes as f64 / 1e6 / frames];
+        let [copy_ms, copy_mb] = per_frame(copy);
+        let [back_ms, back_mb] = per_frame(back);
+        let dropped = dropped as f64 / frames;
         let indirect = crate::list::take_indirect() as f64 / frames;
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
