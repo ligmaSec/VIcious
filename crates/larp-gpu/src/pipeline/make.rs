@@ -175,10 +175,11 @@ impl Pending {
                 // (Nothing to make or compare where no stage has such a translation;
                 // and not where a program has a second version of its code to compare
                 // (`LARP_SHADER_AB`), which is made for the plain translation's bindings;
-                // nor for a graphics pipeline made only for its blob: the menu's warming
-                // would compile every listed pipeline anew; asked since, it is. One asked
-                // while its warming compile runs stays without for the run.)
-                let constant = !(warming && self.asked.load(Ordering::Relaxed) == u64::MAX)
+                // nor for a graphics pipeline warmed in a comparing run, which makes both.)
+                // (A pipeline warmed is made as its draw will make it, so the blob is the
+                // one that reads: warmed without constant buffers, a draw of it compiled it
+                // anew in the world.)
+                let constant = !(warming && super::constant_buffers_compared().is_some())
                     && self.shaders.iter().all(|s| crate::shader_replace::second(&s.hash).is_none())
                     && self
                         .shaders
@@ -187,7 +188,8 @@ impl Pending {
                 let compared = super::constant_buffers_compared().filter(|_| constant);
                 let with = constant && compared.is_none();
                 let mut made = HostPipeline::new(&self.shaders, self.graphics.as_deref(), false, with);
-                if made.is_none() && with {
+                // (Passed over: its blob is there, nothing failed.)
+                if made.is_none() && with && !super::blobs::passed_over() {
                     tracing::debug!(shaders = ?self.shaders, "constant buffers: no host pipeline with them, made without");
                     made = HostPipeline::new(&self.shaders, self.graphics.as_deref(), false, false);
                 }
