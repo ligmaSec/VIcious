@@ -37,7 +37,17 @@ struct Journal {
     /// Page ranges asked ahead for a submission's refreshes ([`ask_ahead`])
     /// and the asking that did: `writes` answers for a range inside one
     /// from the journal, without another kernel call.
+    ///
+    /// Maintained by [`ahead_insert`] as maximal (non-dominated) intervals
+    /// with strictly increasing start and end pages, so single-interval
+    /// coverage is an `O(log n)` binary search ([`ahead_covers`]).
     ahead: Vec<(usize, usize)>,
+    /// Insertion-order copy of successful [`ask_kernel`] intervals so
+    /// diagnostic attribution ([`calls::covering`]) keeps its exact
+    /// first-match semantics when later intervals overlap or subsume earlier
+    /// ones.
+    #[cfg(feature = "diagnostics")]
+    ahead_raw: Vec<(usize, usize)>,
     ahead_asked: u64,
     /// The ahead asking stands for a whole submission ([`ask_once`]): no
     /// other ahead asking is made, and `ahead` stays, until
@@ -45,11 +55,27 @@ struct Journal {
     kept: bool,
 }
 
+impl Journal {
+    fn clear_ahead(&mut self) {
+        self.ahead.clear();
+        #[cfg(feature = "diagnostics")]
+        self.ahead_raw.clear();
+    }
+
+    fn record_ahead(&mut self, first: usize, last: usize) {
+        ahead_insert(&mut self.ahead, first, last);
+        #[cfg(feature = "diagnostics")]
+        self.ahead_raw.push((first, last));
+    }
+}
+
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     asked: 0,
     written: BTreeMap::new(),
     found: Vec::new(),
     ahead: Vec::new(),
+    #[cfg(feature = "diagnostics")]
+    ahead_raw: Vec::new(),
     ahead_asked: 0,
     kept: false,
 });
@@ -110,7 +136,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     let j = &mut *j;
     j.asked += 1;
     j.ahead_asked = j.asked;
-    j.ahead.clear();
+    j.clear_ahead();
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
@@ -127,7 +153,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         i = k;
     }
     #[cfg(feature = "diagnostics")]
-    calls::covering(&j.ahead, ranges);
+    calls::covering(&j.ahead_raw, ranges);
 }
 
 /// Since the last frame line: the kernel askings that took a millisecond
@@ -162,7 +188,7 @@ pub(crate) fn ask_ahead_done() {
     }
     let mut j = journal_write();
     if !j.kept {
-        j.ahead.clear();
+        j.clear_ahead();
     }
 }
 
@@ -208,14 +234,14 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
             crate::vmcalls::spared();
             continue;
         }
-        if !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) && ask_kernel(j, first, last) {
-            j.ahead.push((first, last));
+        if !ahead_covers(&j.ahead, first, last) && ask_kernel(j, first, last) {
+            j.record_ahead(first, last);
         }
     }
     j.kept = !j.ahead.is_empty();
     KEPT.store(j.kept, Ordering::Release);
     #[cfg(feature = "diagnostics")]
-    calls::covering(&j.ahead, ranges);
+    calls::covering(&j.ahead_raw, ranges);
 }
 
 /// The submission's one asking stands no longer: its refreshes are done,
@@ -228,7 +254,7 @@ pub(crate) fn ask_once_end() {
     if j.kept {
         j.kept = false;
         KEPT.store(false, Ordering::Release);
-        j.ahead.clear();
+        j.clear_ahead();
     }
 }
 
@@ -251,6 +277,39 @@ pub(crate) fn wrote(at: usize, len: usize) {
     }
 }
 
+/// Inserts a non-empty asked-ahead page range `[first, last)` while keeping
+/// `ahead` sorted with strictly increasing start and end pages (no interval
+/// contains another).
+fn ahead_insert(ahead: &mut Vec<(usize, usize)>, first: usize, last: usize) {
+    if first >= last {
+        return;
+    }
+    let pos = ahead.partition_point(|&(a, _)| a <= first);
+    if pos > 0 && ahead[pos - 1].1 >= last {
+        return;
+    }
+    let start = if pos > 0 && ahead[pos - 1].0 == first { pos - 1 } else { pos };
+    let end = pos + ahead[pos..].partition_point(|&(_, b)| b <= last);
+    if start == ahead.len() {
+        ahead.push((first, last));
+    } else if start + 1 == end {
+        ahead[start] = (first, last);
+    } else {
+        ahead.splice(start..end, std::iter::once((first, last)));
+    }
+}
+
+/// Whether some asked-ahead page range covers `[first, last)`.
+///
+/// Because [`ahead_insert`] keeps start and end pages strictly increasing,
+/// the last range starting at or before `first` has the largest end page
+/// among all candidates, so `[first, last)` is covered iff that interval
+/// covers it.
+fn ahead_covers(ahead: &[(usize, usize)], first: usize, last: usize) -> bool {
+    let idx = ahead.partition_point(|&(a, _)| a <= first);
+    idx.checked_sub(1).is_some_and(|i| last <= ahead[i].1)
+}
+
 /// One kernel asking for `pieces` (page ranges in order); by halves if it
 /// fails, as a run across two reservations or into memory that is not
 /// write-watched does. A piece alone is left to [`writes`].
@@ -261,7 +320,7 @@ fn ask_run(j: &mut Journal, pieces: &[(usize, usize)]) {
     let first = pieces[0].0;
     let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
     if ask_kernel(j, first, last) {
-        j.ahead.push((first, last));
+        j.record_ahead(first, last);
         return;
     }
     let (a, b) = pieces.split_at(pieces.len() / 2);
@@ -328,9 +387,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal_read();
-    j.ahead
-        .iter()
-        .any(|&(a, b)| a <= first && last <= b)
+    ahead_covers(&j.ahead, first, last)
         .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
 }
 
@@ -348,7 +405,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     // refresh threads share the journal without serializing on a mutex.
     {
         let j = journal_read();
-        if j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+        if ahead_covers(&j.ahead, first, last) {
             return Some((
                 j.ahead_asked,
                 j.written
@@ -361,7 +418,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     let mut j = journal_write();
     let j = &mut *j;
     // Re-check after acquiring the write lock.
-    if j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+    if ahead_covers(&j.ahead, first, last) {
         return Some((
             j.ahead_asked,
             j.written
@@ -1732,6 +1789,11 @@ pub(crate) mod calls {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn take_covered() -> Covered {
+        COVERED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default()
+    }
+
     /// A span in words: its start and size, and the creation it lies in
     /// (`crate::bufobj::seen`: start, size, flags, what became of it, its
     /// creator), or none.
@@ -1780,5 +1842,156 @@ pub(crate) mod calls {
             total as f64 / frames,
             words.join("; "),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ahead_covers, ahead_insert};
+
+    fn assert_strictly_maximal(ahead: &[(usize, usize)]) {
+        for &(a, b) in ahead {
+            assert!(a < b, "non-empty invariant violated: ({a}, {b})");
+        }
+        for w in ahead.windows(2) {
+            assert!(
+                w[0].0 < w[1].0 && w[0].1 < w[1].1,
+                "strictly increasing invariant violated: {:?} before {:?}",
+                w[0],
+                w[1],
+            );
+        }
+    }
+
+    fn verify_against_linear(raw: &[(usize, usize)], max_page: usize) {
+        let mut ahead = Vec::new();
+        for &(a, b) in raw {
+            ahead_insert(&mut ahead, a, b);
+            assert_strictly_maximal(&ahead);
+        }
+        let non_empty_raw: Vec<(usize, usize)> = raw.iter().copied().filter(|&(a, b)| a < b).collect();
+        // Check all (first, last) pairs including empty (first == last) and reversed (first > last).
+        for first in 0..=max_page {
+            for last in 0..=max_page {
+                let expected = non_empty_raw.iter().any(|&(a, b)| a <= first && last <= b);
+                assert_eq!(
+                    ahead_covers(&ahead, first, last),
+                    expected,
+                    "coverage mismatch for ({first}, {last}) with raw={raw:?}, ahead={ahead:?}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ahead_edges_and_dominance() {
+        verify_against_linear(&[], 6);
+        verify_against_linear(&[(3, 3), (5, 2)], 6);
+        // Adjacent ranges must NOT merge (single-interval coverage stays exact).
+        verify_against_linear(&[(0, 5), (5, 10)], 12);
+        // Overlapping non-dominated ranges both stay and answer in O(log n).
+        verify_against_linear(&[(0, 7), (2, 9)], 11);
+        // Nested intervals in both insertion orders (outer-then-inner and inner-then-outer).
+        verify_against_linear(&[(0, 10), (2, 4), (5, 8)], 12);
+        verify_against_linear(&[(2, 4), (5, 8), (0, 10)], 12);
+        // Same-start and same-end dominance in both orders.
+        verify_against_linear(&[(2, 5), (2, 9), (2, 5)], 11);
+        verify_against_linear(&[(2, 9), (2, 5), (4, 9), (0, 9)], 11);
+        // Multi-element swallow across existing maximal intervals.
+        verify_against_linear(&[(1, 3), (4, 6), (7, 9), (10, 12), (2, 11)], 14);
+        // Boundary page indices near usize::MAX without overflow.
+        let mut extreme = Vec::new();
+        ahead_insert(&mut extreme, usize::MAX - 4, usize::MAX);
+        ahead_insert(&mut extreme, 0, 1);
+        assert_strictly_maximal(&extreme);
+        assert!(ahead_covers(&extreme, usize::MAX - 4, usize::MAX));
+        assert!(ahead_covers(&extreme, usize::MAX - 1, usize::MAX));
+        assert!(ahead_covers(&extreme, usize::MAX, usize::MAX));
+        assert!(ahead_covers(&extreme, usize::MAX, usize::MAX - 2));
+        assert!(ahead_covers(&extreme, 0, 1));
+        assert!(!ahead_covers(&extreme, 1, 2));
+    }
+
+    #[test]
+    fn ahead_matches_linear_exhaustive_random() {
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as usize
+        };
+        for _ in 0..250 {
+            let count = next() % 18;
+            let mut raw = Vec::with_capacity(count);
+            for _ in 0..count {
+                let a = next() % 17;
+                let len = (next() % 12) + 1;
+                raw.push((a, (a + len).min(18)));
+            }
+            verify_against_linear(&raw, 18);
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn diagnostics_attribution_preserves_first_match_for_nested_and_overlapping() {
+        use std::collections::BTreeMap;
+
+        use super::{Journal, PAGE};
+
+        let mut j = Journal {
+            asked: 0,
+            written: BTreeMap::new(),
+            found: Vec::new(),
+            ahead: Vec::new(),
+            ahead_raw: Vec::new(),
+            ahead_asked: 0,
+            kept: false,
+        };
+        // Nested case: ask_ahead records (2, 4), then ask_once records (0, 10).
+        j.record_ahead(2, 4);
+        j.record_ahead(0, 10);
+        assert_eq!(j.ahead, vec![(0, 10)]);
+        assert_eq!(j.ahead_raw, vec![(2, 4), (0, 10)]);
+        assert!(ahead_covers(&j.ahead, 2, 4));
+        assert!(ahead_covers(&j.ahead, 0, 10));
+
+        // Overlapping case: (20, 27) recorded before (22, 29).
+        j.record_ahead(20, 27);
+        j.record_ahead(22, 29);
+        assert_eq!(j.ahead, vec![(0, 10), (20, 27), (22, 29)]);
+        assert_eq!(j.ahead_raw, vec![(2, 4), (0, 10), (20, 27), (22, 29)]);
+
+        // Call the real `calls::covering` against `ahead_raw` and verify
+        // nested/overlapping spans stay attributed to the earliest covering
+        // kernel call instead of crowding out the outer call's 4-span budget.
+        let _ = super::calls::take_covered();
+        let inner_spans = [
+            (2 * PAGE, 2 * PAGE + 64),
+            (2 * PAGE + 64, 2 * PAGE + 128),
+            (3 * PAGE, 3 * PAGE + 64),
+            (3 * PAGE + 64, 4 * PAGE),
+        ];
+        let outer_span = (0, 10 * PAGE);
+        let shared_overlap = (23 * PAGE, 26 * PAGE);
+        let tail_overlap = (27 * PAGE, 29 * PAGE);
+        let mut ranges = Vec::from(inner_spans);
+        ranges.extend([outer_span, shared_overlap, tail_overlap]);
+        super::calls::covering(&j.ahead_raw, &ranges);
+        let covered = super::calls::take_covered();
+
+        assert_eq!(covered[&(2, 4)].0.len(), 4);
+        assert!(!covered[&(2, 4)].1);
+        assert_eq!(covered[&(0, 10)].0.len(), 1);
+        assert!(covered[&(0, 10)].0.contains(&outer_span));
+        assert!(!covered[&(0, 10)].1);
+        assert!(covered[&(20, 27)].0.contains(&shared_overlap));
+        assert!(!covered[&(22, 29)].0.contains(&shared_overlap));
+        assert!(covered[&(22, 29)].0.contains(&tail_overlap));
+
+        j.clear_ahead();
+        assert!(j.ahead.is_empty());
+        assert!(j.ahead_raw.is_empty());
     }
 }
