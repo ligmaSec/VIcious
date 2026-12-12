@@ -1455,6 +1455,33 @@ impl Presenting {
         })
     }
 
+    /// Fence value that must complete before a newly retired resource can be
+    /// dropped: `u64::MAX` (device-removal sentinel) when a submission's fence
+    /// signal failed so unconfirmed GPU work is quarantined rather than freed
+    /// on an earlier fence value.
+    fn retirement_fence(sent: u64, unsure: bool) -> u64 {
+        if unsure { u64::MAX } else { sent }
+    }
+
+    /// Whether a resource retired at `fence_value` may be released at fence
+    /// completion `completed`. Quarantined entries (`u64::MAX`) are only
+    /// released on device removal (`completed == u64::MAX`).
+    fn retirement_ready(fence_value: u64, completed: u64) -> bool {
+        completed == u64::MAX || (fence_value != u64::MAX && fence_value <= completed)
+    }
+
+    /// Re-tags every quarantined retirement entry (`u64::MAX`) to a subsequent
+    /// confirmed fence value `confirmed` signaled on the same FIFO graphics
+    /// queue, so a transient signal failure recovers cleanly once the queue
+    /// confirms later work instead of leaking resources forever.
+    fn bind_quarantined<T>(retiring: &mut [(u64, T)], confirmed: u64) {
+        for (value, _) in retiring {
+            if *value == u64::MAX {
+                *value = confirmed;
+            }
+        }
+    }
+
     /// Records with `record` into a list of ours whose last run has
     /// finished (a new one if none has), runs it on the graphics queue and
     /// signals our fence behind it. False if there was no list or it did
@@ -1463,7 +1490,7 @@ impl Presenting {
     fn run(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList) -> bool) -> bool {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
-        self.retiring.retain(|(value, _)| *value > finished);
+        self.retiring.retain(|(value, _)| !Self::retirement_ready(*value, finished));
         let mut index = match self.lists.iter().position(|l| l.sent <= finished) {
             Some(i) => i,
             None => {
@@ -1522,6 +1549,19 @@ impl Presenting {
             Ok(true) => {
                 self.sent += 1;
                 own.sent = self.sent;
+                if self.unsure {
+                    // All submissions in `Presenting::run` execute on the same
+                    // FIFO graphics queue (`Host::run_own`), so this confirmed
+                    // fence signal orders strictly after any earlier uncertain
+                    // submission. Bind quarantined lists and retirements to it.
+                    Self::bind_quarantined(&mut self.retiring, self.sent);
+                    for l in &mut self.lists {
+                        if l.sent == u64::MAX {
+                            l.sent = self.sent;
+                        }
+                    }
+                    self.unsure = false;
+                }
                 true
             }
             Ok(false) => {
@@ -1532,7 +1572,10 @@ impl Presenting {
             }
             Err(e) => {
                 tracing::warn!(error = %e, "frame generation: a list of ours did not run");
-                // The queue may have taken the list before its signal failed.
+                // The queue may have taken the list before its signal failed:
+                // quarantine both this command list and subsequent retirements
+                // until a later signal on this queue completes or the device is removed.
+                own.sent = u64::MAX;
                 self.unsure = true;
                 false
             }
@@ -1547,9 +1590,10 @@ impl Presenting {
         completed == u64::MAX || (!self.unsure && completed >= self.sent)
     }
 
-    /// Keeps `thing` until the list of ours run last has finished.
+    /// Keeps `thing` until the list of ours run last has finished (or until
+    /// device removal if an earlier submission's fence signal failed).
     fn retire(&mut self, thing: Box<dyn std::any::Any + Send>) {
-        self.retiring.push((self.sent, thing));
+        self.retiring.push((Self::retirement_fence(self.sent, self.unsure), thing));
     }
 
     /// Shows one of our pictures: put into the swap chain's buffer on a
@@ -1574,7 +1618,8 @@ impl Presenting {
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size && !hdr;
         // The layer's panel over the picture, if one shows: its buffers.
-        let mut panel: Vec<ID3D12Resource> = Vec::new();
+        let mut boot_buf: Option<ID3D12Resource> = None;
+        let mut panel: Vec<crate::overlay::Held> = Vec::new();
         let booting = crate::overlay::boot::active();
         let ran = self.run(host, |list| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
@@ -1597,7 +1642,7 @@ impl Presenting {
                     crate::overlay::boot::clear_black(host, list, &back);
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     if let Some(buf) = crate::overlay::boot::record(host, list, &back, format, size[0], size[1]) {
-                        panel.push(buf);
+                        boot_buf = Some(buf);
                     }
                 } else {
                     if whole {
@@ -1649,8 +1694,11 @@ impl Presenting {
             }
             true
         });
+        if let Some(buf) = boot_buf {
+            self.retire(Box::new(buf));
+        }
         if !panel.is_empty() {
-            // Until that list has run (or at once, if it did not).
+            // Both the copy and the fade pass read directly from the upload.
             self.retire(Box::new(panel));
         }
         let call = if ran { self.present() } else { None };
@@ -1872,7 +1920,12 @@ fn switch(
             // The last frame's own picture before the caller presents this
             // one; then nothing of ours runs when all of it is released.
             p.catch_up(host);
-            p.wait();
+            if !p.wait() {
+                tracing::warn!(
+                    "frame generation: off; its present lists had not run after 2 s, their memory goes once they have"
+                );
+                held(&SL_REAP).push((p, None));
+            }
         }
         forget_inputs();
         GENERATED_EACH.store(0, Relaxed);
@@ -3107,5 +3160,32 @@ mod tests {
         ));
         assert!(!hdr_called);
         assert!(!sl_hudless_render_rt(HudlessMode::Stretch, || true, || false));
+    }
+
+    #[test]
+    fn failed_signal_quarantines_retirements_until_device_removal() {
+        assert_eq!(super::Presenting::retirement_fence(7, false), 7);
+        assert!(!super::Presenting::retirement_ready(7, 6));
+        assert!(super::Presenting::retirement_ready(7, 7));
+
+        let quarantined = super::Presenting::retirement_fence(7, true);
+        assert_eq!(quarantined, u64::MAX);
+        assert!(!super::Presenting::retirement_ready(quarantined, 7));
+        assert!(!super::Presenting::retirement_ready(quarantined, 100));
+        assert!(!super::Presenting::retirement_ready(quarantined, u64::MAX - 1));
+        assert!(super::Presenting::retirement_ready(quarantined, u64::MAX));
+
+        // A later confirmed fence signal on the same FIFO graphics queue binds
+        // quarantined retirements so they stay held until that fence completes
+        // and are released afterward (no unbounded retention).
+        let mut retiring = vec![(quarantined, "failed-sub"), (7, "earlier-sub")];
+        super::Presenting::bind_quarantined(&mut retiring, 8);
+        assert_eq!(retiring[0].0, 8);
+        assert_eq!(retiring[1].0, 7);
+        retiring.retain(|(v, _)| !super::Presenting::retirement_ready(*v, 7));
+        assert_eq!(retiring.len(), 1);
+        assert_eq!(retiring[0].1, "failed-sub");
+        retiring.retain(|(v, _)| !super::Presenting::retirement_ready(*v, 8));
+        assert!(retiring.is_empty());
     }
 }

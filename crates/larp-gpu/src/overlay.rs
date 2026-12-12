@@ -1109,11 +1109,11 @@ fn picture(place: Place, drawn: u64, look_of: impl FnOnce(&Panel) -> Option<Look
     Some((number, raster(&panel, look), look))
 }
 
-pub(crate) use copy::record;
+pub(crate) use copy::{Held, record};
 
 /// The copy of the drawn panel into the back buffer (D3D12).
 mod copy {
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
     use std::sync::atomic::Ordering;
 
     use windows::Win32::Graphics::Direct3D12::*;
@@ -1124,14 +1124,84 @@ mod copy {
         corner, encode, hud_bar_natural_width, picture, scale, size, user_scale_eighths,
     };
 
+    /// A reusable upload buffer with its persistent CPU mapping.
+    /// Safe to overwrite only when `Arc::get_mut` succeeds (no in-flight
+    /// command list on either the main queue or the frame-gen queue holds it).
+    struct UploadSlot {
+        resource: ID3D12Resource,
+        data: *mut u8,
+        capacity: u64,
+    }
+    // SAFETY: D3D12 resources and persistent upload mappings are free-threaded;
+    // writes happen exclusively under `DRAWN` lock after `Arc::get_mut` proves
+    // sole ownership with Acquire synchronization against prior retirements.
+    unsafe impl Send for UploadSlot {}
+    unsafe impl Sync for UploadSlot {}
+
+    /// Token returned to callers (`host.rs`, `dlssfg.rs`) so their retire
+    /// queues keep the upload buffer alive until the GPU finishes reading it.
+    #[allow(dead_code)]
+    pub(crate) struct Held(Arc<UploadSlot>);
+
+    /// Maximum idle/in-flight upload buffers retained per overlay place.
+    const POOL_CAP: usize = 4;
+
+    /// Pops an idle pooled slot (`Arc::get_mut().is_some()`) whose capacity fits
+    /// `[need, max(2 * need, 64 KiB)]`, returning `None` when a fresh upload
+    /// buffer must be allocated.
+    pub(super) fn pop_reusable_slot<T>(
+        pool: &mut Vec<Arc<T>>,
+        need: u64,
+        capacity_of: impl Fn(&T) -> u64,
+    ) -> Option<Arc<T>> {
+        let max_fit = need.saturating_mul(2).max(64 * 1024);
+        let idx = pool.iter_mut().position(|s| {
+            let cap = capacity_of(s);
+            cap >= need && cap <= max_fit && Arc::get_mut(s).is_some()
+        })?;
+        Some(pool.swap_remove(idx))
+    }
+
+    /// Returns `old` into `pool` (bounded to `POOL_CAP`), evicting a mismatched
+    /// idle slot if `pool` is full so size changes still converge to steady reuse.
+    pub(super) fn return_slot<T>(pool: &mut Vec<Arc<T>>, old: Arc<T>, need: u64, capacity_of: impl Fn(&T) -> u64) {
+        if pool.len() < POOL_CAP {
+            pool.push(old);
+            return;
+        }
+        let max_fit = need.saturating_mul(2).max(64 * 1024);
+        if let Some(evict) = pool.iter_mut().position(|s| {
+            let cap = capacity_of(s);
+            (cap < need || cap > max_fit) && Arc::get_mut(s).is_some()
+        }) {
+            pool[evict] = old;
+        }
+    }
+
     struct Drawn {
         output: (u32, u32, i32, Texel, u32, u32),
-        buffer: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+        buffer: Option<(Arc<UploadSlot>, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+        pool: Vec<Arc<UploadSlot>>,
         backgrounds: super::blend::Backgrounds,
         number: u64,
         inset: u32,
         /// For `Place::Bar`, which edge its accent rail was drawn for.
         bar_top: bool,
+    }
+
+    impl Drawn {
+        /// Acquires an upload slot of at least `need` bytes, reusing an idle
+        /// pooled slot when available instead of calling `CreateCommittedResource`.
+        fn take_slot(&mut self, host: &crate::host::Host, need: u64) -> Option<Arc<UploadSlot>> {
+            if let Some((old, _)) = self.buffer.take() {
+                return_slot(&mut self.pool, old, need, |s| s.capacity);
+            }
+            if let Some(slot) = pop_reusable_slot(&mut self.pool, need, |s| s.capacity) {
+                return Some(slot);
+            }
+            let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, need)?;
+            Some(Arc::new(UploadSlot { resource, data, capacity: need }))
+        }
     }
 
     /// Between the corner panel and the output's edges, before scaling.
@@ -1184,14 +1254,14 @@ mod copy {
         format: DXGI_FORMAT,
         width: u32,
         height: u32,
-    ) -> Option<Vec<ID3D12Resource>> {
+    ) -> Option<Vec<Held>> {
         super::perf::set_output_size(width, height);
         let texel = texel(format)?;
         // Draw Bar before Corner so `BAR_PIXEL_H` is fresh for corner clearance.
         let order = [Place::Top, Place::Bar, Place::Corner, Place::Middle];
         // One preference per present, even while the menu is being edited.
         let fade = super::perf::fade();
-        let buffers: Vec<ID3D12Resource> = order
+        let buffers: Vec<Held> = order
             .into_iter()
             .filter(|&place| SLOTS[place as usize].shown.load(Ordering::Acquire))
             .filter_map(|place| record_one(host, list, back, format, texel, width, height, place, fade))
@@ -1211,7 +1281,7 @@ mod copy {
         height: u32,
         place: Place,
         fade: u8,
-    ) -> Option<ID3D12Resource> {
+    ) -> Option<Held> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let edge_top = bar_edge() == BarEdge::Top;
         let scale_key = if matches!(place, Place::Bar | Place::Corner) { user_scale_eighths() } else { 8 };
@@ -1222,6 +1292,7 @@ mod copy {
         let d = drawn.get_or_insert_with(|| Drawn {
             output,
             buffer: None,
+            pool: Vec::new(),
             backgrounds: Default::default(),
             number: 0,
             inset: 0,
@@ -1268,7 +1339,8 @@ mod copy {
         if let Some((number, picture, look)) = picture(place, d.number, look_of) {
             let pitch = (picture.width as u64 * texel.bytes() as u64)
                 .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
-            let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
+            let need = pitch * u64::from(picture.height);
+            let slot = d.take_slot(host, need)?;
             let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                 Offset: 0,
                 Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
@@ -1279,11 +1351,11 @@ mod copy {
                     RowPitch: pitch as u32,
                 },
             };
-            // SAFETY: the new buffer, mapped, is `pitch` bytes a row for the
-            // picture's rows, and nothing reads it yet.
-            unsafe { encode(&picture, texel, data, pitch as usize) };
+            // SAFETY: `slot` is exclusively owned (`Arc::get_mut` succeeded or
+            // freshly allocated) with mapped `capacity >= need`.
+            unsafe { encode(&picture, texel, slot.data, pitch as usize) };
             d.backgrounds = super::blend::backgrounds(texel);
-            d.buffer = Some((resource, footprint));
+            d.buffer = Some((slot, footprint));
             d.number = number;
             d.bar_top = edge_top;
             d.inset = match place {
@@ -1292,7 +1364,8 @@ mod copy {
                 Place::Corner | Place::Top => look.px(CORNER_INSET),
             };
         }
-        let (buffer, footprint) = d.buffer.as_ref()?;
+        let (slot, footprint) = d.buffer.as_ref()?;
+        let buffer = &slot.resource;
         let f = footprint.Footprint;
         let inset = d.inset;
         if f.Width + inset > width || f.Height + inset > height {
@@ -1352,7 +1425,7 @@ mod copy {
             && super::blend::record(host, list, back, buffer, &f, x, y, texel, d.backgrounds, fade,
                 if place == Place::Corner { inset } else { 0 })
         {
-            return Some(buffer.clone());
+            return Some(Held(Arc::clone(slot)));
         }
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1370,6 +1443,82 @@ mod copy {
         // holds the footprint at (x, y); the caller keeps the buffer until
         // the list has run.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
-        Some(buffer.clone())
+        Some(Held(Arc::clone(slot)))
+    }
+}
+
+#[cfg(test)]
+mod upload_pool_tests {
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+
+    use super::copy::{pop_reusable_slot, return_slot};
+
+    struct MockSlot {
+        capacity: u64,
+    }
+
+    #[test]
+    fn upload_pool_distinguishes_cold_allocations_from_steady_state_reuse() {
+        let need = 512 * 1024u64;
+        let mut current: Option<Arc<MockSlot>> = None;
+        let mut pool: Vec<Arc<MockSlot>> = Vec::new();
+        // Simulate a 2-frame in-flight GPU queue holding `Held(Arc<_>)` tokens:
+        // 3 cold slots cover 2 in-flight frames + 1 newly prepared frame.
+        let mut in_flight: VecDeque<Arc<MockSlot>> = VecDeque::new();
+        let mut cold_allocs = 0usize;
+        let mut steady_allocs = 0usize;
+
+        for refresh in 0..100usize {
+            if let Some(old) = current.take() {
+                return_slot(&mut pool, old, need, |s| s.capacity);
+            }
+            let slot = match pop_reusable_slot(&mut pool, need, |s| s.capacity) {
+                Some(reused) => reused,
+                None => {
+                    if refresh < 3 {
+                        cold_allocs += 1;
+                    } else {
+                        steady_allocs += 1;
+                    }
+                    Arc::new(MockSlot { capacity: need })
+                }
+            };
+            in_flight.push_back(Arc::clone(&slot));
+            current = Some(slot);
+            if in_flight.len() > 2 {
+                in_flight.pop_front();
+            }
+        }
+        assert_eq!(cold_allocs, 3, "cold pool needs 3 slots while 2 previous frames remain in flight");
+        assert_eq!(steady_allocs, 0, "steady-state refreshes must incur zero new allocations");
+    }
+
+    #[test]
+    fn upload_pool_waits_for_both_present_paths() {
+        let slot = Arc::new(MockSlot { capacity: 1024 });
+        let normal = Arc::clone(&slot);
+        let generated = Arc::clone(&slot);
+        let mut pool = vec![slot];
+        assert!(pop_reusable_slot(&mut pool, 1024, |s| s.capacity).is_none());
+        drop(normal);
+        assert!(pop_reusable_slot(&mut pool, 1024, |s| s.capacity).is_none());
+        drop(generated);
+        assert!(pop_reusable_slot(&mut pool, 1024, |s| s.capacity).is_some());
+    }
+
+    #[test]
+    fn upload_pool_evicts_mismatched_idle_slots_on_size_change() {
+        let small = 64 * 1024u64;
+        let large = 512 * 1024u64;
+        let mut pool: Vec<Arc<MockSlot>> = (0..4).map(|_| Arc::new(MockSlot { capacity: small })).collect();
+
+        // When panel grows, returning a `large` slot evicts one mismatched idle `small` slot.
+        let active_large = Arc::new(MockSlot { capacity: large });
+        return_slot(&mut pool, active_large, large, |s| s.capacity);
+        assert_eq!(pool.len(), 4);
+        let reused = pop_reusable_slot(&mut pool, large, |s| s.capacity);
+        assert!(reused.is_some());
+        assert_eq!(reused.unwrap().capacity, large);
     }
 }
