@@ -159,7 +159,7 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 | **Picture** | `hdr_peak` | `400`–`10000` nits (default `1000`; `100`–`10000` via env) | Live | `LARP_HDR_PEAK` (env: `HDR_PEAK`) |
 | **Picture** | `hdr_paper_white` | `80`–`500` nits (default `203`; `80`–`1000` via env) | Live | `LARP_HDR_PAPER_WHITE` (env: `HDR_PAPER_WHITE`) |
 | **Picture** | `taa` | `0` off, `1` or `2` on. Leave at default for the title’s TAA with its own renderer and no extra TAA with DLSS, FSR or XeSS. | Next start | — |
-| **Picture** | `vignette` | `on` (default), `off`, `scene off`, `final off`. Requires the matching final composite replacement shader. | Live | `LARP_VIGNETTE` |
+| **Picture** | `vignette` | `on` (default, mask `0`), `off` (`3`), `scene off` (`1`), `final off` (`2`). The mask selects effects to remove. Requires the matching final composite replacement shader. | Live | `LARP_VIGNETTE` |
 | **Picture** | `scaling_mode`, `motion_blur`, `motion_blur_limit`, `motion_blur_scale`, `gamma`, `sync_interval` | Title graphics fields (see `settings.ini` comments) | Live / Reset | — |
 | **Picture** | `speaker_gain` | `0 dB`–`24 dB` (default `10 dB`, DualSense USB speaker) | Live | `LARP_SPEAKER_GAIN_DB` (env: `SPEAKER_GAIN_DB`) |
 | **Controls** | `input_method` | `auto` (default), `controller` (keyboard and mouse ignored, cursor left free), `mouse and keyboard` (controllers ignored; no rumble, DualSense trigger effects or haptics); the F10 menu, F9 and Alt+Enter work with any | Live | `LARP_INPUT_METHOD` (env: `INPUT_METHOD`; `auto`, `controller`, `keyboard`) |

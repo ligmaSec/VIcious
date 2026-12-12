@@ -464,11 +464,14 @@ void frag_main()
     // not 0 (both uses test it). The console's two arms under EXEC (0x470 v_cmpx_gt_f32 1.0, 0x484 the other
     // lanes) are each lane's own branch.
     float4 _2181 = CB4(608);
-    float _2185 = _2181.w;
+    // Disable both the falloff and the later colour blend. A zero mask
+    // alone still multiplies the HDR colour difference by zero, which can
+    // propagate non-finite intermediate values into the composite.
+    float _2185 = (ud[0].x & 2u) == 0u ? _2181.w : 0.0f;
     uint _1336 = 0u;
     // The scene vignette: with bit 1 of host word 0 its mask stays 0, as where 0x26c is 0 (the blend toward
     // B +0x480 keeps row 0x50 .x, its part with no mask).
-    if (asuint(_2185) != 0u && (ud[0].x & 2u) == 0u)
+    if (asuint(_2185) != 0u)
     {
         float4 _1228 = CB4(592);
         float _1231 = _1228.z;
