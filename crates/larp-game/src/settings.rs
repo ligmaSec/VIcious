@@ -96,6 +96,9 @@ pub enum Target {
     HudLayout,
     HudScale,
     HudTransparency,
+    HudCycleCount,
+    /// Zero-based index of a visible F9 stop. Off is always available.
+    HudSlot(u8),
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s (`size(0, 0)` stands for `auto`, resolved at startup).
@@ -139,6 +142,8 @@ impl Target {
             Target::HudLayout => Some("split"),
             Target::HudScale => Some("100%"),
             Target::HudTransparency => Some("10%"),
+            Target::HudCycleCount => Some("8"),
+            Target::HudSlot(i) => Some(HUD_VIEWS[i as usize].text),
             Target::FovScale => Some("1"),
             Target::FirstPerson => Some("off"),
             Target::Vignette => Some("on"),
@@ -173,7 +178,7 @@ impl Target {
     /// `settings.ini` takes that name for `default`, so it is not listed
     /// twice.
     pub const fn default_is_a_mode(self) -> bool {
-        matches!(self, Target::InputMethod | Target::HudMode | Target::HudLayout)
+        matches!(self, Target::InputMethod | Target::HudMode | Target::HudLayout | Target::HudCycleCount | Target::HudSlot(_))
     }
 
     /// Whether it sets fields of the title's settings block (else it is one
@@ -204,6 +209,7 @@ impl Target {
             | Target::DlcUltimateEdition
             | Target::DlcViceCityPack
             | Target::HudMode | Target::HudLayout | Target::HudScale | Target::HudTransparency
+            | Target::HudCycleCount | Target::HudSlot(_)
             | Target::FovScale
             | Target::FirstPerson
             | Target::Vignette => false,
@@ -452,6 +458,26 @@ const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c(
 
 const fn field(at: usize, kind: Kind) -> Target {
     Target::Field { at, kind }
+}
+
+/// Compact and Standard, followed by the Full layouts in hud_layout order.
+/// These ids also identify the live view in the performance overlay.
+const HUD_VIEWS: [Choice; 8] = [
+    c("compact", 1.), c("standard", 2.), c("split", 3.), c("slim", 4.),
+    c("pacing", 5.), c("threads", 6.), c("ribbon", 7.), c("combined", 8.),
+];
+
+const fn hud_slot(slot: u8, key: &'static str, label: &'static str) -> Setting {
+    Setting {
+        key,
+        label,
+        page: Page::Hud,
+        about: "Choose the view for this tap of F9. Off always follows the last slot. Hidden slots keep their choices.",
+        target: Target::HudSlot(slot),
+        choices: &HUD_VIEWS,
+        when: When::Now,
+        env: None,
+    }
 }
 
 const fn untested(
@@ -824,7 +850,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "hud_mode",
         page: Page::Hud,
         label: "Startup HUD",
-        about: "Show this mode now and at startup. F9 cycles off, compact, standard and full without changing this preference.",
+        about: "Show this mode now and at startup. The F9 cycle is independent and never overwrites this preference.",
         target: Target::HudMode,
         choices: &[
             c("compact", 1.0), c("standard", 2.0), c("full", 3.0),
@@ -836,10 +862,10 @@ pub const SETTINGS: &[Setting] = &[
         key: "hud_layout",
         page: Page::Hud,
         label: "Full HUD layout",
-        about: "Split shows timing and memory. Slim saves space. Pacing compares render and Present. Threads separates CPU roles. Ribbon spans the edge.",
+        about: "Choose the startup Full layout. Combined shows both graphs, pacing statistics, thread histories and per-CPU load.",
         target: Target::HudLayout,
         choices: &[
-            c("slim", 1.0), c("pacing", 2.0), c("threads", 3.0), c("ribbon", 4.0),
+            c("slim", 1.0), c("pacing", 2.0), c("threads", 3.0), c("ribbon", 4.0), c("combined", 5.0),
         ],
         when: When::Now,
         env: None,
@@ -872,7 +898,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "hud_transparency",
         page: Page::Hud,
         label: "HUD transparency",
-        about: "Fade the HUD background only. At 0% it is opaque. Text and graph highlights remain solid.",
+        about: "Fade the panel and bar backgrounds together. At 0% they are opaque. Text and graph highlights stay solid.",
         target: Target::HudTransparency,
         choices: &[
             c("0%", 0.0), c("5%", 5.0), c("10%", 10.0), c("15%", 15.0), c("20%", 20.0), c("25%", 25.0), c("30%", 30.0), c("40%", 40.0), c("50%", 50.0),
@@ -880,6 +906,24 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: None,
     },
+    Setting {
+        key: "hud_cycle_count",
+        page: Page::Hud,
+        label: "F9 view count",
+        about: "Choose 1 to 8 views and set their order below. With one view, F9 toggles it on and off.",
+        target: Target::HudCycleCount,
+        choices: &[c("1", 1.), c("2", 2.), c("3", 3.), c("4", 4.), c("5", 5.), c("6", 6.), c("7", 7.)],
+        when: When::Now,
+        env: None,
+    },
+    hud_slot(0, "hud_slot_1", "F9 slot 1"),
+    hud_slot(1, "hud_slot_2", "F9 slot 2"),
+    hud_slot(2, "hud_slot_3", "F9 slot 3"),
+    hud_slot(3, "hud_slot_4", "F9 slot 4"),
+    hud_slot(4, "hud_slot_5", "F9 slot 5"),
+    hud_slot(5, "hud_slot_6", "F9 slot 6"),
+    hud_slot(6, "hud_slot_7", "F9 slot 7"),
+    hud_slot(7, "hud_slot_8", "F9 slot 8"),
     Setting {
         key: "input_method",
         page: Page::Controls,

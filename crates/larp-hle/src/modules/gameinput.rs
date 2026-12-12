@@ -322,7 +322,7 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
 }
 
 /// The performance panel's key, F9 (`larp_gpu::overlay::perf`):
-/// - Tap F9: cycle Off -> Bar -> Standard -> Full -> Off.
+/// - Tap F9: cycle through the configured views, then Off.
 /// - Hold F9 + Arrow keys (while visible):
 ///   - Bar mode: Up/Down moves Top <-> Bottom; Left/Right moves Left <-> Center <-> Right.
 ///   - Standard/Full mode: Arrow keys move the telemetry card across all 4 corners.
@@ -1857,13 +1857,12 @@ mod tests {
         let _ = perf_key(vec![]);
         assert_eq!(perf::mode(), perf::Mode::Standard);
 
-        // Tap F9 -> Full, then Tap F9 -> Off.
-        let _ = perf_key(vec![key(F9)]);
-        let _ = perf_key(vec![]);
-        assert_eq!(perf::mode(), perf::Mode::Full);
-
-        let _ = perf_key(vec![key(F9)]);
-        let _ = perf_key(vec![]);
+        // A release visits each Full layout, then hides the HUD.
+        for view in [3, 4, 5, 6, 7, 8, 0] {
+            let _ = perf_key(vec![key(F9)]);
+            let _ = perf_key(vec![]);
+            assert_eq!(perf::view(), view);
+        }
         assert_eq!(perf::mode(), perf::Mode::Off);
     }
 }

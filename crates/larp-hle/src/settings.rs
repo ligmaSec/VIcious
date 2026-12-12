@@ -506,7 +506,10 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     s.choices
         .iter()
         .position(|c| (c.value - n).abs() < 1e-4)
-        .map(Some)
+        .map(|i| match s.target {
+            Target::HudSlot(slot) if slot as usize == i => None,
+            _ => Some(i),
+        })
 }
 
 /// The environment's value for `s`, if a variable fixes it.
@@ -576,7 +579,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         }
         Target::HudMode => Some(larp_gpu::overlay::perf::startup_mode(&text) as u8 as f64),
         Target::HudScale => larp_gpu::overlay::perf::parse_scale_env(&text).map(f64::from),
-        Target::HudLayout | Target::HudTransparency => None,
+        Target::HudLayout | Target::HudTransparency | Target::HudCycleCount | Target::HudSlot(_) => None,
         // Camera FOV multiplier (`0.5` to `2.0`).
         Target::FovScale => text
             .trim()
@@ -745,6 +748,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HudLayout => larp_gpu::overlay::perf::layout(value.unwrap_or_default() as u8),
         Target::HudScale => larp_gpu::overlay::perf::scale(value.unwrap_or(8.0) as u32),
         Target::HudTransparency => larp_gpu::overlay::perf::transparency(value.unwrap_or(10.0) as u8),
+        Target::HudCycleCount => larp_gpu::overlay::perf::cycle_count(value.unwrap_or(8.) as u8),
+        Target::HudSlot(i) => larp_gpu::overlay::perf::cycle_slot(i, value.map_or(i + 1, |v| v as u8)),
         Target::FirstPerson => FIRST_PERSON.store(value == Some(1.0), Ordering::Relaxed),
         Target::FovScale => set_fov_scale(value.unwrap_or(1.0) as f32),
         Target::Vignette => larp_gpu::vignette::ask(value.map_or(0, |v| v as u32)),
@@ -837,6 +842,7 @@ fn ours_status(target: Target) -> String {
         | Target::WheelSensitivity
         | Target::VehicleAutoCentre
         | Target::HudMode | Target::HudLayout | Target::HudScale | Target::HudTransparency
+        | Target::HudCycleCount | Target::HudSlot(_)
         | Target::FovScale
         | Target::FirstPerson
         | Target::Field { .. }
@@ -1251,6 +1257,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::DlcUltimateEdition
             | Target::DlcViceCityPack
             | Target::HudMode | Target::HudLayout | Target::HudScale | Target::HudTransparency
+            | Target::HudCycleCount | Target::HudSlot(_)
             | Target::FovScale
             | Target::FirstPerson
             | Target::Vignette => None,
@@ -1296,6 +1303,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::DlcUltimateEdition
             | Target::DlcViceCityPack
             | Target::HudMode | Target::HudLayout | Target::HudScale | Target::HudTransparency
+            | Target::HudCycleCount | Target::HudSlot(_)
             | Target::FovScale
             | Target::FirstPerson
             | Target::Vignette => {}

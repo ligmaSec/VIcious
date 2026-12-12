@@ -1,5 +1,5 @@
 //! The performance HUD over the game:
-//! - Tap F9: cycle `Off -> Bar -> Standard -> Full -> Off`.
+//! - Tap F9 to visit the configured views, then hide the HUD.
 //! - Hold F9 + Arrow keys:
 //!   - In `Bar` (default): `Up` / `Down` moves the single-row HUD bar between
 //!     Top and Bottom edge, and `Left` / `Right` between left, centre and
@@ -11,7 +11,7 @@
 //!
 //! While `Off`, [`frame`] reads one atomic byte and returns immediately.
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -40,15 +40,6 @@ impl Mode {
         }
     }
 
-    fn next(self) -> Self {
-        match self {
-            Self::Off => Self::Bar,
-            Self::Bar => Self::Standard,
-            Self::Standard => Self::Full,
-            Self::Full => Self::Off,
-        }
-    }
-
     fn from_env(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" | "bar" | "compact" => Self::Bar,
@@ -69,8 +60,63 @@ pub fn startup_mode(text: &str) -> Mode {
     Mode::from_env(text)
 }
 
+// IDs 1 and 2 are the bar and Standard. Full views start at 3 and
+// match hud_layout's zero-based order. Zero is reserved for Off.
+const FIRST_FULL: u8 = Mode::Full as u8;
+const VIEWS: u8 = 8;
+
+struct Cycle {
+    slots: [u8; VIEWS as usize],
+    count: u8,
+    cursor: Option<usize>,
+    startup_layout: u8,
+}
+
+impl Cycle {
+    const fn new() -> Self {
+        Self { slots: [1, 2, 3, 4, 5, 6, 7, 8], count: VIEWS, cursor: None, startup_layout: 0 }
+    }
+
+    fn advance(&mut self, current: u8) -> u8 {
+        let slots = &self.slots[..self.count as usize];
+        // Join a startup or F10 selection at its position. Remember the
+        // actual slot after that, since a view may be used more than once.
+        let index = self.cursor.or_else(|| slots.iter().position(|&id| id == current));
+        let next = index.map_or(0, |i| i + 1);
+        self.cursor = (next < slots.len()).then_some(next);
+        slots.get(next).copied().unwrap_or(0)
+    }
+}
+
+static CYCLE: Mutex<Cycle> = Mutex::new(Cycle::new());
+
+pub fn cycle_count(n: u8) {
+    let mut cycle = CYCLE.lock().unwrap_or_else(|e| e.into_inner());
+    cycle.count = n.clamp(1, VIEWS);
+    cycle.cursor = None;
+}
+
+pub fn cycle_slot(slot: u8, view: u8) {
+    let mut cycle = CYCLE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(place) = cycle.slots.get_mut(slot as usize) {
+        *place = view.clamp(1, VIEWS);
+        cycle.cursor = None;
+    }
+}
+
 pub fn layout(n: u8) {
-    LAYOUT.store(n.min(4), Ordering::Release);
+    let mut cycle = CYCLE.lock().unwrap_or_else(|e| e.into_inner());
+    cycle.startup_layout = n.min(VIEWS - FIRST_FULL);
+    cycle.cursor = None;
+    LAYOUT.store(cycle.startup_layout, Ordering::Release);
+}
+
+/// Current F9 view, including the particular layout when in Full.
+pub fn view() -> u8 {
+    match mode() {
+        Mode::Full => FIRST_FULL + LAYOUT.load(Ordering::Acquire),
+        other => other as u8,
+    }
 }
 
 pub fn scale(eighths: u32) {
@@ -94,7 +140,7 @@ pub(crate) fn reset_timing() {
 const UNREAD: u8 = u8::MAX;
 static MODE: AtomicU8 = AtomicU8::new(UNREAD);
 /// Incremented each time the overlay returns from `Off` to visible so
-/// frame-time history starts fresh; cycling `Bar -> Standard -> Full` keeps it.
+/// frame-time history starts fresh. Switching visible views keeps it.
 static GENERATION: AtomicU32 = AtomicU32::new(0);
 
 /// Process-lifetime session start timestamp (initialized at startup via [`start_session`]).
@@ -158,12 +204,20 @@ pub fn is_shown() -> bool {
     mode() != Mode::Off
 }
 
-/// Cycles `Off -> Bar -> Standard -> Full -> Off`.
+/// Cycle through the visible slots and Off, preserving the startup choice.
 pub fn cycle() {
     start_session();
     let mut held = sampler::lock();
     let cur = mode();
-    switch(&mut held, cur, cur.next());
+    let next = {
+        let mut cycle = CYCLE.lock().unwrap_or_else(|e| e.into_inner());
+        let next = cycle.advance(view());
+        if next >= FIRST_FULL {
+            LAYOUT.store(next - FIRST_FULL, Ordering::Release);
+        }
+        Mode::from_u8(next.min(FIRST_FULL))
+    };
+    switch(&mut held, cur, next, true);
 }
 
 /// Apply a persisted preference without walking F9 through intermediate modes.
@@ -172,9 +226,22 @@ pub fn select(value: u8) {
     // Startup and the F10 menu can own the settings lock. Leave host queries
     // and the next rasterization to the presentation path.
     let next = Mode::from_u8(value);
-    if mode() == Mode::Off && next != Mode::Off {
+    {
+        let mut cycle = CYCLE.lock().unwrap_or_else(|e| e.into_inner());
+        cycle.cursor = None;
+        LAYOUT.store(cycle.startup_layout, Ordering::Release);
+    }
+    switch(&mut held, mode(), next, false);
+}
+
+fn switch(held: &mut Option<sampler::Sampler>, cur: Mode, next: Mode, redraw: bool) {
+    if cur == Mode::Off && next != Mode::Off {
         reset_timing();
         *held = None;
+    } else if cur == Mode::Bar && matches!(next, Mode::Standard | Mode::Full) {
+        // Compact samples render frames but not Present returns. Keep the
+        // render history without joining two disjoint Present intervals.
+        samples::break_interval();
     }
     MODE.store(next as u8, Ordering::Release);
     if next == Mode::Off {
@@ -183,32 +250,8 @@ pub fn select(value: u8) {
     if matches!(next, Mode::Off | Mode::Bar) {
         super::hide_corner();
     }
-}
-
-fn switch(held: &mut Option<sampler::Sampler>, cur: Mode, next: Mode) {
-    if cur == Mode::Off && next != Mode::Off {
-        GENERATION.fetch_add(1, Ordering::AcqRel);
-    }
-    if cur == Mode::Off {
-        *held = None;
-    }
-    MODE.store(next as u8, Ordering::Release);
-    match next {
-        Mode::Off => {
-            super::hide_bar();
-            super::hide_corner();
-        }
-        Mode::Bar => {
-            super::hide_corner();
-            if let Some(s) = held.as_mut() {
-                s.force_redraw(next);
-            }
-        }
-        Mode::Standard | Mode::Full => {
-            if let Some(s) = held.as_mut() {
-                s.force_redraw(next);
-            }
-        }
+    if redraw && next != Mode::Off && let Some(s) = held.as_mut() {
+        s.force_redraw(next);
     }
 }
 
@@ -968,7 +1011,7 @@ mod sampler {
     use std::sync::{Mutex, MutexGuard};
     use std::time::{Duration, Instant};
 
-    use super::super::{Band, HudGroup, HudToken, Panel, Row, Span, Tone};
+    use super::super::{Band, CONSOLE_BG, HudGroup, HudToken, Panel, Row, SAM_BG, Span, Tone, WARN_BG};
     use super::specs::{self, RebarState};
     use super::{
         BACK_MB, BURST_GB_S, BUS_GB_S, COPY_MB, CPU_BUSY, DRAW_CALLS, GENERATION, GPU_BUSY, Mode, Ordering, PRESENTS, lows_shown,
@@ -991,13 +1034,10 @@ mod sampler {
     const WARM_SPIKE: [u8; 3] = [245, 158, 11];
     const BAR_NORM: [u8; 3] = [255, 111, 121];
     const HDR_IVORY: [u8; 3] = [232, 226, 206];
-    const CONSOLE_BG: [u8; 3] = [20, 12, 17];
     const CONSOLE_BORDER: [u8; 3] = [60, 32, 44];
     const SAM_FG: [u8; 3] = [74, 222, 128];
-    const SAM_BG: [u8; 3] = [14, 34, 22];
     const SAM_BORDER: [u8; 3] = [38, 102, 62];
     const WARN_FG: [u8; 3] = [251, 191, 36];
-    const WARN_BG: [u8; 3] = [38, 28, 10];
     const WARN_BORDER: [u8; 3] = [110, 78, 20];
 
     pub(super) struct Sampler {
@@ -2049,11 +2089,24 @@ mod tests {
     }
 
     #[test]
-    fn mode_cycles_in_order() {
-        assert_eq!(Mode::Off.next(), Mode::Bar);
-        assert_eq!(Mode::Bar.next(), Mode::Standard);
-        assert_eq!(Mode::Standard.next(), Mode::Full);
-        assert_eq!(Mode::Full.next(), Mode::Off);
+    fn every_cycle_length_returns_to_off_even_with_repeated_views() {
+        for count in 1..=VIEWS {
+            let mut cycle = Cycle::new();
+            cycle.count = count;
+            let mut current = 0;
+            for expected in 1..=count {
+                current = cycle.advance(current);
+                assert_eq!(current, expected);
+            }
+            assert_eq!(cycle.advance(current), 0);
+            current = 0;
+            cycle.slots.fill(VIEWS);
+            for _ in 0..count {
+                current = cycle.advance(current);
+                assert_eq!(current, VIEWS);
+            }
+            assert_eq!(cycle.advance(current), 0);
+        }
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! One shared sampler, five layouts. Chart columns represent elapsed time.
+//! One shared sampler, six Full layouts. Chart columns represent elapsed time.
 //! Each interval participates once in the percentiles, independent of how
 //! many columns its width covers.
 use super::super::{LAYOUT, hardware, samples};
@@ -339,8 +339,11 @@ impl Sampler {
         let layout = if full {
             LAYOUT.load(Ordering::Acquire)
         } else {
-            5
+            u8::MAX
         };
+        let combined = layout == 5;
+        let with_threads = layout == 3 || combined;
+        let with_pacing = layout == 2 || combined;
         let slim = layout == 1;
         let ribbon = layout == 4;
         let single = slim || !full;
@@ -377,7 +380,7 @@ impl Sampler {
             spans: head,
         });
         rows.extend(chart(self.times.iter().copied(), width, false));
-        let delivery = if layout == 2 {
+        let delivery = if with_pacing {
             samples::delivery()
         } else {
             Default::default()
@@ -386,8 +389,8 @@ impl Sampler {
             rows.extend(chart(delivery.gaps.iter().copied(), width, true))
         }
         rows.push(rule());
-        let mut left = threads(ms.unwrap_or(0.), gpu, &self.lanes, layout == 3);
-        if layout == 3 {
+        let mut left = threads(ms.unwrap_or(0.), gpu, &self.lanes, with_threads);
+        if with_threads {
             left.push(rule());
             left.extend(cores(data));
         }
@@ -429,7 +432,12 @@ impl Sampler {
                 Tone::Text,
             ));
         }
-        let mut right = vec![section(WIDTH, "RENDERER", "per frame")];
+        let mut right = Vec::new();
+        if combined {
+            right.extend(pacing(&delivery));
+            right.push(rule());
+        }
+        right.push(section(WIDTH, "RENDERER", "per frame"));
         if draws.is_finite() {
             right.push(line(
                 WIDTH,
@@ -460,7 +468,7 @@ impl Sampler {
                 rows,
             }
         } else {
-            if layout == 2 || layout == 3 {
+            if with_pacing || with_threads {
                 right.extend(lows)
             } else {
                 left.extend(lows)
@@ -504,15 +512,23 @@ mod tests {
             last_static_bar: None,
         };
         perf::second(94., Some(46.), 40., 38., 1., 0.2, 0.1, 8580.);
-        for layout in 0..7 {
+        for layout in 0..8 {
             perf::layout(layout);
-            let panel = if layout == 6 {
+            let panel = if layout == 7 {
                 sampler.stage1_bar()
             } else {
-                sampler.telemetry_card(layout != 5)
+                sampler.telemetry_card(layout != 6)
             };
+            if layout == 5 {
+                let Band::Columns(columns) = &panel.rows.last().unwrap().band else { panic!("combined") };
+                let labels: Vec<_> = columns.iter().flat_map(|c| &c.rows)
+                    .flat_map(|r| r.spans.iter().map(|s| s.text.as_str())).collect();
+                for label in ["THREAD BUSY", "LOGICAL CPU LOAD", "PACING", "HARDWARE", "RENDERER"] {
+                    assert!(labels.contains(&label), "missing {label}");
+                }
+            }
             for scale in [0.625, 1.0, 1.5, 2.0] {
-                let look = if layout == 6 {
+                let look = if layout == 7 {
                     Look::bar(scale, true)
                 } else {
                     Look::corner(scale)
@@ -520,7 +536,7 @@ mod tests {
                 let pic = raster(&panel, look);
                 assert_eq!(pic.pixels.len(), (pic.width * pic.height) as usize);
                 assert!(pic.pixels.iter().any(|&p| p != crate::overlay::BACKGROUND));
-                if layout != 6 {
+                if layout != 7 {
                     assert_eq!(pic.pixels[0], crate::overlay::BACKGROUND);
                 }
             }

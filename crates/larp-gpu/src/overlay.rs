@@ -511,6 +511,9 @@ const INSPECTOR_BORDER: [u8; 3] = [34, 22, 28];
 const FOOTER_BG: [u8; 3] = [9, 7, 10];
 const RULE: [u8; 3] = [33, 23, 30];
 const GRAPH_BG: [u8; 3] = [10, 10, 15];
+const CONSOLE_BG: [u8; 3] = [20, 12, 17];
+const SAM_BG: [u8; 3] = [14, 34, 22];
+const WARN_BG: [u8; 3] = [38, 28, 10];
 const SCROLL_TRACK: [u8; 3] = [22, 20, 26];
 const SCROLL_THUMB: [u8; 3] = [220, 56, 62];
 const TAB_ACTIVE_BG: [u8; 3] = [26, 12, 18];
@@ -1124,7 +1127,7 @@ mod copy {
     struct Drawn {
         output: (u32, u32, i32, Texel, u32, u32),
         buffer: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
-        backgrounds: [u32; 4],
+        backgrounds: super::blend::Backgrounds,
         number: u64,
         inset: u32,
         /// For `Place::Bar`, which edge its accent rail was drawn for.
@@ -1142,6 +1145,23 @@ mod copy {
         let stretch = if client_height > 0 { back_height as f32 / client_height as f32 } else { 1.0 };
         let user_mult = user_scale_eighths() as f32 / 8.0;
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * user_mult * 8.0).round() / 8.0).clamp(0.375, 4.0)
+    }
+
+    fn fit_card(base: f32, w: u32, h: u32, width: u32, available: u32) -> Option<Look> {
+        // Keep the usual eighth steps. For a tall Combined card on a
+        // small output, allow one final exact fit below the normal floor.
+        let fit = (width as f32 / (w + 2 * CORNER_INSET) as f32)
+            .min(available as f32 / (h + 2 * CORNER_INSET) as f32);
+        let cap = if fit < 0.375 { fit } else { (fit * 8.).floor() / 8. };
+        (cap >= 0.125).then(|| Look::corner(base.min(cap)))
+    }
+
+    #[test]
+    fn tall_card_fits_above_the_bar_at_minimum_resolution() {
+        let look = fit_card(0.75, 960, 909, 640, 360 - 24);
+        let look = look.expect("combined card");
+        assert!(look.px(909 + 2 * CORNER_INSET) <= 336);
+        assert!(look.px(960 + 2 * CORNER_INSET) <= 640);
     }
 
     static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
@@ -1169,10 +1189,12 @@ mod copy {
         let texel = texel(format)?;
         // Draw Bar before Corner so `BAR_PIXEL_H` is fresh for corner clearance.
         let order = [Place::Top, Place::Bar, Place::Corner, Place::Middle];
+        // One preference per present, even while the menu is being edited.
+        let fade = super::perf::fade();
         let buffers: Vec<ID3D12Resource> = order
             .into_iter()
             .filter(|&place| SLOTS[place as usize].shown.load(Ordering::Acquire))
-            .filter_map(|place| record_one(host, list, back, format, texel, width, height, place))
+            .filter_map(|place| record_one(host, list, back, format, texel, width, height, place, fade))
             .collect();
         let _ = PLACES;
         (!buffers.is_empty()).then_some(buffers)
@@ -1188,6 +1210,7 @@ mod copy {
         width: u32,
         height: u32,
         place: Place,
+        fade: u8,
     ) -> Option<ID3D12Resource> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let edge_top = bar_edge() == BarEdge::Top;
@@ -1199,7 +1222,7 @@ mod copy {
         let d = drawn.get_or_insert_with(|| Drawn {
             output,
             buffer: None,
-            backgrounds: [0; 4],
+            backgrounds: Default::default(),
             number: 0,
             inset: 0,
             bar_top: edge_top,
@@ -1233,25 +1256,13 @@ mod copy {
                     let stretch = if client_height > 0 { height as f32 / client_height as f32 } else { 1.0 };
                     ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
                 };
-                let mut s = base;
-                loop {
-                    let look = Look::corner(s);
-                    let (w, h) = size(panel, &look);
-                    let clearance = if place == Place::Corner {
-                        BAR_PIXEL_H.load(Ordering::Acquire) + 8
-                    } else {
-                        0
-                    };
-                    if look.px(w + 2 * CORNER_INSET) <= width
-                        && look.px(h + 2 * CORNER_INSET) + clearance <= height
-                    {
-                        return Some(look);
-                    }
-                    if s <= 0.375 {
-                        return None;
-                    }
-                    s = (s - 0.125).max(0.375);
-                }
+                let clearance = if place == Place::Corner {
+                    BAR_PIXEL_H.load(Ordering::Acquire) + 8
+                } else {
+                    0
+                };
+                let (w, h) = size(panel, &Look::corner(base));
+                fit_card(base, w, h, width, height.saturating_sub(clearance))
             }
         };
         if let Some((number, picture, look)) = picture(place, d.number, look_of) {
@@ -1337,7 +1348,6 @@ mod copy {
             },
             Place::Top => ((width - f.Width) / 2, if bar_h > 0 && edge_top { bar_h + gap } else { inset }),
         };
-        let fade = super::perf::fade();
         if matches!(place, Place::Bar | Place::Corner) && fade > 0
             && super::blend::record(host, list, back, buffer, &f, x, y, texel, d.backgrounds, fade,
                 if place == Place::Corner { inset } else { 0 })

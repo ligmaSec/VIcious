@@ -164,9 +164,11 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 | **Picture** | `scaling_mode`, `motion_blur`, `motion_blur_limit`, `motion_blur_scale`, `gamma`, `sync_interval` | Title graphics fields (see `settings.ini` comments) | Live / Reset | — |
 | **Picture** | `speaker_gain` | `0 dB`–`24 dB` (default `10 dB`, DualSense USB speaker) | Live | `LARP_SPEAKER_GAIN_DB` (env: `SPEAKER_GAIN_DB`) |
 | **HUD** | `hud_mode` | `off` (default), `compact`, `standard`, `full`. Selects the current and startup mode. | Live | `LARP_PERF_OVERLAY` |
-| **HUD** | `hud_layout` | `split` (default), `slim`, `pacing`, `threads`, `ribbon` in Full mode | Live | — |
+| **HUD** | `hud_layout` | `split` (default), `slim`, `pacing`, `threads`, `ribbon`, `combined` in Full mode | Live | — |
 | **HUD** | `hud_scale` | `50%` through `200%` in steps of 12.5 percentage points, default `100%`. Shrinks to fit. | Live | `LARP_PERF_OVERLAY_SCALE` |
-| **HUD** | `hud_transparency` | `0%`, `5%`, `10%` (default), `15%`, `20%`, `25%`, `30%`, `40%`, `50%`. Only the background fades. | Live | — |
+| **HUD** | `hud_transparency` | `0%`, `5%`, `10%` (default), `15%`, `20%`, `25%`, `30%`, `40%`, `50%`. Fades the panel and both edge bars while keeping text solid. | Live | — |
+| **HUD** | `hud_cycle_count` | `1`–`8` (default `8`). Off always follows the last view. | Live | — |
+| **HUD** | `hud_slot_1` … `hud_slot_8` | Each selects `compact`, `standard`, `split`, `slim`, `pacing`, `threads`, `ribbon` or `combined`. This is also the default order. | Live | — |
 | **Controls** | `input_method` | `auto` (default), `controller` (keyboard and mouse ignored, cursor left free), `mouse and keyboard` (controllers ignored; no rumble, DualSense trigger effects or haptics); the F10 menu, F9 and Alt+Enter work with any | Live | `LARP_INPUT_METHOD` (env: `INPUT_METHOD`; `auto`, `controller`, `keyboard`) |
 | **Controls** | `mouse_sensitivity` | `0.0005`–`0.008` rad/count (default `0.0015`) | Live | `LARP_MOUSE_SENS` (env: `MOUSE_SENS`) |
 | **Controls** | `mouse_invert_y` | `off`, `on` | Live | `LARP_MOUSE_INVERT_Y` (env: `MOUSE_INVERT_Y`) |
@@ -184,7 +186,7 @@ Comprehensive reference for every CLI flag, build switch, Linux launcher variabl
 
 ### Performance HUD
 
-The **HUD** tab saves these four options in `[hud]`. Tap **F9** to cycle Off → Compact → Standard → Full for this session. Hold **F9** and use **+** or **−** to change the scale temporarily. In Compact, use **F9 + arrows** to align the bar along the top or bottom edge. In Standard and Full the arrows move the card between corners. The bar keeps its position. Set transparency to **0%** to use an opaque copy. An unavailable blend pipeline also uses the opaque copy.
+The **HUD** tab saves these options in `[hud]`. **F9** visits the configured slots in order and then hides the HUD. A single slot gives an on/off toggle. Reducing the count hides the remaining slot editors and retains their values. If the startup view is absent from the list, the next tap selects slot 1. Cycling never changes the saved startup view. **Combined** includes the Pacing graphs and statistics, the Threads histories and logical CPU load, hardware and memory. Hold **F9** and use **+** or **−** to change the scale temporarily. In Compact, use **F9 + arrows** to align the bar along the top or bottom edge. In Standard and Full the arrows move the card between corners. The bar keeps its position. Set transparency to **0%** to use an opaque copy. An unavailable blend pipeline also uses the opaque copy.
 
 The main graph covers six seconds of rendered frame intervals. Each interval contributes once to P50, P95, P99 and maximum. The dashed line marks 16.7 ms. The lows use a separate 60-second history. Pacing shows the gaps between successful local Present returns and time spent in Present. With local frame generation it also reports pacer wake delays, late frames and drops. Two traces show the shortest and longest gaps in each time bin. This measures host timing. Display scanout and proxy-generated output intervals are unavailable. A tilde marks an estimated output rate or GPU time.
 

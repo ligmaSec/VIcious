@@ -93,6 +93,10 @@ static OUTPUT: Mutex<Option<Stream>> = Mutex::new(None);
 // Do not turn a missed callback into a fabricated double-length interval.
 static MISSED: AtomicBool = AtomicBool::new(false);
 
+pub(super) fn break_interval() {
+    MISSED.store(true, Relaxed);
+}
+
 fn append(f: impl FnOnce(&mut Stream, Instant)) {
     if !detailed() {
         return;
@@ -112,7 +116,7 @@ fn append(f: impl FnOnce(&mut Stream, Instant)) {
         }
         f(data, Instant::now())
     } else {
-        MISSED.store(true, Relaxed);
+        break_interval();
     }
 }
 
@@ -183,4 +187,28 @@ pub(super) fn delivery() -> Delivery {
         d.dropped = b.4.saturating_sub(a.4);
     }
     d
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::overlay::perf;
+
+    #[test]
+    fn compact_dwell_does_not_make_a_present_gap() {
+        perf::select(Mode::Full as u8);
+        let generation = GENERATION.load(Relaxed);
+        returned(Duration::ZERO, 0, 0);
+        returned(Duration::ZERO, 0, 0);
+        assert_eq!(delivery().gaps.len(), 1);
+        perf::select(Mode::Bar as u8);
+        returned(Duration::ZERO, 0, 0);
+        perf::select(Mode::Full as u8);
+        returned(Duration::ZERO, 0, 0);
+        assert_eq!(delivery().gaps.len(), 1);
+        returned(Duration::ZERO, 0, 0);
+        assert_eq!(delivery().gaps.len(), 2);
+        assert_eq!(GENERATION.load(Relaxed), generation);
+        perf::select(Mode::Off as u8);
+    }
 }

@@ -112,6 +112,9 @@ impl File {
 
 /// The values an option takes, for its comment and for a warning.
 pub(super) fn values(setting: &Setting) -> String {
+    if setting.target == larp_game::settings::Target::HudCycleCount {
+        return "1 to 8 (default 8)".into();
+    }
     let numbers: Vec<Option<i64>> = setting
         .choices
         .iter()

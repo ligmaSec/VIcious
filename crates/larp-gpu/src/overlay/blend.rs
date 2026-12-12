@@ -1,6 +1,6 @@
 //! Draw a cached panel from its existing mapped upload buffer. The opaque
 //! copy path keeps working if shader compilation or PSO creation fails.
-use super::{BACKGROUND, GRAPH_BG, Picture, Texel};
+use super::{BACKGROUND, CONSOLE_BG, GRAPH_BG, Picture, SAM_BG, Texel, WARN_BG};
 use std::sync::Mutex;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -13,6 +13,7 @@ ByteAddressBuffer pixels : register(t0);
 cbuffer Params : register(b0) {
     uint2 origin; uint pitch; uint kind;
     uint2 bg; uint2 plot;
+    uint2 consoleFill; uint2 samFill; uint2 warningFill;
     uint fade; uint radius; uint2 extent;
 };
 float4 corner(uint i : SV_VertexID) : SV_Position {
@@ -32,7 +33,13 @@ float4 texel(float4 pos : SV_Position) : SV_Target {
         colour = float3((packed.xxx >> uint3(0,8,16)) & 255) / 255.0;
         if (kind == 1) colour = colour.bgr;
     }
-    float alpha = (all(packed == bg) || all(packed == plot)) ? 1 - 0.01 * fade : 1;
+    // The asymmetric bar has coloured badge fills as well as a plain
+    // backdrop. Leave the accent rail, type and borders fully opaque.
+    bool fill = all(packed == bg) || all(packed == plot);
+    if (radius == 0) {
+        fill = fill || all(packed == consoleFill) || all(packed == samFill) || all(packed == warningFill);
+    }
+    float alpha = fill ? 1 - 0.01 * fade : 1;
     // The compact bar stays flush against the edge. Only the corner card
     // has a radius, in physical pixels at the selected HUD scale.
     if (radius > 0) {
@@ -43,20 +50,20 @@ float4 texel(float4 pos : SV_Position) : SV_Target {
 }
 "#;
 
-pub(super) fn backgrounds(texel: Texel) -> [u32; 4] {
+pub(super) type Backgrounds = [[u32; 2]; 5];
+
+pub(super) fn backgrounds(texel: Texel) -> Backgrounds {
     let picture = Picture {
-        width: 2,
+        width: 5,
         height: 1,
-        pixels: vec![BACKGROUND, GRAPH_BG],
+        pixels: vec![BACKGROUND, GRAPH_BG, CONSOLE_BG, SAM_BG, WARN_BG],
     };
-    let mut codes = [0u32; 4];
-    // SAFETY: two pixels, at most eight bytes each.
-    unsafe { super::encode(&picture, texel, codes.as_mut_ptr().cast(), 16) };
-    if texel.bytes() == 4 {
-        [codes[0], 0, codes[1], 0]
-    } else {
-        codes
-    }
+    let mut codes = [0u32; 10];
+    // SAFETY: five pixels, at most eight bytes each.
+    unsafe { super::encode(&picture, texel, codes.as_mut_ptr().cast(), 40) };
+    std::array::from_fn(|i| {
+        if texel.bytes() == 4 { [codes[i], 0] } else { [codes[2 * i], codes[2 * i + 1]] }
+    })
 }
 
 struct Pass {
@@ -81,7 +88,7 @@ impl Pass {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
                 Anonymous: D3D12_ROOT_PARAMETER_0 {
                     Constants: D3D12_ROOT_CONSTANTS {
-                        Num32BitValues: 12,
+                        Num32BitValues: 18,
                         ..Default::default()
                     },
                 },
@@ -123,7 +130,7 @@ pub(super) fn record(
     x: u32,
     y: u32,
     texel: Texel,
-    colors: [u32; 4],
+    colors: Backgrounds,
     fade: u8,
     radius: u32,
 ) -> bool {
@@ -153,10 +160,11 @@ pub(super) fn record(
         y,
         f.RowPitch,
         kind,
-        colors[0],
-        colors[1],
-        colors[2],
-        colors[3],
+        colors[0][0], colors[0][1],
+        colors[1][0], colors[1][1],
+        colors[2][0], colors[2][1],
+        colors[3][0], colors[3][1],
+        colors[4][0], colors[4][1],
         u32::from(fade),
         radius,
         f.Width,
@@ -202,10 +210,12 @@ mod tests {
     use super::*;
     #[test]
     fn background_codes_follow_the_output_format() {
-        for t in [Texel::Rgba8, Texel::Bgra8, Texel::Rgb10a2, Texel::Rgba16f] {
+        for t in [Texel::Rgba8, Texel::Bgra8, Texel::Rgb10a2, Texel::Pq10, Texel::Rgba16f] {
             let c = backgrounds(t);
-            assert_ne!(c[..2], c[2..]);
-            assert_eq!(c[1] == 0, t.bytes() == 4);
+            for (i, code) in c.iter().enumerate() {
+                assert!(!c[..i].contains(code));
+                assert_eq!(code[1] == 0, t.bytes() == 4);
+            }
         }
     }
 
@@ -239,7 +249,7 @@ mod tests {
         };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: 4,
+            Width: 8,
             Height: 2,
             DepthOrArraySize: 1,
             MipLevels: 1,
@@ -258,19 +268,19 @@ mod tests {
             .upload_buffer(crate::hostmem::Pool::Upload, 256)
             .unwrap();
         let panel = Picture {
-            width: 2,
+            width: 6,
             height: 1,
-            pixels: vec![BACKGROUND, [255, 0, 0]],
+            pixels: vec![BACKGROUND, GRAPH_BG, CONSOLE_BG, SAM_BG, WARN_BG, [255, 0, 0]],
         };
         let f = D3D12_SUBRESOURCE_FOOTPRINT {
-            Width: 2,
+            Width: 6,
             Height: 1,
             Depth: 1,
             Format: desc.Format,
             RowPitch: 256,
         };
         // SAFETY: all resources and the open list live through completion.
-        // The two encoded pixels fit in the one aligned upload row.
+        // The six encoded pixels fit in the one aligned upload row.
         unsafe {
             device
                 .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, rt, None, &mut target)
@@ -313,14 +323,16 @@ mod tests {
             let row = mapped
                 .cast::<u8>()
                 .add(footprint.Footprint.RowPitch as usize);
-            let pixels = std::ptr::read_unaligned(row.cast::<[[u8; 4]; 4]>());
+            let pixels = std::ptr::read_unaligned(row.cast::<[[u8; 4]; 8]>());
             read.Unmap(0, None);
             assert_eq!(pixels[0], [255; 4]);
-            for (v, bg) in pixels[1].iter().zip(BACKGROUND) {
-                assert!(v.abs_diff(128 + bg / 2) <= 1, "{pixels:?}");
+            for (pixel, fill) in pixels[1..6].iter().zip(&panel.pixels) {
+                for (v, bg) in pixel.iter().zip(fill) {
+                    assert!(v.abs_diff(128 + bg / 2) <= 1, "{pixels:?}");
+                }
             }
-            assert_eq!(pixels[2], [255, 0, 0, 255]);
-            assert_eq!(pixels[3], [255; 4]);
+            assert_eq!(pixels[6], [255, 0, 0, 255]);
+            assert_eq!(pixels[7], [255; 4]);
         }
     }
 

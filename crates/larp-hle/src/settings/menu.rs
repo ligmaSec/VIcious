@@ -175,14 +175,29 @@ const CHANGE_AT: u16 = 40;
 /// The options of page `page`, by index into the state's: not one of
 /// another maker's cards alone (`super::shown`).
 fn on_page(s: &State, page: usize) -> Vec<usize> {
+    let slots = if PAGES[page] == Some(Page::Hud) {
+        s.opts.iter().find(|o| o.def.target == Target::HudCycleCount)
+            .and_then(|o| o.wanted.map(|i| o.def.choices[i].value as u8)).unwrap_or(8)
+    } else {
+        0
+    };
     (0..s.opts.len())
         .filter(|&i| Some(s.opts[i].def.page) == PAGES[page] && super::shown(s.opts[i].def))
+        .filter(|&i| !matches!(s.opts[i].def.target, Target::HudSlot(n) if n >= slots))
         .collect()
 }
 
 /// The picks the menu offers for option `o`, in its order: the default,
 /// then each choice this card is offered (`super::choice_shown`).
 fn picks(o: &Opt) -> Vec<Pick> {
+    // All slots have the same menu order. Their individual default occupies
+    // its normal position in the list instead of appearing a second time.
+    if let Target::HudSlot(slot) = o.def.target {
+        return (0..o.def.choices.len()).map(|i| (i != slot as usize).then_some(i)).collect();
+    }
+    if o.def.target == Target::HudCycleCount {
+        return (0..o.def.choices.len()).map(Some).chain([None]).collect();
+    }
     std::iter::once(None)
         .chain((0..o.def.choices.len()).filter(|&i| super::choice_shown(o.def, i)).map(Some))
         .collect()
@@ -1165,7 +1180,7 @@ fn show(s: &State) {
         Page::Controls => "Native mouse, wheel, auto-centre, and live button prompts.",
         Page::Bindings => "Select a control, then press its new key or mouse button.",
         Page::Dlc => "Offline add-on allowlist; restart before loading a DLC save.",
-        Page::Hud => "F9 cycles modes. Hold F9 and use the arrows to move the HUD.",
+        Page::Hud => "F9 cycles your views. Hold F9 and use arrows to move the HUD.",
         Page::Untested => "Read by the title; their effect on this host is not known.",
     };
     let (about_page, about_tone) = if s.launch.safe {
@@ -1519,9 +1534,9 @@ mod tests {
         let page = PAGES.iter().position(|p| *p == Some(Page::Hud)).unwrap();
         s.menu.page = page;
         let list = on_page(&s, page);
-        assert_eq!(list.len(), 4);
+        assert_eq!(list.len(), 13);
         assert_eq!(texts(&s, "hud_mode"), ["off", "compact", "standard", "full"]);
-        assert_eq!(texts(&s, "hud_layout"), ["split", "slim", "pacing", "threads", "ribbon"]);
+        assert_eq!(texts(&s, "hud_layout"), ["split", "slim", "pacing", "threads", "ribbon", "combined"]);
         for (key, wanted) in [
             ("hud_mode", "full"),
             ("hud_layout", "pacing"),
@@ -1542,8 +1557,11 @@ mod tests {
         }
         assert_eq!(perf::mode(), perf::Mode::Full);
         assert_eq!(perf::scale_percent(), 125);
-        perf::cycle();
-        assert_eq!(perf::mode(), perf::Mode::Off);
+        assert_eq!(perf::view(), 5);
+        for id in [6, 7, 8, 0] {
+            perf::cycle();
+            assert_eq!(perf::view(), id);
+        }
         let text = std::fs::read_to_string(&s.path).unwrap();
         assert!(text.contains("hud_mode = full"));
         assert!(text.contains("hud_layout = pacing"));
@@ -1552,6 +1570,70 @@ mod tests {
         perf::reset_scale();
         perf::layout(0);
         perf::transparency(10);
+        let _ = std::fs::remove_file(&s.path);
+    }
+
+    #[test]
+    fn hud_slots_follow_the_count_and_remember_hidden_choices() {
+        use larp_gpu::overlay::perf;
+        let _guard = crate::settings::HUD_TEST_LOCK.lock().unwrap();
+        let mut s = fresh("hud-slots");
+        let page = PAGES.iter().position(|p| *p == Some(Page::Hud)).unwrap();
+        s.menu.page = page;
+        let slots = ["compact", "standard", "split", "slim", "pacing", "threads", "ribbon", "combined"];
+        for i in 1..=8 {
+            let key = format!("hud_slot_{i}");
+            assert_eq!(texts(&s, &key), slots);
+            let opt = &s.opts[option(&s, &key)];
+            assert_eq!(opt.running_text(), slots[i - 1]);
+            for (j, text) in slots.iter().enumerate() {
+                assert_eq!(super::super::parse(opt.def, text), pick_at(opt, j));
+            }
+        }
+        assert_eq!(texts(&s, "hud_cycle_count"), ["1", "2", "3", "4", "5", "6", "7", "8"]);
+        let edit = |s: &mut State, key: &str, value: &str| {
+            let o = option(s, key);
+            let list = on_page(s, page);
+            s.menu.cursor[page] = list.iter().position(|&i| i == o).unwrap();
+            let wanted = super::super::parse(s.opts[o].def, value).unwrap();
+            act_on(s, CONFIRM);
+            for _ in 0..8 {
+                if pick_at(&s.opts[o], s.menu.edit.unwrap()) == Some(wanted) { break; }
+                act_on(s, RIGHT);
+            }
+            act_on(s, CONFIRM);
+            assert_eq!(s.opts[o].running_text(), value);
+        };
+        perf::select(0);
+        edit(&mut s, "hud_cycle_count", "2");
+        assert_eq!(on_page(&s, page).len(), 7);
+        edit(&mut s, "hud_slot_1", "combined");
+        edit(&mut s, "hud_slot_2", "threads");
+        for id in [8, 6, 0] {
+            perf::cycle();
+            assert_eq!(perf::view(), id);
+        }
+        edit(&mut s, "hud_cycle_count", "1");
+        assert_eq!(on_page(&s, page).len(), 6);
+        // Safe mode preserves the configured count but leaves it inactive.
+        let count = option(&s, "hud_cycle_count");
+        let running = s.opts[count].running.take();
+        assert_eq!(on_page(&s, page).len(), 6);
+        s.opts[count].running = running;
+        assert_eq!(file::values(s.opts[count].def), "1 to 8 (default 8)");
+        for id in [8, 0] {
+            perf::cycle();
+            assert_eq!(perf::view(), id);
+        }
+        let text = std::fs::read_to_string(&s.path).unwrap();
+        for entry in ["hud_cycle_count = 1", "hud_slot_1 = combined", "hud_slot_2 = threads"] {
+            assert!(text.contains(entry));
+        }
+        edit(&mut s, "hud_cycle_count", "8");
+        assert_eq!(on_page(&s, page).len(), 13);
+        assert_eq!(s.opts[option(&s, "hud_slot_2")].running_text(), "threads");
+        edit(&mut s, "hud_slot_1", "compact");
+        edit(&mut s, "hud_slot_2", "standard");
         let _ = std::fs::remove_file(&s.path);
     }
 
