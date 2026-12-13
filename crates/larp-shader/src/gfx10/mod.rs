@@ -347,4 +347,37 @@ mod tests {
             assert_eq!(v.dst, Some(Operand::Scalar { code: 126, dwords }));
         }
     }
+
+    #[test]
+    fn image_get_lod_array_addr_dwords_omit_slice_in_a32_and_a16() {
+        // dim: 0=1D, 1=2D, 2=3D, 4=1D_ARRAY, 5=2D_ARRAY
+        for (dim, a16, expected_dwords) in [
+            (0u32, false, 1u8),
+            (0, true, 1),
+            (1, false, 2),
+            (1, true, 1),
+            (2, false, 3),
+            (2, true, 2),
+            (4, false, 1),
+            (4, true, 1),
+            (5, false, 2),
+            (5, true, 1),
+        ] {
+            let w0 = (0x3C << 26) | (0x60 << 18) | (3 << 8) | (dim << 3);
+            let w1 = (u32::from(a16) << 30) | ((16 >> 2) << 21) | ((8 >> 2) << 16) | (4 << 8) | 6;
+            let code = [w0, w1, 0xBF81_0000].map(u32::to_le_bytes).concat();
+            let decoded = decode(&code).unwrap();
+            assert_eq!(decoded[0].name(), Some("image_get_lod"));
+            let Fields::Image { addr, a16: dec_a16, dim: dec_dim, .. } = decoded[0].fields(false) else {
+                panic!("expected an Image instruction");
+            };
+            assert_eq!(dec_dim, dim as u8);
+            assert_eq!(dec_a16, a16);
+            assert_eq!(
+                addr,
+                vec![Operand::Vector { reg: 6, dwords: expected_dwords }],
+                "dim={dim} a16={a16}"
+            );
+        }
+    }
 }

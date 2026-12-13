@@ -6033,18 +6033,42 @@ impl<'a> Lower<'a> {
             && modifiers(j) == modifiers(k)
     }
 
+    /// Source `k` as bits, with any SDWA selection and bitwise `abs`/`neg`
+    /// modifiers (sign-bit moves that preserve denormals and NaN payloads).
+    fn modified_src_bits(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let op = v.src.get(k).ok_or("a missing operand")?;
+        let mut x = self.src_bits(inst, k, op)?;
+        let c = self.cur;
+        if v.abs >> k & 1 != 0 {
+            let m = self.s.m.i32(0x7FFF_FFFF);
+            x = self.s.m.bin(c, Bin::And, x, m);
+        }
+        if v.neg >> k & 1 != 0 {
+            let m = self.s.m.i32(0x8000_0000);
+            x = self.s.m.bin(c, Bin::Xor, x, m);
+        }
+        Ok(x)
+    }
+
     fn src(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
-        let op = *v.src.get(k).ok_or("a missing operand")?;
+        let op = v.src.get(k).ok_or("a missing operand")?;
         if v.abs >> k & 1 != 0 || v.neg >> k & 1 != 0 {
             return Err("integer operand modifiers");
         }
+        self.src_bits(inst, k, op)
+    }
+
+    fn src_bits(&mut self, inst: &Inst, k: usize, op: &Operand) -> Result<V, Why> {
         match self.src0 {
             Some(x) if k == 0 => Ok(x),
             _ => {
-                let x = self.operand(inst, &op)?;
+                let x = self.operand(inst, op)?;
                 Ok(match Self::sdwa_src(inst, k) {
                     Some((sel, sext)) => self.select_bits(x, sel, sext),
                     None => x,
@@ -11710,11 +11734,11 @@ impl<'a> Lower<'a> {
                 int(self, r)
             }
             "v_mov_b32" => {
-                if v.abs != 0 || v.neg != 0 || v.clamp || v.omod != 0 {
-                    let a = f(self, 0)?;
+                let a = self.modified_src_bits(inst, 0)?;
+                if v.clamp || v.omod != 0 {
+                    let a = self.as_float(a);
                     return float(self, a);
                 }
-                let a = s(self, 0)?;
                 int(self, a)
             }
             "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" | "v_mul_legacy_f32"
@@ -11989,10 +12013,17 @@ impl<'a> Lower<'a> {
             "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_cvt_flr_i32_f32" | "v_cvt_rpi_i32_f32" => {
                 let mut a = f(self, 0)?;
                 if name == "v_cvt_rpi_i32_f32" {
+                    // Floor the exact `x + 0.5`: an f32 addition first rounds
+                    // values just below 0.5 (e.g. 0.49999997) up to 1.0 and
+                    // shifts odd integers in [2^23, 2^24) by +1.
+                    let down = self.unary(27, a);
+                    let frac = self.s.m.bin(c, Bin::Sub, a, down);
                     let h = self.s.m.f32(0.5f32.to_bits());
-                    a = self.s.m.bin(c, Bin::Add, a, h);
-                }
-                if name != "v_cvt_i32_f32" && name != "v_cvt_u32_f32" {
+                    let up = self.s.m.cmp(c, pred::OGE, frac, h);
+                    let one = self.s.m.f32(1.0f32.to_bits());
+                    let next = self.s.m.bin(c, Bin::Add, down, one);
+                    a = self.s.m.select(c, up, next, down);
+                } else if name == "v_cvt_flr_i32_f32" {
                     a = self.unary(27, a);
                 }
                 // D3D's conversions saturate and give 0 for NaN, as the
@@ -12224,12 +12255,9 @@ impl<'a> Lower<'a> {
                     }
                     None => return Err(UNTRACKED),
                 };
-                if v.abs != 0 || v.neg != 0 {
-                    let (a, bb) = (f(self, 0)?, f(self, 1)?);
-                    let r = self.s.m.select(c, cond, bb, a);
-                    return float(self, r);
-                }
-                let (a, bb) = (s(self, 0)?, s(self, 1)?);
+                // Sign-bit moves on the bits a select passes through
+                // (a host `fabs`/`fneg` may flush a denormal or quiet an sNaN).
+                let (a, bb) = (self.modified_src_bits(inst, 0)?, self.modified_src_bits(inst, 1)?);
                 let r = self.s.m.select(c, cond, bb, a);
                 int(self, r)
             }
@@ -14532,9 +14560,12 @@ impl<'a> Lower<'a> {
             // The coordinates the host's sampler takes, of the coordinate VGPRs' values `raw`
             // (from `coord_base`): the f16 halves under a16, a cube's direction, texel
             // coordinates divided by the size of level 0.
+            // A level query (`image_get_lod`, op 81) takes only spatial
+            // coordinates — no array slice VGPR is read by the shader.
+            let read_coords = if op == 81 { spatial } else { coords };
             let make_coords = |l: &mut Self, raw: &[V]| -> Vec<V> {
                 let mut cs = vec![fu; 4];
-                for (k, slot) in cs.iter_mut().enumerate().take(coords) {
+                for (k, slot) in cs.iter_mut().enumerate().take(read_coords) {
                     let mut x = raw[if *a16 { k / 2 } else { k }];
                     if *a16 {
                         let c = l.cur;
@@ -14562,7 +14593,7 @@ impl<'a> Lower<'a> {
                 }
                 cs
             };
-            let coord_regs = if *a16 { coords.div_ceil(2) } else { coords };
+            let coord_regs = if *a16 { read_coords.div_ceil(2) } else { read_coords };
             let raw = (0..coord_regs)
                 .map(|j| addr_u32(self, coord_base + j))
                 .collect::<Result<Vec<_>, _>>()?;
@@ -18720,6 +18751,362 @@ mod split_lds_disjoint_tests {
             lower_split_cs(&rfl_add).lds_meetings,
             [2, 0],
             "s_add_u32/s_addk_i32 on v_readfirstlane_b32 must NOT elide split_lds barriers"
+        );
+    }
+}
+
+#[cfg(test)]
+mod shader_correctness_pr893_tests {
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo,
+        UsedResource,
+    };
+    use super::super::container::SigElement;
+    use crate::{io, ir, resource, structure};
+
+    fn root(user_data: u8, slot: u8) -> RootParam {
+        RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data,
+            slot,
+        }
+    }
+
+    fn range(
+        kind: ResourceType,
+        table_offset_dwords: u32,
+        dwords: u8,
+        user_data: u8,
+        slot: u8,
+    ) -> UsedResource {
+        UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords,
+            lower_bound: 0,
+            stride: 0,
+            dwords,
+            user_data,
+            slot,
+        }
+    }
+
+    /// Lower a small Wave32 compute shader that writes `v4` to a UAV so DXIL DCE keeps it.
+    fn lower_cs(body: &[u32]) -> Vec<u8> {
+        let mut words = vec![
+            0xBE84_0300u32, // s_mov_b32 s4, s0
+            0xBE85_0380,    // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0x7E0A_0280, // v_mov_b32 v5, 0
+        ];
+        words.extend_from_slice(body);
+        words.extend_from_slice(&[
+            0xE070_0000,
+            0x8002_0405, // buffer_store_dword v4, v5, s[8:11], 0
+            0xBF81_0000, // s_endpgm
+        ]);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 12,
+            layout: vec![root(0, 0)],
+            used: vec![range(ResourceType::Uav, 0, 4, 0, 0)],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 1 << 1,
+                threads: [32, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower")
+        .dxil
+    }
+
+    /// Collect (dx.op function name, opcode arg) for calls, plus function-block record codes & binop opcodes.
+    fn inspect_dxil(dxil: &[u8]) -> (Vec<(String, i64)>, Vec<u64>, Vec<u64>) {
+        let mut func_names: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
+        let mut consts: Vec<Option<i64>> = Vec::new();
+        let mut calls: Vec<(String, i64)> = Vec::new();
+        let mut fn_codes: Vec<u64> = Vec::new();
+        let mut binops: Vec<u64> = Vec::new();
+        let mut in_func = false;
+        let mut globals = 0u64;
+        let mut inst_id = 0u64;
+        let mut types: Vec<(u64, Vec<u64>)> = Vec::new();
+        let mut void_ty: Option<u64> = None;
+        let mut func_tys: Vec<u64> = Vec::new();
+
+        super::dxil_records(dxil, |blk, code, ops| match (blk, code) {
+            (Some(17), c) if c != 1 && c != 19 => {
+                if c == 2 {
+                    void_ty = Some(types.len() as u64);
+                }
+                types.push((c, ops.to_vec()));
+            }
+            (Some(8), 7) => globals += 1,
+            (Some(8), 8) => func_tys.push(ops[0]),
+            (Some(14), 1) => {
+                let s: String = ops[1..].iter().map(|&b| b as u8 as char).collect();
+                func_names.insert(ops[0], s);
+            }
+            (Some(11), 4) => {
+                let u = ops[0];
+                let v = if u & 1 == 0 {
+                    (u >> 1) as i64
+                } else if u == 1 {
+                    i64::MIN
+                } else {
+                    -((u >> 1) as i64)
+                };
+                consts.push(Some(v));
+            }
+            (Some(11), 3 | 6 | 7) => {
+                consts.push(None);
+            }
+            (Some(12), 1) => {
+                in_func = true;
+                inst_id = globals + func_tys.len() as u64 + consts.len() as u64;
+            }
+            (Some(12), c) if in_func => {
+                fn_codes.push(c);
+                if c == 2 && ops.len() >= 3 {
+                    binops.push(ops[2]);
+                }
+                let value_producing = match c {
+                    10 | 11 | 12 | 44 => false,
+                    34 => {
+                        let f = inst_id.wrapping_sub(ops[3]);
+                        if let Some(name) = func_names.get(&f) {
+                            let base = globals + func_tys.len() as u64;
+                            let op_id = inst_id.wrapping_sub(ops[4]);
+                            let op_val = op_id
+                                .checked_sub(base)
+                                .and_then(|k| consts.get(k as usize))
+                                .and_then(|&v| v)
+                                .unwrap_or(-1);
+                            calls.push((name.clone(), op_val));
+                        }
+                        let fty = ops[2] as usize;
+                        types.get(fty).and_then(|(_, fops)| fops.get(1)).copied() != void_ty
+                    }
+                    2 | 3 | 16 | 20 | 26 | 28 | 29 | 38 | 43 | 46 => true,
+                    _ => false,
+                };
+                if value_producing {
+                    inst_id += 1;
+                }
+            }
+            _ => {}
+        });
+        (calls, fn_codes, binops)
+    }
+
+    #[test]
+    fn mov_and_cndmask_use_bitwise_sign_modifiers() {
+        // 1. Standalone v_mov_b32_e64 v4, -|v0| (VOP3 op 0x181, abs=1, neg=1, src0=v0).
+        let mov_body = [0xD581_0104u32, 0x2000_0100];
+        let mov_decoded = crate::gfx10::decode(
+            &mov_body
+                .iter()
+                .chain(&[0xBF81_0000])
+                .flat_map(|w| w.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .expect("decode mov");
+        assert_eq!(mov_decoded[0].name(), Some("v_mov_b32"));
+        let mov_dxil = lower_cs(&mov_body);
+        let (mov_calls, _mov_codes, mov_binops) = inspect_dxil(&mov_dxil);
+        assert!(
+            !mov_calls.iter().any(|(n, op)| n == "dx.op.unary.f32" && *op == 6),
+            "v_mov_b32 abs must use bitwise And, not dx.op.unary.f32 FAbs: {mov_calls:?}"
+        );
+        // DXIL BinOp codes: And = 10, Xor = 12.
+        assert!(
+            mov_binops.contains(&10) && mov_binops.contains(&12),
+            "expected bitwise And (10) and Xor (12) in v_mov_b32 -|v0|, got {mov_binops:?}"
+        );
+
+        // 2. Standalone v_cndmask_b32_e64 v4, -v0, |v1|, vcc_lo with lane-dependent v_cmp_lt_u32
+        //    (v1 = v0 ^ 1 so both select operands are dynamic and distinct).
+        let cnd_body = [
+            0x3A02_0081u32, // v_xor_b32_e32 v1, 1, v0
+            0x7D82_0080,    // v_cmp_lt_u32_e32 vcc_lo, 0, v0 (lane-dependent)
+            0xD501_0204,
+            0x21AA_0300, // v_cndmask_b32_e64 v4, -v0, |v1|, vcc_lo (abs=0b10, neg=0b01, src0=v0, src1=v1, src2=vcc_lo=106)
+        ];
+        let cnd_decoded = crate::gfx10::decode(
+            &cnd_body
+                .iter()
+                .chain(&[0xBF81_0000])
+                .flat_map(|w| w.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .expect("decode cndmask");
+        assert_eq!(cnd_decoded[0].name(), Some("v_xor_b32"));
+        assert_eq!(cnd_decoded[1].name(), Some("v_cmp_lt_u32"));
+        assert_eq!(cnd_decoded[2].name(), Some("v_cndmask_b32"));
+        let cnd_dxil = lower_cs(&cnd_body);
+        let (cnd_calls, cnd_codes, cnd_binops) = inspect_dxil(&cnd_dxil);
+        assert!(
+            !cnd_calls.iter().any(|(n, op)| n == "dx.op.unary.f32" && *op == 6),
+            "v_cndmask_b32 abs must use bitwise And, not dx.op.unary.f32 FAbs: {cnd_calls:?}"
+        );
+        assert!(
+            cnd_codes.contains(&29),
+            "expected live Select (29) for lane-dependent v_cndmask_b32, got {cnd_codes:?}"
+        );
+        // Two Xor (12) ops: v_xor_b32 v1, 1, v0 and `-v0` sign flip; plus And (10) for `|v1|`.
+        assert!(
+            cnd_binops.contains(&10) && cnd_binops.iter().filter(|&&op| op == 12).count() >= 2,
+            "expected bitwise And (10) on src1 and Xor (12) on src0 in v_cndmask_b32, got {cnd_binops:?}"
+        );
+    }
+
+    #[test]
+    fn cvt_rpi_floors_exact_half_sum() {
+        // v_cvt_rpi_i32_f32_e32 v4, v0
+        let dxil = lower_cs(&[0x7E08_1900]);
+        let (calls, codes, binops) = inspect_dxil(&dxil);
+        // Must emit Round_ni (floor, unary op 27), FSub (binop 1), FAdd (binop 0), FCmp (code 28), Select (code 29).
+        assert!(
+            calls.iter().any(|(n, op)| n == "dx.op.unary.f32" && *op == 27),
+            "expected Round_ni (27) floor in v_cvt_rpi_i32_f32: {calls:?}"
+        );
+        assert!(
+            binops.contains(&1) && binops.contains(&0),
+            "expected FSub (1) and FAdd (0) in exact floor(x + 0.5): {binops:?}"
+        );
+        assert!(
+            codes.contains(&28) && codes.contains(&29),
+            "expected FCmp (28) and Select (29) in exact floor(x + 0.5): {codes:?}"
+        );
+
+        // Verify the lowered formula on the exact f32 edge cases where `(x + 0.5).floor()` fails.
+        let rpi = |a: f32| -> f32 {
+            let down = a.floor();
+            let frac = a - down;
+            if frac >= 0.5 { down + 1.0 } else { down }
+        };
+        assert_eq!(rpi(f32::from_bits(0x3eff_ffff)), 0.0); // 0.49999997 -> 0, not 1
+        assert_eq!(rpi(0.5), 1.0);
+        assert_eq!(rpi(-0.5), 0.0);
+        assert_eq!(rpi(f32::from_bits(0xbf00_0001)), -1.0); // -0.50000006 -> -1
+        assert_eq!(rpi(8_388_609.0), 8_388_609.0); // 2^23 + 1 unchanged
+        assert_eq!(rpi(-8_388_609.0), -8_388_609.0);
+        assert_eq!(rpi(-0.0), 0.0);
+        assert!(rpi(f32::NAN).is_nan());
+        assert_eq!(rpi(f32::INFINITY), f32::INFINITY);
+        assert_eq!(rpi(f32::NEG_INFINITY), f32::NEG_INFINITY);
+    }
+
+    #[test]
+    fn image_get_lod_on_array_texture_reads_only_spatial_coords() {
+        // Pixel shader issuing image_get_lod (op 0x60) with dim=5 (2D_ARRAY) and
+        // spatial coordinates in v[6:7] while v8 (the unused array-slice slot) is
+        // never written. Both decoding and lowering must read only the 2 spatial VGPRs.
+        let sample_2d_array = [
+            0x3C << 26 | (0x20u32 & 0xFF) << 18 | 1 << 8 | 5 << 3,
+            (16 >> 2) << 21 | (8 >> 2) << 16 | 10 << 8 | 2, // vdata=v10, vaddr=v[2:4]
+        ];
+        let get_lod_2d_array = [
+            0x3C << 26 | (0x60u32 & 0xFF) << 18 | 3 << 8 | 5 << 3,
+            (16 >> 2) << 21 | (8 >> 2) << 16 | 11 << 8 | 6, // vdata=v[11:12], vaddr=v[6:7] (v8 unwritten!)
+        ];
+        let words = [
+            0xBE84_0300u32, // s_mov_b32 s4, s0
+            0xBE85_0380,    // s_mov_b32 s5, 0
+            0xBE86_0301,    // s_mov_b32 s6, s1
+            0xBE87_0380,    // s_mov_b32 s7, 0
+            0xF40C_0202,
+            0xFA00_0000, // s_load_dwordx8 s[8:15], s[4:5], 0
+            0xF408_0403,
+            0xFA00_0000, // s_load_dwordx4 s[16:19], s[6:7], 0
+            0x7E04_0300, // v_mov_b32 v2, v0
+            0x7E06_0301, // v_mov_b32 v3, v1
+            0x7E08_0280, // v_mov_b32 v4, 0 (array slice for image_sample)
+            0x7E0C_0300, // v_mov_b32 v6, v0 (spatial u for image_get_lod)
+            0x7E0E_0301, // v_mov_b32 v7, v1 (spatial v for image_get_lod; v8 intentionally unwritten)
+            sample_2d_array[0],
+            sample_2d_array[1],
+            get_lod_2d_array[0],
+            get_lod_2d_array[1],
+            // exp mrt0 v10, v11, v12, v10 done vm
+            0x3E << 26 | 1 << 12 | 1 << 11 | 0xF,
+            0x0A0C_0B0A,
+            0xBF81_0000, // s_endpgm
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![root(0, 0), root(1, 1)],
+            used: vec![
+                range(ResourceType::Srv, 0, 8, 0, 0),
+                range(ResourceType::Sampler, 0, 4, 1, 1),
+            ],
+            io: StageIo::Ps {
+                cb_shader_mask: 0xf,
+                inputs: Vec::new(),
+                input_addr: 1 << 1, // PERSP_CENTER_ENA: v0, v1
+                db_shader_control: 0x10,
+                patches: Vec::new(),
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let outputs = vec![SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        }];
+        let lowered = super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs,
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("image_get_lod on Texture2DArray must lower without reading slice VGPR");
+        let (calls, _, _) = inspect_dxil(&lowered.dxil);
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(n, op)| n == "dx.op.calculateLOD.f32" && *op == 81)
+                .count(),
+            2,
+            "expected clamped + unclamped dx.op.calculateLOD.f32 calls: {calls:?}"
         );
     }
 }

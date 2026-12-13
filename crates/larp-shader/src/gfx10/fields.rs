@@ -794,7 +794,15 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
         (3, 2),
         (4, 2),
     ];
-    let (coords, grads) = DIMS[usize::from(dim & 7)];
+    let dim = dim & 7;
+    let (coords, grads) = DIMS[usize::from(dim)];
+    // LOD queries use spatial coordinates only: drop the array slice before
+    // applying A16 packing or counting address VGPRs.
+    let coords = if name == "image_get_lod" && matches!(dim, 4 | 5) {
+        coords - 1
+    } else {
+        coords
+    };
     match name {
         "image_bvh_intersect_ray" => return if a16 { 8 } else { 11 },
         "image_bvh64_intersect_ray" => return if a16 { 9 } else { 12 },
