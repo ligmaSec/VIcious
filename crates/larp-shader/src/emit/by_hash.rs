@@ -779,6 +779,31 @@ mod tests {
             assert!(wave_parts_of(h), "{h:#018x} missing from WAVE_PARTS");
             assert!(stripped_gone_of(h), "{h:#018x} missing STRIPPED_GONE fallback");
         }
+    }
+
+    #[test]
+    fn tiled_shadow_cohort_b_uses_wave_parts_with_stripped_fallback() {
+        let cohort_b = [
+            0xd7db57731ada919b,
+            0x20b78ee12ecdb57d,
+            0xce79e9eba7ae0348,
+            0x56f3bf2d9388e5a7,
+            0xabd7a22106898c66,
+            0xb4b0427232707598,
+            0x466ec41d3f9d24c0,
+        ];
+        for h in cohort_b {
+            assert!(wave_parts_of(h), "{h:#018x} missing from WAVE_PARTS");
+            assert!(stripped_gone_of(h), "{h:#018x} missing STRIPPED_GONE fallback");
+        }
+    }
+
+    #[test]
+    fn all_wave_parts_retain_stripped_fallback() {
+        assert_eq!(WAVE_PARTS.len(), 15);
+        for &h in WAVE_PARTS {
+            assert!(stripped_gone_of(h), "{h:#018x} missing STRIPPED_GONE fallback");
+        }
         // Keep 191ecaed66eea3b1 on its HLSL replacement and hold the two high-escape PPPC variants.
         for excluded in [0x191ecaed66eea3b1, 0xf133e35efed2a48a, 0xfa0bd10a35bfef3c] {
             assert!(!wave_parts_of(excluded), "{excluded:#018x} must stay out of WAVE_PARTS");
