@@ -821,6 +821,7 @@ fn incompatible_reason(hash: &str, stage: &str, portable_heap: bool, wave32: boo
     }
     let needs = match (hash, stage) {
         ("b1317a69b11072be", "compute") => Needs::Heap,
+        ("456f02b52910aabc", "pixel") => Needs::Heap,
         ("eae3498e6553afa8", "compute") => Needs::Wave32,
         ("2dc364df5d3278b8" | "940c2635dc1312f4" | "34fb51b8a0312e82", "compute") => Needs::Wave32,
         ("0908c3a85098c08c" | "a25ed0e3d4d521ba", "compute") => Needs::Wave32,
@@ -1290,5 +1291,18 @@ mod tests {
             assert!(incompatible_reason(hash, "compute", false, true).is_some());
             assert_eq!(incompatible_reason(hash, "pixel", false, false), None);
         }
+    }
+
+    #[test]
+    fn dof_composite_pixel_replacement_gates_on_portable_heap() {
+        assert_eq!(incompatible_reason("456f02b52910aabc", "pixel", true, false), None);
+        assert!(incompatible_reason("456f02b52910aabc", "pixel", false, true).is_some());
+        assert_eq!(incompatible_reason("456f02b52910aabc", "compute", false, false), None);
+        assert_eq!(incompatible_reason("002e93a6cc2aa355", "pixel", false, false), None);
+
+        assert!(portable_heap_active(999_999, 606_783));
+        assert!(!portable_heap_active(2_097_151, 606_783));
+        assert!(!portable_heap_active(999_999, 1_703_935));
+        assert!(!portable_heap_active(2_097_151, 1_703_935));
     }
 }
