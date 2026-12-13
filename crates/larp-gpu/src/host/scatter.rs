@@ -141,7 +141,8 @@ struct UploadState {
     // Last fence values waited on in each direction, per title queue.
     readers: [u64; 2],
     waited: [u64; 2],
-    pending: std::collections::VecDeque<Upload>,
+    in_flight: std::collections::VecDeque<Upload>,
+    free: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList7)>,
 }
 
 struct Upload {
@@ -150,23 +151,6 @@ struct Upload {
     list: ID3D12GraphicsCommandList7,
     // Only standalone sources and tile tables need explicit retention.
     held: Vec<ID3D12Resource>,
-}
-
-impl Upload {
-    fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
-        let kind = D3D12_COMMAND_LIST_TYPE_COMPUTE;
-        // SAFETY: fresh allocator and matching list type.
-        unsafe {
-            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind)?;
-            let list = device.CreateCommandList(0, kind, &allocator, None)?;
-            Ok(Self {
-                at: 0,
-                allocator,
-                list,
-                held: Vec::new(),
-            })
-        }
-    }
 }
 
 impl UploadQueue {
@@ -186,10 +170,40 @@ impl UploadQueue {
         }
     }
 
-    /// Called only under Host::submitted, even for early drains. Every
-    /// incoming wait names a signal already queued before this drain. The
-    /// reverse waits can only see our new value after its Signal, so even
-    /// queues sharing one physical engine cannot form a cycle.
+    /// Only the upload fence governs standalone resources and list reuse.
+    /// Never acquire the submission lock or release COM objects under state.
+    fn reap(&self) {
+        const MAX_FREE: usize = 8;
+        // SAFETY: query only, with the upload fence alive.
+        let done = unsafe { self.fence.GetCompletedValue() };
+        if done == u64::MAX {
+            fail(format_args!("device removed during fed heap upload"));
+        }
+        let mut held = Vec::new();
+        let mut excess = Vec::new();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.in_flight.front().is_some_and(|u| u.at <= done) {
+            let upload = state.in_flight.pop_front().unwrap();
+            if !upload.held.is_empty() {
+                held.push(upload.held);
+            }
+            let pair = (upload.allocator, upload.list);
+            if state.free.len() < MAX_FREE {
+                state.free.push(pair);
+            } else {
+                excess.push(pair);
+            }
+        }
+        drop(state);
+        drop(held);
+        drop(excess);
+    }
+
+    /// Called only under Host::submitted, even for early drains. Like COPY,
+    /// async and async-all overlap prior title work. This relies on the title
+    /// separating frame-heap lifetimes and the feed excluding cards_own ranges.
+    /// Only async-sync waits for prior readers, using already queued signals.
+    /// Both title queues still wait for our uploads before consuming them.
     fn send(
         &self,
         host: &Host,
@@ -197,27 +211,33 @@ impl UploadQueue {
         queued: &[Queued],
         heap: &ID3D12Resource,
     ) -> windows::core::Result<()> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: the upload fence alone governs allocator and list reuse.
-        let done = unsafe { self.fence.GetCompletedValue() };
-        if done == u64::MAX {
-            fail(format_args!("device removed during fed heap upload"));
-        }
-        let mut upload = if state.pending.front().is_some_and(|u| u.at <= done) {
-            let mut u = state.pending.pop_front().unwrap();
-            u.held.clear();
+        self.reap();
+        let free = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .free
+            .pop();
+        let (allocator, list) = if let Some((allocator, list)) = free {
             // SAFETY: the last use of this pair is complete.
             unsafe {
-                u.allocator.Reset()?;
-                u.list.Reset(&u.allocator, None)?;
+                allocator.Reset()?;
+                list.Reset(&allocator, None)?;
             }
-            u
+            (allocator, list)
         } else {
-            Upload::new(&host.device)?
+            let kind = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+            // SAFETY: fresh allocator and matching list type.
+            unsafe {
+                let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(kind)?;
+                let list = host.device.CreateCommandList(0, kind, &allocator, None)?;
+                (allocator, list)
+            }
         };
-        let table = host.record_heap(number, queued, heap, &upload.list)?;
-        upload.held.extend(table);
-        upload.held.extend(
+        let table = host.record_heap(number, queued, heap, &list)?;
+        let mut held = Vec::new();
+        held.extend(table);
+        held.extend(
             queued
                 .iter()
                 .filter(|q| q.arena.is_none())
@@ -227,19 +247,28 @@ impl UploadQueue {
         // are pinned by number (the NEXT submission for early drains).
         // Neither can recycle until that submission waits for us and lands.
         unsafe {
-            upload.list.Close()?;
-            for (i, reader) in state.readers.iter_mut().enumerate() {
-                let prior = host.signalled[i].load(Ordering::Acquire);
-                if prior > *reader {
-                    self.queue.Wait(&host.fences[i], prior)?;
-                    *reader = prior;
+            list.Close()?;
+            let lists = [Some(list.cast()?)];
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if host.async_heap_sync_enabled() {
+                for (i, reader) in state.readers.iter_mut().enumerate() {
+                    let prior = host.signalled[i].load(Ordering::Acquire);
+                    if prior > *reader {
+                        self.queue.Wait(&host.fences[i], prior)?;
+                        *reader = prior;
+                    }
                 }
             }
-            self.queue.ExecuteCommandLists(&[Some(upload.list.cast()?)]);
+            self.queue.ExecuteCommandLists(&lists);
             state.sent += 1;
-            upload.at = state.sent;
-            state.pending.push_back(upload);
-            self.queue.Signal(&self.fence, state.sent)?;
+            let at = state.sent;
+            state.in_flight.push_back(Upload {
+                at,
+                allocator,
+                list,
+                held,
+            });
+            self.queue.Signal(&self.fence, at)?;
         }
         Ok(())
     }
@@ -250,8 +279,14 @@ impl Host {
         self.heap_scatter.as_ref()?.asynchronous.as_ref()
     }
 
-    pub(super) fn async_heap_enabled(&self) -> bool {
-        self.heap_queue().is_some()
+    pub(super) fn async_heap_sync_enabled(&self) -> bool {
+        mode().active(self.heap_scatter.is_some()) == ScatterMode::AsyncSync
+    }
+
+    pub(super) fn reap_heap_uploads(&self) {
+        if let Some(queue) = self.heap_queue() {
+            queue.reap();
+        }
     }
 
     pub(crate) fn heap_upload_mode(&self) -> &'static str {
@@ -262,6 +297,7 @@ impl Host {
             ScatterMode::All => "graphics queue (all eligible spans scattered)",
             ScatterMode::Async => "dedicated compute queue (hybrid scatter)",
             ScatterMode::AsyncAll => "dedicated compute queue (all eligible spans scattered)",
+            ScatterMode::AsyncSync => "dedicated compute queue (serialized hybrid scatter)",
         }
     }
 

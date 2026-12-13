@@ -1222,6 +1222,11 @@ fn sweep_lists() {
     drop(dropped_copy);
     drop(held);
     drop(leases);
+    // Both full and incremental sweeps reach here, even if heap uploads
+    // stop. Their own fence is sufficient while title work is still live.
+    if let Some(host) = host_if_initialized() {
+        host.reap_heap_uploads();
+    }
 }
 
 /// Once a second, before a submission starts: lets go of what nothing
@@ -2678,7 +2683,7 @@ fn take_early_skips() -> [u64; 2] {
 }
 
 /// Sends queued fed-heap uploads early when the submission lock is free.
-/// Only the copy queue needs prior host submissions to have landed.
+/// Only async-sync can order an early send behind live title submissions.
 pub(crate) fn heap_early() {
     if heap_on_graphics() {
         return;
@@ -2697,11 +2702,11 @@ impl Host {
             EARLY_FEED_SKIPS.with(|c| c.busy.fetch_add(1, Ordering::Relaxed));
             return;
         };
-        // Avoid ordering the copy queue behind an in-flight graphics reader
-        // (which can form a cycle): leave writes queued for normal submission
-        // whenever any older host submission is still live.
+        // COPY, async and async-all defer to the normal overlapping drain
+        // while older submissions are live. Only the serialized control
+        // waits on both title queues, so it can safely send early here.
         let prior = started();
-        if prior > finished() && !self.async_heap_enabled() {
+        if prior > finished() && !self.async_heap_sync_enabled() {
             EARLY_FEED_SKIPS.with(|c| c.live.fetch_add(1, Ordering::Relaxed));
             return;
         }

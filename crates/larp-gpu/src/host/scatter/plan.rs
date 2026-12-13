@@ -11,6 +11,7 @@ pub(super) enum ScatterMode {
     All,
     Async,
     AsyncAll,
+    AsyncSync,
 }
 
 impl ScatterMode {
@@ -26,6 +27,7 @@ impl ScatterMode {
             "all" => Self::All,
             "async" => Self::Async,
             "async-all" => Self::AsyncAll,
+            "async-sync" => Self::AsyncSync,
             _ => Self::Off,
         }
     }
@@ -33,7 +35,7 @@ impl ScatterMode {
     pub(super) fn active(self, pipeline_ready: bool) -> Self {
         match self {
             Self::Hybrid | Self::All if !pipeline_ready => Self::Copy,
-            Self::Async | Self::AsyncAll if !pipeline_ready => Self::Off,
+            mode if mode.on_compute() && !pipeline_ready => Self::Off,
             _ => self,
         }
     }
@@ -43,12 +45,12 @@ impl ScatterMode {
     }
 
     pub(super) fn on_compute(self) -> bool {
-        matches!(self, Self::Async | Self::AsyncAll)
+        matches!(self, Self::Async | Self::AsyncAll | Self::AsyncSync)
     }
 
     fn scatters(self, src: u64, dst: u64, len: u64) -> bool {
         (matches!(self, Self::All | Self::AsyncAll)
-            || (matches!(self, Self::Hybrid | Self::Async) && len < 64 * 1024))
+            || (matches!(self, Self::Hybrid | Self::Async | Self::AsyncSync) && len < 64 * 1024))
             && len != 0
             && (src | dst | len) & 3 == 0
             // Keep the shader's byte address arithmetic within 32 bits.
@@ -164,6 +166,9 @@ mod tests {
             (Some(" ALL "), All),
             (Some("async"), Async),
             (Some(" Async-All "), AsyncAll),
+            (Some("async-sync"), AsyncSync),
+            (Some(" ASYNC-Sync "), AsyncSync),
+            (Some("async_sync"), Off),
             (Some("async_all"), Off),
         ] {
             assert_eq!(ScatterMode::parse(value), expected);
@@ -177,7 +182,7 @@ mod tests {
             assert_eq!(mode.active(false), Copy);
             assert!(mode.on_graphics() && !mode.on_compute());
         }
-        for mode in [Async, AsyncAll] {
+        for mode in [Async, AsyncAll, AsyncSync] {
             assert_eq!(mode.active(true), mode);
             assert_eq!(mode.active(false), Off);
             assert!(mode.on_compute() && !mode.on_graphics());
@@ -208,7 +213,7 @@ mod tests {
 
     #[test]
     fn alignment_and_hybrid_cutoff() {
-        for mode in [Hybrid, All, Async, AsyncAll] {
+        for mode in [Hybrid, All, Async, AsyncAll, AsyncSync] {
             for (src, dst, len) in [
                 (1, 0, 4),
                 (0, 2, 4),
@@ -228,6 +233,7 @@ mod tests {
         }
         assert!(Hybrid.scatters(0, 0, 65532));
         assert!(Async.scatters(0, 0, 65532));
+        assert!(AsyncSync.scatters(0, 0, 65532));
         assert!(!All.scatters(0, 0, 0));
         assert!(!Copy.scatters(0, 0, 4));
     }
@@ -242,7 +248,7 @@ mod tests {
             (1, 0, end - 4, 4),
             (1, 0, end, 4),
         ];
-        for mode in [Hybrid, All, Async, AsyncAll] {
+        for mode in [Hybrid, All, Async, AsyncAll, AsyncSync] {
             let (runs, tiles) = plan(mode, input.len(), |i| input[i]);
             assert_eq!(runs.len(), 1);
             let all = matches!(mode, All | AsyncAll);
@@ -303,7 +309,7 @@ mod tests {
                 expected[dst as usize..(dst + len) as usize]
                     .copy_from_slice(&sources[id][src as usize..(src + len) as usize]);
             }
-            for mode in [Copy, Hybrid, All, Async, AsyncAll] {
+            for mode in [Copy, Hybrid, All, Async, AsyncAll, AsyncSync] {
                 let (runs, tiles) = plan(mode, input.len(), |i| input[i]);
                 let mut actual = gpu.clone();
                 for run in runs {
