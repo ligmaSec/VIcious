@@ -455,20 +455,20 @@ pub(super) fn current_lowering() -> Lowering {
 pub(super) const STRIPPED_GONE: &[u64] = include!("by_hash/stripped_gone.rs");
 
 /// Programs that run one console wave per host group with `LARP_WAVE_PARTS` on (the default)
-/// (`super::wave_parts`): tiled shadow programs of 8 x 16 threads, two console waves a group,
-/// which share nothing (no LDS, no `s_barrier`). In a group of two console waves the form they
-/// take is the stripped one (every skip left out, a group barrier at each exchange between the
-/// host waves, all 128 threads walking every branch); with one console wave a host group the
-/// branches around their cross-lane code are taken by that wave alone (`super::widen`) and
-/// every other skip stays.
-pub(super) const WAVE_PARTS: &[u64] = &[
-    0x922e1d0ee1e19a85, // CS_ShadowRenderTiledCascadesAlphaCB
-    0xbe6ce5d849d51127, // CS_ShadowRenderTiledCascadesCB
-];
+/// (`super::wave_parts`): tiled shadow programs of 8 x 16 (2 waves) or 16 x 16 (4 waves) threads
+/// which share nothing (no LDS, no `s_barrier`). In a multi-wave group the form they take is the
+/// stripped one (every skip left out, a group barrier at each exchange between the host waves, all
+/// threads walking every branch); with one console wave a host group the branches around their
+/// cross-lane code are taken by that wave alone (`super::widen`) and every other skip stays.
+pub(super) const WAVE_PARTS: &[u64] = include!("by_hash/wave_parts.rs");
 
 /// Whether the program in `c` is one of [`WAVE_PARTS`].
 pub(super) fn wave_parts(c: &Container) -> bool {
-    WAVE_PARTS.contains(&hash(c))
+    wave_parts_of(hash(c))
+}
+
+fn wave_parts_of(h: u64) -> bool {
+    WAVE_PARTS.contains(&h)
 }
 
 /// Whether the program in `c` is one of [`STRIPPED_GONE`].
@@ -605,6 +605,10 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         f.u64(6);
         any = true;
     }
+    if wave_parts_of(h) {
+        f.u64(11);
+        any = true;
+    }
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
@@ -690,7 +694,7 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 13] = [
+        let tables: [(&str, Vec<u64>); 14] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -704,6 +708,7 @@ mod tests {
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
             ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
+            ("WAVE_PARTS", WAVE_PARTS.to_vec()),
         ];
         for (name, table) in tables {
             let mut seen = std::collections::HashSet::new();
@@ -758,6 +763,26 @@ mod tests {
     fn screen_space_shadow_tracer_runs_wave_wide_made() {
         let h = 0xeb9a_057a_81d1_8c42;
         assert_eq!(rule_of(h), Some(Rule::WaveWideMade), "{h:#018x}");
+    }
+
+    #[test]
+    fn tiled_shadow_cohort_a_uses_wave_parts_with_stripped_fallback() {
+        let cohort_a = [
+            0xab5455fc6abb804f,
+            0x65de113e23fa4fdd,
+            0x31d703207b51549a,
+            0x804b342cb4b9d1e9,
+            0x240cb516c1af0bc3,
+            0x1d44a723bdebbf27,
+        ];
+        for h in cohort_a {
+            assert!(wave_parts_of(h), "{h:#018x} missing from WAVE_PARTS");
+            assert!(stripped_gone_of(h), "{h:#018x} missing STRIPPED_GONE fallback");
+        }
+        // Keep 191ecaed66eea3b1 on its HLSL replacement and hold the two high-escape PPPC variants.
+        for excluded in [0x191ecaed66eea3b1, 0xf133e35efed2a48a, 0xfa0bd10a35bfef3c] {
+            assert!(!wave_parts_of(excluded), "{excluded:#018x} must stay out of WAVE_PARTS");
+        }
     }
 }
 
