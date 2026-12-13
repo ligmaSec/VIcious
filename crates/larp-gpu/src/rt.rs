@@ -4396,6 +4396,30 @@ fn post_build(qwords: u64) -> Option<Arc<PostBuild>> {
     Some(Arc::new(PostBuild { resource, data }))
 }
 
+/// Each compacted size writes eight bytes. A global copy barrier orders
+/// all earlier writes, so only remember destinations since the last one.
+fn post_copy_waw(writes: &mut BTreeSet<(usize, u64)>, buffer: usize, offset: u64) -> bool {
+    let starts = (buffer, offset.saturating_sub(7))..=(buffer, offset.saturating_add(7));
+    let overlap = writes.range(starts).next().is_some();
+    if overlap {
+        writes.clear();
+    }
+    writes.insert((buffer, offset));
+    overlap
+}
+
+#[test]
+fn post_copy_orders_overlapping_qwords_in_the_same_buffer() {
+    let mut writes = BTreeSet::new();
+    assert!(!post_copy_waw(&mut writes, 1, 0));
+    assert!(!post_copy_waw(&mut writes, 1, 8));
+    assert!(!post_copy_waw(&mut writes, 2, 8));
+    assert!(post_copy_waw(&mut writes, 1, 8));
+    assert!(!post_copy_waw(&mut writes, 1, 0));
+    assert!(post_copy_waw(&mut writes, 1, 15));
+    assert!(post_copy_waw(&mut writes, 1, 8));
+}
+
 /// After the builds of [`record_jobs`] on `l` (their post-build information
 /// written into `post`, in unordered access), each title ask for a compacted size of a
 /// structure built here is answered: the qword copied from `post` into the host copy of the
@@ -4421,7 +4445,7 @@ fn give_sizes(
         }
         l.keep(&post.resource);
     }
-    let mut copied = false;
+    let mut writes = BTreeSet::new();
     for (_, k, slot) in descs {
         let job = &jobs[*k];
         if job.posts.is_empty() {
@@ -4461,17 +4485,20 @@ fn give_sizes(
             };
             copy.refresh(l, dest, 8, Ask::sized(Who::RtRange, 8));
             copy.gpu_writes(l, dest, 8);
-            if !copied {
+            if writes.is_empty() {
                 crate::barriers::wait(l, crate::barriers::Wait::CopyBefore);
-                copied = true;
+            }
+            let offset = copy.offset(dest);
+            if post_copy_waw(&mut writes, copy.buffer.as_raw() as usize, offset) {
+                crate::barriers::copy_waw_on(&l.list);
             }
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
             // kept by its refresh).
-            unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
+            unsafe { l.list.CopyBufferRegion(&copy.buffer, offset, &post.resource, 8 * u64::from(*slot), 8) };
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         }
     }
-    if copied {
+    if !writes.is_empty() {
         // Orders the post-build `CopyBufferRegion` writes above (matching
         // `list.rs::copy_owned`'s `CopyBefore` / `CopyAfter` contract).
         // Skipped when no copy ran.

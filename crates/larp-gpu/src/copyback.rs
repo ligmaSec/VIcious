@@ -103,9 +103,9 @@ pub(crate) fn photo_written(runs: &[&HostList]) -> bool {
 
 /// A copy into a texture's readback buffer recorded behind a submission,
 /// sent in that frame: counted once the submission has run ([`ran`]).
-/// Phone-photo copies carry their own dedicated readback block so overlapping
-/// submissions never clobber an in-flight CPU landing.
-pub(crate) struct Back(Arc<buffers::Kept>, u64, Option<buffers::Block>);
+/// Keep the source too: after a split, the retry may run behind lists
+/// that did not write the texture. Phone photos also carry their own block.
+pub(crate) struct Back(buffers::CopyItem, u64);
 
 // ----- Counts -----
 
@@ -265,7 +265,14 @@ pub(crate) fn behind(
 ) -> Option<ID3D12CommandList> {
     let last = runs.last()?;
     // The textures read through a buffer that the runs' lists wrote.
-    let kept = buffers::written(runs);
+    let mut kept = buffers::written(runs);
+    // buffers::record reads only subresource 0. While its split is open,
+    // return any photo slot and retry even if the END list has no write.
+    // layouts() also omits any other subresources still between halves.
+    let pending: Vec<_> = kept.extract_if(.., |item| item.copy.layout_of(0).is_none()).collect();
+    if !pending.is_empty() {
+        buffers::not_recorded(pending);
+    }
     // The readback objects the runs' lists wrote, and the check's compares.
     let buffer_copies = readbacks::copies(host, runs, number);
     if kept.is_empty() && buffer_copies.is_empty() {
@@ -307,11 +314,7 @@ pub(crate) fn behind(
     readbacks::recorded(last, buffer_copies, frame);
     buffers::sent(&kept, frame);
     if !kept.is_empty() {
-        last.defer_texture_backs(
-            kept.into_iter()
-                .map(|item| Back(item.kept, frame, item.slot))
-                .collect(),
-        );
+        last.defer_texture_backs(kept.into_iter().map(|item| Back(item, frame)).collect());
     }
     Some(list)
 }
@@ -320,8 +323,8 @@ pub(crate) fn behind(
 /// run: counted (`buffers::ran`), and for phone-camera photo targets landed
 /// into title memory.
 pub(crate) fn ran(backs: Vec<Back>) {
-    for Back(k, sent, slot) in backs {
-        buffers::ran(&k, sent, slot);
+    for Back(item, sent) in backs {
+        buffers::ran(&item.kept, sent, item.slot);
     }
 }
 

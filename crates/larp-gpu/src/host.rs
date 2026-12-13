@@ -2422,11 +2422,25 @@ fn claim_or_wait() {
 /// when no submission supplied its own lists.
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     claim_or_wait();
-    fail_claimed(what, true)
+    fail_claimed(what, DredSource::Line)
+}
+
+/// Flights sent ahead were settled before the synchronous submission.
+/// Keep all its lists for DRED, even when timing one at a time: removal
+/// can signal an earlier group's fence and only surface in the next group.
+fn fail_sync(runs: &[&HostList], what: std::fmt::Arguments) -> ! {
+    claim_or_wait();
+    fail_claimed(what, DredSource::Synchronous(runs))
+}
+
+enum DredSource<'a> {
+    Line,
+    Synchronous(&'a [&'a HostList]),
+    AlreadyIncluded,
 }
 
 /// [`fail`], by the thread that claimed the report ([`claim_failure`]).
-fn fail_claimed(what: std::fmt::Arguments, include_dred: bool) -> ! {
+fn fail_claimed(what: std::fmt::Arguments, dred: DredSource<'_>) -> ! {
     let mut text = what.to_string();
     let mut removed = false;
     if let Some(host) = host_if_initialized() {
@@ -2434,8 +2448,17 @@ fn fail_claimed(what: std::fmt::Arguments, include_dred: bool) -> ! {
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             removed = true;
             text.push_str(&format!("; device removed: {e}"));
-            if include_dred && dred_on() {
-                text.push_str(&host.removal_data_in_line());
+            match dred {
+                DredSource::Synchronous(runs) => {
+                    for (n, run) in runs.iter().enumerate() {
+                        let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        tracing::error!("the submission at the removal, list {n} of {}: pipelines {pipelines:?}", runs.len());
+                    }
+                    text.push_str(&host.removal_data(runs));
+                    text.push_str(&last_notes(runs));
+                }
+                DredSource::Line if dred_on() => text.push_str(&host.removal_data_in_line()),
+                DredSource::Line | DredSource::AlreadyIncluded => {}
             }
             log_removal_context();
         }
@@ -2511,7 +2534,7 @@ pub(crate) fn end_if_removed(stalled: std::time::Duration) {
     let data = host.removal_data_in_line();
     fail_claimed(
         format_args!("host GPU device removed while no frame began for {:.1} s{data}", stalled.as_secs_f64()),
-        false,
+        DredSource::AlreadyIncluded,
     );
 }
 
@@ -9602,7 +9625,7 @@ impl Host {
                         runs.len(),
                         self.removal_data(&runs),
                         last_notes(&runs)
-                    ), false);
+                    ), DredSource::AlreadyIncluded);
                 }
                 let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
                 self.relay_card_back(&plans, fetch);
@@ -10973,10 +10996,10 @@ impl Host {
                         ) {
                             CardWaitOutcome::Signaled => {}
                             CardWaitOutcome::DeviceRemoved => {
-                                fail(format_args!("host GPU device removed while a host submission waited for the card"));
+                                fail_sync(runs, format_args!("host GPU device removed while a host submission waited for the card"));
                             }
                             CardWaitOutcome::WaitFailed(code) => {
-                                fail(format_args!(
+                                fail_sync(runs, format_args!(
                                     "WaitForSingleObject failed (status {code:#x}) while a host submission waited for the card"
                                 ));
                             }
@@ -10993,14 +11016,14 @@ impl Host {
                                         tracing::warn!("  unfinished list {n} command: {}", note.0.chars().take(6000).collect::<String>());
                                     }
                                 }
-                                wait_long(self.event, "a host submission");
+                                wait_long(self.event, "a host submission", runs);
                                 tracing::warn!(ms = started.elapsed().as_millis(), submission = this_submission, "host submission: finished after all");
                             }
                         }
                         #[cfg(not(feature = "diagnostics"))]
                         {
                             let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
-                            wait_long(self.event, "a host submission");
+                            wait_long(self.event, "a host submission", runs);
                         }
                         stood(started);
                         working(true);
@@ -11008,7 +11031,7 @@ impl Host {
                     // Not sent, or sent and not waited for: what follows
                     // counts this submission finished, and what it retired
                     // is freed on that count, under lists that may run.
-                    Err(e) => fail(format_args!("a synchronous submission could not be sent and waited for ({e})")),
+                    Err(e) => fail_sync(runs, format_args!("a synchronous submission could not be sent and waited for ({e})")),
                 }
             }
             // With timing on each group is one of `runs` (and the compare
@@ -11071,19 +11094,7 @@ impl Host {
         }
         // SAFETY: a plain query.
         if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
-            claim_or_wait();
-            // Flights sent ahead were settled before this submission was
-            // sent: the card stood in one of these lists.
-            for (n, run) in runs.iter().enumerate() {
-                let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                tracing::error!("the submission at the removal, list {n} of {}: pipelines {pipelines:?}", runs.len());
-            }
-            fail_claimed(format_args!(
-                "host GPU device removed after a submission of {} lists{}{}",
-                runs.len(),
-                self.removal_data(runs),
-                last_notes(runs)
-            ), false);
+            fail_sync(runs, format_args!("host GPU device removed after a submission of {} lists", runs.len()));
         }
         submitting(3, runs.len());
         crate::vmcalls::set(crate::vmcalls::Phase::Back);
@@ -13931,7 +13942,7 @@ fn log_release_wait_fences(what: &str, msg: &str) {
 /// fault report or breadcrumbs on (`VKD3D_CONFIG=fault`, `breadcrumbs`) a
 /// removed device's fences stay where they were (its `command.c`,
 /// `d3d12_device_removed_unblocks_fences`), so an infinite wait would never end.
-fn wait_long(event: HANDLE, what: &str) {
+fn wait_long(event: HANDLE, what: &str, runs: &[&HostList]) {
     let started = std::time::Instant::now();
     #[cfg(not(feature = "diagnostics"))]
     let mut warned = false;
@@ -13956,12 +13967,10 @@ fn wait_long(event: HANDLE, what: &str) {
         match outcome {
             CardWaitOutcome::Signaled => return,
             CardWaitOutcome::DeviceRemoved => {
-                fail(format_args!("host GPU device removed while {what} waited for the card"));
+                fail_sync(runs, format_args!("host GPU device removed while {what} waited for the card"));
             }
             CardWaitOutcome::WaitFailed(code) => {
-                #[cfg(feature = "diagnostics")]
-                unfinished_flights();
-                fail(format_args!(
+                fail_sync(runs, format_args!(
                     "WaitForSingleObject failed (status {code:#x}) while {what} waited for the card"
                 ));
             }

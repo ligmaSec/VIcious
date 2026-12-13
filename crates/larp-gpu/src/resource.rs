@@ -1180,11 +1180,33 @@ struct Layouts {
     all: u32,
     each: Vec<u32>,
     // Only allocated for textures with split barriers. BEGIN keeps the
-    // previous layout but forbids a new guide read until the matching END.
+    // previous layout but forbids access until the matching END.
     pending: Vec<bool>,
 }
 
 impl Layouts {
+    /// The caller checks the index against the texture's shape. Both
+    /// single reads and barrier ranges must hide the pre-split layout.
+    fn available(&self, index: usize) -> Option<u32> {
+        if self.pending.get(index) == Some(&true) {
+            None
+        } else if self.each.is_empty() {
+            Some(self.all)
+        } else {
+            self.each.get(index).copied()
+        }
+    }
+
+    fn ranges(&self) -> Vec<([u32; 6], u32)> {
+        let count = self.each.len().max(self.pending.len());
+        if count == 0 {
+            return vec![(crate::barriers::WHOLE, self.all)];
+        }
+        (0..count)
+            .filter_map(|i| Some(([i as u32, 0, 0, 0, 0, 0], self.available(i)?)))
+            .collect()
+    }
+
     fn split(&mut self, shape: [u32; 3], sub: [u32; 6], begin: bool) {
         if self.pending.is_empty() {
             if !begin {
@@ -1208,10 +1230,18 @@ fn split_end_only_releases_covered_subresources() {
     let mut layouts = Layouts { all: 0, each: Vec::new(), pending: Vec::new() };
     let shape = [2, 2, 1];
     layouts.split(shape, crate::barriers::WHOLE, true);
+    assert!(layouts.ranges().is_empty());
+    assert_eq!(layouts.available(0), None);
     layouts.split(shape, [0, 1, 0, 2, 0, 1], false);
+    assert_eq!(layouts.available(0), Some(0));
+    assert_eq!(layouts.available(1), None);
     assert_eq!(layouts.pending, [false, true, false, true]);
+    assert_eq!(layouts.ranges(), [([0; 6], 0), ([2, 0, 0, 0, 0, 0], 0)]);
+    layouts.each = vec![1, 2, 3, 4];
+    assert_eq!(layouts.ranges(), [([0; 6], 1), ([2, 0, 0, 0, 0, 0], 3)]);
     layouts.split(shape, crate::barriers::WHOLE, false);
     assert!(layouts.pending.is_empty());
+    assert_eq!(layouts.ranges().len(), 4);
 }
 
 /// What a title texture has on the host: its host copy and, for a depth
@@ -1972,30 +2002,19 @@ impl HostTexture {
 
     /// The layout each of its subresources has after the lists submitted
     /// so far ([`HostTexture::layouts`]), as barrier ranges: the whole
-    /// texture, or each subresource by its index.
+    /// texture, or each available subresource by its index. Subresources
+    /// between split halves are omitted and must not be accessed.
     pub(crate) fn layouts(&self) -> Vec<([u32; 6], u32)> {
-        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
-        if layouts.each.is_empty() {
-            vec![(crate::barriers::WHOLE, layouts.all)]
-        } else {
-            layouts.each.iter().enumerate().map(|(i, &layout)| ([i as u32, 0, 0, 0, 0, 0], layout)).collect()
-        }
+        self.layouts.lock().unwrap_or_else(|e| e.into_inner()).ranges()
     }
 
     /// The layout of subresource `subresource` (by its index) after the
     /// lists submitted so far. None outside the texture or during a split.
     pub(crate) fn layout_of(&self, subresource: u32) -> Option<u32> {
-        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
-        if layouts.pending.get(subresource as usize) == Some(&true) {
+        if !crate::barriers::subresource_in_range(self.shape, crate::barriers::WHOLE, subresource) {
             return None;
         }
-        if layouts.each.is_empty() {
-            let [mips, slices, planes] = self.shape;
-            let count = mips.checked_mul(slices).and_then(|n| n.checked_mul(planes));
-            count.is_some_and(|n| subresource < n).then_some(layouts.all)
-        } else {
-            layouts.each.get(subresource as usize).copied()
-        }
+        self.layouts.lock().unwrap_or_else(|e| e.into_inner()).available(subresource as usize)
     }
 
     /// A barrier of the title's in a list now submitted leaves the

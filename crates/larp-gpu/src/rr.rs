@@ -517,33 +517,31 @@ impl Brackets {
 const HIT_FORMATS: [u32; 2] = [41, 54];
 const SPECULAR_MV_FORMATS: [u32; 2] = [16, 34];
 
-/// None rejects the guide. Some(None) needs no transition.
-fn guide_transition(recorded: Option<Option<u32>>, submitted: impl FnOnce() -> Option<u32>) -> Option<Option<u32>> {
-    let layout = recorded.unwrap_or_else(submitted)?;
+/// None rejects the guide. Some(None) needs no transition. Even for a read
+/// layout, an unsubmitted sibling could change it or begin a split before
+/// this list runs. Require a completed, covering barrier on this list.
+fn guide_transition(recorded: Option<Option<u32>>) -> Option<Option<u32>> {
+    let layout = recorded??;
     if crate::barriers::holds(layout, crate::barriers::ACCESS_SHADER_RESOURCE) {
         Some(None)
     } else if crate::barriers::guide_can_transition(layout) {
-        // Only known graphics layouts established on this very list can
-        // supply LayoutBefore for the temporary transition and restore.
-        recorded
+        Some(Some(layout))
     } else {
         None // UNDEFINED, unrecognized or incompatible with a direct list.
     }
 }
 
 #[test]
-fn guide_requires_a_completed_layout_before_use() {
+fn guide_requires_a_completed_layout_on_this_list() {
     use crate::barriers::LAYOUT_UNDEFINED;
-    let read = || Some(crate::barriers::state_layout(0x40));
+    let read = crate::barriers::state_layout(0x40);
     let target = crate::barriers::state_layout(0x4);
-    assert_eq!(guide_transition(None, read), Some(None));
-    assert_eq!(guide_transition(None, || None), None);
-    assert_eq!(guide_transition(None, || Some(target)), None);
-    assert_eq!(guide_transition(Some(None), read), None);
-    assert_eq!(guide_transition(Some(Some(LAYOUT_UNDEFINED)), read), None);
-    assert_eq!(guide_transition(Some(Some(0xdead)), read), None);
-    assert_eq!(guide_transition(Some(Some(target)), read), Some(Some(target)));
-    assert_eq!(guide_transition(Some(read()), || None), Some(None));
+    assert_eq!(guide_transition(None), None);
+    assert_eq!(guide_transition(Some(None)), None);
+    assert_eq!(guide_transition(Some(Some(LAYOUT_UNDEFINED))), None);
+    assert_eq!(guide_transition(Some(Some(0xdead))), None);
+    assert_eq!(guide_transition(Some(Some(target))), Some(Some(target)));
+    assert_eq!(guide_transition(Some(Some(read))), Some(None));
 }
 
 fn prepared_texture(
@@ -560,9 +558,11 @@ fn prepared_texture(
         return Err(format!("{name}: texture released"));
     };
     let this = pinned.get();
-    // Validate dimensions and optional format BEFORE invoking `dlss::input_resource`
-    // (which can record alias-copy commands and `list::uses`) so rejected optional
-    // guides never mutate command-list state or emit transitions.
+    // A placed alias would need a copy from every subresource of a
+    // different texture. The view's barriers prove nothing about that source.
+    if crate::resource::alias_of(this).is_some() {
+        return Err(format!("{name}: guide requires an alias copy"));
+    }
     let Some(host_copy) = crate::resource::host_copy(this) else {
         return Err(format!("{name}: no host copy"));
     };
@@ -579,19 +579,21 @@ fn prepared_texture(
     {
         return Err(format!("{name}: unsupported format {}", desc.Format.0));
     }
-    // A submitted read layout may be inherited. Only bracket a write
-    // layout established here, since an unsubmitted sibling list could
-    // change the submitted layout before this list runs. A split BEGIN
-    // masks any earlier layout, including one on a previous submission.
     let transition = if host_copy.rest().is_none() {
-        guide_transition(list.recorded_layout(&host_copy, 0), || host_copy.layout_of(0))
-            .ok_or_else(|| format!("{name}: no usable guide layout"))?
+        guide_transition(list.recorded_layout(&host_copy, 0))
+            .ok_or_else(|| format!("{name}: no usable guide layout on this list"))?
     } else {
-        None // Layer-owned textures are transitioned by list::uses.
+        None // Layer-owned textures are transitioned by HostList::uses.
     };
-    let Some(tex) = crate::dlss::input_resource(list, this) else {
-        return Err(format!("{name}: no host copy"));
-    };
+    // Use the exact backing just validated. The usual DLSS input path
+    // would resolve aliases again and could record an unchecked copy.
+    #[cfg(feature = "diagnostics")]
+    if crate::texture::title_written(&host_copy.texture) {
+        crate::texture::used(this);
+    }
+    const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+    list.uses(this, &host_copy, NON_PIXEL_SHADER_RESOURCE);
+    let tex = host_copy.texture.clone();
     if let Some(layout) = transition {
         let pair = crate::barriers::around(&host_copy.texture, [0; 6], layout, crate::barriers::ACCESS_SHADER_RESOURCE);
         brackets.push(std::sync::Arc::as_ptr(&host_copy) as usize, pair);
@@ -716,9 +718,8 @@ pub(crate) fn gather(
             .ok()
         });
         // Order all preceding queue writes before the injected compute/NGX reads
-        // even for guide textures already in an SRV-compatible layout (whose
-        // producer barrier may live on an unsubmitted sibling list or synchronize
-        // a narrower stage/access).
+        // even if a guide's covering barrier established an SRV-compatible
+        // layout but synchronized a narrower stage or access.
         crate::barriers::sync_before_shader_read_on(&list.list);
         crate::barriers::record_textures(&list.list, &convert_brackets.to_srv);
         let made = convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), color, view);
