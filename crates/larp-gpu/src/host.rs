@@ -103,6 +103,10 @@ pub(crate) struct Host {
     tiles_fence: ID3D12Fence,
     tiles_sent: std::sync::atomic::AtomicU64,
     tiles_waited: std::sync::atomic::AtomicU64,
+    /// Order new reserved-buffer tile mappings behind pending copy-queue writes
+    /// on the graphics queue (default `true` on AMD, `false` elsewhere;
+    /// `LARP_NEW_TILES_AFTER_COPIES`).
+    new_tiles_after_copies: bool,
     /// Waited on under the submission lock, for `fences[GRAPHICS]`.
     event: HANDLE,
     /// The size of a render target descriptor, for the slots of the
@@ -2838,17 +2842,26 @@ fn create() -> windows::core::Result<Host> {
         };
         let rdna2 = is_amd && (is_rdna2_device_id(device_id) || no_byte_offset_views);
         larp_shader::emit::set_host_rdna2(rdna2);
+        let new_tiles_after_copies = new_tiles_after_copies_enabled(
+            is_amd,
+            std::env::var("LARP_NEW_TILES_AFTER_COPIES").ok().as_deref(),
+        );
         if is_amd {
             tracing::info!(
                 device_id = format_args!("{device_id:#06x}"),
                 rdna2,
                 no_byte_offset_views,
+                new_tiles_after_copies,
                 heap_first_lane = larp_shader::emit::heap_first_lane(),
                 heap_nonuniform = ?larp_shader::emit::heap_nonuniform_programs()
                     .iter()
                     .map(|h| format!("{h:016x}"))
                     .collect::<Vec<_>>(),
-                "host device: AMD GPU detected (AMD/RDNA 2 workarounds: LARP_HEAP_FIRST_LANE, LARP_HEAP_NONUNIFORM)"
+                "host device: AMD GPU detected (AMD/RDNA 2 workarounds: LARP_HEAP_FIRST_LANE, LARP_HEAP_NONUNIFORM, LARP_NEW_TILES_AFTER_COPIES)"
+            );
+        } else if new_tiles_after_copies {
+            tracing::info!(
+                "sparse tiles: ordering new tile mappings behind pending copy-queue writes (LARP_NEW_TILES_AFTER_COPIES=1)"
             );
         }
         if crate::barriers::pfp_sync() {
@@ -2889,6 +2902,7 @@ fn create() -> windows::core::Result<Host> {
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
+            new_tiles_after_copies,
             event,
             rtv_size,
             messages,
@@ -2896,6 +2910,21 @@ fn create() -> windows::core::Result<Host> {
             adapter,
             adapter_info,
         })
+    }
+}
+
+/// Whether new reserved-buffer tile mappings (`tiles_send(false, ...)`) wait
+/// behind pending copy-queue writes on the graphics queue.
+///
+/// Defaults `true` on AMD (`0x1002`), where asynchronous copy-queue writes and
+/// graphics-queue `UpdateTileMappings` can race on reserved buffers/heaps
+/// (adapted from `VGLALALA/vodka-rdna` / `iceboerg00/larp-amd`), and `false`
+/// on other vendors. Overridable via `LARP_NEW_TILES_AFTER_COPIES=1|0`.
+fn new_tiles_after_copies_enabled(is_amd: bool, env: Option<&str>) -> bool {
+    match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => is_amd,
     }
 }
 
@@ -9988,14 +10017,19 @@ impl Host {
     /// goes behind every copy-queue write sent so far and every compute
     /// flight ([`Host::behind_copies`], [`Host::graphics_send`]): a list
     /// that holds nothing of the tiles may still read or write them there.
-    /// New mappings need no wait: nothing sent before them reaches their
-    /// tiles. Either way the send is marked, so that every compute submission
+    /// New mappings need no wait on most hosts, but when
+    /// `new_tiles_after_copies` is active (default on AMD;
+    /// `LARP_NEW_TILES_AFTER_COPIES`) they also wait behind pending copy-queue
+    /// writes. Either way the send is marked, so that every compute submission
     /// from here on goes behind it ([`Host::sends_signal`]).
     pub(crate) fn tiles_send(&self, unmaps: bool, send: impl FnOnce(&ID3D12CommandQueue)) {
         if unmaps {
             self.behind_copies(crate::queues::GRAPHICS);
             self.graphics_send(crate::queues::SEND_TILES, |_| false);
         } else {
+            if self.new_tiles_after_copies {
+                self.behind_copies(crate::queues::GRAPHICS);
+            }
             self.sends_made.store(true, Ordering::Relaxed);
         }
         crate::submitzones::host(|| send(&self.queues[crate::queues::GRAPHICS]));
@@ -10031,7 +10065,11 @@ impl Host {
         }
         self.tiles_waited.store(value, Ordering::Relaxed);
         // SAFETY: a plain query.
-        if unsafe { self.tiles_fence.GetCompletedValue() } >= value {
+        let completed = unsafe { self.tiles_fence.GetCompletedValue() };
+        if completed == u64::MAX {
+            fail(format_args!("the host device was removed while waiting for tile mappings"));
+        }
+        if completed >= value {
             return;
         }
         // SAFETY: our queue and a fence of ours, at a value whose signal is
@@ -16457,6 +16495,22 @@ mod card_vectorized_tests {
         assert_eq!(CARD_FETCH_BEFORE_BARRIER.sync[1] & SYNC_ALL, 0);
         assert_eq!(CARD_FETCH_BEFORE_BARRIER.sync, [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING]);
         assert_eq!(CARD_FETCH_BEFORE_BARRIER.access, [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS]);
+    }
+
+    #[test]
+    fn new_tiles_after_copies_defaults_on_for_amd_and_respects_override() {
+        use crate::host::new_tiles_after_copies_enabled;
+        assert!(new_tiles_after_copies_enabled(true, None));
+        assert!(!new_tiles_after_copies_enabled(false, None));
+        assert!(!new_tiles_after_copies_enabled(true, Some("0")));
+        assert!(!new_tiles_after_copies_enabled(true, Some("off")));
+        assert!(!new_tiles_after_copies_enabled(true, Some("false")));
+        assert!(new_tiles_after_copies_enabled(false, Some("1")));
+        assert!(new_tiles_after_copies_enabled(false, Some("true")));
+        assert!(new_tiles_after_copies_enabled(false, Some(" YES ")));
+        // Unrecognized/blank values fall back to vendor default.
+        assert!(new_tiles_after_copies_enabled(true, Some("")));
+        assert!(!new_tiles_after_copies_enabled(false, Some("auto")));
     }
 }
 
