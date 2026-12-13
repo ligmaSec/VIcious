@@ -150,6 +150,9 @@ pub(crate) struct Shader {
     unreplaced: OnceLock<Option<Translated>>,
     /// The original quad-mask translation, when that variant needs the same fallback.
     unreplaced_quad: OnceLock<Option<Translated>>,
+    /// Whole-element pruned mesh translations (`LARP_MESH_PRUNE=1`), keyed by
+    /// `(live.digest, constant_buffers)`.
+    pruned: Mutex<HashMap<([u8; 32], bool), Option<Arc<Translated>>>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -202,6 +205,16 @@ enum DxilVariant {
 }
 
 impl DxilVariant {
+    fn selected(quad: bool, constant: bool, fallback: bool) -> Self {
+        match (fallback, quad, constant) {
+            (true, true, _) => Self::OriginalQuad,
+            (true, false, _) => Self::Original,
+            (false, true, _) => Self::Quad,
+            (false, false, true) => Self::Constant,
+            _ => Self::Plain,
+        }
+    }
+
     fn slot(self, shader: &Shader) -> &OnceLock<Option<Translated>> {
         match self {
             Self::Plain => &shader.translated,
@@ -432,6 +445,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 constant: OnceLock::new(),
                 unreplaced: OnceLock::new(),
                 unreplaced_quad: OnceLock::new(),
+                pruned: Mutex::new(HashMap::new()),
             })
         })
         .clone()
@@ -666,6 +680,74 @@ impl Shader {
         )
     }
 
+    /// Whole-element pruned translation of a mesh shader for a canonical live
+    /// output subset (`LARP_MESH_PRUNE=1`). The caller selects an original
+    /// mesh translation, including on a replacement retry.
+    pub(crate) fn mesh_pruned_translated(
+        &self,
+        plan: &larp_shader::emit::MeshPrunePlan,
+        constant_buffers: bool,
+    ) -> Option<Arc<Translated>> {
+        if self.stage != "mesh" {
+            return None;
+        }
+        let key = (plan.live.digest, constant_buffers);
+        if let Some(hit) = self.pruned.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return hit.clone();
+        }
+        let zone = larp_tracy::zone!("shader translation (mesh pruned)", "{}", self.hash);
+        let done = translate_with(&self.container, |c| {
+            crate::shader_cache::host_shader_mesh_pruned(c, &plan.live, constant_buffers)
+        });
+        drop(zone);
+        let built = match done {
+            Ok(t) => Some(t),
+            Err(e) => {
+                tracing::warn!(
+                    hash = %self.hash,
+                    error = %e,
+                    "LARP_MESH_PRUNE: pruned mesh translation failed, falling back to unpruned"
+                );
+                None
+            }
+        };
+        let mut map = self.pruned.lock().unwrap_or_else(|e| e.into_inner());
+        let inserted = !map.contains_key(&key);
+        let res = map.entry(key).or_insert_with(|| {
+            built.map(|mut t| {
+                // Pruned entries have their own converter and live-set key.
+                // Never shed one through the ordinary mesh reload path.
+                t.store_dxil(true);
+                Arc::new(t)
+            })
+        }).clone();
+        drop(map);
+        if inserted && res.is_some() {
+            use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+            static VARIANTS: AtomicU64 = AtomicU64::new(0);
+            static CROSSED_16K: AtomicU64 = AtomicU64::new(0);
+            let v = VARIANTS.fetch_add(1, Relaxed) + 1;
+            let crossed = plan.before_bytes > 16_384 && plan.after_bytes <= 16_384;
+            let c = if crossed {
+                CROSSED_16K.fetch_add(1, Relaxed) + 1
+            } else {
+                CROSSED_16K.load(Relaxed)
+            };
+            if v == 1 || v.is_multiple_of(64) {
+                tracing::info!(
+                    hash = %self.hash,
+                    dropped = plan.dropped,
+                    before_bytes = plan.before_bytes,
+                    after_bytes = plan.after_bytes,
+                    variants = v,
+                    crossed_16k = c,
+                    "LARP_MESH_PRUNE: pruned mesh shader variant active"
+                );
+            }
+        }
+        res
+    }
+
     /// The translation that reads its tables' constant views as constant buffers
     /// (`larp_shader::emit::translate_constant_buffers`), made on first use. None for
     /// a program that does not translate, one whose code is a replacement's, and one
@@ -738,6 +820,7 @@ impl Shader {
             quad: OnceLock::new(),
             unreplaced: fallback,
             unreplaced_quad: OnceLock::new(),
+            pruned: Default::default(),
         })
     }
 
@@ -933,6 +1016,7 @@ pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shad
         constant: OnceLock::new(),
         unreplaced: OnceLock::new(),
         unreplaced_quad: OnceLock::new(),
+        pruned: Mutex::new(HashMap::new()),
     }))
 }
 
@@ -954,6 +1038,13 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
 fn translate(
     container: &[u8],
     host_shader: fn(&[u8]) -> Result<larp_shader::emit::HostShader, String>,
+) -> Result<Translated, String> {
+    translate_with(container, host_shader)
+}
+
+fn translate_with(
+    container: &[u8],
+    host_shader: impl FnOnce(&[u8]) -> Result<larp_shader::emit::HostShader, String>,
 ) -> Result<Translated, String> {
     use larp_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
@@ -1671,6 +1762,7 @@ mod shed_tests {
             manifest_rules: OnceLock::new(),
             unreplaced: OnceLock::new(),
             unreplaced_quad: OnceLock::new(),
+            pruned: Default::default(),
         }
     }
 

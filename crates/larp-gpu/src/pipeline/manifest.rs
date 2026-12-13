@@ -174,7 +174,7 @@ pub(super) fn take_fallback() -> bool {
 /// Keep the title key unchanged for recorded/drawn lists. The manifest also
 /// needs the effective per-program rules (including reflection stability and
 /// mesh choices), which the global shader-cache build deliberately excludes.
-pub(super) fn pipeline_key(key: &str, shaders: &[std::sync::Arc<super::Shader>], quad: bool) -> String {
+pub(super) fn pipeline_key(key: &str, shaders: &[std::sync::Arc<super::Shader>], quad: bool) -> Option<String> {
     let constants = !quad && shaders.iter().all(|s| crate::shader_replace::second(&s.hash).is_none());
     let mut hash = blake3::Hasher::new();
     hash.update(key.as_bytes());
@@ -193,7 +193,13 @@ pub(super) fn pipeline_key(key: &str, shaders: &[std::sync::Arc<super::Shader>],
         hash.update(rules);
         hash.update(&[u8::from(constant)]);
     }
-    hash.finalize().to_hex()[..32].to_owned()
+    if larp_shader::emit::mesh_prune() && let Some(mesh) = shaders.iter().find(|s| s.stage == "mesh") {
+        let ps = shaders.iter().find(|s| s.stage == "pixel");
+        let synthetic = if quad && ps.is_none() { Some(super::quad_mask_stage(mesh, false)?) } else { None };
+        let pixel = ps.map(|s| (s.as_ref(), quad)).or_else(|| synthetic.as_deref().map(|s| (s, false)));
+        super::host::MeshLink::new(mesh, pixel, constants, None)?.hash_into(&mut hash);
+    }
+    Some(hash.finalize().to_hex()[..32].to_owned())
 }
 
 /// Pipelines passed over by the manifest, and entries `verify` found wrong.

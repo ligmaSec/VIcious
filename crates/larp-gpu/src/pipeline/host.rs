@@ -357,6 +357,8 @@ pub(crate) struct Stage {
     /// The stage runs its program's translation with constant buffers
     /// (`Shader::constant_translated`).
     pub(crate) constant: bool,
+    /// Optional mesh-output-pruned translation (`LARP_MESH_PRUNE=1`).
+    pub(crate) pruned: Option<Arc<Translated>>,
     /// The root parameters of its tables' constant views bound as constant buffers
     /// (`table_cbvs`), by position.
     pub(crate) table_cbvs: Vec<u32>,
@@ -536,18 +538,19 @@ impl Plan {
 
 impl Stage {
     fn dxil_bytes(&self) -> Option<Arc<[u8]>> {
-        use super::DxilVariant::*;
-        let variant = match (self.fallback, self.quad, self.constant) {
-            (true, true, _) => OriginalQuad,
-            (true, false, _) => Original,
-            (false, true, _) => Quad,
-            (false, false, true) => Constant,
-            _ => Plain,
-        };
-        self.shader.dxil_bytes(variant)
+        if let Some(pruned) = &self.pruned {
+            return match &*pruned.dxil.lock().unwrap_or_else(|e| e.into_inner()) {
+                super::DxilSlot::Pinned(bytes) => Some(bytes.clone()),
+                _ => None,
+            };
+        }
+        self.shader.dxil_bytes(super::DxilVariant::selected(self.quad, self.constant, self.fallback))
     }
 
     pub(crate) fn translated(&self) -> &Translated {
+        if let Some(pruned) = &self.pruned {
+            return pruned;
+        }
         if self.fallback {
             return self
                 .shader
@@ -590,6 +593,57 @@ fn translation(s: &Shader, quad: bool, constant: bool) -> Option<&Translated> {
         s.constant_translated()
     } else {
         s.translated()
+    }
+}
+
+/// The exact unpruned MS and optional linked PS for one creation attempt.
+/// Keep the bytes alive across signature inspection and PSO creation, even
+/// when the warm-up worker sheds the original translation concurrently.
+pub(super) struct MeshLink {
+    bytes: Vec<Arc<[u8]>>,
+    plan: Option<larp_shader::emit::MeshPrunePlan>,
+}
+
+impl MeshLink {
+    pub(super) fn new(
+        mesh: &Shader,
+        pixel: Option<(&Shader, bool)>,
+        constant: bool,
+        fallbacks: Option<&[bool]>,
+    ) -> Option<Self> {
+        let selected = |s: &Shader, quad, index: usize| {
+            let fallback = fallbacks.is_some_and(|v| v[index]);
+            let t = if fallback { s.translate_unreplaced(quad) } else { translation(s, quad, constant) }?;
+            let cb = !fallback && constant_of(s, quad, constant);
+            let variant = super::DxilVariant::selected(quad, cb, fallback);
+            Some((s.dxil_bytes(variant)?, t.replaced))
+        };
+        let (ms, replaced) = selected(mesh, false, 0)?;
+        let mut bytes = vec![ms];
+        if let Some((ps, quad)) = pixel {
+            // Missing bytes on a present stage must never imply depth-only.
+            bytes.push(selected(ps, quad, 1)?.0);
+        }
+        let plan = if replaced {
+            None
+        } else {
+            larp_shader::emit::mesh_ps_inputs(bytes.get(1).map(AsRef::as_ref))
+                .and_then(|inputs| larp_shader::emit::mesh_pruning_plan(&bytes[0], &inputs))
+        };
+        Some(Self { bytes, plan })
+    }
+
+    /// Validate the requested link before skipping a warm PSO. A changed
+    /// replacement can affect bindings even when the live subset is identical.
+    pub(super) fn hash_into(&self, hash: &mut blake3::Hasher) {
+        hash.update(b"mesh-link-v1");
+        hash.update(&[self.bytes.len() as u8, u8::from(self.plan.is_some())]);
+        for bytes in &self.bytes {
+            hash.update(blake3::hash(bytes).as_bytes());
+        }
+        if let Some(plan) = &self.plan {
+            hash.update(&plan.live.digest);
+        }
     }
 }
 
@@ -846,6 +900,14 @@ impl HostPipeline {
         constant: bool,
         fallbacks: Option<&[bool]>,
     ) -> Result<HostPipeline, BuildOutcome> {
+        // Repeat on replacement and constant-buffer retries: the actual
+        // linked pixel signature (including a synthetic quad PS) can change.
+        let link = if is_mesh && larp_shader::emit::mesh_prune() {
+            let pixel = stages.get(1).map(|&(s, _, q)| (s.as_ref(), q));
+            Some(MeshLink::new(stages[0].0, pixel, constant, fallbacks).ok_or(BuildOutcome::MissingDxil)?)
+        } else {
+            None
+        };
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
         // The ranges table parameters point at, alive until the root
@@ -858,7 +920,19 @@ impl HostPipeline {
         let mut bound = Vec::new();
         for (k, &(shader, visibility, quad)) in stages.iter().enumerate() {
             let fallback = fallbacks.is_some_and(|v| v[k]);
-            let translated = if fallback {
+            let cb = !fallback && constant_of(shader, quad, constant);
+            let stage_pruned = if k == 0 && let Some(plan) = link.as_ref().and_then(|l| l.plan.as_ref()) {
+                let pruned = shader.mesh_pruned_translated(plan, cb);
+                if pruned.is_none() {
+                    super::manifest::fallback();
+                }
+                pruned
+            } else {
+                None
+            };
+            let translated = if let Some(pruned) = &stage_pruned {
+                Some(pruned.as_ref())
+            } else if fallback {
                 shader.translate_unreplaced(quad)
             } else {
                 translation(shader, quad, constant)
@@ -875,7 +949,8 @@ impl HostPipeline {
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                 heap_structures: !fallback && crate::shader_replace::heap_structures(&shader.hash),
                 quad,
-                constant: !fallback && constant_of(shader, quad, constant),
+                constant: cb,
+                pruned: stage_pruned.clone(),
                 table_cbvs: Vec::new(),
                 fallback,
                 sampler_table: None,
@@ -1068,7 +1143,14 @@ impl HostPipeline {
         };
         // Own the exact variants selected above through all driver calls,
         // including both rectangle attempts and cached-blob retries.
-        let Some(dxils) = bound.iter().map(Stage::dxil_bytes).collect::<Option<Vec<_>>>() else {
+        let dxils = if let Some(mut link) = link {
+            if bound[0].pruned.is_some() {
+                link.bytes[0] = bound[0].dxil_bytes().ok_or(BuildOutcome::MissingDxil)?;
+            }
+            link.bytes
+        } else if let Some(bytes) = bound.iter().map(Stage::dxil_bytes).collect::<Option<Vec<_>>>() {
+            bytes
+        } else {
             tracing::warn!(?shaders, "host pipeline: shader DXIL unavailable");
             return Err(BuildOutcome::MissingDxil);
         };
@@ -1726,6 +1808,43 @@ mod replacement_fallback_tests {
             threads: None,
             replaced,
         }
+    }
+
+    #[test]
+    fn mesh_link_replans_on_replacement_retry_and_keys_the_selected_bytes() {
+        use crate::shader_replace::tests::{make_dxbc, make_sig_part};
+        use larp_shader::FourCC;
+        let packed = ("LARP_PACKED", 3, 0, 1, 3, 0x0f);
+        let first = ("TEXCOORD", 0, 0, 3, 1, 0x03);
+        let second = ("TEXCOORD", 1, 0, 3, 2, 0x03);
+        let ms = make_dxbc(&[(FourCC::OSG1, &make_sig_part(&[first, second, packed]))]);
+        let requested = make_dxbc(&[(FourCC::ISG1, &make_sig_part(&[first, packed]))]);
+        let original = make_dxbc(&[(FourCC::ISG1, &make_sig_part(&[second, packed]))]);
+        let mesh = Shader::for_test("mesh", "01", translated(HwStage::Ms, ms, 0, false), None);
+        let pixel = Shader::for_test(
+            "pixel", "02", translated(HwStage::Ps, requested, 0, true),
+            Some(translated(HwStage::Ps, original, 0, false)),
+        );
+        let link = |fallbacks| MeshLink::new(&mesh, Some((&pixel, false)), false, fallbacks).unwrap();
+        let mut a = link(None);
+        let b = link(Some(&[false, true]));
+        let digest = |l: &MeshLink| {
+            let mut h = blake3::Hasher::new();
+            l.hash_into(&mut h);
+            h.finalize()
+        };
+        assert_ne!(a.plan.as_ref().unwrap().live.digest, b.plan.as_ref().unwrap().live.digest);
+        assert_eq!(a.plan.as_ref().unwrap().dropped, 1);
+        assert_eq!(b.plan.as_ref().unwrap().dropped, 1);
+        let before = digest(&a);
+        assert_ne!(before, digest(&b));
+        a.bytes[1] = b.bytes[1].clone();
+        assert_ne!(before, digest(&a), "same live set, different linked bytecode");
+        assert_ne!(digest(&a), digest(&b), "same bytecode, different live set");
+        let depth = MeshLink::new(&mesh, None, false, None).unwrap();
+        assert_eq!(depth.plan.unwrap().dropped, 3);
+        let invalid = Shader::for_test("pixel", "03", translated(HwStage::Ps, vec![], 0, false), None);
+        assert!(MeshLink::new(&mesh, Some((&invalid, false)), false, None).unwrap().plan.is_none());
     }
 
     #[test]

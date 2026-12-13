@@ -390,6 +390,269 @@ pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError
     lower::with_quad_mask(|| translate(container))
 }
 
+/// `LARP_MESH_PRUNE` (default off; `1|on|true` enables): prune whole user
+/// vertex (`OSG1`) and primitive (`PSG1`) outputs from translated mesh shaders
+/// that are absent from the linked pipeline's effective pixel shader (`ISG1`),
+/// or all user outputs when the pipeline has no pixel shader.
+pub fn mesh_prune() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_MESH_PRUNE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+    })
+}
+
+/// Live user inputs extracted from a linked pipeline's effective pixel shader
+/// (`ISG1`), before resolving against a specific mesh shader's `OSG1`/`PSG1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshPsInputs {
+    /// Sorted, deduplicated `(SEMANTIC_NAME_ASCII_UPPER, semantic_index)` pairs.
+    semantics: Vec<(String, u32)>,
+}
+
+impl MeshPsInputs {
+    /// Empty user-input set (no pixel shader, or a valid `ISG1` with no user inputs).
+    pub fn empty() -> Self {
+        Self { semantics: Vec::new() }
+    }
+
+    fn from_semantics(mut semantics: Vec<(String, u32)>) -> Self {
+        for (name, _) in &mut semantics {
+            name.make_ascii_uppercase();
+        }
+        semantics.sort();
+        semantics.dedup();
+        Self { semantics }
+    }
+
+    fn has_semantic(&self, name: &str, index: u32) -> bool {
+        let upper = name.to_ascii_uppercase();
+        self.semantics
+            .binary_search_by(|(n, i)| n.as_str().cmp(upper.as_str()).then_with(|| i.cmp(&index)))
+            .is_ok()
+    }
+}
+
+/// Exact closed subset of user outputs retained for a specific mesh shader
+/// (`OSG1` vertex outputs and `PSG1` primitive outputs kept separately so
+/// planning and lowering match 1-to-1 with zero cross-stage or row-resurrection drift).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshLiveOutputs {
+    /// Sorted, deduplicated surviving user `(SEMANTIC_NAME_ASCII_UPPER, index)` in `OSG1`.
+    pub(crate) vertex: Vec<(String, u32)>,
+    /// Sorted, deduplicated surviving user `(SEMANTIC_NAME_ASCII_UPPER, index)` in `PSG1`.
+    pub(crate) primitive: Vec<(String, u32)>,
+    /// Canonical BLAKE3 digest for shader-cache and in-memory variant keying.
+    pub digest: [u8; 32],
+}
+
+impl MeshLiveOutputs {
+    /// Empty user-output set (only system values survive).
+    pub fn empty() -> Self {
+        Self::from_parts(Vec::new(), Vec::new())
+    }
+
+    pub(crate) fn from_parts(
+        mut vertex: Vec<(String, u32)>,
+        mut primitive: Vec<(String, u32)>,
+    ) -> Self {
+        for list in [&mut vertex, &mut primitive] {
+            for (name, _) in list.iter_mut() {
+                name.make_ascii_uppercase();
+            }
+            list.sort();
+            list.dedup();
+        }
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"mesh-live-outputs-v2\0");
+        for list in [&vertex, &primitive] {
+            hasher.update(&(list.len() as u32).to_le_bytes());
+            for (name, index) in list {
+                hasher.update(&(name.len() as u32).to_le_bytes());
+                hasher.update(name.as_bytes());
+                hasher.update(&index.to_le_bytes());
+            }
+        }
+        Self {
+            vertex,
+            primitive,
+            digest: *hasher.finalize().as_bytes(),
+        }
+    }
+
+    fn contains(list: &[(String, u32)], name: &str, index: u32) -> bool {
+        let upper = name.to_ascii_uppercase();
+        list.binary_search_by(|(n, i)| n.as_str().cmp(upper.as_str()).then_with(|| i.cmp(&index)))
+            .is_ok()
+    }
+
+    pub(crate) fn keeps_vertex(&self, e: &container::SigElement) -> bool {
+        e.kind != 0 || Self::contains(&self.vertex, &e.name, e.index)
+    }
+
+    pub(crate) fn keeps_primitive(&self, e: &container::SigElement) -> bool {
+        e.kind != 0 || Self::contains(&self.primitive, &e.name, e.index)
+    }
+}
+
+/// Plan returned by [`mesh_pruning_plan`] when at least one user output of a
+/// translated mesh shader can be pruned for a linked pixel shader.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshPrunePlan {
+    /// Exact closed MS-specific surviving subset consumed directly by lowering.
+    pub live: MeshLiveOutputs,
+    /// Number of vertex (`OSG1`) + primitive (`PSG1`) user elements dropped.
+    pub dropped: usize,
+    /// Mesh output footprint in bytes before pruning (`mesh_output_bytes`).
+    pub before_bytes: u64,
+    /// Mesh output footprint in bytes after pruning (`mesh_output_bytes`).
+    pub after_bytes: u64,
+}
+
+/// Inspects a linked pipeline's effective pixel shader DXIL container (`None`
+/// when the pipeline has no pixel stage) and returns its declared user inputs,
+/// or `None` to fall back conservatively to the unpruned mesh shader.
+pub fn mesh_ps_inputs(ps_dxil: Option<&[u8]>) -> Option<MeshPsInputs> {
+    let Some(bytes) = ps_dxil else {
+        return Some(MeshPsInputs::empty());
+    };
+    let c = Container::parse(bytes).ok()?;
+    // A present PS must carry a parseable ISG1; a missing ISG1 (e.g. from a
+    // hand-written replacement without an input signature) falls back safely.
+    let inputs = signature(c.part(FourCC::ISG1)?.data).ok()?;
+    let sfi_barycentrics = c
+        .part(FourCC::SFI0)
+        .and_then(|p| p.data.get(..8))
+        .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+        .is_some_and(|flags| flags & 0x2_0000 != 0);
+    let has_barycentrics = sfi_barycentrics || inputs.iter().any(|e| e.kind == 28);
+    let has_packed = inputs
+        .iter()
+        .any(|e| e.kind == 0 && e.name.eq_ignore_ascii_case(lower::PACKED_SEMANTIC));
+    // Conservative fallback for non-`LARP_PACKED_HALVES` barycentric shaders
+    // (explicit `SV_Barycentrics` / `GetAttributeAtVertex` coupling).
+    if has_barycentrics && !has_packed {
+        return None;
+    }
+    let mut semantics = Vec::new();
+    for e in inputs {
+        if e.kind != 0 {
+            continue;
+        }
+        // Unallocated user input: unknown register mapping, fall back safely.
+        e.row?;
+        semantics.push((e.name, e.index));
+    }
+    Some(MeshPsInputs::from_semantics(semantics))
+}
+
+/// Closes the retained subset of one MS signature (`OSG1` or `PSG1`): keep all
+/// system values (`kind != 0`), every user element whose `(name, index)` is
+/// declared by the PS, and any packed-row neighbor sharing a register `row`
+/// within the same signature.
+fn retain_closed_sig(
+    elements: &[container::SigElement],
+    ps: &MeshPsInputs,
+) -> Vec<container::SigElement> {
+    let mut live_rows: Vec<u32> = elements
+        .iter()
+        .filter(|e| e.kind == 0 && ps.has_semantic(&e.name, e.index))
+        .filter_map(|e| e.row)
+        .collect();
+    live_rows.sort_unstable();
+    live_rows.dedup();
+    elements
+        .iter()
+        .filter(|e| {
+            e.kind != 0
+                || ps.has_semantic(&e.name, e.index)
+                || e.row.is_some_and(|r| live_rows.binary_search(&r).is_ok())
+        })
+        .cloned()
+        .collect()
+}
+
+/// Computes whether an already-translated unpruned mesh shader (`ms_dxil`) has
+/// prunable user outputs for `ps`, returning `None` if nothing can be pruned
+/// (zero extra cache entries) or if any safety precondition fails.
+pub fn mesh_pruning_plan(ms_dxil: &[u8], ps: &MeshPsInputs) -> Option<MeshPrunePlan> {
+    let c = Container::parse(ms_dxil).ok()?;
+    let outputs = signature(c.part(FourCC::OSG1)?.data).ok()?;
+    let prims = match c.part(FourCC::PSG1) {
+        Some(part) => signature(part.data).ok()?,
+        None => Vec::new(),
+    };
+    // Verify every PS user semantic exists in the unpruned MS signature; if not,
+    // fall back conservatively rather than pruning an unexpected pairing.
+    for (name, index) in &ps.semantics {
+        let present = outputs
+            .iter()
+            .chain(&prims)
+            .any(|e| e.kind == 0 && e.index == *index && e.name.eq_ignore_ascii_case(name));
+        if !present {
+            return None;
+        }
+    }
+    let kept_outputs = retain_closed_sig(&outputs, ps);
+    let kept_prims = retain_closed_sig(&prims, ps);
+    let dropped = (outputs.len() - kept_outputs.len()) + (prims.len() - kept_prims.len());
+    if dropped == 0 {
+        return None;
+    }
+    let (max_v, max_p) = psv_mesh_maxima(c.part(FourCC::PSV0).map(|p| p.data)).unwrap_or((0, 0));
+    let before_bytes = container::mesh_output_bytes(&outputs, &prims, max_v, max_p);
+    let after_bytes = container::mesh_output_bytes(&kept_outputs, &kept_prims, max_v, max_p);
+    let vertex = kept_outputs
+        .iter()
+        .filter(|e| e.kind == 0)
+        .map(|e| (e.name.clone(), e.index))
+        .collect();
+    let primitive = kept_prims
+        .iter()
+        .filter(|e| e.kind == 0)
+        .map(|e| (e.name.clone(), e.index))
+        .collect();
+    Some(MeshPrunePlan {
+        live: MeshLiveOutputs::from_parts(vertex, primitive),
+        dropped,
+        before_bytes,
+        after_bytes,
+    })
+}
+
+fn psv_mesh_maxima(psv: Option<&[u8]>) -> Option<(u32, u32)> {
+    use crate::dxbc::u32_at;
+    let d = psv?;
+    let info_sz = u32_at(d, 0).ok()? as usize;
+    if info_sz < 48 || 4 + info_sz > d.len() {
+        return None;
+    }
+    if d[4 + 24] != 13 {
+        return None;
+    }
+    let max_v = u16::from_le_bytes([d[4 + 12], d[4 + 13]]);
+    let max_p = u16::from_le_bytes([d[4 + 14], d[4 + 15]]);
+    Some((u32::from(max_v), u32::from(max_p)))
+}
+
+/// [`translate`] of a mesh program's container, dropping whole user vertex
+/// (`OSG1`) and primitive (`PSG1`) elements absent from `live` (and optionally
+/// using constant buffers, like [`translate_constant_buffers`]).
+pub fn translate_mesh_pruned(
+    container: &[u8],
+    live: &MeshLiveOutputs,
+    constant_buffers: bool,
+) -> Result<HostShader, ShaderError> {
+    lower::with_mesh_live_outputs(live, || {
+        if constant_buffers {
+            lower::with_constant_buffers(|| translate(container))
+        } else {
+            translate(container)
+        }
+    })
+}
+
 /// [`translate`] with the tables' constant views read as constant buffers
 /// ([`HostShader::table_cbvs`]) where the code loads the view from a fixed
 /// place in its table and reads it at fixed offsets: `cbufferLoadLegacy` on a
@@ -1261,4 +1524,235 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod mesh_prune_tests {
+    use super::*;
+    use container::{Psv, SigElement};
+
+    fn sv_pos(row: u32) -> SigElement {
+        SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(row),
+            col: 0,
+            cols: 4,
+            usage: 0xf,
+            half: false,
+        }
+    }
+
+    fn user_el(name: &str, index: u32, row: Option<u32>, col: u8, cols: u8) -> SigElement {
+        SigElement {
+            name: name.into(),
+            index,
+            kind: 0,
+            comp: 9,
+            interp: 2,
+            row,
+            col,
+            cols,
+            usage: (1u8 << cols) - 1,
+            half: false,
+        }
+    }
+
+    fn ps_container(inputs: &[SigElement], sfi_flags: u64) -> Vec<u8> {
+        let sfi0 = sfi_flags.to_le_bytes();
+        let isg1 = container::signature(inputs, true);
+        let osg1 = container::signature(&[], false);
+        container::build(&[(b"SFI0", &sfi0), (b"ISG1", &isg1), (b"OSG1", &osg1)])
+    }
+
+    fn ms_container(outputs: &[SigElement], prims: &[SigElement], max_v: u32, max_p: u32) -> Vec<u8> {
+        let sfi0 = 0u64.to_le_bytes();
+        let isg1 = container::signature(&[], true);
+        let osg1 = container::signature(outputs, false);
+        let psg1 = container::signature(prims, false);
+        let psv0 = container::psv(&Psv {
+            stage: 13,
+            flag: true,
+            inputs: &[],
+            outputs,
+            prims,
+            mesh: Some((
+                shader::Mesh {
+                    max_vertices: max_v,
+                    max_primitives: max_p,
+                    topology: 2,
+                },
+                0,
+            )),
+            geometry: None,
+            bindings: &[],
+            threads: [128, 1, 1],
+            wave_size: None,
+        });
+        container::build(&[
+            (b"SFI0", &sfi0),
+            (b"ISG1", &isg1),
+            (b"OSG1", &osg1),
+            (b"PSG1", &psg1),
+            (b"PSV0", &psv0),
+        ])
+    }
+
+    #[test]
+    fn depth_only_prunes_all_user_outputs_below_16k() {
+        let mut outs = vec![sv_pos(0)];
+        for i in 0..12u32 {
+            outs.push(user_el("TEXCOORD", i, Some(i + 1), 0, 4));
+        }
+        let ms = ms_container(&outs, &[], 128, 128);
+        let ps = mesh_ps_inputs(None).unwrap();
+        let plan = mesh_pruning_plan(&ms, &ps).unwrap();
+        assert_eq!(plan.dropped, 12);
+        assert_eq!(plan.before_bytes, 26_624);
+        assert_eq!(plan.after_bytes, 2_048);
+        assert!(plan.live.vertex.is_empty());
+        assert!(plan.live.primitive.is_empty());
+    }
+
+    #[test]
+    fn missing_isg1_on_present_ps_falls_back() {
+        let sfi0 = 0u64.to_le_bytes();
+        let osg1 = container::signature(&[], false);
+        let ps_no_isg1 = container::build(&[(b"SFI0", &sfi0), (b"OSG1", &osg1)]);
+        assert!(mesh_ps_inputs(Some(&ps_no_isg1)).is_none());
+
+        // A present PS with a valid empty ISG1 succeeds and yields an empty live set.
+        let ps_empty_isg1 = ps_container(&[], 0);
+        let live = mesh_ps_inputs(Some(&ps_empty_isg1)).unwrap();
+        assert!(live.semantics.is_empty());
+    }
+
+    #[test]
+    fn differing_rows_and_overlapping_vertex_prim_rows_agree_exactly() {
+        // MS packs A and B on vertex row 2, C on vertex row 3, and P on primitive row 2.
+        let outs = vec![
+            sv_pos(0),
+            user_el("TEXCOORD", 0, Some(2), 0, 2),
+            user_el("TEXCOORD", 1, Some(2), 2, 2),
+            user_el("TEXCOORD", 2, Some(3), 0, 4),
+        ];
+        let prims = vec![user_el("PRIMDATA", 0, Some(2), 0, 4)];
+        let ms = ms_container(&outs, &prims, 128, 128);
+        // PS declares only TEXCOORD0 at a DIFFERENT row (row 1).
+        let ps_a = ps_container(&[sv_pos(0), user_el("texcoord", 0, Some(1), 0, 2)], 0);
+        // PS declaring both TEXCOORD0 and TEXCOORD1 produces the identical closed subset.
+        let ps_b = ps_container(
+            &[
+                sv_pos(0),
+                user_el("TEXCOORD", 0, Some(1), 0, 2),
+                user_el("TEXCOORD", 1, Some(1), 2, 2),
+            ],
+            0,
+        );
+        let plan_a = mesh_pruning_plan(&ms, &mesh_ps_inputs(Some(&ps_a)).unwrap()).unwrap();
+        let plan_b = mesh_pruning_plan(&ms, &mesh_ps_inputs(Some(&ps_b)).unwrap()).unwrap();
+        // Both keep TEXCOORD0 + packed neighbor TEXCOORD1 (closed over MS vertex row 2),
+        // while PRIMDATA0 (on primitive row 2) and TEXCOORD2 (vertex row 3) are dropped!
+        assert_eq!(plan_a.dropped, 2);
+        assert_eq!(plan_a.live.digest, plan_b.live.digest);
+        assert_eq!(
+            plan_a.live.vertex,
+            vec![("TEXCOORD".into(), 0), ("TEXCOORD".into(), 1)]
+        );
+        assert!(plan_a.live.primitive.is_empty());
+        assert_eq!(plan_a.before_bytes, 4 * (12 + 4) * 128);
+        assert_eq!(plan_a.after_bytes, 4 * 8 * 128);
+        // Lowering predicate matches the exact planned elements 1-to-1.
+        let lowered_outs: Vec<_> = outs.iter().filter(|e| plan_a.live.keeps_vertex(e)).collect();
+        let lowered_prims: Vec<_> = prims.iter().filter(|e| plan_a.live.keeps_primitive(e)).collect();
+        assert_eq!(lowered_outs.len(), 3); // SV_Position + TEXCOORD0 + TEXCOORD1
+        assert!(lowered_prims.is_empty());
+    }
+
+    #[test]
+    fn shared_row_closure_leaving_zero_drops_returns_none() {
+        // MS has only A and B sharing row 2; PS declares A at row 1.
+        // Closing over row 2 retains both A and B -> 0 drops -> None (no redundant variant).
+        let outs = vec![
+            sv_pos(0),
+            user_el("TEXCOORD", 0, Some(2), 0, 2),
+            user_el("TEXCOORD", 1, Some(2), 2, 2),
+        ];
+        let ms = ms_container(&outs, &[], 128, 128);
+        let ps = ps_container(&[sv_pos(0), user_el("TEXCOORD", 0, Some(1), 0, 2)], 0);
+        let ps_in = mesh_ps_inputs(Some(&ps)).unwrap();
+        assert!(mesh_pruning_plan(&ms, &ps_in).is_none());
+    }
+
+    #[test]
+    fn conservative_fallbacks_and_mixed_packed_barycentrics() {
+        // Explicit non-LARP_PACKED barycentrics falls back.
+        let ps_bary = ps_container(&[sv_pos(0), user_el("TEXCOORD", 0, Some(1), 0, 4)], 0x2_0000);
+        assert!(mesh_ps_inputs(Some(&ps_bary)).is_none());
+
+        // LARP_PACKED_HALVES PS (including mixed packed + regular inputs) is allowed and keeps both.
+        let ps_packed = ps_container(
+            &[
+                sv_pos(0),
+                user_el(lower::PACKED_SEMANTIC, 1, Some(1), 0, 4),
+                user_el("TEXCOORD", 4, Some(4), 0, 2),
+            ],
+            0x2_0000,
+        );
+        let ps_in = mesh_ps_inputs(Some(&ps_packed)).unwrap();
+        assert!(ps_in.has_semantic(lower::PACKED_SEMANTIC, 1));
+        assert!(ps_in.has_semantic("TEXCOORD", 4));
+        let ms = ms_container(
+            &[
+                sv_pos(0),
+                user_el(lower::PACKED_SEMANTIC, 1, Some(1), 0, 4),
+                user_el(lower::PACKED_SEMANTIC, 3, Some(3), 0, 4),
+                user_el("TEXCOORD", 4, Some(4), 0, 2),
+            ],
+            &[],
+            128,
+            128,
+        );
+        let plan = mesh_pruning_plan(&ms, &ps_in).unwrap();
+        assert_eq!(plan.dropped, 1);
+        assert!(plan.live.keeps_vertex(&user_el(lower::PACKED_SEMANTIC, 1, Some(1), 0, 4)));
+        assert!(!plan.live.keeps_vertex(&user_el(lower::PACKED_SEMANTIC, 3, Some(3), 0, 4)));
+        assert!(plan.live.keeps_vertex(&user_el("TEXCOORD", 4, Some(4), 0, 2)));
+
+        // Unallocated user input falls back.
+        let ps_unalloc = ps_container(&[sv_pos(0), user_el("TEXCOORD", 0, None, 0, 4)], 0);
+        assert!(mesh_ps_inputs(Some(&ps_unalloc)).is_none());
+
+        // Mismatched semantic (PS declares semantic absent from MS) falls back.
+        let ps_unknown = ps_container(&[sv_pos(0), user_el("TEXCOORD", 7, Some(7), 0, 4)], 0);
+        let live_unknown = mesh_ps_inputs(Some(&ps_unknown)).unwrap();
+        assert!(mesh_pruning_plan(&ms, &live_unknown).is_none());
+    }
+
+    #[test]
+    fn mesh_live_outputs_thread_local_resets_on_unwind() {
+        let outer = MeshLiveOutputs::from_parts(vec![("TEXCOORD".into(), 0)], Vec::new());
+        let inner = MeshLiveOutputs::from_parts(vec![("TEXCOORD".into(), 5)], Vec::new());
+
+        assert_eq!(lower::current_mesh_live_outputs(), None);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            lower::with_mesh_live_outputs(&inner, || panic!("simulated unwind"));
+        }));
+        assert_eq!(lower::current_mesh_live_outputs(), None);
+
+        lower::with_mesh_live_outputs(&outer, || {
+            assert_eq!(lower::current_mesh_live_outputs(), Some(outer.clone()));
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                lower::with_mesh_live_outputs(&inner, || {
+                    assert_eq!(lower::current_mesh_live_outputs(), Some(inner.clone()));
+                    panic!("nested unwind");
+                });
+            }));
+            assert_eq!(lower::current_mesh_live_outputs(), Some(outer.clone()));
+        });
+        assert_eq!(lower::current_mesh_live_outputs(), None);
+    }
 }

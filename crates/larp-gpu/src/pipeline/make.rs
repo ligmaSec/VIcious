@@ -230,7 +230,8 @@ impl Pending {
         // the alternate, so leave those runs out of the one-name manifest.
         let mode = super::manifest::mode();
         let key = (!self.computes() && mode != super::manifest::Mode::Off && super::constant_buffers_compared().is_none())
-            .then(|| super::manifest::pipeline_key(&self.key, &self.shaders, self.base.is_some()));
+            .then(|| super::manifest::pipeline_key(&self.key, &self.shaders, self.base.is_some()))
+            .flatten();
         let expected = if warming { key.as_deref().and_then(super::manifest::expected) } else { None };
         let decision = super::manifest::warm_decision(
             mode,
@@ -1691,6 +1692,7 @@ mod tests {
             constant: OnceLock::new(),
             unreplaced: OnceLock::new(),
             unreplaced_quad: OnceLock::new(),
+            pruned: Default::default(),
         })
     }
 
@@ -1827,7 +1829,7 @@ mod tests {
     #[test]
     fn manifest_keys_follow_rules_and_requested_culling_survives_release() {
         let with_rule = |rule| {
-            let mut s = shader("mesh", "000000000000002a");
+            let mut s = shader("vertex", "000000000000002a");
             Arc::get_mut(&mut s).unwrap().cull = true;
             s.manifest_rules.set([rule; 32]).unwrap();
             Pending::new(vec![s], None)

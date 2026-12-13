@@ -499,6 +499,12 @@ struct Lower<'a> {
     /// per dword that travel as one flat 32-bit element of their own ([`pack_signature`]):
     /// first row -> the element's index in the outputs (vertex, mesh) or inputs (pixel).
     packed: HashMap<u8, usize>,
+    /// Packed 16-bit mesh output rows dropped by `LARP_MESH_PRUNE` so `export()`
+    /// does not fall back to unpacked half lowering for them.
+    pruned_packed: HashSet<u8>,
+    /// Whether the unpruned mesh outputs fit [`super::container::MESH_OUTPUT_LIMIT`],
+    /// so pruning never expands `max_vertices` / `max_primitives` beyond the unpruned shader.
+    unpruned_mesh_fits: Option<bool>,
     /// Why [`Lower::packed`] could not be made: the program is refused.
     packed_refused: Option<Why>,
     /// Pixel programs: the output element each hardware color export slot
@@ -3101,6 +3107,28 @@ thread_local! {
     static QUAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_constant_buffers`].
     static CONSTANT_BUFFERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_mesh_live_outputs`].
+    static MESH_LIVE_OUTPUTS: std::cell::RefCell<Option<super::MeshLiveOutputs>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with mesh shader whole-element output pruning restricted to `live`
+/// ([`super::translate_mesh_pruned`]). Restores any prior value on unwind.
+pub(super) fn with_mesh_live_outputs<R>(live: &super::MeshLiveOutputs, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<super::MeshLiveOutputs>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            MESH_LIVE_OUTPUTS.with(|c| *c.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = MESH_LIVE_OUTPUTS.with(|c| c.borrow_mut().replace(live.clone()));
+    let _reset = Reset(prev);
+    f()
+}
+
+#[cfg(test)]
+pub(super) fn current_mesh_live_outputs() -> Option<super::MeshLiveOutputs> {
+    MESH_LIVE_OUTPUTS.with(|c| c.borrow().clone())
 }
 
 /// Runs `f` with tables' constant views read as constant buffers
@@ -3773,6 +3801,7 @@ impl<'a> Lower<'a> {
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
+        let half_out = half_outputs(&x.native.io, &x.outputs);
         let packed = if !packed_halves() {
             Ok(HashMap::new())
         } else if x.native.stage == HwStage::Ps {
@@ -3806,19 +3835,21 @@ impl<'a> Lower<'a> {
                     .collect()
             })
         } else if matches!(x.native.stage, HwStage::Vs | HwStage::Ms) {
-            let packs: Vec<_> = half_outputs(&x.native.io, &x.outputs)
-                .into_iter()
+            let packs: Vec<_> = half_out
+                .iter()
                 .filter(|(_, (pack2, _))| *pack2)
-                .map(|(a, (_, b))| (a, b))
+                .map(|(&a, &(_, b))| (a, b))
                 .collect();
             pack_signature(&mut s.outputs, &packs)
         } else {
             Ok(HashMap::new())
         };
-        let (packed, packed_refused) = match packed {
+        let (mut packed, packed_refused) = match packed {
             Ok(p) => (p, None),
             Err(why) => (HashMap::new(), Some(why)),
         };
+        let mut pruned_packed = HashSet::new();
+        let mut unpruned_mesh_fits = None;
         let quad_mask = s.pixel && QUAD_MASK.get();
         if quad_mask && !s.inputs.iter().any(|e| e.kind == 3) {
             // (in a row of its own after the program's)
@@ -4118,6 +4149,31 @@ impl<'a> Lower<'a> {
         let (mut mesh_counts, mut alloc_region) = (None, HashSet::new());
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
+            if let Some(live) = MESH_LIVE_OUTPUTS.with(|c| c.borrow().clone()) {
+                unpruned_mesh_fits = Some(
+                    super::container::mesh_output_bytes(
+                        &s.outputs,
+                        &s.prims,
+                        ms.max_vertices,
+                        ms.max_primitives,
+                    ) <= super::container::MESH_OUTPUT_LIMIT,
+                );
+                s.outputs.retain(|e| live.keeps_vertex(e));
+                s.prims.retain(|e| live.keeps_primitive(e));
+                let mut rebuilt = HashMap::new();
+                for a in packed.into_keys() {
+                    if let Some(id) = s
+                        .outputs
+                        .iter()
+                        .position(|e| e.name == PACKED_SEMANTIC && e.index == u32::from(a))
+                    {
+                        rebuilt.insert(a, id);
+                    } else {
+                        pruned_packed.insert(a);
+                    }
+                }
+                packed = rebuilt;
+            }
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
             s.mesh = Some(super::shader::Mesh {
@@ -4340,8 +4396,10 @@ impl<'a> Lower<'a> {
             mesh_counts,
             alloc_region,
             mesh_live: None,
-            half_outputs: half_outputs(&x.native.io, &x.outputs),
+            half_outputs: half_out,
             packed,
+            pruned_packed,
+            unpruned_mesh_fits,
             packed_refused,
             color_outputs: color_outputs(&x.native.io, &x.outputs, &x.io.exports),
             mask_data: match x.native.stage {
@@ -8753,7 +8811,7 @@ impl<'a> Lower<'a> {
         let fits = |m: super::shader::Mesh| {
             mesh_output_bytes(outputs, prims, m.max_vertices, m.max_primitives) <= MESH_OUTPUT_LIMIT
         };
-        if !fits(mesh) {
+        if !self.unpruned_mesh_fits.unwrap_or_else(|| fits(mesh)) {
             mesh.max_vertices = mesh.max_vertices.min(threads);
             mesh.max_primitives = mesh.max_primitives.min(threads);
             // shortcut: outputs past the cap even at the lane count are
@@ -16904,7 +16962,8 @@ impl<'a> Lower<'a> {
         };
         // `LARP_PACKED_HALVES`: the console's dwords as they are, in the parameter's element.
         let packed = halves.and_then(|(row, (pack2, _))| pack2.then(|| self.packed.get(&row).copied()).flatten());
-        let halves = if packed.is_some() { None } else { halves };
+        let pruned_packed = halves.is_some_and(|(row, (pack2, _))| pack2 && self.pruned_packed.contains(&row));
+        let halves = if packed.is_some() || pruned_packed { None } else { halves };
         if let Some(id) = packed {
             let cols = outputs[id].cols;
             for ch in 0..4u8 {
@@ -16930,7 +16989,7 @@ impl<'a> Lower<'a> {
                 for high in [false, true] {
                     let h = 2 * ch + u8::from(high);
                     let src = if pack2 {
-                        packed_half(outputs, &packs, row, h)
+                        packed_half(&self.x.outputs, &packs, row, h)
                     } else {
                         (!high).then_some((row, ch))
                     };
@@ -16950,7 +17009,7 @@ impl<'a> Lower<'a> {
             let Some(value) = e.values[usize::from(ch)] else {
                 continue;
             };
-            if halves.is_some() || packed.is_some() {
+            if halves.is_some() || packed.is_some() || pruned_packed {
                 break;
             }
             let found = match e.target {
@@ -17008,6 +17067,9 @@ impl<'a> Lower<'a> {
             if let Some((id, col)) = found {
                 stores.push((id, col, value, None));
             }
+        }
+        if stores.is_empty() {
+            return Ok(());
         }
         fn elements<'l>(l: &'l mut Lower, primitive: bool) -> &'l mut Vec<SigElement> {
             if primitive {

@@ -1173,10 +1173,10 @@ pub(crate) fn report() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{FourCC, PackedSig, incompatible_reason, interstage_sig_part, packed_signature_bytes, portable_heap_active};
 
-    fn make_dxbc(parts: &[(FourCC, &[u8])]) -> Vec<u8> {
+    pub(crate) fn make_dxbc(parts: &[(FourCC, &[u8])]) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(b"DXBC");
         out.extend_from_slice(&[0u8; 16]); // digest
@@ -1199,7 +1199,7 @@ mod tests {
         out
     }
 
-    fn make_sig_part(rows: &[(&str, u32, u32, u32, u32, u8)]) -> Vec<u8> {
+    pub(crate) fn make_sig_part(rows: &[(&str, u32, u32, u32, u32, u8)]) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
         out.extend_from_slice(&8u32.to_le_bytes());

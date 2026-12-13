@@ -180,9 +180,10 @@ fn build() -> &'static [u8; 32] {
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
         for name in larp_shader::SWITCHES {
-            // Keyed per mesh in emit::rules_for. A list edit need only
-            // invalidate the programs whose effective setting changed.
-            if *name == "LARP_MESH_COUNTS" {
+            // Keyed per mesh in emit::rules_for (`LARP_MESH_COUNTS`) or in its own
+            // pruned cache converter (`LARP_MESH_PRUNE`). Toggling them need not
+            // invalidate unrelated shaders.
+            if *name == "LARP_MESH_COUNTS" || *name == "LARP_MESH_PRUNE" {
                 continue;
             }
             hash.update(name.as_bytes());
@@ -220,6 +221,37 @@ pub(crate) fn host_shader_constant_buffers(container: &[u8]) -> Result<HostShade
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
     translation(container, "shader-quad-mask.dxil", translate)
+}
+
+/// The mesh-output-pruned translation for a specific canonical live-output
+/// subset (`larp_shader::emit::translate_mesh_pruned`), cached in its own
+/// converter namespace keyed by `(rules_for(container), live.digest, constant_buffers)`.
+pub(crate) fn host_shader_mesh_pruned(
+    container: &[u8],
+    live: &larp_shader::emit::MeshLiveOutputs,
+    constant_buffers: bool,
+) -> Result<HostShader, String> {
+    let mut rules_hash = blake3::Hasher::new();
+    rules_hash.update(&larp_shader::emit::rules_for(container));
+    rules_hash.update(&live.digest);
+    rules_hash.update(&[u8::from(constant_buffers)]);
+    let rules = *rules_hash.finalize().as_bytes();
+    let translate = |c: &[u8]| {
+        larp_shader::emit::translate_mesh_pruned(c, live, constant_buffers).map_err(|e| e.to_string())
+    };
+    match cache() {
+        Some(cache) => cached(
+            cache,
+            "shader-mesh-pruned.dxil",
+            build(),
+            larp_shader::emit::host_uses_wave32(),
+            larp_shader::emit::differs_by_diagnostics(container),
+            &rules,
+            container,
+            translate,
+        ),
+        None => translate(container),
+    }
 }
 
 fn translation(
