@@ -483,6 +483,23 @@ pub(crate) fn in_taken(at: usize, len: usize) -> bool {
     owned_map().range(..=at).next_back().is_some_and(|(_, v)| end <= v.0 && v.1 == Owner::Taken)
 }
 
+/// Whether any of `[at, at + len)` lies in a heap that can hold GPU-owned
+/// taken buffers (`WC_HEAPS` or `COHERENT`, `crate::wcheap`). Lock-free.
+#[inline]
+pub(crate) fn meets_take_heap(at: usize, len: usize) -> bool {
+    WC_HEAPS.meets(at, len) || COHERENT.meets(at, len)
+}
+
+/// Whether a gap `[at, at + len)` between two disjoint refreshes on a mirrored
+/// copy must not be bridged: either a GPU-owned taken buffer already overlaps
+/// the gap, or `is_window` is true and the gap touches a take-eligible heap
+/// (`WC_HEAPS` or `COHERENT`, where a buffer can be taken between recording
+/// and submission).
+#[inline]
+pub(crate) fn gap_may_be_taken(at: usize, len: usize, is_window: bool) -> bool {
+    touches_taken(at, len) || (is_window && meets_take_heap(at, len))
+}
+
 /// The starts of the taken buffers sharing a byte with `[at, at + len)`.
 pub(crate) fn taken_meeting(at: usize, len: usize) -> Vec<usize> {
     if !ANY_TAKEN.load(Acquire) {
@@ -1461,8 +1478,11 @@ mod tests {
         assert!(!set.contains(usize::MAX - 0x100, 0x100));
     }
 
+    static TAKEN_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn untake_clears_any_taken_when_last_buffer_released() {
+        let _guard = TAKEN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let base = 0x5555_0000_0000usize;
         assert!(take(base, 0x1000));
         assert!(ANY_TAKEN.load(Acquire));
@@ -1474,6 +1494,24 @@ mod tests {
         if TAKEN_NOW[0].load(Relaxed) == 0 {
             assert!(!ANY_TAKEN.load(Acquire));
         }
+    }
+
+    #[test]
+    fn gap_may_be_taken_guards_active_taken_and_window_take_heaps() {
+        let _guard = TAKEN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let wc_base = 0x5000_0000usize;
+        WC_HEAPS.add(wc_base, 0x10_0000);
+        assert!(meets_take_heap(wc_base + 0x1000, 0x2000));
+        // Loose windows avoid bridging unowned gaps inside take-eligible heaps
+        // so a buffer taken between recording and submission cannot turn a
+        // merged refresh into a stale read; registered buffers keep merging
+        // until a taken buffer actually overlaps the gap.
+        assert!(gap_may_be_taken(wc_base + 0x1000, 0x2000, true));
+        assert!(!gap_may_be_taken(wc_base + 0x1000, 0x2000, false));
+        assert!(take(wc_base + 0x2000, 0x1000));
+        assert!(gap_may_be_taken(wc_base + 0x1000, 0x2000, false));
+        assert!(gap_may_be_taken(wc_base + 0x1000, 0x2000, true));
+        assert!(untake(wc_base + 0x2000));
     }
 
     #[test]

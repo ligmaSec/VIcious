@@ -2110,13 +2110,72 @@ struct Picks {
     views: u32,
 }
 
-/// The views of [`Picks`]' slots that read one host copy: where they begin
-/// and end in title memory, each with the number of views there. The span
-/// they cover is from the lowest beginning to the highest end.
+/// Reference-counted `(from, to)` view intervals and end offsets for one host
+/// copy in [`Picks`].
+#[derive(Default)]
+struct SpanRanges {
+    ranges: std::collections::BTreeMap<(u64, u64), u32>,
+    to: std::collections::BTreeMap<u64, u32>,
+}
+
+impl SpanRanges {
+    fn insert(&mut self, from: u64, to: u64) {
+        *self.ranges.entry((from, to)).or_default() += 1;
+        *self.to.entry(to).or_default() += 1;
+    }
+
+    fn remove(&mut self, from: u64, to: u64) {
+        if let Some(n) = self.ranges.get_mut(&(from, to)) {
+            *n -= 1;
+            if *n == 0 {
+                self.ranges.remove(&(from, to));
+            }
+        }
+        if let Some(n) = self.to.get_mut(&to) {
+            *n -= 1;
+            if *n == 0 {
+                self.to.remove(&to);
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+
+    fn bounds(&self) -> Option<(u64, u64)> {
+        Some((self.ranges.keys().next()?.0, *self.to.keys().next_back()?))
+    }
+}
+
+/// The views of [`Picks`]' slots that read one host copy: each distinct
+/// `(from, to)` view interval and each end offset, with its reference count.
+/// When `[min(from), max(to))` contains no GPU-owned taken buffer the span is
+/// read directly from the first key of `ranges` and the last key of `to`
+/// without enumerating every interval; when a taken buffer sits inside the
+/// bounding box, `ranges` supplies the exact sorted intervals so refreshes do
+/// not bridge across the taken gap.
 struct Span {
     shadow: std::sync::Arc<crate::shadow::Shadow>,
-    from: std::collections::BTreeMap<u64, u32>,
-    to: std::collections::BTreeMap<u64, u32>,
+    intervals: SpanRanges,
+}
+
+/// Coalesces sorted `(from, to)` view intervals, merging adjacent intervals
+/// only when the gap between them does not satisfy `touches_taken`.
+fn coalesce_span_ranges(
+    ranges: impl IntoIterator<Item = (u64, u64)>,
+    touches_taken: impl Fn(usize, usize) -> bool,
+) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for (from, to) in ranges {
+        match out.last_mut() {
+            Some(last) if from <= last.1 || !touches_taken(last.1 as usize, (from - last.1) as usize) => {
+                last.1 = last.1.max(to);
+            }
+            _ => out.push((from, to)),
+        }
+    }
+    out
 }
 
 impl Picks {
@@ -2128,15 +2187,8 @@ impl Picks {
         if let Some((shadow, from, to)) = &was.copy {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             if let Some(span) = self.spans.get_mut(&key) {
-                for (ends, at) in [(&mut span.from, from), (&mut span.to, to)] {
-                    if let Some(n) = ends.get_mut(at) {
-                        *n -= 1;
-                        if *n == 0 {
-                            ends.remove(at);
-                        }
-                    }
-                }
-                if span.from.is_empty() {
+                span.intervals.remove(*from, *to);
+                if span.intervals.is_empty() {
                     self.spans.remove(&key);
                 }
                 self.views -= 1;
@@ -2158,11 +2210,9 @@ impl Picks {
         if let Some((shadow, from, to)) = &picked.copy {
             let span = self.spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| Span {
                 shadow: shadow.clone(),
-                from: Default::default(),
-                to: Default::default(),
+                intervals: SpanRanges::default(),
             });
-            *span.from.entry(*from).or_default() += 1;
-            *span.to.entry(*to).or_default() += 1;
+            span.intervals.insert(*from, *to);
             self.views += 1;
         }
         self.by_watch.entry(picked.watch).or_default().insert(slot);
@@ -4308,15 +4358,38 @@ impl State {
                 picks.put(index, now);
             }
         }
-        // Per host copy, the span its picked views cover ([`Picks`]' own).
+        // Per host copy, the span(s) its picked views cover ([`Picks`]' own).
+        // When `[min_from, max_to)` contains no GPU-owned taken buffer, emit
+        // the single bounding span directly from endpoint lookup; otherwise
+        // coalesce sorted view intervals without bridging across taken buffers.
         let views = picks.views;
-        let spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = picks
+        let spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, (u64, u64), Vec<(u64, u64)>)> = picks
             .spans
             .values()
-            .filter_map(|span| Some((span.shadow.clone(), *span.from.keys().next()?, *span.to.keys().next_back()?)))
+            .filter_map(|span| {
+                let (min_from, max_to) = span.intervals.bounds()?;
+                let window = span.shadow.window();
+                if min_from >= max_to
+                    || span.shadow.owned()
+                    || !crate::regions::gap_may_be_taken(min_from as usize, (max_to - min_from) as usize, window)
+                {
+                    Some((span.shadow.clone(), (min_from, max_to), Vec::new()))
+                } else {
+                    let mut parts = coalesce_span_ranges(span.intervals.ranges.keys().copied(), |a, n| {
+                        crate::regions::gap_may_be_taken(a, n, window)
+                    });
+                    let first = parts.remove(0);
+                    Some((span.shadow.clone(), first, parts))
+                }
+            })
             .collect();
         drop(kept);
-        let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
+        let bytes: u64 = spans
+            .iter()
+            .map(|(_, first, rest)| {
+                first.1.saturating_sub(first.0) + rest.iter().map(|r| r.1.saturating_sub(r.0)).sum::<u64>()
+            })
+            .sum();
         // Memory that is not write-watched is copied whole by every refresh.
         // It was once refreshed only every 120 frames (unmapped pages read
         // one by one cost 14 GB a frame in one run, before they were
@@ -4336,7 +4409,7 @@ impl State {
         {
             whole.retain(|_, &mut last| frame.saturating_sub(last) <= 120);
         }
-        for (shadow, from, to) in &spans {
+        for (shadow, first, rest) in &spans {
             if shadow.unwatched() {
                 // By the copy's number: a copy made where one let go was
                 // (`shadow::let_go_idle`) has never been refreshed.
@@ -4350,7 +4423,9 @@ impl State {
                     }
                 }
             }
-            shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
+            for &(from, to) in std::iter::once(first).chain(rest.iter()) {
+                shadow.refresh(list, from, to.saturating_sub(from), Ask::sized(Who::HeapViews, to.saturating_sub(from)));
+            }
         }
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
@@ -8339,5 +8414,64 @@ mod input_dedup_tests {
         state.input_index = Some(((1, 2), 3, 4, 0));
         state.set_index_buffer(None);
         assert_eq!(state.input_index, Some(((1, 2), 3, 4, 0)));
+    }
+}
+
+#[cfg(test)]
+mod span_coalesce_tests {
+    use super::{SpanRanges, coalesce_span_ranges};
+
+    #[test]
+    fn coalesce_span_ranges_splits_across_taken_gaps_and_merges_safe_gaps() {
+        // Taken buffer occupies [0x2000, 0x3000).
+        let touches_taken = |a: usize, len: usize| {
+            let b = a + len;
+            a < 0x3000 && b > 0x2000
+        };
+        let input = [
+            (0x1000u64, 0x1200u64),
+            (0x1500, 0x1800), // safe gap [0x1200, 0x1500) -> merges with first
+            (0x3100, 0x3400), // gap [0x1800, 0x3100) touches taken -> stays separate
+            (0x3200, 0x3600), // overlaps -> merges with upper
+            (0x4000, 0x4200), // safe gap [0x3600, 0x4000) -> merges with upper
+        ];
+        assert_eq!(
+            coalesce_span_ranges(input, touches_taken),
+            vec![(0x1000, 0x1800), (0x3100, 0x4200)]
+        );
+
+        // Exact half-open boundaries (`0x2000`, `0x3000`) and zero-length inputs
+        // must not bridge across `[0x2000, 0x3000)`.
+        let boundary = [
+            (0x1F00u64, 0x1F00u64),
+            (0x1F00, 0x2000),
+            (0x3000, 0x3000),
+            (0x3000, 0x3100),
+        ];
+        assert_eq!(
+            coalesce_span_ranges(boundary, touches_taken),
+            vec![(0x1F00, 0x2000), (0x3000, 0x3100)]
+        );
+    }
+
+    #[test]
+    fn span_refcounts_balance_for_duplicate_intervals_and_shared_endpoints() {
+        let mut s = SpanRanges::default();
+        s.insert(0x1000, 0x2000);
+        s.insert(0x1000, 0x2000);
+        s.insert(0x1400, 0x2000);
+        assert_eq!(s.ranges[&(0x1000, 0x2000)], 2);
+        assert_eq!(s.to[&0x2000], 3);
+        assert_eq!(s.bounds(), Some((0x1000, 0x2000)));
+        s.remove(0x1000, 0x2000);
+        assert_eq!(s.ranges[&(0x1000, 0x2000)], 1);
+        assert_eq!(s.to[&0x2000], 2);
+        s.remove(0x1000, 0x2000);
+        assert!(!s.ranges.contains_key(&(0x1000, 0x2000)));
+        assert_eq!(s.bounds(), Some((0x1400, 0x2000)));
+        s.remove(0x1400, 0x2000);
+        assert!(s.is_empty());
+        assert!(s.to.is_empty());
+        assert_eq!(s.bounds(), None);
     }
 }

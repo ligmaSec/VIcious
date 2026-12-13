@@ -6617,25 +6617,32 @@ fn blocked_by(
 /// the title's bytes there would reach the card a submission late.
 fn stale_under_flights(runs: &[&HostList]) -> bool {
     use std::sync::Arc;
-    // Per copy, the span of what is refreshed (a flush brings that much
-    // up to date at most).
-    let mut spans: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
+    // Per copy, the non-bridging span(s) of what is refreshed (a flush brings
+    // those ranges up to date at most, without bridging across GPU-owned taken
+    // buffers).
+    let mut spans: Vec<(Arc<crate::shadow::Shadow>, (usize, usize), Vec<(usize, usize)>)> = Vec::new();
     for list in runs {
         for step in &list.deferred().copies {
             // A range brought up to date exactly by the engine's size
             // (`Step::Exact`) leaves what shaders may be writing alone just
             // as a plain refresh does.
             let refreshed = match step {
-                Step::Refresh(shadow, address, len, _) => Some((shadow, address, len)),
-                Step::Exact(shadow, address, len, _) => Some((shadow, address, len)),
+                Step::Refresh(shadow, address, len, _) => Some((shadow, *address, *len)),
+                Step::Exact(shadow, address, len, _) => Some((shadow, *address, *len)),
                 _ => None,
             };
             if let Some((shadow, address, len)) = refreshed
                 && shadow.writes_pending()
             {
+                let end = address.saturating_add(len);
                 match spans.iter_mut().find(|s| Arc::ptr_eq(&s.0, shadow)) {
-                    Some(s) => (s.1, s.2) = (s.1.min(*address), s.2.max(*address + *len)),
-                    None => spans.push((shadow.clone(), *address, *address + *len)),
+                    Some((s, first, extra)) => {
+                        let (owned, window) = (s.owned(), s.window());
+                        add_refresh_span(first, extra, (address, end), |a, n| {
+                            !owned && crate::regions::gap_may_be_taken(a, n, window)
+                        });
+                    }
+                    None => spans.push((shadow.clone(), (address, end), Vec::new())),
                 }
             }
         }
@@ -6645,7 +6652,11 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
     // runs go up to copies in the card's memory, each a copy of its own
     // there.
     let mut runs_left = 512;
-    spans.iter().any(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left))
+    spans.iter().any(|(shadow, first, extra)| {
+        std::iter::once(*first)
+            .chain(extra.iter().copied())
+            .any(|(from, to)| shadow.merge_under_writes(from, to - from, &mut runs_left))
+    })
 }
 
 /// A fence signal on a queue ([`late`]): goes behind the flights in the
@@ -13243,10 +13254,13 @@ struct Batch {
 /// What a batch has gathered for one copy.
 struct Gathered {
     shadow: std::sync::Arc<crate::shadow::Shadow>,
-    /// The span that covers its plain refreshes (`Step::Refresh`; `from >
-    /// to`: none).
+    /// The first span of plain refreshes (`Step::Refresh`; `from > to`: none).
     from: usize,
     to: usize,
+    /// Additional sorted, disjoint plain-refresh spans kept separate when
+    /// bridging their gap would cross a GPU-owned taken buffer (empty in the
+    /// common case).
+    extra: Vec<(usize, usize)>,
     /// The ranges to bring up to date exactly (`Step::Exact`).
     exact: Vec<(usize, usize)>,
     /// With `LARP_ASK_WHY=1`: the plain refreshes (address, bytes, who
@@ -13255,6 +13269,58 @@ struct Gathered {
     members: Vec<(usize, usize, Ask)>,
     #[cfg(feature = "diagnostics")]
     exact_members: Vec<(usize, usize, Ask)>,
+}
+
+/// Inserts `range` into the sorted, non-overlapping spans `first` + `extra`,
+/// merging adjacent spans only when the gap between them does not satisfy
+/// `touches_taken`.
+fn merge_refresh_span(
+    first: &mut (usize, usize),
+    extra: &mut Vec<(usize, usize)>,
+    range: (usize, usize),
+    touches_taken: impl Fn(usize, usize) -> bool,
+) {
+    let mut all = Vec::with_capacity(extra.len() + 2);
+    all.push(*first);
+    all.extend(extra.drain(..));
+    all.push(range);
+    all.sort_unstable_by_key(|&(a, _)| a);
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(all.len());
+    for (a, b) in all {
+        match out.last_mut() {
+            Some(last) if a <= last.1 || !touches_taken(last.1, a - last.1) => {
+                last.1 = last.1.max(b);
+            }
+            _ => out.push((a, b)),
+        }
+    }
+    *first = out[0];
+    extra.extend(out.into_iter().skip(1));
+}
+
+/// Fast-path wrapper around [`merge_refresh_span`]: merges `range` into
+/// `first` without allocation when `extra` is empty and the gap does not
+/// satisfy `gap_blocked`.
+fn add_refresh_span(
+    first: &mut (usize, usize),
+    extra: &mut Vec<(usize, usize)>,
+    range: (usize, usize),
+    gap_blocked: impl Fn(usize, usize) -> bool,
+) {
+    if extra.is_empty() {
+        let (gap_lo, gap_hi) = if range.1 < first.0 {
+            (range.1, first.0)
+        } else if first.1 < range.0 {
+            (first.1, range.0)
+        } else {
+            (0, 0)
+        };
+        if gap_lo == gap_hi || !gap_blocked(gap_lo, gap_hi - gap_lo) {
+            *first = (first.0.min(range.0), first.1.max(range.1));
+            return;
+        }
+    }
+    merge_refresh_span(first, extra, range, gap_blocked);
 }
 
 impl Batch {
@@ -13269,6 +13335,7 @@ impl Batch {
                     shadow: shadow.clone(),
                     from: usize::MAX,
                     to: 0,
+                    extra: Vec::new(),
                     exact: Vec::new(),
                     #[cfg(feature = "diagnostics")]
                     members: Vec::new(),
@@ -13282,9 +13349,18 @@ impl Batch {
     }
 
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize, ask: Ask) {
-        let end = address + len;
+        let end = address.saturating_add(len);
         let r = self.entry(shadow);
-        (r.from, r.to) = (r.from.min(address), r.to.max(end));
+        if r.from > r.to {
+            (r.from, r.to) = (address, end);
+        } else {
+            let (owned, window) = (r.shadow.owned(), r.shadow.window());
+            let mut first = (r.from, r.to);
+            add_refresh_span(&mut first, &mut r.extra, (address, end), |a, n| {
+                !owned && crate::regions::gap_may_be_taken(a, n, window)
+            });
+            (r.from, r.to) = first;
+        }
         #[cfg(feature = "diagnostics")]
         if crate::askwhy::on() {
             r.members.push((address, len, ask));
@@ -13327,27 +13403,39 @@ impl Batch {
 
     /// Brings what was gathered for a copy up to date, timed.
     fn update(gathered: Gathered) {
-        let Gathered { shadow, from, to, .. } = &gathered;
+        let Gathered { shadow, from, to, extra, .. } = &gathered;
         // (Plain refreshes there were: `from` is their lowest address.)
         if from <= to {
-            // Why it asks (`crate::askwhy`).
-            #[cfg(feature = "diagnostics")]
-            let why = !gathered.members.is_empty();
-            #[cfg(feature = "diagnostics")]
-            if why {
-                crate::askwhy::begin();
+            for (span_from, span_to) in std::iter::once((*from, *to)).chain(extra.iter().copied()) {
+                // Why it asks (`crate::askwhy`).
+                #[cfg(feature = "diagnostics")]
+                let why = !gathered.members.is_empty();
+                #[cfg(feature = "diagnostics")]
+                if why {
+                    crate::askwhy::begin();
+                }
+                let started = std::time::Instant::now();
+                let copied = shadow.update(span_from, span_to - span_from);
+                let us = started.elapsed().as_micros() as u64;
+                #[cfg(feature = "diagnostics")]
+                if why {
+                    if extra.is_empty() {
+                        crate::askwhy::end(shadow, span_from, span_to, &gathered.members, crate::askwhy::Unit::Update);
+                    } else {
+                        let part: Vec<_> = gathered
+                            .members
+                            .iter()
+                            .copied()
+                            .filter(|&(a, n, _)| a >= span_from && a.saturating_add(n) <= span_to)
+                            .collect();
+                        crate::askwhy::end(shadow, span_from, span_to, &part, crate::askwhy::Unit::Update);
+                    }
+                }
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::range(span_from, span_to - span_from, us, 0);
+                PREPARING[0].fetch_add(us, Ordering::Relaxed);
+                PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
             }
-            let started = std::time::Instant::now();
-            let copied = shadow.update(*from, to - from);
-            let us = started.elapsed().as_micros() as u64;
-            #[cfg(feature = "diagnostics")]
-            if why {
-                crate::askwhy::end(shadow, *from, *to, &gathered.members, crate::askwhy::Unit::Update);
-            }
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::range(*from, to - from, us, 0);
-            PREPARING[0].fetch_add(us, Ordering::Relaxed);
-            PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
         }
         if !gathered.exact.is_empty() {
             let started = std::time::Instant::now();
@@ -13391,7 +13479,7 @@ impl Batch {
                 .refreshes
                 .iter()
                 .filter(|r| r.from <= r.to && !r.shadow.unwatched())
-                .map(|r| (r.from, r.to))
+                .flat_map(|r| std::iter::once((r.from, r.to)).chain(r.extra.iter().copied()))
                 .collect();
             crate::watch::ask_ahead(&ranges);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -13638,6 +13726,55 @@ fn the_compare_starts_a_call_of_its_own_only_inside_the_group() {
     // A group that ends before the compare: `checked_sub` gave `None` for
     // one after it, and a place past its end splits nothing.
     assert_eq!(own_call_at(3, Some(7)), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn merge_refresh_span_splits_across_taken_gaps_and_merges_safe_gaps() {
+    // Taken buffer sits at [0x2000, 0x3000).
+    let touches_taken = |a: usize, len: usize| {
+        let b = a + len;
+        a < 0x3000 && b > 0x2000
+    };
+    let mut first = (0x1000usize, 0x1200usize);
+    let mut extra = Vec::new();
+    // Disjoint range above the taken gap stays separate.
+    merge_refresh_span(&mut first, &mut extra, (0x4000, 0x4200), touches_taken);
+    assert_eq!(first, (0x1000, 0x1200));
+    assert_eq!(extra, vec![(0x4000, 0x4200)]);
+    // Range with a non-taken gap merges with the lower span only.
+    merge_refresh_span(&mut first, &mut extra, (0x1800, 0x1900), touches_taken);
+    assert_eq!(first, (0x1000, 0x1900));
+    assert_eq!(extra, vec![(0x4000, 0x4200)]);
+    // Range on the upper side merges with the upper span only.
+    merge_refresh_span(&mut first, &mut extra, (0x3200, 0x3400), touches_taken);
+    assert_eq!(first, (0x1000, 0x1900));
+    assert_eq!(extra, vec![(0x3200, 0x4200)]);
+    // A range that genuinely crosses the taken region merges everything.
+    merge_refresh_span(&mut first, &mut extra, (0x1900, 0x3200), touches_taken);
+    assert_eq!(first, (0x1000, 0x4200));
+    assert!(extra.is_empty());
+
+    // Reversed insertion order, zero-length refreshes, and exact half-open
+    // boundaries (`0x2000` and `0x3000`) do not bridge across `[0x2000, 0x3000)`.
+    let mut rev_first = (0x3000usize, 0x3100usize);
+    let mut rev_extra = Vec::new();
+    add_refresh_span(&mut rev_first, &mut rev_extra, (0x1F00, 0x2000), touches_taken);
+    assert_eq!(rev_first, (0x1F00, 0x2000));
+    assert_eq!(rev_extra, vec![(0x3000, 0x3100)]);
+    add_refresh_span(&mut rev_first, &mut rev_extra, (0x1F00, 0x1F00), touches_taken);
+    assert_eq!(rev_first, (0x1F00, 0x2000));
+    assert_eq!(rev_extra, vec![(0x3000, 0x3100)]);
+    // Contiguous intervals on a loose window inside a take-eligible heap still
+    // coalesce while disjoint intervals stay split even before a buffer is taken.
+    let mut win_first = (0x1000usize, 0x1200usize);
+    let mut win_extra = Vec::new();
+    add_refresh_span(&mut win_first, &mut win_extra, (0x1200, 0x1400), |_, _| true);
+    assert_eq!(win_first, (0x1000, 0x1400));
+    assert!(win_extra.is_empty());
+    add_refresh_span(&mut win_first, &mut win_extra, (0x3000, 0x3200), |_, _| true);
+    assert_eq!(win_first, (0x1000, 0x1400));
+    assert_eq!(win_extra, vec![(0x3000, 0x3200)]);
 }
 
 /// The flights in `line`, oldest first.
