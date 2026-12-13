@@ -3041,6 +3041,17 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
 /// Places of a list's `held_lately`.
 const HELD_LATELY: usize = 8;
 
+type LayoutEntry = (std::sync::Arc<crate::resource::HostTexture>, [u32; 6], Option<u32>);
+
+#[derive(Default)]
+struct RecordedLayouts {
+    /// Earlier parts of this recording cut at split ENDs. Only consulted
+    /// while recording, never applied a second time at submission.
+    earlier: Vec<LayoutEntry>,
+    here: Vec<LayoutEntry>,
+    ends_split: bool,
+}
+
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
@@ -3075,7 +3086,7 @@ pub(crate) struct HostList {
     /// between the halves of a split transition). Applied
     /// to the textures when the list is submitted
     /// ([`HostList::layouts_submitted`]).
-    entries: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], Option<u32>)>>,
+    entries: Mutex<RecordedLayouts>,
     /// The textures of the layer's own that the list has out of their
     /// resting state now, each with the state it is in
     /// ([`HostList::own_use`]): back there before the list closes.
@@ -5330,6 +5341,7 @@ struct Flight {
 /// read.
 #[derive(Default)]
 struct PreludeNotes {
+    object_uploads: bool,
     moves: Vec<usize>,
     read: Vec<usize>,
 }
@@ -5356,6 +5368,8 @@ struct TexUse {
 /// by a computed index is not in it.
 #[derive(Default)]
 struct Touch {
+    /// An upload inserted after a split END runs on this flight's queue.
+    object_uploads: bool,
     textures: FastMap<usize, TexUse>,
     /// By host copy (its pointer): title address ranges, sorted and joined.
     reads: FastMap<usize, Vec<(usize, usize)>>,
@@ -5383,7 +5397,7 @@ impl Touch {
     /// signalled last before its lists.
     fn of(runs: &[&HostList], card: Option<&CardPlan>, noted: &PreludeNotes, from: u64) -> Touch {
         use std::sync::Arc;
-        let mut t = Touch { from, ..Touch::default() };
+        let mut t = Touch { from, object_uploads: noted.object_uploads, ..Touch::default() };
         let add = |to: &mut FastMap<usize, Vec<(usize, usize)>>, shadow: usize, from: usize, end: usize| {
             to.entry(shadow).or_default().push((from, end));
         };
@@ -5485,7 +5499,9 @@ struct Shared {
 /// what both do there is the title's commands, ordered by its fences as on
 /// the console. They are counted.
 fn meet(a: &Touch, b: &Touch) -> Shared {
-    let mut s = Shared::default();
+    // As with graphics_send, either queue may read the uploaded texture
+    // through an untracked heap index. Order the whole flight both ways.
+    let mut s = Shared { order: a.object_uploads || b.object_uploads, ..Shared::default() };
     for (k, u) in &a.textures {
         let Some(v) = b.textures.get(k) else { continue };
         if u.write || v.write {
@@ -5514,6 +5530,15 @@ fn meet(a: &Touch, b: &Touch) -> Shared {
     }
     s.held = a.held.iter().any(|k| b.names(*k)) || b.held.iter().any(|k| a.names(*k));
     s
+}
+
+#[test]
+fn inline_upload_orders_even_unnamed_heap_reads_on_the_other_queue() {
+    let upload = Touch { object_uploads: true, ..Touch::default() };
+    let other = Touch::default();
+    assert!(meet(&upload, &other).order);
+    assert!(meet(&other, &upload).order);
+    assert!(!meet(&other, &other).order);
 }
 
 /// The textures of submission `t` that the layer takes to a copy layout
@@ -8463,19 +8488,28 @@ impl Host {
         }
     }
 
-    /// Ahead of submission `number`'s lists: the uploads of
-    /// `crate::texevents` into title texture objects' host copies (the
-    /// video planes). One list takes each texture from the layouts the
-    /// lists submitted so far left it in to the copy destination layout
-    /// where those do not hold a copy's write (`crate::barriers::bracket`),
-    /// copies every upload in event order, and takes it back.
-    fn object_send(&self, number: u64) {
+    /// Send ready texture events ahead of the lists and return the number
+    /// blocked by split barriers at the start of this submission.
+    fn object_send(&self, number: u64) -> usize {
         let _zone = larp_tracy::zone!("object_send");
-        let uploads = crate::texevents::take_objects();
-        if uploads.is_empty() {
-            return;
+        let (uploads, blocked) = crate::texevents::take_objects(None);
+        if !uploads.is_empty() {
+            self.graphics_send(crate::queues::SEND_OBJECT_TEXTURES, |t| {
+                uploads.iter().any(|u| t.textures.contains_key(&(std::sync::Arc::as_ptr(&u.host) as usize)))
+            });
+            let list = self.object_list(number, uploads, true);
+            // SAFETY: a closed direct list held until this submission finishes.
+            crate::submitzones::host(|| unsafe {
+                self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list)]);
+            });
+            self.card_sent(crate::queues::GRAPHICS);
         }
-        self.graphics_send(crate::queues::SEND_OBJECT_TEXTURES, |t| uploads.iter().any(|u| t.textures.contains_key(&(std::sync::Arc::as_ptr(&u.host) as usize))));
+        blocked
+    }
+
+    /// Record the copies in event order using the layouts at this point
+    /// in the submission. Only the initial drain runs in its own queue call.
+    fn object_list(&self, number: u64, uploads: Vec<crate::texevents::ObjectUpload>, ahead: bool) -> ID3D12CommandList {
         // Each texture is taken once to the copy layout and once out of it.
         let mut seen = std::collections::BTreeSet::new();
         let mut to_copy = Vec::new();
@@ -8491,14 +8525,22 @@ impl Host {
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the texture events' uploads into texture objects"));
         };
-        crate::cardzones::layer(&list, true, "layer: uploads into texture objects");
-        // SAFETY: the list's last submission finished; live textures and
-        // upload buffers (retired below, held until then), footprints
-        // inside them.
-        let sent = unsafe {
-            (|| -> windows::core::Result<()> {
+        crate::cardzones::layer(&list, ahead, "layer: uploads into texture objects");
+        // An inline copy can share an ExecuteCommandLists call with both
+        // neighbours. Order even layouts that already allow COPY_DEST and
+        // therefore get no texture barrier from bracket().
+        if !ahead {
+            crate::barriers::copy_before_on(&list);
+        }
+        // SAFETY: the list's last submission finished. Both the textures
+        // and the buffers containing the footprints are retired below.
+        let recorded = unsafe {
+            (|| -> windows::core::Result<ID3D12CommandList> {
                 crate::barriers::record_textures(&list, &to_copy);
                 for u in &uploads {
+                    if !seen.remove(&(std::sync::Arc::as_ptr(&u.host) as usize)) {
+                        crate::barriers::copy_waw_on(&list);
+                    }
                     for &(subresource, footprint) in &u.copies {
                         let to = D3D12_TEXTURE_COPY_LOCATION {
                             pResource: std::mem::transmute_copy(&u.host.texture),
@@ -8514,25 +8556,22 @@ impl Host {
                     }
                 }
                 crate::barriers::record_textures(&list, &back);
+                if !ahead {
+                    crate::barriers::copy_after_on(&list);
+                }
                 crate::cardzones::layer_close(&list);
-                crate::submitzones::host(|| -> windows::core::Result<()> {
-                    list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                    Ok(())
-                })?;
-                Ok(())
+                crate::submitzones::host(|| list.Close())?;
+                list.cast()
             })()
         };
-        if let Err(e) = sent {
-            fail(format_args!("the texture events' uploads into texture objects could not be sent ({e})"));
-        }
+        let recorded = recorded.unwrap_or_else(|e| fail(format_args!("could not record texture object uploads ({e})")));
         keep_small(number, (lease, list), Vec::new());
-        self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
         for u in uploads {
             retire(u.buffer);
             retire(u.host);
         }
+        recorded
     }
 
     /// Lists of ours just went to host queue `queue`: the clock's signal
@@ -10624,10 +10663,9 @@ impl Host {
         if setup && queue == crate::queues::GRAPHICS {
             self.order(crate::queues::GRAPHICS, submitted[crate::queues::COMPUTE], crate::queues::WHY_SETUP);
         }
-        // Uploads into title texture objects at the title's events
-        // (`crate::texevents`, the video planes): on the queue ahead of
-        // every list of this submission.
-        self.object_send(this_submission);
+        // Uploads into title textures go ahead of the lists except where
+        // a split forces them to follow the list containing its END.
+        let mut blocked_objects = self.object_send(this_submission);
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -10795,8 +10833,18 @@ impl Host {
                 }
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
-                list.layouts_submitted();
+                let ends_split = list.layouts_submitted();
                 lists.push(list.list.cast().ok());
+                if ends_split && blocked_objects != 0 {
+                    // Append to this queue's batch. An immediate graphics
+                    // send here would overtake the still-unsubmitted END.
+                    let (uploads, remaining) = crate::texevents::take_objects(Some(blocked_objects));
+                    blocked_objects = remaining;
+                    if !uploads.is_empty() {
+                        noted.object_uploads = true;
+                        lists.push(Some(self.object_list(this_submission, uploads, false)));
+                    }
+                }
             }
             // A list that ends at a bottom-of-pipe value write a queue may
             // wait for ends a group: the fence is signalled behind it, and
@@ -11640,7 +11688,12 @@ impl HostList {
         crate::query::reset(self);
         self.zones.reset();
         self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            entries.earlier.clear();
+            entries.here.clear();
+            entries.ends_split = false;
+        }
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
@@ -11812,10 +11865,20 @@ impl HostList {
             }
         }
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        entries.reserve(items.len());
+        entries.here.reserve(items.len());
         for (copy, sub, layout, _) in items {
-            entries.push((copy.clone(), sub, layout));
+            entries.here.push((copy.clone(), sub, layout));
         }
+    }
+
+    /// The title keeps recording after the END. Its next part must see the
+    /// same covering barriers for injected reads as if we had not cut it.
+    pub(crate) fn end_at_split(&mut self, next: &mut HostList) {
+        let entries = self.entries.get_mut().unwrap_or_else(|e| e.into_inner());
+        entries.ends_split = true;
+        let next = next.entries.get_mut().unwrap_or_else(|e| e.into_inner());
+        next.earlier = std::mem::take(&mut entries.earlier);
+        next.earlier.extend_from_slice(&entries.here);
     }
 
     /// The last host layout recorded on `self` for `subresource` of `copy`,
@@ -11826,8 +11889,7 @@ impl HostList {
         subresource: u32,
     ) -> Option<Option<u32>> {
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let own = entries
-            .iter()
+        let own = entries.earlier.iter().chain(&entries.here)
             .filter(|(held, ..)| std::sync::Arc::ptr_eq(held, copy))
             .map(|(_, sub, stated)| (*sub, *stated));
         crate::barriers::resolve_covering_layout(copy.shape(), own, subresource)
@@ -11845,13 +11907,14 @@ impl HostList {
         self.recorded_layout(copy, subresource).unwrap_or_else(|| copy.layout_of(subresource))
     }
 
-    /// The list is submitted, in the title's order: its textures are in
-    /// the layouts its barriers leave them in
-    /// (`crate::resource::HostTexture::stated`).
-    fn layouts_submitted(&self) {
-        for (copy, sub, layout) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+    /// Apply this part's barriers once in submission order. A split END
+    /// gives blocked uploads a chance to run before the next part.
+    fn layouts_submitted(&self) -> bool {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        for (copy, sub, layout) in &entries.here {
             copy.stated(*sub, *layout);
         }
+        entries.ends_split
     }
 
     /// A texture of the layer's own (`crate::resource::HostTexture::rest`)
@@ -12208,7 +12271,7 @@ impl HostList {
             }
         }
         self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
-            && self.entries.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            && self.entries.lock().unwrap_or_else(|e| e.into_inner()).here.is_empty()
             && self.away.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
             && self.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
             && self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).is_empty()

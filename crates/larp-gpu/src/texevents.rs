@@ -68,8 +68,8 @@
 //! its window-B address. Every such upload goes into the host copies of
 //! the textures the title fills at the address (the title's own object and
 //! the textures placed views of its memory show), ahead of the next
-//! submission's lists (`Host::object_send`,
-//! [`take_objects`]); from it a host copy is fed ([`serves`]). Until its
+//! submission's lists or just after a blocking split ends ([`take_objects`]).
+//! From it a host copy is fed ([`serves`]). Until its
 //! first event a host copy holds zeros.
 //!
 //! A texture whose contents are the host's (a target or unordered access
@@ -3719,15 +3719,46 @@ fn fed_check(resource: crate::object::This) {
     add(CHECK_US, began.elapsed().as_micros() as u64);
 }
 
-/// The uploads into title texture objects' host copies that wait (`Host::
-/// object_send`, ahead of the submission's lists: their copy takes each
-/// texture from the layouts the lists submitted so far left it in and
-/// back).
-pub(crate) fn take_objects() -> Vec<ObjectUpload> {
-    // The submission lock keeps layouts fixed through object_send. A
-    // bracket omits pending subresources, but these uploads copy the whole
-    // texture. Keep all its events (and their buffers) in order until END.
-    with_queue(|q| q.objects.extract_if(.., |u| u.host.whole_available()).collect())
+/// Take uploads in event order under the submission lock. A whole-texture
+/// copy must wait for every split to end. Only retry the blocked prefix
+/// returned by the previous drain, so events queued while preparing this
+/// submission still belong to the next one.
+pub(crate) fn take_objects(blocked: Option<usize>) -> (Vec<ObjectUpload>, usize) {
+    with_queue(|q| take_ready(&mut q.objects, blocked, |u| u.host.whole_available()))
+}
+
+fn take_ready<T>(queue: &mut Vec<T>, blocked: Option<usize>, ready: impl Fn(&T) -> bool) -> (Vec<T>, usize) {
+    let count = blocked.unwrap_or(queue.len());
+    let uploads: Vec<_> = queue.extract_if(..count, |u| ready(u)).collect();
+    let remaining = count - uploads.len();
+    (uploads, remaining)
+}
+
+#[test]
+fn split_uploads_drain_before_the_next_begin_without_taking_later_events() {
+    // A and B have pending splits. New events can arrive during preparation.
+    let mut queue = vec!['A', 'C', 'B', 'a'];
+    let (ahead, blocked) = take_ready(&mut queue, None, |&u| u == 'C');
+    assert_eq!(ahead, ['C']);
+    queue.push('D');
+    let (after_end, blocked) = take_ready(&mut queue, Some(blocked), |&u| u != 'B');
+    assert_eq!(after_end, ['A', 'a']);
+    assert_eq!(blocked, 1);
+    let (after_other_end, blocked) = take_ready(&mut queue, Some(blocked), |_| true);
+    assert_eq!(after_other_end, ['B']);
+    assert_eq!(blocked, 0);
+    assert_eq!(queue, ['D']);
+
+    // Repeated END -> use -> BEGIN, always split at submission start.
+    for _ in 0..64 {
+        let (ahead, blocked) = take_ready(&mut queue, None, |_| false);
+        assert!(ahead.is_empty());
+        queue.push('D');
+        let (after_end, blocked) = take_ready(&mut queue, Some(blocked), |_| true);
+        assert_eq!(after_end, ['D']);
+        assert_eq!(blocked, 0);
+        assert_eq!(queue, ['D']);
+    }
 }
 
 /// An upload a drain records.

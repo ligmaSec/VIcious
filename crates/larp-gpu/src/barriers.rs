@@ -1620,9 +1620,9 @@ fn record_inner(list7: &ID3D12GraphicsCommandList7, direct_pfp: bool, globals: &
 /// [`Read::widen`]) and its texture entries as texture barriers (nothing
 /// when no entry is left), with the copies of depth textures' twins ahead
 /// of and behind it ([`Read::twins`]). The list is told what the entries
-/// say of each texture (`HostList::stated_batch`). Whether an entry orders
-/// execute-indirect after it.
-pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bool {
+/// say of each texture (`HostList::stated_batch`). Returns whether an entry
+/// orders execute-indirect and whether a host texture split ends here.
+pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> (bool, bool) {
     thread_local! {
         static READ: std::cell::RefCell<Read> = Default::default();
     }
@@ -1672,11 +1672,12 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
             list.twin_in(&read.copies[*at], twin, *sub);
         }
+        let ends_split = read.constrained && read.textures.iter().any(|t| t.sync[0] == SYNC_SPLIT);
         // (The list holds the textures from here: `HostList::stated_batch`.)
         read.textures.clear();
         read.copies.clear();
         read.twins.clear();
-        read.orders_indirect
+        (read.orders_indirect, ends_split)
     })
 }
 

@@ -118,7 +118,7 @@ struct List {
     host: Option<crate::host::HostList>,
     state: std::sync::Mutex<crate::draw::State>,
     /// The parts of the recording before `host`, in order, each closed: the
-    /// list is cut at its waits for memory values ([`cut`]).
+    /// list is cut at waits, signalling writes and texture split ENDs.
     earlier: Vec<Part>,
     /// The waits recorded before the first work of `host`: the queue stands
     /// at them before it runs `host`.
@@ -516,10 +516,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
         write(WRITE_NO_LIST);
         return;
     };
-    // The title's queries open here go on in the next part.
-    let open = crate::query::hand_over(current);
     current.end_at_write();
-    current.close();
     static ENDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if ENDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
         tracing::debug!(
@@ -528,19 +525,36 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
             "command lists: a host list ends at a bottom-of-pipe write a queue may wait for"
         );
     }
-    if let Some(done) = list.host.replace(fresh) {
-        let waits = std::mem::take(&mut list.gate);
-        list.earlier.push(Part { waits, host: done });
-    }
-    // What the title set so far, on the new host list.
-    if let Some(host) = list.host.as_ref() {
-        list.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replay(host);
-        crate::query::take_over(host, open);
-    }
+    continue_recording(list, fresh);
     write(WRITE_ENDED);
+}
+
+/// An upload can arrive after recording, even when the next command in
+/// this title list consumes the texture or starts another split. Leave a
+/// host list boundary at END where submission can insert the copy.
+fn end_at_split(this: This) {
+    // SAFETY: called after recording a barrier on our list, exclusively
+    // owned by its recording thread until submission.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let Some(current) = list.host.as_mut() else { return };
+    let Some(mut fresh) = fresh_list() else {
+        crate::host::fail(format_args!("no host list for the part after a texture split END"));
+    };
+    current.end_at_split(&mut fresh);
+    continue_recording(list, fresh);
+}
+
+/// Close the current part and resume its queries and draw state without
+/// introducing a queue wait.
+fn continue_recording(list: &mut List, fresh: crate::host::HostList) {
+    let current = list.host.as_mut().unwrap();
+    let open = crate::query::hand_over(current);
+    current.close();
+    let done = std::mem::replace(current, fresh);
+    let waits = std::mem::take(&mut list.gate);
+    list.earlier.push(Part { waits, host: done });
+    list.state.lock().unwrap_or_else(|e| e.into_inner()).replay(current);
+    crate::query::take_over(current, open);
 }
 
 /// Whether title list `list` recorded a wait for a memory value: then a
@@ -917,6 +931,7 @@ fn host_barrier(
     list: &crate::host::HostList,
     b: &Barrier,
     kept: &mut Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+    ends_split: &mut bool,
 ) -> Option<Barrier> {
     use windows::core::Interface;
     // A title texture's host texture is named by enhanced barriers alone
@@ -939,6 +954,7 @@ fn host_barrier(
             // Only END records a host transition. Mark BEGIN on the list
             // so injected reads cannot borrow a layout during the split.
             const BEGIN_ONLY: u32 = 1;
+            const END_ONLY: u32 = 2;
             if b.flags & BEGIN_ONLY != 0 {
                 if let Some(copy) = crate::resource::host_copy(b.first)
                     && copy.rest().is_none()
@@ -948,7 +964,8 @@ fn host_barrier(
                 }
                 return None;
             }
-            if crate::resource::host_side(b.first).is_some() {
+            if let Some((copy, _)) = crate::resource::host_side(b.first) {
+                *ends_split |= b.flags & END_ONLY != 0 && copy.rest().is_none();
                 let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
                 crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
             }
@@ -1009,9 +1026,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         let mut kept = Vec::new();
+        let mut ends_split = false;
         let mut host: Vec<Barrier> = barriers
             .iter()
-            .filter_map(|b| host_barrier(list, b, &mut kept))
+            .filter_map(|b| host_barrier(list, b, &mut kept, &mut ends_split))
             .collect();
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
@@ -1039,6 +1057,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             unsafe { crate::barriers::resource_barrier_host(list, host) };
         }
         drop(kept);
+        if ends_split {
+            end_at_split(this);
+        }
     }
     0
 }
@@ -2598,10 +2619,13 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     if count > 0
         && let Some(list) = host_list(this)
     {
-        let _orders = crate::barriers::title_groups(list, count, groups);
+        let (_orders, ends_split) = crate::barriers::title_groups(list, count, groups);
         #[cfg(feature = "diagnostics")]
         if _orders {
             crate::barriers::title_ordered_indirect(list);
+        }
+        if ends_split {
+            end_at_split(this);
         }
     }
 }
