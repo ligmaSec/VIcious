@@ -2684,12 +2684,9 @@ fn take_early_skips() -> [u64; 2] {
 
 /// Sends queued fed-heap uploads early when the submission lock is free.
 /// Only async-sync can order an early send behind live title submissions.
-pub(crate) fn heap_early() {
-    if heap_on_graphics() {
-        return;
-    }
+pub(crate) fn heap_early(minimum: u64) {
     if let Some(host) = host_if_initialized() {
-        host.try_feed_early(crate::heapfeed::take_for_send);
+        host.try_feed_early(|number| crate::heapfeed::take_for_send(number, minimum));
     }
 }
 
@@ -5092,15 +5089,22 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
     }
 }
 
-/// Of the line's things in order (a flight: its host queue and the value
-/// signalled on that queue's fence behind it; a write or a signal behind a
-/// flight: `None`): how many, from the front, can be landed when the card
-/// has reached `completed` on each queue's fence: everything ahead of the
-/// first flight it has not run. A later flight never lands before an
-/// earlier one, whichever queue each ran on, and what follows a flight (its
-/// bottom-of-pipe writes, signals) never before the flight.
-fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
-    line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
+/// Land everything before the first unfinished flight, including writes
+/// and signals behind finished flights. If the front flight is still in
+/// progress, return the queue and fence value to wait for.
+fn landable(line: &[Late], completed: [u64; 2]) -> Result<usize, (usize, u64)> {
+    for (i, item) in line.iter().enumerate() {
+        if let Late::Run(flight) = item
+            && flight.fence > completed[flight.queue]
+        {
+            return if i == 0 {
+                Err((flight.queue, flight.fence))
+            } else {
+                Ok(i)
+            };
+        }
+    }
+    Ok(line.len())
 }
 
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
@@ -7092,21 +7096,12 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<(usize, u64)>> = line
-                    .line
-                    .iter()
-                    .map(|l| match l {
-                        Late::Run(flight) => Some((flight.queue, flight.fence)),
-                        _ => None,
-                    })
-                    .collect();
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let n = landable(&fences, completed);
-                if n == 0 {
-                    // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
-                }
+                let n = match landable(&line.line, completed) {
+                    Ok(n) => n,
+                    Err(wait) => break Err(wait),
+                };
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
                 line.in_hand = items
@@ -8978,6 +8973,7 @@ impl Host {
                     if !barriers.is_empty() {
                         crate::barriers::resource_barrier(list, &barriers);
                     }
+                    let mut hash_bound = false;
                     for (shadow, ranges) in &dirty {
                         let Some((_, before, size)) = shadow.card_sides() else {
                             continue;
@@ -8991,8 +8987,11 @@ impl Host {
                         // hashed again, all of them the first time; the
                         // compare after the lists hashes the declared
                         // pieces and flags those whose hash is another.
-                        list.SetComputeRootSignature(&work.root);
-                        list.SetPipelineState(&work.pso);
+                        if !hash_bound {
+                            list.SetComputeRootSignature(&work.root);
+                            list.SetPipelineState(&work.pso);
+                            hash_bound = true;
+                        }
                         list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
@@ -10693,8 +10692,9 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
-        // Where each run's lists start in `lists`.
-        let mut firsts = Vec::with_capacity(runs.len());
+        // Only synchronous timing needs the start of each run in `lists`.
+        #[cfg(feature = "diagnostics")]
+        let mut firsts = (!late && !runs.is_empty() && timing()).then(|| Vec::with_capacity(runs.len()));
         // Reuse the submitting thread's `Batch` capacity across submissions.
         thread_local! {
             static BATCH_POOL: std::cell::RefCell<Batch> = std::cell::RefCell::new(Batch::default());
@@ -10822,7 +10822,10 @@ impl Host {
             let idle = !own && skip_idle_lists() && list.idle() && !crate::pix::capturing() && !timed_lists();
             list.run_deferred(&mut batch);
             crate::submitzones::to(crate::submitzones::Place::Preludes);
-            firsts.push(lists.len());
+            #[cfg(feature = "diagnostics")]
+            if let Some(firsts) = &mut firsts {
+                firsts.push(lists.len());
+            }
             let repeat = list.repeat();
             if repeat.again
                 && repeat.syncs
@@ -11016,29 +11019,20 @@ impl Host {
             };
             let back = declared_writes(runs);
             let closed = closed_ranges(runs);
-            let backs: Vec<(usize, usize)> = runs
-                .iter()
-                .flat_map(|l| {
-                    l.deferred()
-                        .backs
-                        .iter()
-                        .filter(|&&(_, _, [row, rows, _])| row > 0 && rows > 0)
-                        .map(|&(_, at, [row, rows, pitch])| {
-                            let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
-                            (at, at.saturating_add(span))
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect();
-            // Each write counts from the signal behind its list's group.
-            let writes = runs
-                .iter()
-                .zip(&groups_of)
-                .flat_map(|(l, &group)| {
-                    let mark = marks.get(group).copied().unwrap_or(fence);
-                    l.deferred().writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)).collect::<Vec<_>>()
-                })
-                .collect();
+            let mut backs = Vec::new();
+            let mut writes = Vec::new();
+            for (list, &group) in runs.iter().zip(&groups_of) {
+                let deferred = list.deferred();
+                for &(_, at, [row, rows, pitch]) in &deferred.backs {
+                    if row > 0 && rows > 0 {
+                        let span = (rows - 1).saturating_mul(pitch).saturating_add(row);
+                        backs.push((at, at.saturating_add(span)));
+                    }
+                }
+                // Each write counts from the signal behind its list's group.
+                let mark = marks.get(group).copied().unwrap_or(fence);
+                writes.extend(deferred.writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)));
+            }
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
@@ -11060,12 +11054,12 @@ impl Host {
             return Some((submitted, sent));
         }
         // Diagnostics: each list on its own, timed (`LARP_GPU_TIMING`). Keep a
-        // single empty group when `firsts` is empty so `behind_copies` still
+        // single empty group when there are no runs so `behind_copies` still
         // signals and waits on the graphics fence before publishing `FINISHED`.
         #[cfg(feature = "diagnostics")]
-        let timed_groups = timing() && !firsts.is_empty();
+        let timed_groups = firsts.is_some();
         #[cfg(feature = "diagnostics")]
-        let groups: Vec<(usize, &[Option<ID3D12CommandList>])> = if timed_groups {
+        let groups: Vec<(usize, &[Option<ID3D12CommandList>])> = if let Some(firsts) = firsts {
             firsts
                 .iter()
                 .zip(firsts.iter().skip(1).chain([&lists.len()]))
@@ -11184,7 +11178,6 @@ impl Host {
             }
             let _ = (i, started);
         }
-        let _ = &firsts;
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::Release);
         let gpu = prepared.elapsed();

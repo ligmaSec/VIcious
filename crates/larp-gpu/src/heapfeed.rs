@@ -282,21 +282,59 @@ static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
 
-/// Queued bytes from which an announcement sends them to an upload queue at
-/// once, ahead of the next submission (`crate::host::heap_early`), adapted
+/// Default threshold for sending queued bytes ahead of the next
+/// submission (`crate::host::heap_early`), adapted
 /// from `larpcity/larp` (`#6200`, GPL-3.0-or-later). Sent as they arrive, the
 /// upload queue moves fed-heap uploads while the title is still recording.
 pub(crate) const EARLY_BYTES: u64 = 512 << 10;
 
-/// Whether the queued copies have reached [`EARLY_BYTES`].
-fn early_due(queued: u64) -> bool {
-    queued >= EARLY_BYTES
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Early {
+    Default,
+    Off,
+    Bytes(u64),
 }
 
-fn try_early(bytes: u64, send: impl FnOnce()) {
-    if early_due(bytes) {
-        send();
+impl Early {
+    fn parse(value: Option<&str>) -> Self {
+        let value = value.unwrap_or_default().trim().to_ascii_lowercase();
+        if matches!(value.as_str(), "off" | "0" | "none") {
+            return Self::Off;
+        }
+        let (digits, scale) =
+            if let Some(n) = value.strip_suffix("mb").or_else(|| value.strip_suffix('m')) {
+                (n, 1 << 20)
+            } else if let Some(n) = value.strip_suffix("kb").or_else(|| value.strip_suffix('k')) {
+                (n, 1 << 10)
+            } else {
+                (value.as_str(), 1)
+            };
+        digits
+            .parse::<u64>()
+            .ok()
+            .and_then(|n| n.checked_mul(scale))
+            .filter(|&n| n > 0)
+            .map_or(Self::Default, Self::Bytes)
     }
+
+    fn try_send(self, queued: u64, send: impl FnOnce(u64)) {
+        match self {
+            // Preserve the original snapshot decision unless a minimum was requested.
+            Self::Default if queued >= EARLY_BYTES => send(0),
+            Self::Bytes(minimum) if queued >= minimum => send(minimum),
+            _ => {}
+        }
+    }
+}
+
+fn early() -> Early {
+    static POLICY: OnceLock<Early> = OnceLock::new();
+    *POLICY.get_or_init(|| {
+        if crate::host::heap_on_graphics() {
+            return Early::Off;
+        }
+        Early::parse(std::env::var("LARP_HEAP_EARLY").ok().as_deref())
+    })
 }
 
 /// Since the last frame line: per [`Event`], copies queued and their bytes;
@@ -439,9 +477,14 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         RANGE[1].store(end as u64, Ordering::Release);
         drop(feed);
         drop(made);
+        let early = match early() {
+            Early::Default => format!("{EARLY_BYTES} bytes (default)"),
+            Early::Off => "disabled".to_owned(),
+            Early::Bytes(bytes) => format!("{bytes} bytes"),
+        };
         tracing::info!(
             "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
-             title's announcements through the {}. Nothing compared or fetched back, no guards",
+             title's announcements through the {}. Early sends (LARP_HEAP_EARLY): {early}. Nothing compared or fetched back, no guards",
             crate::host::host_if_initialized().expect("fed heap requires a host").heap_upload_mode()
         );
         return true;
@@ -577,7 +620,7 @@ pub fn written(address: usize, len: usize, event: Event) {
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else {
-            try_early(queued_bytes, crate::host::heap_early);
+            early().try_send(queued_bytes, crate::host::heap_early);
             return;
         };
         match want.make() {
@@ -1646,11 +1689,15 @@ pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
 }
 
-/// Drains every copy queued so far for submission `number`, marking staging
-/// arena pieces as taken by `number` and resetting the queued byte total.
-pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+/// Drain every queued copy for submission `number`. Normal submissions
+/// pass zero to take even the smallest remainder.
+pub(crate) fn take_for_send(number: u64, minimum: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     let (queued, buffer) = {
         let mut feed = feed();
+        // Another thread may have drained the batch since the announcement.
+        if feed.queued_bytes < minimum {
+            return None;
+        }
         let queued = std::mem::take(&mut feed.queued);
         feed.queued_bytes = 0;
         QUEUED.store(false, Ordering::Release);
@@ -1672,7 +1719,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// Drain ahead of submission `number` on the selected queue. In every mode
 /// the submission runs behind the uploads and owns their staging pieces.
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let Some((queued, buffer)) = take_for_send(number) else { return };
+    let Some((queued, buffer)) = take_for_send(number, 0) else { return };
     if host.async_heap_send(number, &queued, &buffer) {
         // The dedicated queue retains standalone buffers by its own fence.
         return;
@@ -1704,18 +1751,50 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
 
 #[cfg(test)]
 mod early_tests {
-    use super::{EARLY_BYTES, early_due, try_early};
+    use super::{EARLY_BYTES, Early};
+
+    #[test]
+    fn early_thresholds() {
+        assert_eq!(Early::parse(None), Early::Default);
+        for value in ["off", "0", "none", " OFF "] {
+            assert_eq!(Early::parse(Some(value)), Early::Off);
+        }
+        for (value, bytes) in [
+            ("4m", 4 << 20),
+            ("8m", 8 << 20),
+            (" 2MB ", 2 << 20),
+            ("512k", 512 << 10),
+            ("64kb", 64 << 10),
+            ("12345", 12345),
+        ] {
+            assert_eq!(Early::parse(Some(value)), Early::Bytes(bytes));
+        }
+        for value in [
+            "",
+            "-1",
+            "m",
+            "1.5m",
+            "4gb",
+            "invalid",
+            "18446744073709551615m",
+        ] {
+            assert_eq!(Early::parse(Some(value)), Early::Default);
+        }
+    }
 
     #[test]
     fn queued_copies_go_early_from_the_threshold_on_and_not_before() {
-        assert!(!early_due(0));
-        assert!(!early_due(EARLY_BYTES - 1));
-        assert!(early_due(EARLY_BYTES));
-        assert!(EARLY_BYTES >= 64 << 10 && EARLY_BYTES <= 4 << 20);
-        let mut sent = 0u32;
-        try_early(EARLY_BYTES - 1, || sent += 1);
-        assert_eq!(sent, 0);
-        try_early(EARLY_BYTES, || sent += 1);
-        assert_eq!(sent, 1);
+        assert_eq!(EARLY_BYTES, 512 << 10);
+        Early::Off.try_send(u64::MAX, |_| panic!("disabled"));
+        for (policy, threshold, minimum) in [
+            (Early::Default, EARLY_BYTES, 0),
+            (Early::Bytes(4 << 20), 4 << 20, 4 << 20),
+        ] {
+            let mut sent = None;
+            policy.try_send(threshold - 1, |n| sent = Some(n));
+            assert_eq!(sent, None);
+            policy.try_send(threshold, |n| sent = Some(n));
+            assert_eq!(sent, Some(minimum));
+        }
     }
 }

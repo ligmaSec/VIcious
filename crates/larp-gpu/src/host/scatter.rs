@@ -170,15 +170,20 @@ impl UploadQueue {
         }
     }
 
-    /// Only the upload fence governs standalone resources and list reuse.
-    /// Never acquire the submission lock or release COM objects under state.
-    fn reap(&self) {
-        const MAX_FREE: usize = 8;
+    fn completed(&self) -> u64 {
         // SAFETY: query only, with the upload fence alive.
         let done = unsafe { self.fence.GetCompletedValue() };
         if done == u64::MAX {
             fail(format_args!("device removed during fed heap upload"));
         }
+        done
+    }
+
+    /// Only the upload fence governs standalone resources and list reuse.
+    /// Never acquire the submission lock or release COM objects under state.
+    fn reap(&self) {
+        const MAX_FREE: usize = 32;
+        let done = self.completed();
         let mut held = Vec::new();
         let mut excess = Vec::new();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -323,15 +328,18 @@ impl Host {
             return;
         };
         let mut state = upload.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.sent > state.waited[queue] {
+        if state.sent <= state.waited[queue] {
+            return;
+        }
+        if upload.completed() < state.sent {
             // SAFETY: the upload signal is already on its queue.
             if let Err(e) = unsafe { self.queues[queue].Wait(&upload.fence, state.sent) } {
                 fail(format_args!(
                     "a host queue could not wait for fed heap uploads ({e})"
                 ));
             }
-            state.waited[queue] = state.sent;
         }
+        state.waited[queue] = state.sent;
     }
 
     pub(crate) fn graphics_heap_send(&self, number: u64, queued: &[Queued], heap: &ID3D12Resource) {
