@@ -141,6 +141,10 @@ struct File {
     /// validation) and was set.
     digest_set: bool,
     bindings: Vec<Binding>,
+    /// `LARP_PACKED` inter-stage signature rows (`ISG1` for pixel, `OSG1` for
+    /// vertex/mesh) declared by the replacement container, sorted for parity
+    /// comparison against the translated shader.
+    packed_sig: Vec<PackedSig>,
     /// The structure views its `.views` file declares (none without one).
     views: Vec<View>,
     /// Its `.views` file has a `heap` line: it picks structures from the view heap.
@@ -489,6 +493,80 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
     Ok(f)
 }
 
+/// One `LARP_PACKED` signature row (`ISG1`/`OSG1`) used to verify that a
+/// graphics replacement agrees with the translated stage on `LARP_PACKED_HALVES`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct PackedSig {
+    stream: u32,
+    index: u32,
+    system_value: u32,
+    comp_type: u32,
+    register: u32,
+    mask: u8,
+    min_precision: u32,
+}
+
+fn interstage_sig_part(stage: &str) -> Option<FourCC> {
+    match stage {
+        "pixel" => Some(FourCC::ISG1),
+        "vertex" | "mesh" => Some(FourCC::OSG1),
+        _ => None,
+    }
+}
+
+/// Extracts every `LARP_PACKED` row from `part_id` (`ISG1`/`OSG1`), sorted for
+/// order-independent comparison.
+fn packed_signature(c: &Container, part_id: FourCC) -> Result<Vec<PackedSig>, String> {
+    let Some(part) = c.part(part_id) else {
+        return Ok(Vec::new());
+    };
+    let data = part.data;
+    let word = |at: usize| {
+        data.get(at..at + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
+            .ok_or_else(|| format!("a {part_id} part cut short"))
+    };
+    let count = word(0)? as usize;
+    let base = word(4)? as usize;
+    let table_bytes = count
+        .checked_mul(32)
+        .and_then(|n| base.checked_add(n))
+        .ok_or_else(|| format!("a {part_id} part row table overflows"))?;
+    if table_bytes > data.len() {
+        return Err(format!("a {part_id} part cut short"));
+    }
+    let mut out = Vec::new();
+    for i in 0..count {
+        let at = base + i * 32;
+        let name_off = word(at + 4)? as usize;
+        let tail = data
+            .get(name_off..)
+            .ok_or_else(|| format!("a {part_id} semantic name out of bounds"))?;
+        let nul = tail
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or_else(|| format!("a {part_id} semantic name without a NUL terminator"))?;
+        if tail[..nul].eq_ignore_ascii_case(b"LARP_PACKED") {
+            out.push(PackedSig {
+                stream: word(at)?,
+                index: word(at + 8)?,
+                system_value: word(at + 12)?,
+                comp_type: word(at + 16)?,
+                register: word(at + 20)?,
+                mask: data[at + 24] & 0x0f,
+                min_precision: word(at + 28)?,
+            });
+        }
+    }
+    out.sort_unstable();
+    Ok(out)
+}
+
+fn packed_signature_bytes(bytes: &[u8], part_id: FourCC) -> Result<Vec<PackedSig>, String> {
+    let c = Container::parse(bytes).map_err(|e| format!("container does not parse ({e})"))?;
+    packed_signature(&c, part_id)
+}
+
 /// A file of the folder: its key (hash, stage) and contents, or why it is
 /// refused.
 fn load(path: &Path) -> Result<((String, &'static str), File), String> {
@@ -512,6 +590,10 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         return Err("it has a root signature of its own (RTS0); the host's is made from the translation".to_owned());
     }
     let bindings = bindings(&c)?;
+    let packed_sig = match interstage_sig_part(stage) {
+        Some(part_id) => packed_signature(&c, part_id)?,
+        None => Vec::new(),
+    };
     let digest = larp_shader::emit::container_digest(&bytes);
     let digest_set = bytes[4..20] != digest;
     if digest_set {
@@ -522,6 +604,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         bytes,
         digest_set,
         bindings,
+        packed_sig,
         views: Vec::new(),
         heap: false,
         interface: None,
@@ -725,6 +808,45 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
              (LARP_WAVE_PARTS); the translation is used"
         );
         return None;
+    }
+    // Under `LARP_PACKED_HALVES` (default on hosts with `SV_Barycentrics`),
+    // translated vertex/mesh and pixel stages exchange packed 16-bit pairs via
+    // `LARP_PACKED<row>` semantics. A replacement whose inter-stage signature
+    // disagrees with the translation's `LARP_PACKED` rows cannot link with the
+    // partner stage and would fail host `CreatePipelineState` (`E_INVALIDARG`),
+    // dropping draws; refuse it cleanly so the translation stays in place.
+    if let Some(part_id) = interstage_sig_part(stage)
+        && !host.dxil.is_empty()
+    {
+        match packed_signature_bytes(&host.dxil, part_id) {
+            Ok(translated) if translated != file.packed_sig => {
+                REFUSED.fetch_add(1, Relaxed);
+                tracing::warn!(
+                    hash,
+                    stage,
+                    part = %part_id,
+                    file = %file.path.display(),
+                    translated = ?translated,
+                    replacement = ?file.packed_sig,
+                    "shader replacement refused: its {part_id} LARP_PACKED elements do not match the translation's \
+                     (LARP_PACKED_HALVES); the translation is used"
+                );
+                return None;
+            }
+            Err(why) => {
+                REFUSED.fetch_add(1, Relaxed);
+                tracing::warn!(
+                    hash,
+                    stage,
+                    part = %part_id,
+                    file = %file.path.display(),
+                    "shader replacement refused: cannot verify translated {part_id} against LARP_PACKED ({why}); \
+                     the translation is used"
+                );
+                return None;
+            }
+            Ok(_) => {}
+        }
     }
     let mut with = match with_views(host, &file.views) {
         Ok(with) => with,
@@ -977,4 +1099,113 @@ pub(crate) fn report() {
          from the layout), files refused (when the folder was read or at the program's first use), files for \
          programs that do not translate"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FourCC, PackedSig, interstage_sig_part, packed_signature_bytes};
+
+    fn make_dxbc(parts: &[(FourCC, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"DXBC");
+        out.extend_from_slice(&[0u8; 16]); // digest
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        let size_pos = out.len();
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(parts.len() as u32).to_le_bytes());
+        let offsets_pos = out.len();
+        out.resize(offsets_pos + 4 * parts.len(), 0);
+        for (i, (fourcc, data)) in parts.iter().enumerate() {
+            let off = out.len() as u32;
+            out[offsets_pos + 4 * i..offsets_pos + 4 * i + 4].copy_from_slice(&off.to_le_bytes());
+            out.extend_from_slice(&fourcc.0);
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(data);
+        }
+        let total = out.len() as u32;
+        out[size_pos..size_pos + 4].copy_from_slice(&total.to_le_bytes());
+        out
+    }
+
+    fn make_sig_part(rows: &[(&str, u32, u32, u32, u32, u8)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+        let mut names = Vec::new();
+        let names_base = 8 + 32 * rows.len();
+        for &(name, index, sysval, comp, reg, mask) in rows {
+            let name_off = (names_base + names.len()) as u32;
+            names.extend_from_slice(name.as_bytes());
+            names.push(0);
+            for w in [0u32, name_off, index, sysval, comp, reg] {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            out.extend_from_slice(&[mask, mask, 0, 0]);
+            out.extend_from_slice(&0u32.to_le_bytes());
+        }
+        out.extend_from_slice(&names);
+        out
+    }
+
+    #[test]
+    fn interstage_part_maps_graphics_stages_only() {
+        assert_eq!(interstage_sig_part("pixel"), Some(FourCC::ISG1));
+        assert_eq!(interstage_sig_part("vertex"), Some(FourCC::OSG1));
+        assert_eq!(interstage_sig_part("mesh"), Some(FourCC::OSG1));
+        assert_eq!(interstage_sig_part("compute"), None);
+    }
+
+    #[test]
+    fn packed_signature_extracts_sorted_case_insensitive_rows() {
+        let unpacked = make_dxbc(&[(
+            FourCC::ISG1,
+            &make_sig_part(&[("SV_Position", 0, 1, 3, 0, 0x0f), ("TEXCOORD", 0, 0, 3, 1, 0x03)]),
+        )]);
+        assert!(packed_signature_bytes(&unpacked, FourCC::ISG1).unwrap().is_empty());
+
+        let packed_a = make_dxbc(&[(
+            FourCC::ISG1,
+            &make_sig_part(&[
+                ("SV_Position", 0, 1, 3, 0, 0x0f),
+                ("LARP_PACKED", 3, 0, 1, 3, 0x0f),
+                ("LARP_PACKED", 1, 0, 1, 1, 0x0f),
+            ]),
+        )]);
+        let packed_b = make_dxbc(&[(
+            FourCC::ISG1,
+            &make_sig_part(&[
+                ("larp_packed", 1, 0, 1, 1, 0x0f),
+                ("SV_Position", 0, 1, 3, 0, 0x0f),
+                ("LARP_PACKED", 3, 0, 1, 3, 0x0f),
+            ]),
+        )]);
+        let rows_a = packed_signature_bytes(&packed_a, FourCC::ISG1).unwrap();
+        let rows_b = packed_signature_bytes(&packed_b, FourCC::ISG1).unwrap();
+        assert_eq!(rows_a, rows_b);
+        assert_eq!(
+            rows_a,
+            vec![
+                PackedSig { stream: 0, index: 1, system_value: 0, comp_type: 1, register: 1, mask: 0x0f, min_precision: 0 },
+                PackedSig { stream: 0, index: 3, system_value: 0, comp_type: 1, register: 3, mask: 0x0f, min_precision: 0 },
+            ]
+        );
+        // Unpacked replacement vs packed translation must disagree.
+        assert_ne!(rows_a, packed_signature_bytes(&unpacked, FourCC::ISG1).unwrap());
+    }
+
+    #[test]
+    fn packed_signature_rejects_truncated_and_unterminated_parts() {
+        let trunc = make_dxbc(&[(FourCC::ISG1, &[1, 0, 0, 0, 8, 0, 0, 0])]);
+        assert!(packed_signature_bytes(&trunc, FourCC::ISG1).is_err());
+
+        let mut unterminated = make_sig_part(&[("LARP_PACKED", 1, 0, 1, 1, 0x0f)]);
+        unterminated.pop(); // strip trailing NUL
+        let bad = make_dxbc(&[(FourCC::ISG1, &unterminated)]);
+        assert!(packed_signature_bytes(&bad, FourCC::ISG1).is_err());
+
+        // Missing part yields empty list (e.g., shader without inputs).
+        let no_sig = make_dxbc(&[]);
+        assert!(packed_signature_bytes(&no_sig, FourCC::ISG1).unwrap().is_empty());
+    }
 }
