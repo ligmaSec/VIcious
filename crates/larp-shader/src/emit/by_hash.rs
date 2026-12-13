@@ -753,6 +753,12 @@ mod tests {
         assert_eq!(rule_of(h), Some(Rule::WaveWide), "{h:#018x}");
         assert!(stripped_gone_of(h), "{h:#018x}");
     }
+
+    #[test]
+    fn screen_space_shadow_tracer_runs_wave_wide_made() {
+        let h = 0xeb9a_057a_81d1_8c42;
+        assert_eq!(rule_of(h), Some(Rule::WaveWideMade), "{h:#018x}");
+    }
 }
 
 #[cfg(test)]

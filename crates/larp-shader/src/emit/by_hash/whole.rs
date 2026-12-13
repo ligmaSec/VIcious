@@ -238,4 +238,9 @@
     // sites, 0 scalar escapes, 0 cyclic meetings, and 1 unified return while keeping its
     // STRIPPED_GONE entry intact as fallback.
     (0xbfad_8c67_43ac_5977, Rule::WaveWide),
+    // Screen-space shadow tracer (`eb9a057a81d18c42`, issue 8ea2ab0). Its Wave32 fallback computes
+    // two cross-lane tile statistics independently per half-tile instead of across the full
+    // console Wave64. Running `Rule::WaveWideMade` keeps both host waves exchanging across the
+    // full 64 lanes and passed offline DXIL validation without altering any other program.
+    (0xeb9a_057a_81d1_8c42, Rule::WaveWideMade),
 ]
