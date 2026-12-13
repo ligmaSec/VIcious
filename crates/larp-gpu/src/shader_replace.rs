@@ -804,13 +804,14 @@ pub(crate) fn set_wave32_support(supported: bool) {
     WAVE32.store(supported, Relaxed);
 }
 
-fn portable_heap_active(view_heap_limit: u32, heap_view_slot: u32) -> bool {
-    view_heap_limit == 999_999 && heap_view_slot == 606_783
+fn portable_heap_active(view_heap_limit: u32, view_title_limit: u32, heap_view_slot: u32) -> bool {
+    view_heap_limit == 999_999 && view_title_limit == 606_782 && heap_view_slot == 606_783
 }
 
 fn host_incompatibility(hash: &str, stage: &str) -> Option<&'static str> {
-    use larp_shader::emit::{heap_view_slot, view_heap_limit};
-    incompatible_reason(hash, stage, portable_heap_active(view_heap_limit(), heap_view_slot()), WAVE32.load(Relaxed))
+    use larp_shader::emit::{heap_view_slot, view_heap_limit, view_title_limit};
+    let portable = portable_heap_active(view_heap_limit(), view_title_limit(), heap_view_slot());
+    incompatible_reason(hash, stage, portable, WAVE32.load(Relaxed))
 }
 
 /// These files bake in the portable heap slots. Some also require a fixed wave size.
@@ -821,6 +822,7 @@ fn incompatible_reason(hash: &str, stage: &str, portable_heap: bool, wave32: boo
     }
     let needs = match (hash, stage) {
         ("b1317a69b11072be", "compute") => Needs::Heap,
+        ("2d0cace65bc05bb2", "pixel") => Needs::Heap,
         ("456f02b52910aabc", "pixel") => Needs::Heap,
         ("eae3498e6553afa8", "compute") => Needs::Wave32,
         ("2dc364df5d3278b8" | "940c2635dc1312f4" | "34fb51b8a0312e82", "compute") => Needs::Wave32,
@@ -1269,8 +1271,8 @@ mod tests {
         assert_eq!(incompatible_reason("b1317a69b11072be", "compute", true, false), None);
         assert!(incompatible_reason("eae3498e6553afa8", "compute", true, false).is_some());
         assert_eq!(incompatible_reason("002e93a6cc2aa355", "compute", false, false), None);
-        assert!(portable_heap_active(999_999, 606_783));
-        assert!(!portable_heap_active(2_097_151, 1_703_935));
+        assert!(portable_heap_active(999_999, 606_782, 606_783));
+        assert!(!portable_heap_active(2_097_151, 606_782, 1_703_935));
     }
 
     #[test]
@@ -1300,9 +1302,24 @@ mod tests {
         assert_eq!(incompatible_reason("456f02b52910aabc", "compute", false, false), None);
         assert_eq!(incompatible_reason("002e93a6cc2aa355", "pixel", false, false), None);
 
-        assert!(portable_heap_active(999_999, 606_783));
-        assert!(!portable_heap_active(2_097_151, 606_783));
-        assert!(!portable_heap_active(999_999, 1_703_935));
-        assert!(!portable_heap_active(2_097_151, 1_703_935));
+        assert!(portable_heap_active(999_999, 606_782, 606_783));
+        assert!(!portable_heap_active(2_097_151, 606_782, 606_783));
+        assert!(!portable_heap_active(999_999, 606_782, 1_703_935));
+        assert!(!portable_heap_active(2_097_151, 606_782, 1_703_935));
+    }
+
+    #[test]
+    fn hair_vbuffer_pixel_replacement_gates_on_portable_heap() {
+        assert_eq!(incompatible_reason("2d0cace65bc05bb2", "pixel", true, false), None);
+        assert!(incompatible_reason("2d0cace65bc05bb2", "pixel", false, true).is_some());
+        assert_eq!(incompatible_reason("2d0cace65bc05bb2", "compute", false, false), None);
+        assert_eq!(incompatible_reason("002e93a6cc2aa355", "pixel", false, false), None);
+
+        assert!(portable_heap_active(999_999, 606_782, 606_783));
+        // Independent single-constant mismatches must all fail.
+        assert!(!portable_heap_active(2_097_151, 606_782, 606_783));
+        assert!(!portable_heap_active(999_999, 1_703_934, 606_783));
+        assert!(!portable_heap_active(999_999, 606_782, 1_703_935));
+        assert!(!portable_heap_active(2_097_151, 1_703_934, 1_703_935));
     }
 }
