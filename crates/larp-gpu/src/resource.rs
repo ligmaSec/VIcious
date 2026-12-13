@@ -1197,6 +1197,10 @@ impl Layouts {
         }
     }
 
+    fn whole_available(&self) -> bool {
+        !self.pending.contains(&true)
+    }
+
     fn ranges(&self) -> Vec<([u32; 6], u32)> {
         let count = self.each.len().max(self.pending.len());
         if count == 0 {
@@ -1219,7 +1223,7 @@ impl Layouts {
                 *pending = begin;
             }
         }
-        if !begin && !self.pending.contains(&true) {
+        if !begin && self.whole_available() {
             self.pending.clear();
         }
     }
@@ -1231,16 +1235,19 @@ fn split_end_only_releases_covered_subresources() {
     let shape = [2, 2, 1];
     layouts.split(shape, crate::barriers::WHOLE, true);
     assert!(layouts.ranges().is_empty());
+    assert!(!layouts.whole_available());
     assert_eq!(layouts.available(0), None);
     layouts.split(shape, [0, 1, 0, 2, 0, 1], false);
     assert_eq!(layouts.available(0), Some(0));
     assert_eq!(layouts.available(1), None);
+    assert!(!layouts.whole_available());
     assert_eq!(layouts.pending, [false, true, false, true]);
     assert_eq!(layouts.ranges(), [([0; 6], 0), ([2, 0, 0, 0, 0, 0], 0)]);
     layouts.each = vec![1, 2, 3, 4];
     assert_eq!(layouts.ranges(), [([0; 6], 1), ([2, 0, 0, 0, 0, 0], 3)]);
     layouts.split(shape, crate::barriers::WHOLE, false);
     assert!(layouts.pending.is_empty());
+    assert!(layouts.whole_available());
     assert_eq!(layouts.ranges().len(), 4);
 }
 
@@ -2006,6 +2013,11 @@ impl HostTexture {
     /// between split halves are omitted and must not be accessed.
     pub(crate) fn layouts(&self) -> Vec<([u32; 6], u32)> {
         self.layouts.lock().unwrap_or_else(|e| e.into_inner()).ranges()
+    }
+
+    /// Whether a whole-texture upload can bracket every mip, slice and plane.
+    pub(crate) fn whole_available(&self) -> bool {
+        self.layouts.lock().unwrap_or_else(|e| e.into_inner()).whole_available()
     }
 
     /// The layout of subresource `subresource` (by its index) after the

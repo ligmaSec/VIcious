@@ -3724,7 +3724,10 @@ fn fed_check(resource: crate::object::This) {
 /// texture from the layouts the lists submitted so far left it in and
 /// back).
 pub(crate) fn take_objects() -> Vec<ObjectUpload> {
-    with_queue(|q| std::mem::take(&mut q.objects))
+    // The submission lock keeps layouts fixed through object_send. A
+    // bracket omits pending subresources, but these uploads copy the whole
+    // texture. Keep all its events (and their buffers) in order until END.
+    with_queue(|q| q.objects.extract_if(.., |u| u.host.whole_available()).collect())
 }
 
 /// An upload a drain records.

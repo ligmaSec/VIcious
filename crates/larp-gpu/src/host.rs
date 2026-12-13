@@ -7,7 +7,7 @@
 //! overlap there.
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
@@ -2418,11 +2418,51 @@ fn claim_or_wait() {
     }
 }
 
-/// Ends the run on a host GPU failure, including DRED matched to LINE
-/// when no submission supplied its own lists.
+/// Ends the run on a host GPU failure, matching DRED to the active
+/// synchronous submission or the flights in LINE.
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     claim_or_wait();
-    fail_claimed(what, DredSource::Line)
+    fail_claimed(what, if dred_on() { DredSource::active() } else { DredSource::Skip })
+}
+
+/// Only the command list's identity and its recording are needed to
+/// match breadcrumbs. The stall thread never borrows a submitting thread's
+/// HostList or dereferences the command list address.
+struct DredRun {
+    list: usize,
+    pipelines: Arc<Mutex<std::collections::BTreeSet<String>>>,
+    notes: Arc<Mutex<Vec<Note>>>,
+}
+
+impl HostList {
+    fn dred_run(&self) -> DredRun {
+        DredRun {
+            list: self.list.as_raw() as usize,
+            pipelines: self.pipelines.clone(),
+            notes: self.notes.clone(),
+        }
+    }
+}
+
+/// One synchronous submission at a time under Host::submitted. Publish
+/// all groups before sending any of them and clear before lists can be
+/// recycled. The watcher need not acquire the submission lock or LINE.
+static SYNC_RUNS: Mutex<Vec<DredRun>> = Mutex::new(Vec::new());
+
+struct SyncRuns;
+
+impl SyncRuns {
+    fn publish(runs: &[&HostList]) -> Self {
+        let mut active = SYNC_RUNS.lock().unwrap_or_else(|e| e.into_inner());
+        active.extend(runs.iter().map(|r| r.dred_run()));
+        Self
+    }
+}
+
+impl Drop for SyncRuns {
+    fn drop(&mut self) {
+        SYNC_RUNS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
 }
 
 /// Flights sent ahead were settled before the synchronous submission.
@@ -2430,17 +2470,26 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
 /// can signal an earlier group's fence and only surface in the next group.
 fn fail_sync(runs: &[&HostList], what: std::fmt::Arguments) -> ! {
     claim_or_wait();
-    fail_claimed(what, DredSource::Synchronous(runs))
+    fail_claimed(what, DredSource::Synchronous(runs.iter().map(|r| r.dred_run()).collect()))
 }
 
-enum DredSource<'a> {
+enum DredSource {
     Line,
-    Synchronous(&'a [&'a HostList]),
-    AlreadyIncluded,
+    Synchronous(Vec<DredRun>),
+    Skip,
+}
+
+impl DredSource {
+    /// Called only by the winning reporter. Take the recording and
+    /// release the lock before querying DRED or logging any flights.
+    fn active() -> Self {
+        let runs = std::mem::take(&mut *SYNC_RUNS.lock().unwrap_or_else(|e| e.into_inner()));
+        if runs.is_empty() { Self::Line } else { Self::Synchronous(runs) }
+    }
 }
 
 /// [`fail`], by the thread that claimed the report ([`claim_failure`]).
-fn fail_claimed(what: std::fmt::Arguments, dred: DredSource<'_>) -> ! {
+fn fail_claimed(what: std::fmt::Arguments, dred: DredSource) -> ! {
     let mut text = what.to_string();
     let mut removed = false;
     if let Some(host) = host_if_initialized() {
@@ -2454,11 +2503,11 @@ fn fail_claimed(what: std::fmt::Arguments, dred: DredSource<'_>) -> ! {
                         let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
                         tracing::error!("the submission at the removal, list {n} of {}: pipelines {pipelines:?}", runs.len());
                     }
-                    text.push_str(&host.removal_data(runs));
-                    text.push_str(&last_notes(runs));
+                    text.push_str(&host.removal_data(&runs));
+                    text.push_str(&last_notes(&runs));
                 }
-                DredSource::Line if dred_on() => text.push_str(&host.removal_data_in_line()),
-                DredSource::Line | DredSource::AlreadyIncluded => {}
+                DredSource::Line => text.push_str(&host.removal_data_in_line()),
+                DredSource::Skip => {}
             }
             log_removal_context();
         }
@@ -2529,12 +2578,9 @@ pub(crate) fn end_if_removed(stalled: std::time::Duration) {
     if !claim_failure() {
         return;
     }
-    // The device-removed data names the commands of the lists still in
-    // the line; the line is let go before `fail_claimed`, which says its flights.
-    let data = host.removal_data_in_line();
     fail_claimed(
-        format_args!("host GPU device removed while no frame began for {:.1} s{data}", stalled.as_secs_f64()),
-        DredSource::AlreadyIncluded,
+        format_args!("host GPU device removed while no frame began for {:.1} s", stalled.as_secs_f64()),
+        DredSource::active(),
     );
 }
 
@@ -3072,7 +3118,7 @@ pub(crate) struct HostList {
     /// list's is `None` once given back: it holds nothing to run then.
     leases: Mutex<[Option<crate::allocators::Lease>; 3]>,
     /// The pipelines the list binds, for reports of slow submissions.
-    pipelines: Mutex<std::collections::BTreeSet<String>>,
+    pipelines: Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
@@ -3125,7 +3171,7 @@ pub(crate) struct HostList {
     /// The texts of the markers `note_op` and `note_program` set, in order
     /// (for device-removed data without marker texts), with the host GPU
     /// range a copy reads.
-    notes: Mutex<Vec<Note>>,
+    notes: Arc<Mutex<Vec<Note>>>,
     /// With `LARP_GPU_TIMING`: a GPU timestamp before each noted command
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
@@ -7691,7 +7737,7 @@ impl Host {
                 prelude,
                 behind: OnceLock::new(),
                 leases: Mutex::new([lease, None, None]),
-                pipelines: Mutex::default(),
+                pipelines: Arc::default(),
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
@@ -7706,7 +7752,7 @@ impl Host {
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
-                notes: Mutex::default(),
+                notes: Arc::default(),
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
                 #[cfg(feature = "diagnostics")]
@@ -9618,14 +9664,14 @@ impl Host {
                     // first unfinished flight names it, [`wait_card`].)
                     claim_or_wait();
                     say_flights(&flights, "landing at the removal", 3, true);
-                    let runs: Vec<&HostList> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
+                    let runs: Vec<_> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host().dred_run())).collect();
                     fail_claimed(format_args!(
                         "host GPU device removed after {} submissions sent ahead of {} lists{}{}",
                         flights.len(),
                         runs.len(),
                         self.removal_data(&runs),
                         last_notes(&runs)
-                    ), DredSource::AlreadyIncluded);
+                    ), DredSource::Skip);
                 }
                 let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
                 self.relay_card_back(&plans, fetch);
@@ -10247,7 +10293,8 @@ impl Host {
             self.submit(&runs, true, false, queue, after)
         };
         let Some((submitted, sent)) = sent else {
-            // (Not reached: a submission sent ahead always comes back.)
+            // A photo retry became due while waiting for the submission lock.
+            // These lists have already run synchronously.
             crate::list::recycle(lists, &order);
             return;
         };
@@ -10418,11 +10465,6 @@ impl Host {
         queue: usize,
         after: [u64; 2],
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
-        let queue = if late { queue } else { crate::queues::GRAPHICS };
-        // Diagnostics, with the fed heap's check: the lists' host queue,
-        // for its lines (`crate::heapfeed::Reads::check`).
-        #[cfg(feature = "diagnostics")]
-        let _fed = crate::heapfeed::Submitting::to(queue);
         // The profiler's zones of the stages from here to the return.
         let _zones = crate::submitzones::submission();
         #[cfg(feature = "diagnostics")]
@@ -10436,6 +10478,12 @@ impl Host {
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
+        // Another submitter may have deferred a photo since the queue's
+        // check. Only title lists drain those retries in copyback::behind.
+        let late = late && (own || !crate::copyback::buffers::photo_retry_pending());
+        let queue = if late { queue } else { crate::queues::GRAPHICS };
+        #[cfg(feature = "diagnostics")]
+        let _fed = crate::heapfeed::Submitting::to(queue);
         crate::submitzones::to(crate::submitzones::Place::Plan);
         let was_working = working(true);
         submitting(1, runs.len());
@@ -10962,6 +11010,7 @@ impl Host {
         };
         #[cfg(not(feature = "diagnostics"))]
         let groups = [(0, &lists[..])];
+        let active = SyncRuns::publish(runs);
         crate::submitzones::to(crate::submitzones::Place::Sync);
         submitting(2, runs.len());
         crate::vmcalls::set(crate::vmcalls::Phase::Card);
@@ -11096,6 +11145,7 @@ impl Host {
         if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
             fail_sync(runs, format_args!("host GPU device removed after a submission of {} lists", runs.len()));
         }
+        drop(active);
         submitting(3, runs.len());
         crate::vmcalls::set(crate::vmcalls::Phase::Back);
         // What shaders wrote goes back before the bottom-of-pipe writes,
@@ -11168,9 +11218,9 @@ impl Host {
             Err(std::sync::TryLockError::WouldBlock) => None,
         };
         let flights = line.as_deref().map(flights_of).unwrap_or_default();
-        let runs: Vec<&HostList> = flights
+        let runs: Vec<_> = flights
             .iter()
-            .flat_map(|f| f.order.iter().filter_map(|&i| f.lists.get(i).map(crate::list::Detached::host)))
+            .flat_map(|f| f.order.iter().filter_map(|&i| f.lists.get(i).map(|l| l.host().dred_run())))
             .collect();
         self.removal_data(&runs)
     }
@@ -11181,7 +11231,7 @@ impl Host {
     /// at and what the draws and dispatches in flight there run (the whole
     /// command in a diagnostics build, the program in one without; or, in
     /// lists that never started, the pipelines they bind).
-    fn removal_data(&self, runs: &[&HostList]) -> String {
+    fn removal_data(&self, runs: &[DredRun]) -> String {
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             // vkd3d-proton has only the settings, as stubs: no data.
             return if dred_on() { "; no device-removed data from this D3D12".to_owned() } else { String::new() };
@@ -11235,8 +11285,8 @@ impl Host {
             let mut node = crumbs.pHeadAutoBreadcrumbNode;
             while let Some(p) = node.as_ref() {
                 let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
-                let ours = p.pCommandList.as_ref().map(|l| l.as_raw());
-                let index = runs.iter().position(|r| Some(r.list.as_raw()) == ours);
+                let ours = p.pCommandList.as_ref().map(|l| l.as_raw() as usize);
+                let index = runs.iter().position(|r| Some(r.list) == ours);
                 progress.push(format!("{done}/{} {index:?}", p.BreadcrumbCount));
                 node = p.pNext;
             }
@@ -11251,8 +11301,8 @@ impl Host {
                         "; a list stopped at command {done} of {} (op {})",
                         p.BreadcrumbCount, history[done as usize].0
                     ));
-                    let list = p.pCommandList.as_ref().map(|l| l.as_raw());
-                    let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
+                    let list = p.pCommandList.as_ref().map(|l| l.as_raw() as usize);
+                    let run = runs.iter().find(|r| Some(r.list) == list);
                     // The k-th marker command is the k-th note.
                     let markers: Vec<(u32, String)> = run.map_or_else(Vec::new, |r| {
                         let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
@@ -11669,7 +11719,7 @@ impl HostList {
         if written || phone_photo {
             // A write of the photo target is said by its address while the
             // resource is live: the submission that carries it is found by
-            // that address later (`crate::copyback::photo_written`).
+            // that address later (`crate::copyback::photo_needs_sync`).
             if photo {
                 crate::copyback::buffers::note_photo_write(resource as usize);
             }
@@ -16152,7 +16202,7 @@ impl Host {
 /// For adapters without device-removed data (the software one): the last
 /// commands each list of the failed submission noted (with
 /// `LARP_D3D12_DRED`).
-fn last_notes(runs: &[&HostList]) -> String {
+fn last_notes(runs: &[DredRun]) -> String {
     let mut text = String::new();
     for (i, r) in runs.iter().enumerate() {
         let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());

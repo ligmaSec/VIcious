@@ -84,21 +84,18 @@ pub(crate) fn render_target_wanted(resource: crate::object::This) -> bool {
         && crate::resource::linear_render_target_kind(resource) == Some(PHOTO)
 }
 
-/// Whether `runs` wrote the phone camera's photo target. Such a submission
-/// is run and waited for (`crate::queue`), not sent ahead: the title's CPU
-/// reads the target's memory as soon as its submission returns, so the copy
-/// into it must have landed by then.
+/// Wait for a photo write or a deferred copy, including a split END with
+/// no new write. The title's CPU reads the target's memory as soon as the
+/// submission returns, so the copy must have landed by then.
 ///
 /// The lists name what they wrote by address, and the title may have
 /// released a resource since it recorded the write: the addresses are
 /// looked up among the photo targets whose writes were noted with the
 /// resource live ([`buffers::note_photo_write`]), never read.
-pub(crate) fn photo_written(runs: &[&HostList]) -> bool {
-    let photos = buffers::phone_photos();
-    !photos.is_empty()
-        && runs
-            .iter()
-            .any(|run| run.wrote().into_iter().any(|(resource, _)| photos.contains(&resource)))
+pub(crate) fn photo_needs_sync(runs: &[&HostList]) -> bool {
+    let (photos, retry) = buffers::phone_photos();
+    retry || (!photos.is_empty()
+        && runs.iter().any(|run| run.wrote().into_iter().any(|(resource, _)| photos.contains(&resource))))
 }
 
 /// A copy into a texture's readback buffer recorded behind a submission,

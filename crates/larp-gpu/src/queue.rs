@@ -252,15 +252,13 @@ fn submit_cut(this: This, lists: &[This]) {
             first < lists.len()
         )
     });
-    // A submission that drew the phone camera's photo is waited for: the
-    // title's CPU reads the photo target's memory as soon as the submission
-    // returns, and the copy into it lands when the flight does.
+    // The CPU can read the photo as soon as a write or retry returns.
     let photo = first > 0 && {
         let runs: Vec<_> = lists[..first]
             .iter()
             .flat_map(|&l| crate::list::host_lists_of(l))
             .collect();
-        crate::copyback::photo_written(&runs)
+        crate::copyback::photo_needs_sync(&runs)
     };
     if first > 0 && crate::host::late() && !photo {
         // Sent to the card and not waited for: their host sides are taken
@@ -424,7 +422,7 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
                         }
                         let runs: Vec<&crate::host::HostList> =
                             order.iter().map(|&i| lists[i].host()).collect();
-                        let photo = crate::copyback::photo_written(&runs);
+                        let photo = crate::copyback::photo_needs_sync(&runs);
                         if crate::host::late()
                             && !photo
                             && let Some(host) = crate::host::host()

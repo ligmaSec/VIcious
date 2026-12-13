@@ -431,10 +431,22 @@ pub(crate) fn note_photo_write(resource: usize) {
     kept_mut().photos.insert(resource);
 }
 
-/// The phone-camera photo targets written ([`note_photo_write`]) and not
-/// released since, by address; none with the photo copy-back turned off.
-pub(super) fn phone_photos() -> Vec<usize> {
-    kept().photos.iter().copied().collect()
+impl Kepts {
+    fn photo_retry_pending(&self) -> bool {
+        self.first.iter().any(|(k, _)| k.land.is_some())
+    }
+}
+
+/// A deferred photo will be retried by the next title submission, even
+/// when its lists only close a split barrier.
+pub(crate) fn photo_retry_pending() -> bool {
+    kept().photo_retry_pending()
+}
+
+/// Live photo targets by address, and whether a previous copy is owed.
+pub(super) fn phone_photos() -> (Vec<usize>, bool) {
+    let kepts = kept();
+    (kepts.photos.iter().copied().collect(), kepts.photo_retry_pending())
 }
 
 /// Called from `HostList::uses()` while `this` is live: if `this` is the
