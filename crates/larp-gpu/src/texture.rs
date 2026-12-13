@@ -395,12 +395,25 @@ pub(crate) fn title_written(texture: &ID3D12Resource) -> bool {
 
 /// One subresource to detile into upload memory: the title's level and
 /// array slice, and where its rows go (the footprint's offset is from
-/// `data`) with their count.
+/// `data`) with their count and unpadded row size (`GetCopyableFootprints`).
 pub(crate) struct Part {
     pub(crate) mip: u32,
     pub(crate) slice: u32,
     pub(crate) footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     pub(crate) rows: u32,
+    pub(crate) row_bytes: u64,
+}
+
+/// Exact byte span of a D3D12 copyable subresource footprint:
+/// `(rows * depth - 1) * pitch + row_bytes` (matching `GetCopyableFootprints`,
+/// which omits pitch padding after the final row). Returns `None` on overflow
+/// or invalid zero/oversized dimensions.
+pub(crate) fn part_bytes(pitch: usize, rows: usize, depth: usize, row_bytes: usize) -> Option<usize> {
+    let total_rows = rows.checked_mul(depth)?;
+    if total_rows == 0 || row_bytes == 0 || row_bytes > pitch {
+        return None;
+    }
+    (total_rows - 1).checked_mul(pitch)?.checked_add(row_bytes)
 }
 
 /// Detiles the subresources `parts` of a texture laid out as `layout` from
@@ -412,10 +425,31 @@ pub(crate) fn detile_into(layout: &larp_formats::texture::Layout, tiled: &[u8], 
     for p in parts {
         let f = p.footprint.Footprint;
         let pitch = f.RowPitch as usize;
-        let len = pitch * p.rows as usize * f.Depth as usize;
-        // SAFETY: the caller's upload memory holds every part's footprint.
+        let Some(row_bytes) = usize::try_from(p.row_bytes).ok() else {
+            once!(mip = p.mip, slice = p.slice, row_bytes = p.row_bytes, "texture of a title event had invalid row size");
+            return false;
+        };
+        let Some(len) = part_bytes(pitch, p.rows as usize, f.Depth as usize, row_bytes) else {
+            once!(
+                mip = p.mip,
+                slice = p.slice,
+                pitch,
+                rows = p.rows,
+                depth = f.Depth,
+                row_bytes,
+                "texture of a title event had invalid footprint"
+            );
+            return false;
+        };
+        let Some(depth_pitch) = pitch.checked_mul(p.rows as usize) else {
+            once!(mip = p.mip, slice = p.slice, pitch, rows = p.rows, "texture of a title event had overflowing depth pitch");
+            return false;
+        };
+        // SAFETY: the caller's upload memory holds every part's `GetCopyableFootprints`
+        // span (`(rows * depth - 1) * pitch + row_bytes`), without trailing padding past
+        // the final row.
         let linear = unsafe { std::slice::from_raw_parts_mut(data.add(p.footprint.Offset as usize), len) };
-        if let Err(e) = layout.detile(tiled, p.mip, p.slice, linear, pitch, pitch * p.rows as usize) {
+        if let Err(e) = layout.detile(tiled, p.mip, p.slice, linear, pitch, depth_pitch) {
             once!(?e, mip = p.mip, slice = p.slice, desc = ?layout.desc, "texture of a title event not detiled");
             return false;
         }
@@ -549,4 +583,62 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         block += n;
     }
     there
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Part, detile_into, part_bytes};
+    use larp_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    use windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT;
+
+    #[test]
+    fn part_bytes_omits_final_row_pitch_padding() {
+        // 4x4 BC7: 16 B row in a 256 B RowPitch, 1 row, depth 1 -> 16 B (not 256 B).
+        assert_eq!(part_bytes(256, 1, 1, 16), Some(16));
+        // 4092x4096 BC7: 1023 blocks/row (16,368 B) in 16,384 B RowPitch, 1024 rows -> 16,777,200 B.
+        assert_eq!(part_bytes(16_384, 1024, 1, 16_368), Some(16_777_200));
+        // 3D texture: 4 rows/slice, depth 3, 512 B pitch, 320 B row -> 11*512 + 320 = 5,952 B.
+        assert_eq!(part_bytes(512, 4, 3, 320), Some(5_952));
+        // Invalid zero/oversized/overflowing dimensions fail cleanly.
+        assert_eq!(part_bytes(256, 0, 1, 16), None);
+        assert_eq!(part_bytes(256, 1, 0, 16), None);
+        assert_eq!(part_bytes(256, 1, 1, 0), None);
+        assert_eq!(part_bytes(256, 1, 1, 257), None);
+        assert_eq!(part_bytes(usize::MAX, 2, 1, 16), None);
+    }
+
+    #[test]
+    fn detile_into_succeeds_with_exact_unpadded_final_row_buffer() {
+        let desc = Desc {
+            dimension: Dimension::Tex2d,
+            width: 12,
+            height: 8,
+            depth: 1,
+            mips: 1,
+            element_bytes: 16,
+            block: 4,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        };
+        let layout = Layout::new(&desc).expect("linear BC7 layout");
+        let pitch = 256u32;
+        let rows = 2u32; // 8 / 4
+        let row_bytes = 48u64; // 3 blocks * 16 B
+        let exact = part_bytes(pitch as usize, rows as usize, 1, row_bytes as usize).unwrap();
+        assert_eq!(exact, 256 + 48);
+
+        // Source tiled data (linear layout rows) and exact-sized destination buffer
+        // with NO trailing pitch padding past the final row.
+        let tiled: Vec<u8> = (0..layout.size as usize).map(|i| (i as u8).wrapping_mul(7)).collect();
+        let mut upload = vec![0u8; exact];
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        footprint.Offset = 0;
+        footprint.Footprint.RowPitch = pitch;
+        footprint.Footprint.Depth = 1;
+        let part = Part { mip: 0, slice: 0, footprint, rows, row_bytes };
+        assert!(detile_into(&layout, &tiled, upload.as_mut_ptr(), &[part]));
+        let src_row_pitch = layout.mips[0].pitch as usize * desc.element_bytes as usize;
+        assert_eq!(&upload[0..48], &tiled[0..48]);
+        assert_eq!(&upload[256..256 + 48], &tiled[src_row_pitch..src_row_pitch + 48]);
+    }
 }

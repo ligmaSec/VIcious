@@ -1403,7 +1403,13 @@ fn detile(
             parts.iter().filter(|p| p.1 == slice).collect();
         let detile_parts: Vec<crate::texture::Part> = these
             .iter()
-            .map(|&&(mip, _, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
+            .map(|&&(mip, _, _, footprint, rows, row_bytes)| crate::texture::Part {
+                mip: mip - shift,
+                slice: in_layout,
+                footprint,
+                rows,
+                row_bytes,
+            })
             .collect();
         if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
