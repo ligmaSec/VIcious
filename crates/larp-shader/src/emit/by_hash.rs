@@ -11,7 +11,8 @@
 //!   consulted from [`crate::native::NativeProgram::patched_code`], which every translation
 //!   path builds its IR from). What follows – IR, structurisation, lowering – then treats the
 //!   program like any other. The key is the length and FNV-1a of the code, the only bytes
-//!   that path holds.
+//!   that path holds. Code replaced to keep more in LDS than the title's build of the program
+//!   allocates gets its LDS by the same key ([`LDS_BYTES`]).
 //! - Lowering rules ([`Rules`], [`TABLE`]): what the lowering does differently for the
 //!   program ([`rules`], entered in `emit` for every form tried). The key is the first 8
 //!   bytes of the BLAKE3 hash of the container's `DXIL` part (the console code and its stage
@@ -111,6 +112,22 @@ pub fn code_key(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
     })
+}
+
+/// Shared memory required by replacement code on every host, keyed by the same
+/// (length, FNV-1a) as [`CODE`]. The last field is the allocation in bytes.
+const LDS_BYTES: &[(usize, u64, u32)] = include!("by_hash/lds_bytes.rs");
+
+fn lds_rule(len: usize, fnv: u64) -> Option<u32> {
+    LDS_BYTES.iter().find(|e| e.0 == len && e.1 == fnv).map(|e| e.2)
+}
+
+/// Only hash candidates. This runs once per lowering attempt, on the original code.
+pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
+    if !LDS_BYTES.iter().any(|e| e.0 == code.len()) {
+        return cs.lds_bytes();
+    }
+    lds_rule(code.len(), code_key(code)).unwrap_or_else(|| cs.lds_bytes())
 }
 
 /// What is overridden for one program. The default overrides nothing.
@@ -524,25 +541,18 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let h = hash(&c);
     let mut f = Feed(blake3::Hasher::new());
     let mut any = false;
-    // [`CODE`], by the code of the program `translate` builds from
+    // [`CODE`] and [`LDS_BYTES`], by the code of the program `translate` builds from
     // (`NativeProgram::patched_code`), on this host: with the 32-lane hosts' rules too where
     // `translate` may fall back to the forms for 32 lanes ([`super::wave32_fallback`])
     let program = super::translated_program(&c).ok();
-    let code: Vec<&Code> = match &program {
-        Some(p) if super::wave32_fallback(p) => super::with_forced_wave32(|| code_rules(&p.code).collect()),
-        Some(p) => code_rules(&p.code).collect(),
-        None => Vec::new(),
-    };
-    for rule in code {
-        let Code { len, fnv, from, to, words, every_host } = rule;
-        f.u64(1);
-        f.usize(*len);
-        f.u64(*fnv);
-        f.usize(*from);
-        f.usize(*to);
-        f.list(words, |f, &w| f.u32(w));
-        f.bool(*every_host);
-        any = true;
+    if let Some(p) = &program {
+        let fnv = code_key(&p.code);
+        let stabilize = *REFLECTION_STABILITY.get_or_init(|| false);
+        any |= if super::wave32_fallback(p) {
+            super::with_forced_wave32(|| feed_code(&mut f, &p.code, fnv, stabilize))
+        } else {
+            feed_code(&mut f, &p.code, fnv, stabilize)
+        };
     }
     // [`TABLE`], by the code's key
     let r = rules(&c);
@@ -575,7 +585,14 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         f.u64(8);
         any = true;
     }
-    // the lowering lists
+    any |= feed_lowering(&mut f, h);
+    // (tag 7)
+    any |= super::sites::feed(h, &mut f);
+    if any { *f.0.finalize().as_bytes() } else { NO_RULES }
+}
+
+fn feed_lowering(f: &mut Feed, h: u64) -> bool {
+    let mut any = false;
     let l = lowering_of(h);
     if l != Lowering::default() {
         let Lowering {
@@ -622,9 +639,30 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         f.u64(11);
         any = true;
     }
-    // (tag 7)
-    any |= super::sites::feed(h, &mut f);
-    if any { *f.0.finalize().as_bytes() } else { NO_RULES }
+    any
+}
+
+/// Digest the [`CODE`] and [`LDS_BYTES`] entries matching `(code, fnv)` into `f`.
+fn feed_code(f: &mut Feed, code: &[u8], fnv: u64, stabilize: bool) -> bool {
+    let mut any = false;
+    for rule in code_rules_for(code, fnv, stabilize) {
+        let Code { len, fnv, from, to, words, every_host } = rule;
+        f.u64(1);
+        f.usize(*len);
+        f.u64(*fnv);
+        f.usize(*from);
+        f.usize(*to);
+        f.list(words, |f, &w| f.u32(w));
+        f.bool(*every_host);
+        any = true;
+    }
+    // [`LDS_BYTES`], by the same code
+    if let Some(bytes) = lds_rule(code.len(), fnv) {
+        f.u64(13);
+        f.u32(bytes);
+        any = true;
+    }
+    any
 }
 
 /// The encoding [`rules_for`] digests: every number as 8 bytes little-endian, a list with its
@@ -679,6 +717,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lowering_digest_separates_buffer_wave_parts_and_rounded_points() {
+        for (h, words) in [
+            (0, &[][..]),
+            (0x9991e29feaa26e3e, &[4, 0, 0, 0, 0, 0, 0, 0, 0, 10, 4, 480]),
+            (0x52a86f2c41d1882b, &[4, 0, 0, 0, 0, 0, 0, 0, 0, 12]),
+            (0x191ecaed66eea3b1, &[6]),
+            (0x922e1d0ee1e19a85, &[6, 11]),
+            (0xab5455fc6abb804f, &[6, 11]),
+            (0xd7db57731ada919b, &[6, 11]),
+        ] {
+            let mut actual = Feed(blake3::Hasher::new());
+            assert_eq!(feed_lowering(&mut actual, h), !words.is_empty());
+            let mut expected = Feed(blake3::Hasher::new());
+            for &word in words {
+                expected.u64(word);
+            }
+            assert_eq!(actual.0.finalize(), expected.0.finalize(), "{h:#018x}");
+        }
+    }
+
+    #[test]
     fn reflection_weights_require_the_whole_opaque_resolve_and_opt_in() {
         let key = 0x425f_4f8e_ab8c_7578;
         let offsets = [0x894, 0x964, 0xa34, 0xb04, 0xbd4];
@@ -686,18 +745,34 @@ mod tests {
         for at in offsets {
             code[at..at + 4].copy_from_slice(&0x4500u32.to_le_bytes());
         }
-        assert_eq!(code_rules_for(&code, key, false).count(), 0);
+        let base: Vec<_> = code_rules_for(&code, key, false).collect();
+        assert_eq!(base.len(), 10);
+        // None of the base Ultra GI cache rules overlap the five weight literals.
+        for r in &base {
+            for at in offsets {
+                assert!(r.to <= at || r.from >= at + 4, "overlap at {at:#x}");
+            }
+        }
         assert_eq!(code_rules_for(&code, key ^ 1, true).count(), 0);
         assert_eq!(code_rules_for(&code[..8511], key, true).count(), 0);
         let rules: Vec<_> = code_rules_for(&code, key, true).collect();
-        assert_eq!(rules.len(), offsets.len());
-        for (rule, at) in rules.iter().zip(offsets) {
+        assert_eq!(rules.len(), base.len() + offsets.len());
+        let weights = &rules[base.len()..];
+        for (rule, at) in weights.iter().zip(offsets) {
             assert!(rule.every_host);
             assert_eq!(rule.from..rule.to, at..at + 4);
             assert_eq!(rule.words, &[0x4000]);
         }
+        let digests = || [false, true].map(|stabilize| {
+            let mut f = Feed(blake3::Hasher::new());
+            assert!(feed_code(&mut f, &code, key, stabilize));
+            f.0.finalize()
+        });
+        let both = super::super::lower::with_lane_pairs(digests);
+        assert_ne!(both[0], both[1]);
+        assert_eq!(both, super::super::with_forced_wave32(digests));
         code[offsets[4]] ^= 1;
-        assert_eq!(code_rules_for(&code, key, true).count(), 0);
+        assert_eq!(code_rules_for(&code, key, true).count(), base.len());
     }
 
     /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
@@ -850,3 +925,6 @@ mod tiled_shadow_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod reflection_tests;

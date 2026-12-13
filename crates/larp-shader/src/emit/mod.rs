@@ -846,7 +846,7 @@ fn wave_parts(native: &NativeProgram, p: &ir::Program) -> Option<(NativeProgram,
     let words = native.layout.iter().map(|e| u32::from(e.user_data) + e.sgprs).max().unwrap_or(0);
     // (an allow-list of programs read for this: one that grows must also leave out GDS / GWS,
     // `ds_ordered_count` and wave ids read with `s_getreg`)
-    let shared = cs.lds_bytes() > 0 || p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_barrier");
+    let shared = by_hash::lds_bytes(&native.code, &cs) > 0 || p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_barrier");
     if !(native.wave64 && host_uses_wave32())
         || z != 1
         || x == 0
