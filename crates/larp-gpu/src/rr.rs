@@ -517,31 +517,33 @@ impl Brackets {
 const HIT_FORMATS: [u32; 2] = [41, 54];
 const SPECULAR_MV_FORMATS: [u32; 2] = [16, 34];
 
-/// None rejects the guide. Some(None) needs no transition. Even for a read
-/// layout, an unsubmitted sibling could change it or begin a split before
-/// this list runs. Require a completed, covering barrier on this list.
-fn guide_transition(recorded: Option<Option<u32>>) -> Option<Option<u32>> {
-    let layout = recorded??;
+/// None rejects the guide. Some(None) needs no transition.
+fn guide_transition(recorded: Option<Option<u32>>, submitted: impl FnOnce() -> Option<u32>) -> Option<Option<u32>> {
+    let layout = recorded.unwrap_or_else(submitted)?;
     if crate::barriers::holds(layout, crate::barriers::ACCESS_SHADER_RESOURCE) {
         Some(None)
     } else if crate::barriers::guide_can_transition(layout) {
-        Some(Some(layout))
+        // Only known graphics layouts established on this very list can
+        // supply LayoutBefore for the temporary transition and restore.
+        recorded
     } else {
         None // UNDEFINED, unrecognized or incompatible with a direct list.
     }
 }
 
 #[test]
-fn guide_requires_a_completed_layout_on_this_list() {
+fn guide_requires_a_completed_layout_before_use() {
     use crate::barriers::LAYOUT_UNDEFINED;
-    let read = crate::barriers::state_layout(0x40);
+    let read = || Some(crate::barriers::state_layout(0x40));
     let target = crate::barriers::state_layout(0x4);
-    assert_eq!(guide_transition(None), None);
-    assert_eq!(guide_transition(Some(None)), None);
-    assert_eq!(guide_transition(Some(Some(LAYOUT_UNDEFINED))), None);
-    assert_eq!(guide_transition(Some(Some(0xdead))), None);
-    assert_eq!(guide_transition(Some(Some(target))), Some(Some(target)));
-    assert_eq!(guide_transition(Some(Some(read))), Some(None));
+    assert_eq!(guide_transition(None, read), Some(None));
+    assert_eq!(guide_transition(None, || None), None);
+    assert_eq!(guide_transition(None, || Some(target)), None);
+    assert_eq!(guide_transition(Some(None), read), None);
+    assert_eq!(guide_transition(Some(Some(LAYOUT_UNDEFINED)), read), None);
+    assert_eq!(guide_transition(Some(Some(0xdead)), read), None);
+    assert_eq!(guide_transition(Some(Some(target)), read), Some(Some(target)));
+    assert_eq!(guide_transition(Some(read()), || None), Some(None));
 }
 
 fn prepared_texture(
@@ -580,8 +582,8 @@ fn prepared_texture(
         return Err(format!("{name}: unsupported format {}", desc.Format.0));
     }
     let transition = if host_copy.rest().is_none() {
-        guide_transition(list.recorded_layout(&host_copy, 0))
-            .ok_or_else(|| format!("{name}: no usable guide layout on this list"))?
+        guide_transition(list.recorded_layout(&host_copy, 0), || host_copy.layout_of(0))
+            .ok_or_else(|| format!("{name}: no usable guide layout"))?
     } else {
         None // Layer-owned textures are transitioned by HostList::uses.
     };
