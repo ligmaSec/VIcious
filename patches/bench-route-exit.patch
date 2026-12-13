@@ -1,0 +1,22 @@
+Apply after the feat/bench-route overlay. Only the worker that published
+the final reports and owns automatic exit takes this path. Calling CRT
+exit from this worker enters the loader's atexit thread teardown while
+the title, graphics driver and overlay still have live workers. Follow
+the title lifecycle's process exit path after controller cleanup instead.
+
+diff --git a/apps/larp/src/bench/report.rs b/apps/larp/src/bench/report.rs
+--- a/apps/larp/src/bench/report.rs
++++ b/apps/larp/src/bench/report.rs
+@@ -145,5 +145,12 @@
+         {
+             larp_loader::sony_pad::shutdown();
++            // Both reports are closed. Avoid running CRT detach handlers
++            // from a worker while the title and driver are still active.
++            use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
++            // SAFETY: this is our own process and the route requested exit.
++            unsafe { TerminateProcess(GetCurrentProcess(), code as u32) };
++            // A successful self-termination never returns. Preserve the
++            // benchmark status even if the system refuses termination.
+             std::process::exit(code);
+         }
+     }
