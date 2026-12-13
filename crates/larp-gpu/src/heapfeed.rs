@@ -9,7 +9,7 @@
 //! title-side hooks call [`written`] with each range the title announces:
 //! the bytes are taken from title memory into upload memory at once, on the
 //! caller's thread, and a copy of them into the card buffer is queued.
-//! Ahead of every host submission the copies queued so far go to the copy
+//! By default the copies queued ahead of each submission go to the copy
 //! queue (`crate::host`, `Host::copy_send`), and the submission's queue
 //! waits for them (`Host::behind_copies`). Nothing comes back from the card
 //! and nothing is compared: the card's own writes live in the card buffer
@@ -1668,24 +1668,26 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
     Some((queued, buffer))
 }
 
-/// Ahead of host submission `number`'s lists: every copy queued so far goes
-/// to the copy queue (`Host::copy_send`), in the order queued, the staging
-/// pieces taken by `number`. The submission's queue goes behind them where
-/// its lists are sent (`Host::behind_copies`).
+/// Drain ahead of submission `number` on the selected queue. Either way
+/// the submission runs behind the uploads and owns their staging pieces.
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
     let Some((queued, buffer)) = take_for_send(number) else { return };
-    let copies: Vec<CopyUp> = queued
-        .iter()
-        .map(|q| CopyUp {
-            class: CopyClass::Heap,
-            to: buffer.clone(),
-            from: q.buffer.clone(),
-            offset: q.offset,
-            at: q.at,
-            len: q.len,
-        })
-        .collect();
-    host.copy_send(number, &copies);
+    if crate::host::heap_on_graphics() {
+        host.graphics_heap_send(number, &queued, &buffer);
+    } else {
+        let copies: Vec<CopyUp> = queued
+            .iter()
+            .map(|q| CopyUp {
+                class: CopyClass::Heap,
+                to: buffer.clone(),
+                from: q.buffer.clone(),
+                offset: q.offset,
+                at: q.at,
+                len: q.len,
+            })
+            .collect();
+        host.copy_send(number, &copies);
+    }
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
     for q in queued {

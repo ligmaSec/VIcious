@@ -22,6 +22,9 @@ use windows::core::{Interface, PCWSTR, w};
 use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 
+mod scatter;
+pub(crate) use scatter::heap_on_graphics;
+
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
 pub(crate) fn pc_state(state: u32) -> u32 {
@@ -85,6 +88,7 @@ pub(crate) struct Host {
     /// The graphics queue's fence value signalled behind the layer's last
     /// sends ([`Host::sends_signal`]).
     sends_at: std::sync::atomic::AtomicU64,
+    heap_scatter: Option<scatter::Pipeline>,
     /// The copy queue: copies from upload memory into buffers in the
     /// card's memory, run beside the host queues ([`Host::copy_send`]); its
     /// fence, signalled behind each send.
@@ -2676,6 +2680,9 @@ fn take_early_skips() -> [u64; 2] {
 /// Sends queued fed-heap copies early on the copy queue when the submission
 /// lock is free and all prior host submissions have finished.
 pub(crate) fn heap_early() {
+    if heap_on_graphics() {
+        return;
+    }
     if let Some(host) = host_if_initialized() {
         host.try_feed_early(crate::heapfeed::take_for_send);
     }
@@ -2955,6 +2962,7 @@ fn create() -> windows::core::Result<Host> {
         });
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
+            heap_scatter: scatter::init(&device),
             device,
             queues: [queue, compute],
             fences: [fence, compute_fence],
@@ -10935,9 +10943,8 @@ impl Host {
         if crate::shadow::owned_sends_waiting() {
             self.small_send(this_submission);
         }
-        // The fed heap's copies (`crate::heapfeed`), whichever threads
-        // queued them: to the copy queue, and this submission's lists behind
-        // them where they are sent ([`Host::behind_copies`]).
+        // The fed heap's uploads precede these lists via behind_copies
+        // (copy queue) or sends_signal below (graphics queue).
         if crate::heapfeed::queued() {
             crate::heapfeed::send(self, this_submission);
         }
