@@ -282,10 +282,10 @@ static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
 
-/// Queued bytes from which an announcement sends them to the copy queue at
+/// Queued bytes from which an announcement sends them to an upload queue at
 /// once, ahead of the next submission (`crate::host::heap_early`), adapted
 /// from `larpcity/larp` (`#6200`, GPL-3.0-or-later). Sent as they arrive, the
-/// copy queue moves fed-heap uploads while the title is still recording.
+/// upload queue moves fed-heap uploads while the title is still recording.
 pub(crate) const EARLY_BYTES: u64 = 512 << 10;
 
 /// Whether the queued copies have reached [`EARLY_BYTES`].
@@ -441,7 +441,8 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         drop(made);
         tracing::info!(
             "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
-             title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
+             title's announcements through the {}. Nothing compared or fetched back, no guards",
+            crate::host::host_if_initialized().expect("fed heap requires a host").heap_upload_mode()
         );
         return true;
     }
@@ -1668,10 +1669,14 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
     Some((queued, buffer))
 }
 
-/// Drain ahead of submission `number` on the selected queue. Either way
+/// Drain ahead of submission `number` on the selected queue. In every mode
 /// the submission runs behind the uploads and owns their staging pieces.
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
     let Some((queued, buffer)) = take_for_send(number) else { return };
+    if host.async_heap_send(number, &queued, &buffer) {
+        // The dedicated queue retains standalone buffers by its own fence.
+        return;
+    }
     if crate::host::heap_on_graphics() {
         host.graphics_heap_send(number, &queued, &buffer);
     } else {

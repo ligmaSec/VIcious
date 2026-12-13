@@ -9,6 +9,8 @@ pub(super) enum ScatterMode {
     Copy,
     Hybrid,
     All,
+    Async,
+    AsyncAll,
 }
 
 impl ScatterMode {
@@ -22,6 +24,8 @@ impl ScatterMode {
             "copy" => Self::Copy,
             "1" | "hybrid" => Self::Hybrid,
             "all" => Self::All,
+            "async" => Self::Async,
+            "async-all" => Self::AsyncAll,
             _ => Self::Off,
         }
     }
@@ -29,12 +33,22 @@ impl ScatterMode {
     pub(super) fn active(self, pipeline_ready: bool) -> Self {
         match self {
             Self::Hybrid | Self::All if !pipeline_ready => Self::Copy,
+            Self::Async | Self::AsyncAll if !pipeline_ready => Self::Off,
             _ => self,
         }
     }
 
+    pub(super) fn on_graphics(self) -> bool {
+        matches!(self, Self::Copy | Self::Hybrid | Self::All)
+    }
+
+    pub(super) fn on_compute(self) -> bool {
+        matches!(self, Self::Async | Self::AsyncAll)
+    }
+
     fn scatters(self, src: u64, dst: u64, len: u64) -> bool {
-        (self == Self::All || (self == Self::Hybrid && len < 64 * 1024))
+        (matches!(self, Self::All | Self::AsyncAll)
+            || (matches!(self, Self::Hybrid | Self::Async) && len < 64 * 1024))
             && len != 0
             && (src | dst | len) & 3 == 0
             // Keep the shader's byte address arithmetic within 32 bits.
@@ -148,16 +162,25 @@ mod tests {
             (Some("hybrid"), Hybrid),
             (Some("all"), All),
             (Some(" ALL "), All),
+            (Some("async"), Async),
+            (Some(" Async-All "), AsyncAll),
+            (Some("async_all"), Off),
         ] {
             assert_eq!(ScatterMode::parse(value), expected);
         }
     }
 
     #[test]
-    fn failed_pipeline_keeps_graphics_ordering() {
+    fn queue_selection_and_setup_fallback() {
         for mode in [Copy, Hybrid, All] {
             assert_eq!(mode.active(true), mode);
             assert_eq!(mode.active(false), Copy);
+            assert!(mode.on_graphics() && !mode.on_compute());
+        }
+        for mode in [Async, AsyncAll] {
+            assert_eq!(mode.active(true), mode);
+            assert_eq!(mode.active(false), Off);
+            assert!(mode.on_compute() && !mode.on_graphics());
         }
         assert_eq!(Off.active(false), Off);
     }
@@ -185,7 +208,7 @@ mod tests {
 
     #[test]
     fn alignment_and_hybrid_cutoff() {
-        for mode in [Hybrid, All] {
+        for mode in [Hybrid, All, Async, AsyncAll] {
             for (src, dst, len) in [
                 (1, 0, 4),
                 (0, 2, 4),
@@ -194,7 +217,7 @@ mod tests {
                 (0, 0, 65540),
             ] {
                 let (runs, tiles) = plan(mode, 1, |_| (1, src, dst, len));
-                if mode == All && len >= 65536 {
+                if matches!(mode, All | AsyncAll) && len >= 65536 {
                     assert!(runs[0].copies.is_empty());
                     assert_eq!(tiles.len() as u64, len.div_ceil(1024));
                 } else {
@@ -204,8 +227,31 @@ mod tests {
             }
         }
         assert!(Hybrid.scatters(0, 0, 65532));
+        assert!(Async.scatters(0, 0, 65532));
         assert!(!All.scatters(0, 0, 0));
         assert!(!Copy.scatters(0, 0, 4));
+    }
+
+    #[test]
+    fn address_limit_and_mixed_batches() {
+        let end = 1u64 << 32;
+        let input = [
+            (1, end - 4, 0, 4),
+            (1, end - 4, 4, 8),
+            (1, 0, 12, 65536),
+            (1, 0, end - 4, 4),
+            (1, 0, end, 4),
+        ];
+        for mode in [Hybrid, All, Async, AsyncAll] {
+            let (runs, tiles) = plan(mode, input.len(), |i| input[i]);
+            assert_eq!(runs.len(), 1);
+            let all = matches!(mode, All | AsyncAll);
+            assert_eq!(tiles.len(), if all { 66 } else { 2 });
+            assert_eq!(runs[0].copies.len(), if all { 2 } else { 3 });
+            assert!(runs[0].copies.contains(&(1, 8)));
+            assert!(runs[0].copies.contains(&(4, 4)));
+            assert!(!mode.scatters(u64::MAX - 3, 0, 4));
+        }
     }
 
     #[test]
@@ -257,7 +303,7 @@ mod tests {
                 expected[dst as usize..(dst + len) as usize]
                     .copy_from_slice(&sources[id][src as usize..(src + len) as usize]);
             }
-            for mode in [Copy, Hybrid, All] {
+            for mode in [Copy, Hybrid, All, Async, AsyncAll] {
                 let (runs, tiles) = plan(mode, input.len(), |i| input[i]);
                 let mut actual = gpu.clone();
                 for run in runs {

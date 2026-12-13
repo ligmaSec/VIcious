@@ -2677,8 +2677,8 @@ fn take_early_skips() -> [u64; 2] {
     total
 }
 
-/// Sends queued fed-heap copies early on the copy queue when the submission
-/// lock is free and all prior host submissions have finished.
+/// Sends queued fed-heap uploads early when the submission lock is free.
+/// Only the copy queue needs prior host submissions to have landed.
 pub(crate) fn heap_early() {
     if heap_on_graphics() {
         return;
@@ -2701,12 +2701,15 @@ impl Host {
         // (which can form a cycle): leave writes queued for normal submission
         // whenever any older host submission is still live.
         let prior = started();
-        if prior > finished() {
+        if prior > finished() && !self.async_heap_enabled() {
             EARLY_FEED_SKIPS.with(|c| c.live.fetch_add(1, Ordering::Relaxed));
             return;
         }
         let number = prior + 1;
         let Some((queued, buffer)) = take(number) else { return };
+        if self.async_heap_send(number, &queued, &buffer) {
+            return;
+        }
         let copies: Vec<CopyUp> = queued
             .iter()
             .map(|q| CopyUp {
@@ -8133,6 +8136,9 @@ impl Host {
     /// under the lock of [`Host::copy_waited`], so that whatever any thread
     /// sends to the queue after it returns is behind the copies.
     fn behind_copies(&self, queue: usize) {
+        // Independent of copy_sent: an early heap drain can be the only
+        // new work, including on an otherwise empty title submission.
+        self.behind_heap(queue);
         self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
@@ -10944,7 +10950,7 @@ impl Host {
             self.small_send(this_submission);
         }
         // The fed heap's uploads precede these lists via behind_copies
-        // (copy queue) or sends_signal below (graphics queue).
+        // (copy or dedicated compute queue) or sends_signal (graphics).
         if crate::heapfeed::queued() {
             crate::heapfeed::send(self, this_submission);
         }

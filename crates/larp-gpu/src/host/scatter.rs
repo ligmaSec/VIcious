@@ -1,4 +1,4 @@
-//! Optional graphics-queue drain for the fed heap. Use structured root
+//! Optional graphics or dedicated compute drain for the fed heap. Use structured root
 //! descriptors like CARD_COMPARE_WIDE, with no title descriptor heap.
 
 mod plan;
@@ -14,7 +14,7 @@ fn mode() -> ScatterMode {
 }
 
 pub(crate) fn heap_on_graphics() -> bool {
-    mode() != ScatterMode::Off
+    mode().on_graphics()
 }
 
 const SOURCE: &str = r#"
@@ -39,6 +39,7 @@ pub(super) struct Pipeline {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
     staging: Mutex<Staging>,
+    asynchronous: Option<UploadQueue>,
 }
 
 pub(super) fn init(device: &ID3D12Device) -> Option<Pipeline> {
@@ -48,7 +49,7 @@ pub(super) fn init(device: &ID3D12Device) -> Option<Pipeline> {
         _ => match Pipeline::new(device) {
             Ok(pipeline) => Some(pipeline),
             Err(e) => {
-                tracing::warn!(error = %e, "fed heap scatter unavailable, using graphics copies");
+                tracing::warn!(error = %e, "fed heap scatter unavailable, falling back to copies");
                 None
             }
         },
@@ -89,10 +90,14 @@ impl Pipeline {
             root,
             pso,
             staging: Mutex::new(Staging::new("fed heap scatter tiles", |_, _| {})),
+            asynchronous: mode()
+                .on_compute()
+                .then(|| UploadQueue::new(device))
+                .transpose()?,
         })
     }
 
-    fn upload(&self, tiles: &[Tile], number: u64) -> Option<u64> {
+    fn upload(&self, tiles: &[Tile], number: u64) -> Option<(u64, Option<ID3D12Resource>)> {
         let bytes = size_of_val(tiles) as u64;
         if bytes > u32::MAX as u64 {
             return None;
@@ -118,15 +123,214 @@ impl Pipeline {
             std::ptr::copy_nonoverlapping(tiles.as_ptr().cast::<u8>(), piece.data, bytes as usize);
             piece.buffer.GetGPUVirtualAddress() + piece.offset
         };
-        if piece.arena.is_none() {
-            retire(piece.buffer);
+        // An early send has no STARTED submission to retire against.
+        Some((address, piece.arena.is_none().then_some(piece.buffer)))
+    }
+}
+
+/// The title's two queues both run DIRECT lists. Neither is the upload queue.
+struct UploadQueue {
+    queue: ID3D12CommandQueue,
+    fence: ID3D12Fence,
+    state: Mutex<UploadState>,
+}
+
+#[derive(Default)]
+struct UploadState {
+    sent: u64,
+    // Last fence values waited on in each direction, per title queue.
+    readers: [u64; 2],
+    waited: [u64; 2],
+    pending: std::collections::VecDeque<Upload>,
+}
+
+struct Upload {
+    at: u64,
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList7,
+    // Only standalone sources and tile tables need explicit retention.
+    held: Vec<ID3D12Resource>,
+}
+
+impl Upload {
+    fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
+        let kind = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+        // SAFETY: fresh allocator and matching list type.
+        unsafe {
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind)?;
+            let list = device.CreateCommandList(0, kind, &allocator, None)?;
+            Ok(Self {
+                at: 0,
+                allocator,
+                list,
+                held: Vec::new(),
+            })
         }
-        Some(address)
+    }
+}
+
+impl UploadQueue {
+    fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
+        // SAFETY: plain creation on the host device.
+        unsafe {
+            let queue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                ..Default::default()
+            })?;
+            let fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            Ok(Self {
+                queue,
+                fence,
+                state: Mutex::default(),
+            })
+        }
+    }
+
+    /// Called only under Host::submitted, even for early drains. Every
+    /// incoming wait names a signal already queued before this drain. The
+    /// reverse waits can only see our new value after its Signal, so even
+    /// queues sharing one physical engine cannot form a cycle.
+    fn send(
+        &self,
+        host: &Host,
+        number: u64,
+        queued: &[Queued],
+        heap: &ID3D12Resource,
+    ) -> windows::core::Result<()> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the upload fence alone governs allocator and list reuse.
+        let done = unsafe { self.fence.GetCompletedValue() };
+        if done == u64::MAX {
+            fail(format_args!("device removed during fed heap upload"));
+        }
+        let mut upload = if state.pending.front().is_some_and(|u| u.at <= done) {
+            let mut u = state.pending.pop_front().unwrap();
+            u.held.clear();
+            // SAFETY: the last use of this pair is complete.
+            unsafe {
+                u.allocator.Reset()?;
+                u.list.Reset(&u.allocator, None)?;
+            }
+            u
+        } else {
+            Upload::new(&host.device)?
+        };
+        let table = host.record_heap(number, queued, heap, &upload.list)?;
+        upload.held.extend(table);
+        upload.held.extend(
+            queued
+                .iter()
+                .filter(|q| q.arena.is_none())
+                .map(|q| q.buffer.clone()),
+        );
+        // SAFETY: the feed holds the heap for the run. Both staging arenas
+        // are pinned by number (the NEXT submission for early drains).
+        // Neither can recycle until that submission waits for us and lands.
+        unsafe {
+            upload.list.Close()?;
+            for (i, reader) in state.readers.iter_mut().enumerate() {
+                let prior = host.signalled[i].load(Ordering::Acquire);
+                if prior > *reader {
+                    self.queue.Wait(&host.fences[i], prior)?;
+                    *reader = prior;
+                }
+            }
+            self.queue.ExecuteCommandLists(&[Some(upload.list.cast()?)]);
+            state.sent += 1;
+            upload.at = state.sent;
+            state.pending.push_back(upload);
+            self.queue.Signal(&self.fence, state.sent)?;
+        }
+        Ok(())
     }
 }
 
 impl Host {
+    fn heap_queue(&self) -> Option<&UploadQueue> {
+        self.heap_scatter.as_ref()?.asynchronous.as_ref()
+    }
+
+    pub(super) fn async_heap_enabled(&self) -> bool {
+        self.heap_queue().is_some()
+    }
+
+    pub(crate) fn heap_upload_mode(&self) -> &'static str {
+        match mode().active(self.heap_scatter.is_some()) {
+            ScatterMode::Off => "copy queue",
+            ScatterMode::Copy => "graphics queue (copies)",
+            ScatterMode::Hybrid => "graphics queue (hybrid scatter)",
+            ScatterMode::All => "graphics queue (all eligible spans scattered)",
+            ScatterMode::Async => "dedicated compute queue (hybrid scatter)",
+            ScatterMode::AsyncAll => "dedicated compute queue (all eligible spans scattered)",
+        }
+    }
+
+    pub(crate) fn async_heap_send(
+        &self,
+        number: u64,
+        queued: &[Queued],
+        heap: &ID3D12Resource,
+    ) -> bool {
+        let Some(queue) = self.heap_queue() else {
+            return false;
+        };
+        if let Err(e) = crate::submitzones::host(|| queue.send(self, number, queued, heap)) {
+            fail(format_args!("fed heap compute upload failed ({e})"));
+        }
+        true
+    }
+
+    /// The queue fence and separate ExecuteCommandLists scopes cover all
+    /// views, including placed aliases. No DIRECT barrier/list is needed.
+    pub(super) fn behind_heap(&self, queue: usize) {
+        let Some(upload) = self.heap_queue() else {
+            return;
+        };
+        let mut state = upload.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.sent > state.waited[queue] {
+            // SAFETY: the upload signal is already on its queue.
+            if let Err(e) = unsafe { self.queues[queue].Wait(&upload.fence, state.sent) } {
+                fail(format_args!(
+                    "a host queue could not wait for fed heap uploads ({e})"
+                ));
+            }
+            state.waited[queue] = state.sent;
+        }
+    }
+
     pub(crate) fn graphics_heap_send(&self, number: u64, queued: &[Queued], heap: &ID3D12Resource) {
+        self.graphics_send(crate::queues::SEND_COPIES, |_| false);
+        let Some((lease, list)) = self.small_list() else {
+            fail(format_args!("no graphics list for fed heap uploads"));
+        };
+        crate::cardzones::layer(&list, true, "layer: fed heap uploads");
+        let sent = crate::submitzones::host(|| -> windows::core::Result<()> {
+            if let Some(table) = self.record_heap(number, queued, heap, &list.cast()?)? {
+                retire(table);
+            }
+            crate::cardzones::layer_close(&list);
+            // SAFETY: the regular sends_signal orders the other title
+            // queue behind this list. Keep the Execute boundary for aliases.
+            unsafe {
+                list.Close()?;
+                self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+            }
+            Ok(())
+        });
+        if let Err(e) = sent {
+            fail(format_args!("fed heap graphics upload failed ({e})"));
+        }
+        self.card_sent(crate::queues::GRAPHICS);
+        keep_small(number, (lease, list), Vec::new());
+    }
+
+    fn record_heap(
+        &self,
+        number: u64,
+        queued: &[Queued],
+        heap: &ID3D12Resource,
+        list: &ID3D12GraphicsCommandList7,
+    ) -> windows::core::Result<Option<ID3D12Resource>> {
         let get = |i: usize| {
             let q = &queued[i];
             (q.buffer.as_raw() as usize, q.offset, q.at, q.len)
@@ -136,72 +340,104 @@ impl Host {
         let (mut runs, tiles) = plan::plan(active, queued.len(), get);
         let scatter = pipeline
             .filter(|_| !tiles.is_empty())
-            .and_then(|p| p.upload(&tiles, number).map(|address| (p, address)));
+            .and_then(|p| p.upload(&tiles, number).map(|upload| (p, upload)));
         if !tiles.is_empty() && scatter.is_none() {
             tracing::warn!(
-                "fed heap scatter metadata unavailable, using graphics copies for this submission"
+                "fed heap scatter metadata unavailable, using copies for this submission"
             );
             (runs, _) = plan::plan(ScatterMode::Copy, queued.len(), get);
         }
 
-        // The regular sends_signal after this drain orders compute behind
-        // this list too. Keep its ExecuteCommandLists boundary for aliases.
-        self.graphics_send(crate::queues::SEND_COPIES, |_| false);
-        let Some((lease, list)) = self.small_list() else {
-            fail(format_args!("no graphics list for fed heap uploads"));
+        // Initial buffer access in a new Execute scope needs no barrier.
+        // Each subsequent phase depends on the preceding one, even UAV
+        // to UAV or copy to copy across conflicting runs. Release the last
+        // writer before Signal. Keep the graphics control's full barriers.
+        let mut previous = None;
+        let mut phase = |next| -> windows::core::Result<()> {
+            if active.on_compute() {
+                if let Some(before) = previous {
+                    buffer_barrier(list, heap, before, next);
+                }
+                previous = Some(next);
+            } else {
+                crate::barriers::sync_on(list)?;
+            }
+            Ok(())
         };
-        crate::cardzones::layer(&list, true, "layer: fed heap uploads");
         let (mut copies, mut bytes) = (0, 0);
-        // SAFETY: the feed keeps the heap for the run, take_for_send marks
-        // staging arenas taken by number, and send retires standalone sources.
-        let sent = unsafe {
-            crate::submitzones::host(|| -> windows::core::Result<()> {
-                if let Some((p, address)) = scatter {
-                    list.SetComputeRootSignature(&p.root);
-                    list.SetPipelineState(&p.pso);
-                    list.SetComputeRootShaderResourceView(2, address);
-                    list.SetComputeRootUnorderedAccessView(3, heap.GetGPUVirtualAddress());
+        let mut table = None;
+        // SAFETY: the caller keeps the source buffers and returned tile
+        // table alive. All bindings are compute root descriptors/constants.
+        unsafe {
+            if let Some((p, (address, held))) = scatter {
+                table = held;
+                list.SetComputeRootSignature(&p.root);
+                list.SetPipelineState(&p.pso);
+                list.SetComputeRootShaderResourceView(2, address);
+                list.SetComputeRootUnorderedAccessView(3, heap.GetGPUVirtualAddress());
+            }
+            for run in runs {
+                if !run.groups.is_empty() {
+                    phase((
+                        D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    ))?;
                 }
-                for run in runs {
-                    // Prior readers before the first run, then WAW across
-                    // runs. Only disjoint tiles execute without a barrier.
-                    crate::barriers::sync_on(&list)?;
-                    for group in &run.groups {
-                        list.SetComputeRootShaderResourceView(
-                            1,
-                            queued[group.first].buffer.GetGPUVirtualAddress(),
-                        );
-                        for (base, count) in group.dispatches() {
-                            list.SetComputeRoot32BitConstant(0, base, 0);
-                            list.Dispatch(count, 1, 1);
-                        }
-                    }
-                    if !run.groups.is_empty() && !run.copies.is_empty() {
-                        crate::barriers::sync_on(&list)?;
-                    }
-                    for (i, len) in run.copies {
-                        let q = &queued[i];
-                        list.CopyBufferRegion(heap, q.at, &q.buffer, q.offset, len);
-                        copies += 1;
-                        bytes += len;
+                for group in &run.groups {
+                    list.SetComputeRootShaderResourceView(
+                        1,
+                        queued[group.first].buffer.GetGPUVirtualAddress(),
+                    );
+                    for (base, count) in group.dispatches() {
+                        list.SetComputeRoot32BitConstant(0, base, 0);
+                        list.Dispatch(count, 1, 1);
                     }
                 }
-                crate::barriers::sync_on(&list)?;
-                crate::cardzones::layer_close(&list);
-                list.Close()?;
-                self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                Ok(())
-            })
-        };
-        if let Err(e) = sent {
-            fail(format_args!(
-                "fed heap uploads could not be sent on the graphics queue ({e})"
-            ));
+                if !run.copies.is_empty() {
+                    phase((D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST))?;
+                }
+                for (i, len) in run.copies {
+                    let q = &queued[i];
+                    list.CopyBufferRegion(heap, q.at, &q.buffer, q.offset, len);
+                    copies += 1;
+                    bytes += len;
+                }
+            }
+            phase((D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_NO_ACCESS))?;
         }
         if copies != 0 {
             crate::transfer_stats::internal_copy(copies, bytes);
         }
-        self.card_sent(crate::queues::GRAPHICS);
-        keep_small(number, (lease, list), Vec::new());
+        Ok(table)
+    }
+}
+
+type Access = (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS);
+
+fn buffer_barrier(
+    list: &ID3D12GraphicsCommandList7,
+    heap: &ID3D12Resource,
+    before: Access,
+    after: Access,
+) {
+    // SAFETY: the buffer reference is borrowed through Barrier, which
+    // consumes the group and barrier synchronously. Host requires list7.
+    unsafe {
+        let barrier = D3D12_BUFFER_BARRIER {
+            SyncBefore: before.0,
+            SyncAfter: after.0,
+            AccessBefore: before.1,
+            AccessAfter: after.1,
+            pResource: std::mem::transmute_copy(heap),
+            Offset: 0,
+            Size: u64::MAX,
+        };
+        list.Barrier(&[D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pBufferBarriers: &barrier,
+            },
+        }]);
     }
 }
