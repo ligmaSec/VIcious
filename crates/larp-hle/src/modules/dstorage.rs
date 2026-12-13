@@ -35,6 +35,7 @@ use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
 mod destinations;
+mod inflate_cache;
 mod stats;
 mod store;
 
@@ -1445,17 +1446,58 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         })?;
         return Ok(Served::Stored);
     }
+    // Pure file-backed zlib requests: check bounded in-memory inflate cache
+    // before reading from disk or running zlib inflate on CPU.
+    let inflate_key = if bc == 0
+        && options & ZLIB != 0
+        && options & MEMORY_SOURCE == 0
+        && inflate_cache::eligible(request.source_size, request.destination_size)
+    {
+        file.map(|fid| {
+            inflate_cache::CacheKey::new(
+                fid.digest(),
+                request.offset,
+                request.source_size,
+                request.destination_size,
+            )
+        })
+    } else {
+        None
+    };
+    if let Some(key) = inflate_key
+        && let Some(cached) = stats::timed(Phase::Store, || inflate_cache::get(&key))
+        && cached.len() <= size
+    {
+        let n = cached.len();
+        stats::timed(Phase::Write, || {
+            into_destination(request, into, size, |out| {
+                out[..n].copy_from_slice(&cached);
+                Ok(super::prompts::on_dstorage_inflate(out, n))
+            })
+        })?;
+        return Ok(Served::Stored);
+    }
     let source = unpacked_source(request, bc, file)?;
     let mut kept = None;
+    let mut raw_inflated: Option<std::sync::Arc<[u8]>> = None;
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
-            let n = unpack(request, bc, tables, &source, out, file)?;
+            let n = if tables.is_none() && inflate_key.is_some() {
+                let inflated = inflate(&source, out).map_err(|hr| self::fail(request, file, hr, "zlib"))?;
+                raw_inflated = stats::timed(Phase::Store, || inflate_cache::snapshot(&out[..inflated]));
+                super::prompts::on_dstorage_inflate(out, inflated)
+            } else {
+                unpack(request, bc, tables, &source, out, file)?
+            };
             if let Some(wanted) = &wanted {
                 kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
             }
             Ok(n)
         })
     })?;
+    if let (Some(key), Some(raw)) = (inflate_key, raw_inflated) {
+        stats::timed(Phase::Store, || inflate_cache::insert(key, raw));
+    }
     if let (Some(wanted), Some(kept)) = (wanted, kept) {
         wanted.put(kept);
     }

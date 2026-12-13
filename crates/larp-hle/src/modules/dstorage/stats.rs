@@ -426,5 +426,12 @@ mod on {
             take(&REFUSED)
         );
         store::report();
+        let (hits, hit_bytes, misses, evictions) = super::super::inflate_cache::take_counts();
+        if hits + misses + evictions > 0 {
+            tracing::debug!(
+                "dstorage inflate cache: {hits} hits ({:.1} MB), {misses} misses, {evictions} evictions",
+                mb(hit_bytes),
+            );
+        }
     }
 }

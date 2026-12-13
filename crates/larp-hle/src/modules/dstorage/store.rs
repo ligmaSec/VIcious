@@ -488,6 +488,7 @@ pub(crate) struct FileId {
     path_hash: u64,
     size: u64,
     time: u64,
+    digest: [u8; 16],
 }
 
 impl FileId {
@@ -504,12 +505,27 @@ impl FileId {
     pub(crate) fn of(path: &str, file: &std::fs::File) -> Option<FileId> {
         let meta = file.metadata().ok()?;
         let path: Box<str> = path.to_lowercase().into();
+        let size = meta.file_size();
+        let time = meta.last_write_time();
+        let mut h = blake3::Hasher::new();
+        h.update(&(path.len() as u64).to_le_bytes());
+        h.update(path.as_bytes());
+        h.update(&size.to_le_bytes());
+        h.update(&time.to_le_bytes());
+        let mut digest = [0u8; 16];
+        digest.copy_from_slice(&h.finalize().as_bytes()[..16]);
         Some(FileId {
             path_hash: fnv(path.as_bytes()),
             path,
-            size: meta.file_size(),
-            time: meta.last_write_time(),
+            size,
+            time,
+            digest,
         })
+    }
+
+    #[inline]
+    pub(crate) fn digest(&self) -> [u8; 16] {
+        self.digest
     }
 }
 
@@ -870,11 +886,19 @@ mod tests {
 
     fn fake_file(path: &str) -> FileId {
         let lower: Box<str> = path.to_lowercase().into();
+        let mut h = blake3::Hasher::new();
+        h.update(&(lower.len() as u64).to_le_bytes());
+        h.update(lower.as_bytes());
+        h.update(&123_456u64.to_le_bytes());
+        h.update(&789_012u64.to_le_bytes());
+        let mut digest = [0u8; 16];
+        digest.copy_from_slice(&h.finalize().as_bytes()[..16]);
         FileId {
             path_hash: fnv(lower.as_bytes()),
             path: lower,
             size: 123_456,
             time: 789_012,
+            digest,
         }
     }
 

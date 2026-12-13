@@ -213,8 +213,9 @@ Game, Render and Submit show each sampled thread's CPU time per rendered frame. 
 | `LARP_LOG` | `info` | `tracing_subscriber` log filter (falls back to `RUST_LOG`; e.g. `larp_gpu=debug,info`). |
 | `LARP_CACHE_GC` (env: `CACHE_GC`) | on | Set `0` to disable automatic post-warmup pruning of stale shader and pipeline caches (>7 days unused / >8 GiB unseen blobs). |
 | `LARP_DSTORAGE_CACHE_GB` | `256` | Cap size (in GB) of the decoded DirectStorage cache under `cache/dstorage`. |
-| `LARP_DSTORAGE_CACHE_CHECK` | `0` | Set `1` to verify cached DirectStorage reads against live decompression. |
-| `LARP_DSTORAGE_BUDGET` | unset (`0`, off) | Maximum concurrent DirectStorage reads admitted while the GPU submitting thread is actively preparing a submission (already-running reads finish normally; all workers run while the submitting thread is idle, waking immediately when submission prep ends). |
+| `LARP_DSTORAGE_CACHE_CHECK` | `0` | Set `1` in diagnostics builds to verify persistent BCPack DirectStorage cache reads against live decompression. |
+| `LARP_DSTORAGE_INFLATE_CACHE_MB` | `128` | Limit the 16-shard in-memory cache for file-backed zlib chunks to this many MiB (maximum `1024`). Set `0` to disable it. |
+| `LARP_DSTORAGE_BUDGET` | unset (off) | Limit new DirectStorage reads to this concurrency while the GPU submit thread is busy. Active reads finish normally. Idle periods allow all workers to run. Set `0` to disable the limit. |
 | `LARP_BCPACK_OLD_BC7` | `0` | Set `1` to decode BC7 dictionary blocks the old (wrong) way, for A/B comparison. Kept apart in the decoded-texture cache. |
 | `LARP_CORES` | `fast` | CPU thread placement mode: `fast` (default), `title`, or `free` (unbound). |
 | `LARP_SUBRENDER_WORKERS` | auto (host max, `6`–`8`) | Number of command-list recording worker threads (`5` up to the host maximum of `6`–`8`; `5` leaves the title's default unchanged). |
