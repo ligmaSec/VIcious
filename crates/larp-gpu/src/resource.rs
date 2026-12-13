@@ -2015,11 +2015,6 @@ impl HostTexture {
         self.layouts.lock().unwrap_or_else(|e| e.into_inner()).ranges()
     }
 
-    /// Whether a whole-texture upload can bracket every mip, slice and plane.
-    pub(crate) fn whole_available(&self) -> bool {
-        self.layouts.lock().unwrap_or_else(|e| e.into_inner()).whole_available()
-    }
-
     /// The layout of subresource `subresource` (by its index) after the
     /// lists submitted so far. None outside the texture or during a split.
     pub(crate) fn layout_of(&self, subresource: u32) -> Option<u32> {

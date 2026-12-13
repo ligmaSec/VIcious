@@ -2847,11 +2847,11 @@ pub fn video_skipped(why: VideoSkip) {
 
 /// An upload into a title texture object's host copy, which the lists'
 /// state tracking moves ([`take_objects`]).
-pub(crate) struct ObjectUpload {
-    pub(crate) host: Arc<crate::resource::HostTexture>,
+pub(crate) struct ObjectUpload<H = Arc<crate::resource::HostTexture>, B = ID3D12Resource> {
+    pub(crate) host: H,
     /// The upload memory, and per subresource the footprint of its bytes
     /// in it.
-    pub(crate) buffer: ID3D12Resource,
+    pub(crate) buffer: B,
     pub(crate) copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
 }
 // SAFETY: D3D12 resources are free-threaded.
@@ -3719,45 +3719,113 @@ fn fed_check(resource: crate::object::This) {
     add(CHECK_US, began.elapsed().as_micros() as u64);
 }
 
-/// Take uploads in event order under the submission lock. A whole-texture
-/// copy must wait for every split to end. Only retry the blocked prefix
-/// returned by the previous drain, so events queued while preparing this
-/// submission still belong to the next one.
+/// Drain in event order under the submission lock. Each subresource can
+/// run as soon as its own split ends. Retry only the blocked prefix so
+/// events queued during preparation still belong to the next submission.
 pub(crate) fn take_objects(blocked: Option<usize>) -> (Vec<ObjectUpload>, usize) {
-    with_queue(|q| take_ready(&mut q.objects, blocked, |u| u.host.whole_available()))
+    with_queue(|q| take_ready(&mut q.objects, blocked, |host, sub| host.layout_of(sub).is_some()))
 }
 
-fn take_ready<T>(queue: &mut Vec<T>, blocked: Option<usize>, ready: impl Fn(&T) -> bool) -> (Vec<T>, usize) {
+fn take_ready<H: Clone, B: Clone>(
+    queue: &mut Vec<ObjectUpload<H, B>>,
+    blocked: Option<usize>,
+    ready: impl Fn(&H, u32) -> bool,
+) -> (Vec<ObjectUpload<H, B>>, usize) {
     let count = blocked.unwrap_or(queue.len());
-    let uploads: Vec<_> = queue.extract_if(..count, |u| ready(u)).collect();
-    let remaining = count - uploads.len();
+    let mut uploads = Vec::new();
+    let mut deferred = Vec::new();
+    for mut u in queue.drain(..count) {
+        if u.copies.iter().all(|&(sub, _)| ready(&u.host, sub)) {
+            uploads.push(u);
+            continue;
+        }
+        let copies: Vec<_> = u.copies.extract_if(.., |(sub, _)| ready(&u.host, *sub)).collect();
+        if !copies.is_empty() {
+            // Only a partial drain needs two references. The submitted
+            // one retires with its flight, the other stays with the queue.
+            uploads.push(ObjectUpload { host: u.host.clone(), buffer: u.buffer.clone(), copies });
+        }
+        deferred.push(u);
+    }
+    let remaining = deferred.len();
+    queue.splice(..0, deferred);
     (uploads, remaining)
 }
 
-#[test]
-fn split_uploads_drain_before_the_next_begin_without_taking_later_events() {
-    // A and B have pending splits. New events can arrive during preparation.
-    let mut queue = vec!['A', 'C', 'B', 'a'];
-    let (ahead, blocked) = take_ready(&mut queue, None, |&u| u == 'C');
-    assert_eq!(ahead, ['C']);
-    queue.push('D');
-    let (after_end, blocked) = take_ready(&mut queue, Some(blocked), |&u| u != 'B');
-    assert_eq!(after_end, ['A', 'a']);
-    assert_eq!(blocked, 1);
-    let (after_other_end, blocked) = take_ready(&mut queue, Some(blocked), |_| true);
-    assert_eq!(after_other_end, ['B']);
-    assert_eq!(blocked, 0);
-    assert_eq!(queue, ['D']);
+#[cfg(test)]
+mod split_uploads {
+    use super::*;
 
-    // Repeated END -> use -> BEGIN, always split at submission start.
-    for _ in 0..64 {
-        let (ahead, blocked) = take_ready(&mut queue, None, |_| false);
-        assert!(ahead.is_empty());
-        queue.push('D');
-        let (after_end, blocked) = take_ready(&mut queue, Some(blocked), |_| true);
-        assert_eq!(after_end, ['D']);
+    fn event(buffer: char, mips: &[u32]) -> ObjectUpload<(), Arc<char>> {
+        let copies = mips.iter().map(|&m| (m, Default::default())).collect();
+        ObjectUpload { host: (), buffer: Arc::new(buffer), copies }
+    }
+
+    fn copies(uploads: &[ObjectUpload<(), Arc<char>>]) -> Vec<(char, u32)> {
+        uploads.iter().flat_map(|u| u.copies.iter().map(|&(sub, _)| (*u.buffer, sub))).collect()
+    }
+
+    #[test]
+    fn drain_before_the_next_begin_without_taking_later_events() {
+        let mut queue = vec![event('A', &[0]), event('C', &[2]), event('B', &[1]), event('a', &[0])];
+        let (ahead, blocked) = take_ready(&mut queue, None, |_, sub| sub == 2);
+        assert_eq!(copies(&ahead), [('C', 2)]);
+        queue.push(event('D', &[0]));
+        let (after_end, blocked) = take_ready(&mut queue, Some(blocked), |_, sub| sub != 1);
+        assert_eq!(copies(&after_end), [('A', 0), ('a', 0)]);
+        assert_eq!(blocked, 1);
+        let (after_other_end, blocked) = take_ready(&mut queue, Some(blocked), |_, _| true);
+        assert_eq!(copies(&after_other_end), [('B', 1)]);
         assert_eq!(blocked, 0);
-        assert_eq!(queue, ['D']);
+        assert_eq!(copies(&queue), [('D', 0)]);
+
+        // Repeated END -> use -> BEGIN, always split at submission start.
+        for _ in 0..64 {
+            let (ahead, blocked) = take_ready(&mut queue, None, |_, _| false);
+            assert!(ahead.is_empty());
+            queue.push(event('D', &[0]));
+            let (after_end, blocked) = take_ready(&mut queue, Some(blocked), |_, _| true);
+            assert_eq!(copies(&after_end), [('D', 0)]);
+            assert_eq!(blocked, 0);
+            assert_eq!(copies(&queue), [('D', 0)]);
+        }
+    }
+
+    #[test]
+    fn staggered_splits_drain_each_mip_in_event_order() {
+        let mut queue = vec![event('X', &[0, 1]), event('Y', &[0]), event('Z', &[0, 1])];
+        let staging = Arc::downgrade(&queue[0].buffer);
+        let mut pending = [true, true];
+        let (ahead, blocked) = take_ready(&mut queue, None, |_, sub| !pending[sub as usize]);
+        assert!(ahead.is_empty());
+        assert_eq!(blocked, 3);
+        queue.push(event('N', &[0, 1]));
+
+        // END A, consume A, BEGIN A while B is still pending.
+        pending[0] = false;
+        let (a, blocked) = take_ready(&mut queue, Some(blocked), |_, sub| !pending[sub as usize]);
+        assert_eq!(copies(&a), [('X', 0), ('Y', 0), ('Z', 0)]);
+        assert_eq!(blocked, 2);
+        assert_eq!(copies(&queue), [('X', 1), ('Z', 1), ('N', 0), ('N', 1)]);
+        assert_eq!(staging.strong_count(), 2);
+        drop(a);
+        assert_eq!(staging.strong_count(), 1);
+        pending[0] = true;
+
+        // END B, consume B, BEGIN B. Neither mip was ever available with the other.
+        pending[1] = false;
+        let (b, blocked) = take_ready(&mut queue, Some(blocked), |_, sub| !pending[sub as usize]);
+        assert_eq!(copies(&b), [('X', 1), ('Z', 1)]);
+        assert_eq!(blocked, 0);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(staging.strong_count(), 1);
+        drop(b);
+        assert_eq!(staging.strong_count(), 0);
+        pending[1] = true;
+        let (next, blocked) = take_ready(&mut queue, None, |_, sub| !pending[sub as usize]);
+        assert!(next.is_empty());
+        assert_eq!(blocked, 1);
+        assert_eq!(copies(&queue), [('N', 0), ('N', 1)]);
     }
 }
 
