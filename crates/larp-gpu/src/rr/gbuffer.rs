@@ -296,9 +296,7 @@ pub(crate) fn bound(slots: &[(usize, u32, bool)], depth_resource: usize, depth_f
             };
             // SAFETY: live host texture while `held` keeps the title resource referenced.
             let desc = unsafe { host_tex.texture.GetDesc() };
-            let compatible = view_compatible
-                && desc.Dimension == windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D
-                && desc.SampleDesc.Count == 1;
+            let compatible = view_compatible && super::convert::can_sample(&desc);
             Slot {
                 resource,
                 generation,

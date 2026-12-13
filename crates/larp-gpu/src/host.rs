@@ -2912,10 +2912,11 @@ pub(crate) struct HostList {
     /// releases the resource first.
     named: Mutex<FastMap<usize, Named>>,
     /// The layouts the list's title barriers leave their textures in, in
-    /// recorded order: host copy, subresource range, host layout. Applied
+    /// recorded order: host copy, subresource range, host layout (None
+    /// between the halves of a split transition). Applied
     /// to the textures when the list is submitted
     /// ([`HostList::layouts_submitted`]).
-    entries: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32)>>,
+    entries: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], Option<u32>)>>,
     /// The textures of the layer's own that the list has out of their
     /// resting state now, each with the state it is in
     /// ([`HostList::own_use`]): back there before the list closes.
@@ -11604,19 +11605,17 @@ impl HostList {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         entries.reserve(items.len());
         for (copy, sub, layout, _) in items {
-            if let Some(layout) = layout {
-                entries.push((copy.clone(), sub, layout));
-            }
+            entries.push((copy.clone(), sub, layout));
         }
     }
 
     /// The last host layout recorded on `self` for `subresource` of `copy`,
-    /// if `self` has already recorded a covering barrier for that subresource.
+    /// if this list has a covering barrier. Some(None) means split-BEGIN.
     pub(crate) fn recorded_layout(
         &self,
         copy: &std::sync::Arc<crate::resource::HostTexture>,
         subresource: u32,
-    ) -> Option<u32> {
+    ) -> Option<Option<u32>> {
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let own = entries
             .iter()
@@ -11632,12 +11631,9 @@ impl HostList {
     /// barrier entries that cover it applied in order. (Lists recorded
     /// before this one and not submitted yet are not seen: right for a
     /// texture whose last barrier is in a list submitted already, or in
-    /// this one.) `None` past its last subresource.
+    /// this one.) None out of range or between split halves.
     pub(crate) fn layout_of_now(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, subresource: u32) -> Option<u32> {
-        let initial = copy.layout_of(subresource)?;
-        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let own = entries.iter().filter(|(held, ..)| std::sync::Arc::ptr_eq(held, copy)).map(|(_, sub, stated)| (*sub, *stated));
-        crate::barriers::resolve_subresource_layout(copy.shape(), initial, own, subresource)
+        self.recorded_layout(copy, subresource).unwrap_or_else(|| copy.layout_of(subresource))
     }
 
     /// The list is submitted, in the title's order: its textures are in

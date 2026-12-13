@@ -1419,7 +1419,10 @@ mod copy {
                     (width.saturating_sub(inset + f.Width), cy)
                 }
             },
-            Place::Top => ((width - f.Width) / 2, if bar_h > 0 && edge_top { bar_h + gap } else { inset }),
+            Place::Top => {
+                let y = if bar_h > 0 && edge_top { bar_h.saturating_add(gap) } else { inset };
+                ((width - f.Width) / 2, y.min(height - f.Height))
+            }
         };
         if matches!(place, Place::Bar | Place::Corner) && fade > 0
             && super::blend::record(host, list, back, buffer, &f, x, y, texel, d.backgrounds, fade,

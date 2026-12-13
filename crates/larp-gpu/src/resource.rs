@@ -1179,6 +1179,39 @@ pub(crate) struct HostTexture {
 struct Layouts {
     all: u32,
     each: Vec<u32>,
+    // Only allocated for textures with split barriers. BEGIN keeps the
+    // previous layout but forbids a new guide read until the matching END.
+    pending: Vec<bool>,
+}
+
+impl Layouts {
+    fn split(&mut self, shape: [u32; 3], sub: [u32; 6], begin: bool) {
+        if self.pending.is_empty() {
+            if !begin {
+                return;
+            }
+            self.pending.resize(shape.into_iter().product::<u32>() as usize, false);
+        }
+        for (i, pending) in self.pending.iter_mut().enumerate() {
+            if crate::barriers::subresource_in_range(shape, sub, i as u32) {
+                *pending = begin;
+            }
+        }
+        if !begin && !self.pending.contains(&true) {
+            self.pending.clear();
+        }
+    }
+}
+
+#[test]
+fn split_end_only_releases_covered_subresources() {
+    let mut layouts = Layouts { all: 0, each: Vec::new(), pending: Vec::new() };
+    let shape = [2, 2, 1];
+    layouts.split(shape, crate::barriers::WHOLE, true);
+    layouts.split(shape, [0, 1, 0, 2, 0, 1], false);
+    assert_eq!(layouts.pending, [false, true, false, true]);
+    layouts.split(shape, crate::barriers::WHOLE, false);
+    assert!(layouts.pending.is_empty());
 }
 
 /// What a title texture has on the host: its host copy and, for a depth
@@ -1896,7 +1929,7 @@ impl HostTexture {
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
-            layouts: std::sync::Mutex::new(Layouts { all: layout, each: Vec::new() }),
+            layouts: std::sync::Mutex::new(Layouts { all: layout, each: Vec::new(), pending: Vec::new() }),
             shape: shape_of(&texture, &desc),
             texture,
             bytes,
@@ -1950,9 +1983,12 @@ impl HostTexture {
     }
 
     /// The layout of subresource `subresource` (by its index) after the
-    /// lists submitted so far; `None` past its last one.
+    /// lists submitted so far. None outside the texture or during a split.
     pub(crate) fn layout_of(&self, subresource: u32) -> Option<u32> {
         let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        if layouts.pending.get(subresource as usize) == Some(&true) {
+            return None;
+        }
         if layouts.each.is_empty() {
             let [mips, slices, planes] = self.shape;
             let count = mips.checked_mul(slices).and_then(|n| n.checked_mul(planes));
@@ -1964,9 +2000,11 @@ impl HostTexture {
 
     /// A barrier of the title's in a list now submitted leaves the
     /// subresources `sub` (a barrier's range) in host layout `layout`.
-    pub(crate) fn stated(&self, sub: [u32; 6], layout: u32) {
+    pub(crate) fn stated(&self, sub: [u32; 6], layout: Option<u32>) {
         let [mips, slices, planes] = self.shape;
         let mut layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        layouts.split(self.shape, sub, layout.is_none());
+        let Some(layout) = layout else { return };
         if sub[1] == 0 && sub[0] == u32::MAX {
             layouts.all = layout;
             layouts.each.clear();

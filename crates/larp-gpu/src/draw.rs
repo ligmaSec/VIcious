@@ -3059,11 +3059,6 @@ impl State {
                         let t = unsafe { d.Anonymous.Texture2D };
                         t.MipSlice == 0 && t.PlaneSlice == 0
                     }
-                    Some(d) if d.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DARRAY => {
-                        // SAFETY: `ViewDimension` selects the `Texture2DArray` union variant.
-                        let t = unsafe { d.Anonymous.Texture2DArray };
-                        t.MipSlice == 0 && t.FirstArraySlice == 0 && t.ArraySize == 1 && t.PlaneSlice == 0
-                    }
                     Some(_) => false,
                 };
                 gb_slots.push((record.resource as usize, fmt, compatible));

@@ -30,6 +30,7 @@ static GIVEN_UP: AtomicBool = AtomicBool::new(false);
 static FAILED_IN_A_ROW: AtomicU64 = AtomicU64::new(0);
 static USED: AtomicU64 = AtomicU64::new(0);
 static FELL_BACK: AtomicU64 = AtomicU64::new(0);
+static CREATION_REFUSED: AtomicBool = AtomicBool::new(false);
 static LAST_TAKEN: AtomicU8 = AtomicU8::new(0);
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
 static HIT: Mutex<Option<(usize, u64, u64)>> = Mutex::new(None);
@@ -88,10 +89,21 @@ pub fn status() -> String {
     if !asked() {
         return "Off (DLSS Super Resolution active).".to_owned();
     }
-    let used = USED.load(Relaxed);
-    let fell = FELL_BACK.load(Relaxed);
-    if used > 0 {
+    requested_status(
+        CREATION_REFUSED.load(Relaxed),
+        LAST_TAKEN.load(Relaxed),
+        USED.load(Relaxed),
+        FELL_BACK.load(Relaxed),
+    )
+}
+
+fn requested_status(refused: bool, mode: u8, used: u64, fell: u64) -> String {
+    if refused {
+        "DLSS SR fallback (driver refused Ray Reconstruction creation).".to_owned()
+    } else if mode == 2 {
         format!("Active ({used} upscalings, {fell} SR fallbacks).")
+    } else if used > 0 {
+        format!("DLSS SR fallback ({used} RR upscalings, {fell} SR fallbacks).")
     } else {
         "On (waiting for G-buffer pass).".to_owned()
     }
@@ -421,7 +433,17 @@ pub(crate) fn eval_succeeded() {
     USED.fetch_add(1, Relaxed);
 }
 
+/// Check the exact request each dispatch. A cached refusal skips gather
+/// and creation, so count its fallback here without retrying or relogging.
+pub(crate) fn cached_refusal(refused: bool) {
+    CREATION_REFUSED.store(refused, Relaxed);
+    if refused {
+        FELL_BACK.fetch_add(1, Relaxed);
+    }
+}
+
 pub(crate) fn creation_failed() {
+    CREATION_REFUSED.store(true, Relaxed);
     release_guides();
     let _ = fallback("NGX could not create the Ray Reconstruction feature");
 }
@@ -495,6 +517,35 @@ impl Brackets {
 const HIT_FORMATS: [u32; 2] = [41, 54];
 const SPECULAR_MV_FORMATS: [u32; 2] = [16, 34];
 
+/// None rejects the guide. Some(None) needs no transition.
+fn guide_transition(recorded: Option<Option<u32>>, submitted: impl FnOnce() -> Option<u32>) -> Option<Option<u32>> {
+    let layout = recorded.unwrap_or_else(submitted)?;
+    if crate::barriers::holds(layout, crate::barriers::ACCESS_SHADER_RESOURCE) {
+        Some(None)
+    } else if crate::barriers::guide_can_transition(layout) {
+        // Only known graphics layouts established on this very list can
+        // supply LayoutBefore for the temporary transition and restore.
+        recorded
+    } else {
+        None // UNDEFINED, unrecognized or incompatible with a direct list.
+    }
+}
+
+#[test]
+fn guide_requires_a_completed_layout_before_use() {
+    use crate::barriers::LAYOUT_UNDEFINED;
+    let read = || Some(crate::barriers::state_layout(0x40));
+    let target = crate::barriers::state_layout(0x4);
+    assert_eq!(guide_transition(None, read), Some(None));
+    assert_eq!(guide_transition(None, || None), None);
+    assert_eq!(guide_transition(None, || Some(target)), None);
+    assert_eq!(guide_transition(Some(None), read), None);
+    assert_eq!(guide_transition(Some(Some(LAYOUT_UNDEFINED)), read), None);
+    assert_eq!(guide_transition(Some(Some(0xdead)), read), None);
+    assert_eq!(guide_transition(Some(Some(target)), read), Some(Some(target)));
+    assert_eq!(guide_transition(Some(read()), || None), Some(None));
+}
+
 fn prepared_texture(
     list: &HostList,
     resource: usize,
@@ -512,11 +563,14 @@ fn prepared_texture(
     // Validate dimensions and optional format BEFORE invoking `dlss::input_resource`
     // (which can record alias-copy commands and `list::uses`) so rejected optional
     // guides never mutate command-list state or emit transitions.
-    let Some(probe) = crate::resource::host_resource(this) else {
+    let Some(host_copy) = crate::resource::host_copy(this) else {
         return Err(format!("{name}: no host copy"));
     };
     // SAFETY: live D3D12 resource.
-    let desc = unsafe { probe.GetDesc() };
+    let desc = unsafe { host_copy.texture.GetDesc() };
+    if !convert::can_sample(&desc) {
+        return Err(format!("{name}: expected a shader-readable, single-sample 2D texture"));
+    }
     if desc.Width < u64::from(least[0]) || desc.Height < least[1] {
         return Err(format!("{name} is {}x{}, smaller than required {}x{}", desc.Width, desc.Height, least[0], least[1]));
     }
@@ -525,25 +579,21 @@ fn prepared_texture(
     {
         return Err(format!("{name}: unsupported format {}", desc.Format.0));
     }
+    // A submitted read layout may be inherited. Only bracket a write
+    // layout established here, since an unsubmitted sibling list could
+    // change the submitted layout before this list runs. A split BEGIN
+    // masks any earlier layout, including one on a previous submission.
+    let transition = if host_copy.rest().is_none() {
+        guide_transition(list.recorded_layout(&host_copy, 0), || host_copy.layout_of(0))
+            .ok_or_else(|| format!("{name}: no usable guide layout"))?
+    } else {
+        None // Layer-owned textures are transitioned by list::uses.
+    };
     let Some(tex) = crate::dlss::input_resource(list, this) else {
         return Err(format!("{name}: no host copy"));
     };
-    // Match `dlss::evaluate`'s SRV contract: only bracket subresource 0 when this
-    // command list itself left it in a known non-SRV layout. When the title
-    // transitioned the G-buffer on a preceding command list, trust that SRV
-    // layout and order preceding queue writes via `sync_before_shader_read_on`.
-    if let Some(host_copy) = crate::resource::host_copy_made(this)
-        && host_copy.rest().is_none()
-        && let Some(layout) = list.recorded_layout(&host_copy, 0)
-        && layout != crate::barriers::LAYOUT_UNDEFINED
-        && !crate::barriers::holds(layout, crate::barriers::ACCESS_SHADER_RESOURCE)
-    {
-        let pair = crate::barriers::around(
-            &host_copy.texture,
-            [0, 0, 0, 0, 0, 0],
-            layout,
-            crate::barriers::ACCESS_SHADER_RESOURCE,
-        );
+    if let Some(layout) = transition {
+        let pair = crate::barriers::around(&host_copy.texture, [0; 6], layout, crate::barriers::ACCESS_SHADER_RESOURCE);
         brackets.push(std::sync::Arc::as_ptr(&host_copy) as usize, pair);
     }
     held.push(pinned);
@@ -588,7 +638,8 @@ pub(crate) fn gather(
     // Omit the optional luminance reactive mask if the host color backing is typeless.
     let color = color.filter(|c| {
         // SAFETY: live D3D12 resource.
-        !typeless(unsafe { c.GetDesc() }.Format.0 as u32)
+        let desc = unsafe { c.GetDesc() };
+        convert::can_sample(&desc) && !typeless(desc.Format.0 as u32)
     });
     let mut held = Vec::new();
     let mut convert_brackets = Brackets::new();
@@ -752,6 +803,14 @@ mod tests {
         );
         assert!(map.converts());
         assert_eq!(map.roughness_slot(), 1);
+    }
+
+    #[test]
+    fn status_tracks_the_current_denoiser_and_request() {
+        assert!(requested_status(true, 1, 0, 1).contains("refused"));
+        assert!(requested_status(true, 2, 1, 1).contains("refused"));
+        assert!(requested_status(false, 1, 1, 2).starts_with("DLSS SR fallback"));
+        assert!(requested_status(false, 2, 2, 2).starts_with("Active"));
     }
 
     #[test]

@@ -365,6 +365,17 @@ pub(crate) fn holds(layout: u32, access: u32) -> bool {
     }
 }
 
+/// Known non-SRV layouts that a direct list can leave and restore
+/// around an RR guide read. Never transition from UNDEFINED for a read.
+pub(crate) fn guide_can_transition(layout: u32) -> bool {
+    matches!(
+        layout,
+        LAYOUT_RENDER_TARGET | LAYOUT_UNORDERED_ACCESS | LAYOUT_DEPTH_STENCIL_WRITE | LAYOUT_DEPTH_STENCIL_READ
+            | LAYOUT_COPY_SOURCE | LAYOUT_COPY_DEST | LAYOUT_RESOLVE_SOURCE | LAYOUT_RESOLVE_DEST
+            | LAYOUT_SHADING_RATE_SOURCE | 20 | 22 | 23 // Direct queue UAV, copy source and copy destination.
+    )
+}
+
 /// Whether barrier range `sub` (as `HostTexture::stated` takes it: all,
 /// one subresource by its index, or mips, slices and planes) covers
 /// subresource `subresource` (by its index) of a texture of `shape`
@@ -385,36 +396,14 @@ pub(crate) fn subresource_in_range(shape: [u32; 3], sub: [u32; 6], subresource: 
     within(mip, sub[0], sub[1]) && within(slice, sub[2], sub[3]) && within(plane, sub[4], sub[5])
 }
 
-/// The layout of subresource `subresource` (by its index) of a texture of
-/// `shape`: `initial`, with the barrier entries `(sub, layout)` that cover
-/// it applied in order. `None` past its last subresource.
-pub(crate) fn resolve_subresource_layout(
-    shape: [u32; 3],
-    initial: u32,
-    entries: impl IntoIterator<Item = ([u32; 6], u32)>,
-    subresource: u32,
-) -> Option<u32> {
-    let [mips, slices, planes] = shape;
-    if subresource >= mips.checked_mul(slices)?.checked_mul(planes)? {
-        return None;
-    }
-    Some(entries.into_iter().fold(initial, |layout, (sub, stated)| {
-        if subresource_in_range(shape, sub, subresource) { stated } else { layout }
-    }))
-}
-
-/// The last layout written to `subresource` by any covering entry in `entries`,
-/// or `None` if no entry in `entries` covers `subresource` (or `subresource` is
-/// out of range).
+/// Last covering barrier, distinguishing an unfinished split (Some(None))
+/// from no statement on this list (None). Only the latter may inherit a
+/// previously submitted layout.
 pub(crate) fn resolve_covering_layout(
     shape: [u32; 3],
-    entries: impl IntoIterator<Item = ([u32; 6], u32)>,
+    entries: impl IntoIterator<Item = ([u32; 6], Option<u32>)>,
     subresource: u32,
-) -> Option<u32> {
-    let [mips, slices, planes] = shape;
-    if subresource >= mips.checked_mul(slices)?.checked_mul(planes)? {
-        return None;
-    }
+) -> Option<Option<u32>> {
     entries.into_iter().fold(None, |layout, (sub, stated)| {
         if subresource_in_range(shape, sub, subresource) { Some(stated) } else { layout }
     })
@@ -2398,13 +2387,18 @@ mod layout_tests {
             ([1, 2, 1, 2, 0, 1], LAYOUT_UNORDERED_ACCESS),
             ([0, 0, 0, 0, 0, 0], LAYOUT_COPY_SOURCE),
         ];
-        let at = |sub| resolve_subresource_layout(shape, LAYOUT_COMMON, entries, sub);
+        let at = |sub| resolve_covering_layout(shape, entries.map(|(range, l)| (range, Some(l))), sub).flatten();
         assert_eq!(at(mip2_slice0), Some(LAYOUT_RENDER_TARGET));
         assert_eq!(at(mip1_slice2), Some(LAYOUT_UNORDERED_ACCESS));
         assert_eq!(at(0), Some(LAYOUT_COPY_SOURCE));
         assert_eq!(at(3), Some(LAYOUT_SHADER_RESOURCE));
         assert_eq!(at(12), None);
-        assert_eq!(resolve_subresource_layout(shape, LAYOUT_COPY_DEST, [], 5), Some(LAYOUT_COPY_DEST));
+        assert_eq!(resolve_covering_layout(shape, [], 5), None);
+        let begin = ([0; 6], None);
+        let end = (WHOLE, Some(LAYOUT_GENERIC_READ));
+        assert_eq!(resolve_covering_layout(shape, [end, begin], 0), Some(None));
+        assert_eq!(resolve_covering_layout(shape, [end, begin], 1), Some(Some(LAYOUT_GENERIC_READ)));
+        assert_eq!(resolve_covering_layout(shape, [begin, end], 0), Some(Some(LAYOUT_GENERIC_READ)));
         assert!(!subresource_in_range(shape, WHOLE, 12));
         assert!(!subresource_in_range([0, 1, 1], WHOLE, 0));
     }

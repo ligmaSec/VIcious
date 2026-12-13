@@ -936,9 +936,16 @@ fn host_barrier(
     };
     match b.kind {
         0 => {
-            // A split barrier's first half: its second half transitions.
+            // Only END records a host transition. Mark BEGIN on the list
+            // so injected reads cannot borrow a layout during the split.
             const BEGIN_ONLY: u32 = 1;
             if b.flags & BEGIN_ONLY != 0 {
+                if let Some(copy) = crate::resource::host_copy(b.first)
+                    && copy.rest().is_none()
+                {
+                    let sub = [b.second as u32, 0, 0, 0, 0, 0];
+                    list.stated_batch(std::iter::once((&copy, sub, None, false)));
+                }
                 return None;
             }
             if crate::resource::host_side(b.first).is_some() {
@@ -1591,9 +1598,9 @@ pub(crate) fn copy_into_block(
     // before what follows. The layer's own textures are moved by `uses`.
     let title = copy.rest().is_none();
     let bracket = if title {
-        list.layout_of_now(&copy, subresource)
-            .filter(|&layout| !crate::barriers::holds(layout, crate::barriers::ACCESS_COPY_SOURCE))
-            .map(|layout| crate::barriers::around(texture, [subresource, 0, 0, 0, 0, 0], layout, crate::barriers::ACCESS_COPY_SOURCE))
+        let Some(layout) = list.layout_of_now(&copy, subresource) else { return false };
+        (!crate::barriers::holds(layout, crate::barriers::ACCESS_COPY_SOURCE))
+            .then(|| crate::barriers::around(texture, [subresource, 0, 0, 0, 0, 0], layout, crate::barriers::ACCESS_COPY_SOURCE))
     } else {
         None
     };

@@ -876,6 +876,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         return None;
     }
     if let Some(reason) = host_incompatibility(hash, stage) {
+        REFUSED.fetch_add(1, Relaxed);
         tracing::info!(hash, stage, reason, "shader replacement skipped, the translation is used");
         return None;
     }

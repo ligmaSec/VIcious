@@ -1783,6 +1783,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
         let rr_refused = crate::rr::expected_packed()
             .is_some_and(|p| feature_refused(&ctx.rr_feature, FeatureRequest { packed: Some(p), ..request }));
+        crate::rr::cached_refusal(rr_refused);
         if !rr_refused
             && let Some(guides) = crate::rr::gather(list, render, ctx.flags, color_res.as_ref())
         {
