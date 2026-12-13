@@ -167,6 +167,57 @@ pub mod conv {
         }
     }
 
+    /// Summary of the retained impulse-response partitions after stripping any
+    /// trailing `0xFFFFACE1` marker partition.
+    #[derive(Clone, Copy, Debug)]
+    pub struct IrSummary {
+        pub partitions: usize,
+        pub nonfinite: usize,
+        pub rms: f32,
+        pub fingerprint: u64,
+    }
+
+    /// Strips a trailing `0xFFFFACE1` marker partition, returning the retained
+    /// partition slice and partition count.
+    pub fn retained_partitions(ir: &[f32]) -> (&[f32], usize) {
+        let mut partitions = ir.len() / N;
+        if partitions > 0 && ir[(partitions - 1) * N].to_bits() == MARKER {
+            partitions -= 1;
+        }
+        (&ir[..partitions * N], partitions)
+    }
+
+    /// Computes post-marker diagnostics for an impulse response.
+    pub fn summarize_ir(ir: &[f32]) -> IrSummary {
+        let (retained, partitions) = retained_partitions(ir);
+        let mut nonfinite = 0usize;
+        let mut sum = 0.0f64;
+        let mut finite = 0usize;
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        for &x in retained {
+            for b in x.to_bits().to_le_bytes() {
+                hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+            }
+            if x.is_finite() {
+                sum += f64::from(x) * f64::from(x);
+                finite += 1;
+            } else {
+                nonfinite += 1;
+            }
+        }
+        let rms = if finite > 0 {
+            (sum / finite as f64).sqrt() as f32
+        } else {
+            0.0
+        };
+        IrSummary {
+            partitions,
+            nonfinite,
+            rms,
+            fingerprint: hash,
+        }
+    }
+
     pub struct Convolver {
         /// The response's partitions, `N` floats each.
         ir: Vec<f32>,
@@ -181,14 +232,14 @@ pub mod conv {
 
     impl Convolver {
         /// From the title's impulse response; `None` if it holds no whole
-        /// partition of response.
+        /// partition of response or contains any non-finite retained coefficient.
         pub fn new(ir: &[f32]) -> Option<Self> {
-            let mut partitions = ir.len() / N;
-            if partitions > 0 && ir[(partitions - 1) * N].to_bits() == MARKER {
-                partitions -= 1;
+            let (retained, partitions) = retained_partitions(ir);
+            if partitions == 0 || retained.iter().any(|x| !x.is_finite()) {
+                return None;
             }
-            (partitions > 0).then(|| Self {
-                ir: ir[..partitions * N].to_vec(),
+            Some(Self {
+                ir: retained.to_vec(),
                 ring: vec![0.0; partitions * N],
                 pos: 0,
                 partitions,
@@ -199,20 +250,48 @@ pub mod conv {
 
         /// One block: `output` is the convolution's newest 1024 samples,
         /// scaled by the gain ramping from `gains[0]` to `gains[1]`.
+        /// Non-finite input samples and gains are sanitized to `0.0` so one
+        /// bad block cannot poison the ring buffer indefinitely.
         pub fn process(&mut self, input: &[f32; BLOCK], gains: [f32; 2], output: &mut [f32]) {
+            self.push_input(input);
+            self.convolve_into(gains, output);
+            self.pos = (self.pos + 1) % self.partitions;
+        }
+
+        /// Advances the history ring with a zero input block and writes the
+        /// decaying convolution tail into `output` (if provided).
+        pub fn process_silence(&mut self, gains: [f32; 2], output: Option<&mut [f32]>) {
+            self.ring[self.pos * N..][..N].fill(0.0);
+            if let Some(output) = output {
+                self.convolve_into(gains, output);
+            }
+            self.pos = (self.pos + 1) % self.partitions;
+        }
+
+        /// Advances the history ring with a real input block when no output
+        /// buffer was supplied.
+        pub fn advance_input(&mut self, input: &[f32; BLOCK]) {
+            self.push_input(input);
+            self.pos = (self.pos + 1) % self.partitions;
+        }
+
+        fn push_input(&mut self, input: &[f32; BLOCK]) {
             let fft = fft();
             let work = &mut self.work;
             for (w, &x) in work[..BLOCK].iter_mut().zip(input) {
-                *w = (x, 0.0);
+                *w = (if x.is_finite() { x } else { 0.0 }, 0.0);
             }
             work[BLOCK..].fill((0.0, 0.0));
             fft.run(work, false);
             let slot = &mut self.ring[self.pos * N..][..N];
             for (b, &(re, im)) in work[..BLOCK].iter().enumerate() {
-                slot[2 * b] = re;
-                slot[2 * b + 1] = im;
+                slot[2 * b] = if re.is_finite() { re } else { 0.0 };
+                slot[2 * b + 1] = if im.is_finite() { im } else { 0.0 };
             }
+        }
 
+        fn convolve_into(&mut self, gains: [f32; 2], output: &mut [f32]) {
+            let fft = fft();
             self.acc.fill((0.0, 0.0));
             for k in 0..self.partitions {
                 let t = (self.pos + self.partitions - k) % self.partitions;
@@ -226,6 +305,7 @@ pub mod conv {
                 }
             }
 
+            let work = &mut self.work;
             work[..BLOCK].copy_from_slice(&self.acc);
             work[BLOCK] = (0.0, 0.0);
             for b in 1..BLOCK {
@@ -235,25 +315,31 @@ pub mod conv {
             fft.run(work, true);
 
             let scale = 2.0 / N as f32;
-            let [g0, g1] = gains;
+            let g0 = if gains[0].is_finite() { gains[0] } else { 0.0 };
+            let g1 = if gains[1].is_finite() { gains[1] } else { 0.0 };
             for (i, out) in output[..BLOCK].iter_mut().enumerate() {
                 let g = g0 + (g1 - g0) * i as f32 / BLOCK as f32;
-                *out = work[BLOCK + i].0 * scale * g;
+                let y = work[BLOCK + i].0 * scale * g;
+                *out = if y.is_finite() { y } else { 0.0 };
             }
-            self.pos = (self.pos + 1) % self.partitions;
         }
     }
 }
 
-/// What `LARP_DSP_LOG` reports of a stream's input, per second.
+/// What `LARP_DSP_LOG` reports of a stream's input and output, per second.
 struct Level {
     since: Instant,
     commands: u32,
+    null_inputs: u32,
     total: u64,
     gains: [f32; 2],
     peak: [f32; 2],
     squares: f64,
     samples: u64,
+    in_nonfinite: u64,
+    out_peak: [f32; 2],
+    out_squares: f64,
+    out_samples: u64,
 }
 
 impl Level {
@@ -261,11 +347,16 @@ impl Level {
         Self {
             since: Instant::now(),
             commands: 0,
+            null_inputs: 0,
             total: 0,
             gains: [0.0; 2],
             peak: [0.0; 2],
             squares: 0.0,
             samples: 0,
+            in_nonfinite: 0,
+            out_peak: [0.0; 2],
+            out_squares: 0.0,
+            out_samples: 0,
         }
     }
 }
@@ -529,30 +620,43 @@ pub extern "system" fn XDspActivate(
     let (kind, options, frames, channels, ir_floats) =
         (desc.kind, desc.options, desc.frames, desc.channels, desc.ir_floats);
     let id = STREAMS.fetch_add(1, Relaxed);
-    let conv = if pass_mode_override().is_none()
-        && kind == CONVOLUTION
-        && channels == 1
-        && frames == conv::BLOCK as u32
-    {
-        let (ir, ir_floats) = (desc.ir, desc.ir_floats);
+    let ir_slice = (kind == CONVOLUTION && !desc.ir.is_null() && ir_floats != 0).then(|| {
         // SAFETY: the title's impulse response, `ir_floats` floats, read
         // (copied) here at activation as the hardware takes it.
-        let ir = (!ir.is_null() && ir_floats != 0)
-            .then(|| unsafe { std::slice::from_raw_parts(ir, ir_floats as usize) });
-        ir.and_then(conv::Convolver::new)
+        unsafe { std::slice::from_raw_parts(desc.ir, ir_floats as usize) }
+    });
+    let conv_eligible = pass_mode_override().is_none()
+        && kind == CONVOLUTION
+        && channels == 1
+        && frames == conv::BLOCK as u32;
+    let conv = if conv_eligible {
+        ir_slice.and_then(conv::Convolver::new)
     } else {
         None
     };
+    // Compute post-marker IR diagnostics lazily: only when `LARP_DSP_LOG` is
+    // enabled or when an eligible convolution rejected a non-empty IR.
+    let ir_summary = if log_on() || (conv_eligible && conv.is_none()) {
+        ir_slice.map(conv::summarize_ir)
+    } else {
+        None
+    };
+    if let Some(summary) = ir_summary
+        && summary.nonfinite > 0
+    {
+        tracing::warn!(
+            id,
+            ir_floats,
+            ir_partitions = summary.partitions,
+            ir_nonfinite = summary.nonfinite,
+            ir_fingerprint = format_args!("{:#018x}", summary.fingerprint),
+            "audio DSP stream: rejected convolution IR with non-finite coefficients"
+        );
+    }
     let will_pass = conv.is_none() && passes(kind, ir_floats);
     if log_on() {
-        let ir_rms = if kind != CONVOLUTION || desc.ir.is_null() || ir_floats == 0 {
-            0.0
-        } else {
-            // SAFETY: convolution stream's impulse response, `ir_floats` long.
-            let ir = unsafe { std::slice::from_raw_parts(desc.ir, ir_floats as usize) };
-            let sum: f64 = ir.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
-            (sum / f64::from(ir_floats)).sqrt() as f32
-        };
+        let (ir_partitions, ir_nonfinite, ir_rms, ir_fingerprint) = ir_summary
+            .map_or((0, 0, 0.0, 0), |s| (s.partitions, s.nonfinite, s.rms, s.fingerprint));
         tracing::info!(
             id,
             kind,
@@ -560,7 +664,10 @@ pub extern "system" fn XDspActivate(
             frames,
             channels,
             ir_floats,
+            ir_partitions,
+            ir_nonfinite,
             ir_rms,
+            ir_fingerprint = format_args!("{ir_fingerprint:#018x}"),
             conv = conv.is_some(),
             pass = will_pass,
             "audio DSP stream: activated"
@@ -637,36 +744,83 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     S_OK
 }
 
-fn measure(stream: &mut Stream, command: &Command) {
+fn measure_input(stream: &mut Stream, command: &Command) {
     let frames = stream.frames as usize;
     let level = &mut stream.level;
     level.commands += 1;
     level.total += 1;
     level.gains = command.gains;
-    if !command.input.is_null() {
-        // SAFETY: the input holds at least one channel's block.
-        let first = unsafe { std::slice::from_raw_parts(command.input, frames) };
-        for &x in first {
+    if command.input.is_null() {
+        level.null_inputs += 1;
+        return;
+    }
+    // SAFETY: the input holds at least one channel's block.
+    let first = unsafe { std::slice::from_raw_parts(command.input, frames) };
+    for &x in first {
+        if x.is_finite() {
             level.peak[0] = level.peak[0].max(x.abs());
             level.squares += f64::from(x) * f64::from(x);
+            level.samples += 1;
+        } else {
+            level.in_nonfinite += 1;
         }
-        level.samples += frames as u64;
+    }
+    if stream.channels == 2 {
+        // SAFETY: a stereo stream's block, as the output is.
+        let second = unsafe { std::slice::from_raw_parts(command.input.add(frames), frames) };
+        for &x in second {
+            if x.is_finite() {
+                level.peak[1] = level.peak[1].max(x.abs());
+                level.squares += f64::from(x) * f64::from(x);
+                level.samples += 1;
+            } else {
+                level.in_nonfinite += 1;
+            }
+        }
+    }
+}
+
+fn measure_output_and_log(stream: &mut Stream, command: &Command) {
+    let frames = stream.frames as usize;
+    let level = &mut stream.level;
+    if !command.output.is_null() {
+        // SAFETY: the output holds at least one channel's block.
+        let first = unsafe { std::slice::from_raw_parts(command.output, frames) };
+        for &x in first {
+            if x.is_finite() {
+                level.out_peak[0] = level.out_peak[0].max(x.abs());
+                level.out_squares += f64::from(x) * f64::from(x);
+                level.out_samples += 1;
+            }
+        }
         if stream.channels == 2 {
-            // SAFETY: a stereo stream's block, as the output is.
-            let second = unsafe { std::slice::from_raw_parts(command.input.add(frames), frames) };
-            level.peak[1] = second.iter().fold(level.peak[1], |m, x| m.max(x.abs()));
+            // SAFETY: a stereo stream's block.
+            let second = unsafe { std::slice::from_raw_parts(command.output.add(frames), frames) };
+            for &x in second {
+                if x.is_finite() {
+                    level.out_peak[1] = level.out_peak[1].max(x.abs());
+                    level.out_squares += f64::from(x) * f64::from(x);
+                    level.out_samples += 1;
+                }
+            }
         }
     }
     if level.since.elapsed().as_secs() >= 1 {
         let rms = (level.squares / level.samples.max(1) as f64).sqrt() as f32;
+        let out_rms = (level.out_squares / level.out_samples.max(1) as f64).sqrt() as f32;
         tracing::info!(
             id = stream.id,
             kind = stream.kind,
             commands = level.commands,
+            null_inputs = level.null_inputs,
             gains = ?level.gains,
             peak = level.peak[0],
             peak_second_half = level.peak[1],
             rms,
+            in_nonfinite = level.in_nonfinite,
+            out_peak = level.out_peak[0],
+            out_peak_second_half = level.out_peak[1],
+            out_rms,
             "audio DSP stream: fed"
         );
         let total = level.total;
@@ -689,42 +843,62 @@ pub extern "system" fn XDspSubmitCommand(
     // SAFETY: a stream from `XDspActivate`, the title's command.
     let (stream, command) = unsafe { (&mut *stream, &*command) };
     if log_on() {
-        measure(stream, command);
+        measure_input(stream, command);
     }
-    if !command.output.is_null() {
-        if let (Some(c), false) = (stream.conv.as_mut(), command.input.is_null()) {
-            // SAFETY: input and output each hold one mono 1024-frame block;
-            // copy to a stack buffer if the title submits in-place.
-            if std::ptr::eq(command.input, command.output) {
-                let mut input = [0.0f32; conv::BLOCK];
-                unsafe {
-                    std::ptr::copy_nonoverlapping(command.input, input.as_mut_ptr(), conv::BLOCK);
-                    let output = std::slice::from_raw_parts_mut(command.output, conv::BLOCK);
-                    c.process(&input, command.gains, output);
+    if let Some(c) = stream.conv.as_mut() {
+        match (command.input.is_null(), command.output.is_null()) {
+            (false, false) => {
+                // SAFETY: input and output each hold one mono 1024-frame block;
+                // copy to a stack buffer if the title submits in-place.
+                if std::ptr::eq(command.input, command.output) {
+                    let mut input = [0.0f32; conv::BLOCK];
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(command.input, input.as_mut_ptr(), conv::BLOCK);
+                        let output = std::slice::from_raw_parts_mut(command.output, conv::BLOCK);
+                        c.process(&input, command.gains, output);
+                    }
+                } else {
+                    let (input, output) = unsafe {
+                        (
+                            &*command.input.cast::<[f32; conv::BLOCK]>(),
+                            std::slice::from_raw_parts_mut(command.output, conv::BLOCK),
+                        )
+                    };
+                    c.process(input, command.gains, output);
                 }
-            } else {
-                let (input, output) = unsafe {
-                    (
-                        &*command.input.cast::<[f32; conv::BLOCK]>(),
-                        std::slice::from_raw_parts_mut(command.output, conv::BLOCK),
-                    )
-                };
-                c.process(input, command.gains, output);
             }
-        } else {
-            let samples = (stream.frames * stream.channels) as usize;
-            if !command.input.is_null() && passes(stream.kind, stream.ir_floats) {
-                // SAFETY: input and output each hold one block of the stream;
-                // `copy` allows them to be the same buffer.
-                unsafe { std::ptr::copy(command.input, command.output, samples) };
-                // SAFETY: the output block just written.
-                let out = unsafe { std::slice::from_raw_parts_mut(command.output, samples) };
-                shape(stream.phone.as_mut(), stream.frames as usize, out);
-            } else {
-                // SAFETY: the title's output buffer holds one block of the stream.
-                unsafe { std::ptr::write_bytes(command.output, 0, samples) };
+            (true, false) => {
+                // Advance convolution history with zero input so null-input
+                // submissions decay cleanly instead of freezing stale energy.
+                // SAFETY: output holds one mono 1024-frame block.
+                let output = unsafe { std::slice::from_raw_parts_mut(command.output, conv::BLOCK) };
+                c.process_silence(command.gains, Some(output));
+            }
+            (true, true) => {
+                c.process_silence(command.gains, None);
+            }
+            (false, true) => {
+                // SAFETY: input holds one mono 1024-frame block.
+                let input = unsafe { &*command.input.cast::<[f32; conv::BLOCK]>() };
+                c.advance_input(input);
             }
         }
+    } else if !command.output.is_null() {
+        let samples = (stream.frames * stream.channels) as usize;
+        if !command.input.is_null() && passes(stream.kind, stream.ir_floats) {
+            // SAFETY: input and output each hold one block of the stream;
+            // `copy` allows them to be the same buffer.
+            unsafe { std::ptr::copy(command.input, command.output, samples) };
+            // SAFETY: the output block just written.
+            let out = unsafe { std::slice::from_raw_parts_mut(command.output, samples) };
+            shape(stream.phone.as_mut(), stream.frames as usize, out);
+        } else {
+            // SAFETY: the title's output buffer holds one block of the stream.
+            unsafe { std::ptr::write_bytes(command.output, 0, samples) };
+        }
+    }
+    if log_on() {
+        measure_output_and_log(stream, command);
     }
     // The output is written before the status says the command completed.
     std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
@@ -949,5 +1123,224 @@ mod tests {
         let mut marker_only = vec![0.0f32; 2 * conv::BLOCK];
         marker_only[0] = f32::from_bits(0xFFFF_ACE1);
         assert!(conv::Convolver::new(&marker_only).is_none());
+    }
+
+    fn shift_partition(scale: f32) -> Vec<f32> {
+        let mut p = vec![0.0f32; 2 * conv::BLOCK];
+        for b in 0..conv::BLOCK {
+            p[2 * b] = if b % 2 == 0 { scale } else { -scale };
+            p[2 * b + 1] = 0.0;
+        }
+        p
+    }
+
+    #[test]
+    fn convolver_absolute_gain_ring_wrap_and_silence_after_p_blocks() {
+        // 3-partition IR: partition 0 has gain 1.0, partition 1 has 0.0, partition 2 has 0.5,
+        // followed by a trailing 0xFFFFACE1 marker partition.
+        let mut ir = Vec::with_capacity(4 * 2 * conv::BLOCK);
+        ir.extend_from_slice(&shift_partition(1.0));
+        ir.extend_from_slice(&vec![0.0f32; 2 * conv::BLOCK]);
+        ir.extend_from_slice(&shift_partition(0.5));
+        let mut marker = vec![0.0f32; 2 * conv::BLOCK];
+        marker[0] = f32::from_bits(0xFFFF_ACE1);
+        ir.extend_from_slice(&marker);
+
+        let summary = conv::summarize_ir(&ir);
+        assert_eq!(summary.partitions, 3);
+        assert_eq!(summary.nonfinite, 0);
+        assert!(summary.rms.is_finite() && summary.rms > 0.0);
+
+        let mut c = conv::Convolver::new(&ir).expect("valid 3-partition IR");
+        let zero = [0.0f32; conv::BLOCK];
+        let mut tone = [0.0f32; conv::BLOCK];
+        // Zero-DC integer bin cosine (bin k=4 of N=2048): exact period inside BLOCK=1024.
+        for (i, x) in tone.iter_mut().enumerate() {
+            *x = (std::f32::consts::TAU * 4.0 * i as f32 / (2 * conv::BLOCK) as f32).cos();
+        }
+
+        // Exercise multiple full ring wraparounds (3 cycles of 4 blocks each).
+        let mut out = [0.0f32; conv::BLOCK];
+        for _cycle in 0..3 {
+            // Block 0: partition 0 fires with 2.0 * 1.0 * tone (Hermitian mirror + 2/N).
+            c.process(&tone, [1.0, 1.0], &mut out);
+            for (i, &y) in out.iter().enumerate() {
+                assert!((y - 2.0 * tone[i]).abs() < 1e-3, "p0 mismatch at {i}: {y}");
+            }
+            // Block 1: partition 1 is zero.
+            c.process(&zero, [1.0, 1.0], &mut out);
+            assert!(out.iter().all(|&y| y.abs() < 1e-4));
+            // Block 2: partition 2 fires with 2.0 * 0.5 * tone = 1.0 * tone.
+            c.process(&zero, [1.0, 1.0], &mut out);
+            for (i, &y) in out.iter().enumerate() {
+                assert!((y - tone[i]).abs() < 1e-3, "p2 mismatch at {i}: {y}");
+            }
+            // Block 3 (>= P=3 blocks after excitation): exact silence.
+            c.process(&zero, [1.0, 1.0], &mut out);
+            assert!(out.iter().all(|&y| y == 0.0));
+        }
+    }
+
+    #[test]
+    fn convolver_rejects_nonfinite_ir_and_sanitizes_bad_input() {
+        // Retained NaN or Inf must be rejected by Convolver::new and reported by summarize_ir.
+        let mut nan_ir = shift_partition(1.0);
+        nan_ir[42] = f32::NAN;
+        let s = conv::summarize_ir(&nan_ir);
+        assert_eq!(s.partitions, 1);
+        assert_eq!(s.nonfinite, 1);
+        assert!(s.rms.is_finite());
+        assert!(conv::Convolver::new(&nan_ir).is_none());
+
+        let mut inf_ir = shift_partition(1.0);
+        inf_ir[10] = f32::INFINITY;
+        assert_eq!(conv::summarize_ir(&inf_ir).nonfinite, 1);
+        assert!(conv::Convolver::new(&inf_ir).is_none());
+
+        // Non-finite input samples and gains must be replaced by 0.0 (not mute valid
+        // samples or corrupt delayed history). Verify exact match against a sanitized
+        // reference across a 2-partition delayed IR.
+        let mut ir = shift_partition(1.0);
+        ir.extend_from_slice(&shift_partition(0.5));
+        let mut c_bad = conv::Convolver::new(&ir).expect("valid IR");
+        let mut c_ref = conv::Convolver::new(&ir).expect("valid IR");
+        let mut bad = [0.0f32; conv::BLOCK];
+        let mut clean = [0.0f32; conv::BLOCK];
+        for i in 0..conv::BLOCK {
+            let v = 0.25 * (std::f32::consts::TAU * 4.0 * i as f32 / (2 * conv::BLOCK) as f32).cos();
+            bad[i] = v;
+            clean[i] = v;
+        }
+        bad[0] = f32::NAN;
+        bad[1] = f32::INFINITY;
+        bad[2] = f32::NEG_INFINITY;
+        clean[0] = 0.0;
+        clean[1] = 0.0;
+        clean[2] = 0.0;
+
+        let mut out_bad = [0.0f32; conv::BLOCK];
+        let mut out_ref = [0.0f32; conv::BLOCK];
+        c_bad.process(&bad, [f32::NAN, 1.0], &mut out_bad);
+        c_ref.process(&clean, [0.0, 1.0], &mut out_ref);
+        assert!(out_bad.iter().fold(0.0f32, |m, &x| m.max(x.abs())) > 0.2);
+        for (a, b) in out_bad.iter().zip(&out_ref) {
+            assert!(a.is_finite());
+            assert!((a - b).abs() < 1e-6, "sanitized output mismatch: {a} vs {b}");
+        }
+
+        // Block 1 (zero input): delayed partition 1 must still emit the valid sanitized history.
+        c_bad.process(&[0.0f32; conv::BLOCK], [1.0, 1.0], &mut out_bad);
+        c_ref.process(&[0.0f32; conv::BLOCK], [1.0, 1.0], &mut out_ref);
+        assert!(out_bad.iter().fold(0.0f32, |m, &x| m.max(x.abs())) > 0.1);
+        for (a, b) in out_bad.iter().zip(&out_ref) {
+            assert!((a - b).abs() < 1e-6, "delayed history mismatch: {a} vs {b}");
+        }
+
+        // Block 2 (>= P=2 blocks after excitation): exact silence.
+        c_bad.process(&[0.0f32; conv::BLOCK], [1.0, 1.0], &mut out_bad);
+        assert!(out_bad.iter().all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn null_input_advances_history_and_reactivation_starts_clean() {
+        let mut scratch = vec![0u8; 0x1_0000];
+        let mut dsp: *mut Dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(
+                scratch.as_mut_ptr().cast(),
+                scratch.len() as u32,
+                8,
+                8,
+                2,
+                &mut dsp,
+            ),
+            S_OK
+        );
+
+        // 2-partition IR with response in partition 1 only (so excitation appears 1 block later).
+        let mut ir = vec![0.0f32; 2 * conv::BLOCK];
+        ir.extend_from_slice(&shift_partition(1.0));
+        let desc = StreamDesc {
+            kind: CONVOLUTION,
+            options: 0,
+            frames: conv::BLOCK as u32,
+            channels: 1,
+            ir: ir.as_ptr(),
+            ir_floats: ir.len() as u32,
+        };
+        let mut status: *const Status = std::ptr::null();
+        let mut stream: *mut Stream = std::ptr::null_mut();
+        assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+
+        let mut tone = [0.0f32; conv::BLOCK];
+        for (i, x) in tone.iter_mut().enumerate() {
+            *x = 0.25 * (std::f32::consts::TAU * 4.0 * i as f32 / (2 * conv::BLOCK) as f32).cos();
+        }
+        let mut out = [0.0f32; conv::BLOCK];
+        let submit = |s: *mut Stream, input: *const f32, output: Option<&mut [f32; conv::BLOCK]>| {
+            let cmd = Command {
+                gains: [1.0, 1.0],
+                input,
+                output: output.map_or(std::ptr::null_mut(), |b| b.as_mut_ptr()),
+                reserved: 0,
+            };
+            assert_eq!(XDspSubmitCommand(s, &cmd, std::ptr::null_mut()), S_OK);
+        };
+
+        // Block 0: feed tone -> partition 0 is 0, energy stored in ring.
+        submit(stream, tone.as_ptr(), Some(&mut out));
+        assert!(out.iter().all(|&x| x.abs() < 1e-4));
+
+        // Block 1: submit NULL input with non-null output -> history MUST advance and emit tail!
+        submit(stream, std::ptr::null(), Some(&mut out));
+        let tail_peak = out.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        assert!(tail_peak > 0.4, "expected decaying reverb tail on null-input block 1, got {tail_peak}");
+
+        // Block 2: another NULL input -> exact silence (energy has expired after P=2 blocks).
+        submit(stream, std::ptr::null(), Some(&mut out));
+        assert!(out.iter().all(|&x| x == 0.0), "expected silence after P null-input blocks");
+
+        // Real input with NULL output must still populate history for the following block.
+        submit(stream, tone.as_ptr(), None);
+        submit(stream, std::ptr::null(), Some(&mut out));
+        let after_null_out_peak = out.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        assert!(
+            after_null_out_peak > 0.4,
+            "expected tail after real-input/null-output submission, got {after_null_out_peak}"
+        );
+        submit(stream, std::ptr::null(), Some(&mut out));
+        assert!(out.iter().all(|&x| x == 0.0));
+
+        // Exciting again then submitting NULL input + NULL output also advances history.
+        submit(stream, tone.as_ptr(), Some(&mut out));
+        submit(stream, std::ptr::null(), None);
+        submit(stream, std::ptr::null(), Some(&mut out));
+        assert!(out.iter().all(|&x| x == 0.0));
+
+        // Reactivation after excitation must start with zero-initialized history.
+        submit(stream, tone.as_ptr(), Some(&mut out));
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+        submit(stream, std::ptr::null(), Some(&mut out));
+        assert!(out.iter().all(|&x| x == 0.0), "reactivated stream must start silent");
+
+        // Long IR with retained NaN activates cleanly and outputs silence (no NaN hiss).
+        let mut bad_long_ir = vec![0.0f32; 70 * 2 * conv::BLOCK];
+        bad_long_ir[123] = f32::NAN;
+        let bad_desc = StreamDesc {
+            ir: bad_long_ir.as_ptr(),
+            ir_floats: bad_long_ir.len() as u32,
+            ..desc
+        };
+        let mut bad_status: *const Status = std::ptr::null();
+        let mut bad_stream: *mut Stream = std::ptr::null_mut();
+        assert_eq!(XDspActivate(dsp, &bad_desc, &mut bad_status, &mut bad_stream), S_OK);
+        out.fill(1.0);
+        submit(bad_stream, tone.as_ptr(), Some(&mut out));
+        assert!(out.iter().all(|&x| x == 0.0));
+
+        assert_eq!(XDspDeactivate(bad_stream), S_OK);
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
     }
 }
