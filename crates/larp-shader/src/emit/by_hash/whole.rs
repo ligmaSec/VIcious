@@ -231,4 +231,11 @@
     // for the forms tried after this one.
     (0x7168_dd78_1ca7_efb9, Rule::WaveWide),
     (0xd2b1_69b8_2f67_ec5b, Rule::WaveWide),
+    // CS_HairTileClassify (8 x 8 x 1: one 8 x 8-pixel tile per console wave, 0 B LDS, 0 loops,
+    // 2 integer OR reductions, 2 buffer atomics). In its stripped form on 32-lane hosts, each
+    // half-wave classifies and atomically reserves only its own 8 x 4 half-tile rather than the
+    // full 8 x 8 tile. Running wave-wide with both host waves exchanging produces 11 barrier
+    // sites, 0 scalar escapes, 0 cyclic meetings, and 1 unified return while keeping its
+    // STRIPPED_GONE entry intact as fallback.
+    (0xbfad_8c67_43ac_5977, Rule::WaveWide),
 ]

@@ -746,6 +746,13 @@ mod tests {
             assert_eq!(rule_of(h), Some(Rule::WaveWide), "{h:#018x}");
         }
     }
+
+    #[test]
+    fn hair_tile_classify_runs_wave_wide_with_stripped_fallback() {
+        let h = 0xbfad_8c67_43ac_5977;
+        assert_eq!(rule_of(h), Some(Rule::WaveWide), "{h:#018x}");
+        assert!(stripped_gone_of(h), "{h:#018x}");
+    }
 }
 
 #[cfg(test)]
