@@ -42,7 +42,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
 use larp_shader::emit::{
@@ -224,7 +224,12 @@ pub(crate) fn second(hash: &str) -> Option<&'static [u8]> {
         tracing::info!(folder = ?dir, programs = files.len(), "second shader versions (LARP_SHADER_AB): bound in about half the frames");
         files
     });
-    files.get(hash).map(Vec::as_slice)
+    let bytes = files.get(hash).map(Vec::as_slice)?;
+    if let Some(reason) = host_incompatibility(hash, "compute") {
+        tracing::info!(hash, reason, "second shader version (LARP_SHADER_AB) skipped");
+        return None;
+    }
+    Some(bytes)
 }
 
 /// The usable files, read by [`open`] at the start.
@@ -791,6 +796,43 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
+// The translator can select a wave width. A file with [WaveSize(32)] needs
+// actual device support regardless of that selection. Unknown is unsafe.
+static WAVE32: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_wave32_support(supported: bool) {
+    WAVE32.store(supported, Relaxed);
+}
+
+fn portable_heap_active(view_heap_limit: u32, heap_view_slot: u32) -> bool {
+    view_heap_limit == 999_999 && heap_view_slot == 606_783
+}
+
+fn host_incompatibility(hash: &str, stage: &str) -> Option<&'static str> {
+    use larp_shader::emit::{heap_view_slot, view_heap_limit};
+    incompatible_reason(hash, stage, portable_heap_active(view_heap_limit(), heap_view_slot()), WAVE32.load(Relaxed))
+}
+
+/// These files bake in the portable heap slots. Some also require a fixed wave size.
+fn incompatible_reason(hash: &str, stage: &str, portable_heap: bool, wave32: bool) -> Option<&'static str> {
+    enum Needs {
+        Heap,
+        Wave32,
+    }
+    let needs = match (hash, stage) {
+        ("b1317a69b11072be", "compute") => Needs::Heap,
+        ("eae3498e6553afa8", "compute") => Needs::Wave32,
+        _ => return None,
+    };
+    if !portable_heap {
+        return Some("host view heap differs from portable 1M heap constants");
+    }
+    match needs {
+        Needs::Wave32 if !wave32 => Some("host device does not support Wave32"),
+        _ => None,
+    }
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
@@ -807,6 +849,10 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             "shader replacement refused: the translation runs once per console wave of its group \
              (LARP_WAVE_PARTS); the translation is used"
         );
+        return None;
+    }
+    if let Some(reason) = host_incompatibility(hash, stage) {
+        tracing::info!(hash, stage, reason, "shader replacement skipped, the translation is used");
         return None;
     }
     // Under `LARP_PACKED_HALVES` (default on hosts with `SV_Barycentrics`),
@@ -1103,7 +1149,7 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{FourCC, PackedSig, interstage_sig_part, packed_signature_bytes};
+    use super::{FourCC, PackedSig, incompatible_reason, interstage_sig_part, packed_signature_bytes, portable_heap_active};
 
     fn make_dxbc(parts: &[(FourCC, &[u8])]) -> Vec<u8> {
         let mut out = Vec::new();
@@ -1207,5 +1253,20 @@ mod tests {
         // Missing part yields empty list (e.g., shader without inputs).
         let no_sig = make_dxbc(&[]);
         assert!(packed_signature_bytes(&no_sig, FourCC::ISG1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn radix_and_raster_count_replacements_gate_on_portable_heap_and_wave32() {
+        for hash in ["b1317a69b11072be", "eae3498e6553afa8"] {
+            assert_eq!(incompatible_reason(hash, "compute", true, true), None);
+            assert!(incompatible_reason(hash, "compute", false, true).is_some());
+            assert_eq!(incompatible_reason(hash, "pixel", false, false), None);
+        }
+        // Radix sort is wave-size-independent. Raster bin counts require Wave32.
+        assert_eq!(incompatible_reason("b1317a69b11072be", "compute", true, false), None);
+        assert!(incompatible_reason("eae3498e6553afa8", "compute", true, false).is_some());
+        assert_eq!(incompatible_reason("002e93a6cc2aa355", "compute", false, false), None);
+        assert!(portable_heap_active(999_999, 606_783));
+        assert!(!portable_heap_active(2_097_151, 1_703_935));
     }
 }

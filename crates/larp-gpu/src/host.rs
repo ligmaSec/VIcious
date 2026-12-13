@@ -2196,10 +2196,13 @@ fn create() -> windows::core::Result<Host> {
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
-        if device
+        let have_options1 = device
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
-            .is_ok()
-        {
+            .is_ok();
+        crate::shader_replace::set_wave32_support(
+            have_options1 && o1.WaveOps.as_bool() && (o1.WaveLaneCountMin..=o1.WaveLaneCountMax).contains(&32),
+        );
+        if have_options1 {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             // `LARP_HOST_MAX_WAVE` (32 or 64) picks another width the card runs: 32 on a card
             // of 32 and 64 lanes (AMD RDNA) translates with the forms for 32-lane waves, as
