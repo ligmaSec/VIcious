@@ -822,6 +822,7 @@ fn incompatible_reason(hash: &str, stage: &str, portable_heap: bool, wave32: boo
     let needs = match (hash, stage) {
         ("b1317a69b11072be", "compute") => Needs::Heap,
         ("eae3498e6553afa8", "compute") => Needs::Wave32,
+        ("0908c3a85098c08c" | "a25ed0e3d4d521ba", "compute") => Needs::Wave32,
         _ => return None,
     };
     if !portable_heap {
@@ -1268,5 +1269,15 @@ mod tests {
         assert_eq!(incompatible_reason("002e93a6cc2aa355", "compute", false, false), None);
         assert!(portable_heap_active(999_999, 606_783));
         assert!(!portable_heap_active(2_097_151, 1_703_935));
+    }
+
+    #[test]
+    fn volumetric_compute_replacements_gate_on_portable_heap_and_wave32() {
+        for hash in ["0908c3a85098c08c", "a25ed0e3d4d521ba"] {
+            assert_eq!(incompatible_reason(hash, "compute", true, true), None);
+            assert!(incompatible_reason(hash, "compute", true, false).is_some());
+            assert!(incompatible_reason(hash, "compute", false, true).is_some());
+            assert_eq!(incompatible_reason(hash, "pixel", false, false), None);
+        }
     }
 }
