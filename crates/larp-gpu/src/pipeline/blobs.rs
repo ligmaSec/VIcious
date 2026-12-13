@@ -813,11 +813,13 @@ fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
     // Ensure the writer thread exists before waiting on the byte budget; if
     // thread creation failed, skip queueing immediately.
     if writer().is_none() {
+        COUNTS.write_failed.fetch_add(1, Relaxed);
         return;
     }
     let bytes = blob.len() as u64;
     let (admitted, waited, in_flight) = BUDGET.acquire(bytes, avail_commit_headroom);
     if !admitted {
+        COUNTS.write_failed.fetch_add(1, Relaxed);
         return;
     }
     if waited {

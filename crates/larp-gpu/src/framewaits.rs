@@ -149,7 +149,7 @@ fn call_slow(what: Call) -> Timed {
     }
     match what {
         Call::Present => PRESENT_AT.store(now(), Relaxed),
-        Call::Execute => happened_slow(Then::Execute),
+        Call::Execute => happened(Then::Execute),
         _ => {}
     }
     let since = Instant::now();

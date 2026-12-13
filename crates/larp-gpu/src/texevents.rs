@@ -596,6 +596,10 @@ impl Hosted {
             .get_or_init(|| {
                 let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
                 let host = crate::host::host()?;
+                #[cfg(test)]
+                if FAIL_NEXT_TEXTURE.replace(false) {
+                    return None;
+                }
                 let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
                     NOT_MADE.fetch_add(1, Relaxed);
                     return None;
@@ -1157,6 +1161,7 @@ fn make_upload(want: Want) -> Option<(ID3D12Resource, *mut u8)> {
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static FAIL_NEXT_TEXTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static FAIL_NEXT_UPLOAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 

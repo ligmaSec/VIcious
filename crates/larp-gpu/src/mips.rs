@@ -1000,14 +1000,10 @@ fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> (usize,
 /// without a host settles the handle as unmade for good (its `OnceLock` keeps
 /// the `None`), so a read that lands without a host must neither eagerly
 /// initialize the device nor mark the handle unmade.
-fn precreate_hosted_when(hosted: &Hosted, has_host: bool) {
-    if has_host {
-        let _ = hosted.texture(crate::texevents::Maker::Thread);
-    }
-}
-
-fn precreate_hosted(hosted: &Hosted) {
-    precreate_hosted_when(hosted, crate::host::host_if_initialized().is_some());
+/// A failed attempt poisons this Hosted, so fail the change and retry
+/// with a fresh one. Deferring the attempt is harmless.
+fn precreate_hosted_when(hosted: &Hosted, has_host: bool) -> bool {
+    !has_host || hosted.texture(crate::texevents::Maker::Thread).is_some()
 }
 
 /// A storage request into `into` ended, `ok` or failed (`larp_hle`
@@ -1123,8 +1119,11 @@ pub fn landed(into: Destination, ok: bool) {
         }
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
-            precreate_hosted(&hosted);
-            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
+            let d = if precreate_hosted_when(&hosted, crate::host::host_if_initialized().is_some()) {
+                detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check())
+            } else {
+                Detiled { upload_failed: true, ..Default::default() }
+            };
             (id, d, shape, new, origin)
         }
     };
@@ -1183,6 +1182,7 @@ pub fn landed(into: Destination, ok: bool) {
 const PLACEMENT: u64 = 512;
 
 /// What a buffer's detiling made.
+#[derive(Default)]
 struct Detiled {
     upload: Option<Op>,
     /// Distinct from a read that contains no whole pieces to upload.
@@ -1327,15 +1327,7 @@ fn detile(
     hashes: bool,
 ) -> Detiled {
     let _zone = larp_tracy::zone!("mips: detile a read");
-    let mut d = Detiled {
-        upload: None,
-        upload_failed: false,
-        base: std::ptr::null(),
-        done: Vec::new(),
-        misplaced: false,
-        cpu: Vec::new(),
-        hashes: Vec::new(),
-    };
+    let mut d = Detiled::default();
     let (layout, shift) = match image {
         Some((layout, shift)) => (layout, *shift),
         None => (shape.layout(), 0),
@@ -2986,6 +2978,16 @@ mod tests {
             assert!(Arc::ptr_eq(&r.shown.as_ref().unwrap().2, &old));
             assert_eq!(r.target, 4);
         });
+        // A failed host allocation must not publish the unmade texture.
+        set_levels(handle, 0);
+        crate::texevents::FAIL_NEXT_TEXTURE.set(true);
+        assert!(read(false).is_empty());
+        assert!(!crate::texevents::FAIL_NEXT_TEXTURE.get());
+        with_mips(|m| {
+            let r = mip_record(m, handle).unwrap();
+            assert!(Arc::ptr_eq(&r.shown.as_ref().unwrap().2, &old));
+            assert_eq!(r.target, 4);
+        });
         // A second read can fail after a first copy is already queued.
         // That copy can finish, but the incomplete change must not show.
         set_levels(handle, 0);
@@ -3076,7 +3078,7 @@ mod tests {
         let hosted = Hosted::for_test(&shape);
         assert!(!hosted.unmade(), "not yet attempted before precreate");
         assert!(hosted.made().is_none());
-        precreate_hosted_when(&hosted, false);
+        assert!(precreate_hosted_when(&hosted, false));
         assert!(
             !hosted.unmade() && hosted.made().is_none(),
             "without an initialized host, precreate must leave the handle untouched for its later ask"

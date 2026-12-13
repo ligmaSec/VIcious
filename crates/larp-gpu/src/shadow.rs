@@ -3734,6 +3734,16 @@ pub(crate) fn let_go_owned(start: u64, end: u64) {
 /// the next submission ([`owned_sends`]); before its first use nothing
 /// does (that use reads title memory).
 pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufobj::Closed {
+    upload_object(object, Upload::Written)
+}
+
+/// A list used the object under an open lock. Always send its current
+/// contents, even if they match a previous upload.
+pub(crate) fn object_submitted(object: &Arc<crate::bufobj::Object>) {
+    upload_object(object, Upload::Submission);
+}
+
+fn upload_object(object: &Arc<crate::bufobj::Object>, why: Upload) -> crate::bufobj::Closed {
     let start = object.start as u64;
     let shadow = {
         let map = buffers();
@@ -3744,7 +3754,7 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
     };
     match shadow {
         Some(shadow) => {
-            if owned_upload(&shadow, Upload::Written) {
+            if owned_upload(&shadow, why) {
                 crate::bufobj::Closed::Sent
             } else {
                 crate::bufobj::Closed::Skipped
@@ -3856,6 +3866,8 @@ pub(crate) enum Upload {
     First,
     /// A write lock closed.
     Written,
+    /// An object used under an open write lock at submission.
+    Submission,
     /// A readback object's CPU write, found at a lock's close
     /// (`crate::copyback`, which counts it).
     Readback,
@@ -4078,12 +4090,13 @@ fn owned_upload_held(
             Some(object) => {
                 let sent_why = match why {
                     Upload::First => crate::bufobj::Sent::First,
+                    Upload::Submission => crate::bufobj::Sent::Submission,
                     Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
                 };
                 crate::bufobj::sent(object, sent_why, &bytes);
             }
             None => {
-                if !matches!(why, Upload::Readback) {
+                if matches!(why, Upload::First | Upload::Written) {
                     let i = why as usize * 2;
                     OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
                     OWNED_UPLOADS[i + 1].fetch_add(len, Ordering::Relaxed);
@@ -4099,6 +4112,7 @@ fn owned_upload_held(
             Some(object) => {
                 let sent_why = match why {
                     Upload::First => crate::bufobj::Sent::First,
+                    Upload::Submission => crate::bufobj::Sent::Submission,
                     Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
                 };
                 // Diagnostics builds' check hashes what goes up: read beside,
@@ -4134,7 +4148,7 @@ fn owned_upload_held(
                     // A page not readable reads as zeros.
                     into.fill(0);
                 }
-                if !matches!(why, Upload::Readback) {
+                if matches!(why, Upload::First | Upload::Written) {
                     let i = why as usize * 2;
                     OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
                     OWNED_UPLOADS[i + 1].fetch_add(len, Ordering::Relaxed);

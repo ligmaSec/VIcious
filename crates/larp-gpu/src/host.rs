@@ -10790,9 +10790,7 @@ impl Host {
                     continue;
                 }
                 crate::bufobj::lock_event(object);
-                if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
-                    crate::bufobj::sent_at_submission(object.len as u64);
-                }
+                crate::shadow::object_submitted(object);
             }
             #[cfg(feature = "diagnostics")]
             if !used.is_empty() {

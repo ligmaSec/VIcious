@@ -568,6 +568,8 @@ pub(crate) enum Sent {
     First,
     /// A write lock closed.
     Close,
+    /// A submission saw an open write lock.
+    Submission,
 }
 
 /// `object`'s bytes, `bytes` (read from title memory now), go up to its
@@ -576,6 +578,7 @@ pub(crate) fn sent(object: &Object, why: Sent, bytes: &[u8]) {
     let (n, b) = match why {
         Sent::First => (FIRST_USES, FIRST_BYTES),
         Sent::Close => (CLOSES, CLOSE_BYTES),
+        Sent::Submission => (AT_SUBMIT, AT_SUBMIT_BYTES),
     };
     add(n, 1);
     add(b, bytes.len() as u64);
@@ -596,13 +599,6 @@ pub(crate) fn directory_declared() {
 /// check's generation moves with it).
 pub(crate) fn lock_event(object: &Object) {
     object.events.fetch_add(1, Relaxed);
-}
-
-/// An object's bytes went up at the submission of a list that used it
-/// under an open write lock (counted).
-pub(crate) fn sent_at_submission(bytes: u64) {
-    add(AT_SUBMIT, 1);
-    add(AT_SUBMIT_BYTES, bytes);
 }
 
 /// An upload of an object's bytes found no upload memory (counted).

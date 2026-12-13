@@ -1501,7 +1501,12 @@ fn start(p: &Arc<Pending>, priority: u8) {
         return;
     }
     if !workers() {
-        if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
+        // Serialize the claim with release_if_unasked, including its
+        // check of asked. make itself can take QUEUE again.
+        let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED {
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            drop(queue);
             p.make();
         }
         return;
