@@ -35,7 +35,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Shader;
-use super::host::{GraphicsState, HostPipeline};
+use super::host::{GraphicsState, HostPipeline, StageSource};
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -135,7 +135,9 @@ impl Pending {
         self.make();
         // A live draw can use an original translation after a refusal. Offline
         // replay must still report that the requested replacement failed.
-        self.made.get().and_then(Option::as_ref).is_some_and(|p| !p.stages.iter().any(|s| s.fallback))
+        self.made.get().and_then(Option::as_ref).is_some_and(|p| {
+            !p.stages.iter().any(|s| s.source == StageSource::Retry)
+        })
     }
 
     /// Runs `make`; if it panics, the pipeline is refused (made as `None`,

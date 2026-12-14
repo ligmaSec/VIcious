@@ -525,13 +525,13 @@ fn translate_program(
                         // the translation's; the checks below are then of it.
                         let replaced = shader_replace::stage_name(shader.stage)
                             .and_then(|stage| shader_replace::apply(hash, stage, &mut shader));
-                        if let Some(file) = replaced {
+                        if let Some(selected) = &replaced {
                             t.replaced += 1;
                             if t.list {
-                                t.lines.push(format!("{}  replaced by {}", label(), file.display()));
+                                t.lines.push(format!("{}  replaced by {}", label(), selected.path().display()));
                             }
                         }
-                        check(shader, t, checks, label);
+                        check(shader, replaced.is_some_and(|s| s.mesh_only), t, checks, label);
                     }
                     Err(ShaderError::Unsupported { offset, what }) => t
                         .fail(format!("emit: {what}"), || {
@@ -552,16 +552,16 @@ fn translate_program(
     if !emitted && let Some(stage) = shader_replace::stage_name(p.stage) {
         // As the layer does: a replacement with an interface of its own made from the layout.
         let replaced = shader_replace::without_translation(hash, stage, p).and_then(|mut shader| {
-            shader_replace::apply(hash, stage, &mut shader).map(|file| (shader, file))
+            shader_replace::apply(hash, stage, &mut shader).map(|selected| (shader, selected))
         });
         match replaced {
-            Some((shader, file)) => {
+            Some((shader, selected)) => {
                 t.replaced += 1;
                 let label = || format!("{} {:?}", example(), p.stage);
                 if t.list {
-                    t.lines.push(format!("{}  replaced without a translation by {}", label(), file.display()));
+                    t.lines.push(format!("{}  replaced without a translation by {}", label(), selected.path().display()));
                 }
-                check(shader, t, checks, label);
+                check(shader, selected.mesh_only, t, checks, label);
             }
             None => shader_replace::untranslated(hash, stage),
         }
@@ -572,6 +572,7 @@ fn translate_program(
 /// Validates an emitted shader if asked to.
 fn check(
     mut shader: emit::HostShader,
+    mesh_only: bool,
     t: &mut Tally,
     checks: &mut Checks,
     label: impl Fn() -> String,
@@ -607,7 +608,9 @@ fn check(
             &shader.dxil,
         );
     }
-    if let Some((h, stub_ps)) = &checks.host {
+    if mesh_only && checks.host.is_some() {
+        t.lines.push(format!("{}  skipped vertex pipeline for mesh-only pixel replacement", label()));
+    } else if let Some((h, stub_ps)) = &checks.host {
         let made = match shader.stage {
             HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
             HwStage::Cs => h.compute_pipeline(&shader).map(drop),

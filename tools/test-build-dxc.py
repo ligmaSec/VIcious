@@ -92,7 +92,28 @@ command() { return 1; }
             write(rr_replacement, 1150)
             check(False)
 
-    def test_nested_seeding_preserves_timestamps_and_rejects_dirty_stale_seed(self):
+            pixel = sources / '1234567890abcdef.pixel.hlsl'
+            pixel.write_text('#ifdef LARP_PACKED_HALVES\n#endif\n')
+            os.utime(pixel, (1200, 1200))
+            os.utime(sources, (1200, 1200))
+            write(out / '1234567890abcdef.pixel.dxil', 1300)
+            packed = out / '1234567890abcdef.pixel.packed.dxil'
+            check(True)
+            write(packed, 1190)
+            check(True)
+            write(packed, 1300)
+            check(False)
+            sibling = sources / '1234567890abcdef.pixel.packed.hlsl'
+            write(sibling, 1400)
+            os.utime(sources, (1400, 1400))
+            check(True)
+            write(packed, 1500)
+            check(False)
+            sibling.unlink()
+            os.utime(sources, (1600, 1600))
+            check(True)
+
+    def test_nested_and_packed_seeding_preserves_timestamps_and_rejects_dirty_stale_seed(self):
         script = (ROOT / 'build.sh').read_text()
         block = script[
             script.index('# Use an existing dxc when available; otherwise seed precompiled replacement'):
@@ -205,6 +226,40 @@ command() {
             self.assertGreaterEqual((out / 'rr_bypass/04e36794ef6fdf63.compute.dxil').stat().st_mtime, 500)
             self.assertEqual((out / 'rr_bypass/b1eb5db361c10621.compute.dxil').read_bytes(), b'seed-poisson-old')
             self.assertGreaterEqual((out / 'rr_bypass/b1eb5db361c10621.compute.dxil').stat().st_mtime, 500)
+
+            # Dirty packed source, current primary and missing variant. Copying
+            # the stale seed must not make it appear freshly compiled.
+            pixel = sources / '1234567890abcdef.pixel.hlsl'
+            packed = out / '1234567890abcdef.pixel.packed.dxil'
+            write(pixel, 600, b'#ifdef LARP_PACKED_HALVES\n#endif\n')
+            os.utime(sources, (600, 600))
+            write(out / '1234567890abcdef.pixel.dxil', 800)
+            write(seed / packed.name, 100, b'seed-packed')
+            res = run_seed_and_preflight()
+            self.assertNotEqual(res.returncode, 0, res.stderr)
+            self.assertIn(f'{pixel.name} (packed)', res.stderr)
+            self.assertEqual(packed.stat().st_mtime, 100)
+
+            write(packed, 700, b'local-packed')
+            res = run_seed_and_preflight()
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(packed.read_bytes(), b'local-packed')
+            self.assertEqual(packed.stat().st_mtime, 700)
+
+            # A clean checkout can refresh an identical seed only.
+            subprocess.run(['git', '-C', folder, 'add', 'shaders/replace'], check=True)
+            subprocess.run(['git', '-C', folder, 'commit', '-q', '-m', 'pixel'], check=True)
+            os.utime(sources, (750, 750))
+            res = run_seed_and_preflight()
+            self.assertNotEqual(res.returncode, 0, res.stderr)
+            self.assertIn(f'{pixel.name} (packed)', res.stderr)
+            self.assertEqual(packed.read_bytes(), b'local-packed')
+            self.assertEqual(packed.stat().st_mtime, 700)
+            packed.unlink()
+            res = run_seed_and_preflight()
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(packed.read_bytes(), b'seed-packed')
+            self.assertGreaterEqual(packed.stat().st_mtime, 750)
 
     def test_build_rs_primary_digest_provenance_and_dxbc_validation(self):
         (ROOT / 'cache/build-work').mkdir(parents=True, exist_ok=True)

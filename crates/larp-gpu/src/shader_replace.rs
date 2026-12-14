@@ -11,7 +11,8 @@
 //! the programs the layer runs are those with their replacements.
 //!
 //! The folder holds `<hash>.<stage>.dxil`: the 16 hex digits the layer
-//! prints for a program, and `vertex`, `pixel`, `compute` or `mesh`. Only
+//! prints for a program, and `vertex`, `pixel`, `compute` or `mesh`. Graphics
+//! stages may also have a `<hash>.<stage>.packed.dxil` variant. Only
 //! the code is replaced: the translation still runs (or comes from the
 //! shader cache, which therefore never holds a replacement) and its
 //! [`HostShader`] is kept, its `dxil` swapped for the file's bytes. So a
@@ -141,10 +142,14 @@ struct File {
     /// validation) and was set.
     digest_set: bool,
     bindings: Vec<Binding>,
-    /// `LARP_PACKED` inter-stage signature rows (`ISG1` for pixel, `OSG1` for
-    /// vertex/mesh) declared by the replacement container, sorted for parity
-    /// comparison against the translated shader.
-    packed_sig: Vec<PackedSig>,
+    /// Packed linkage, including all user inputs for a packed pixel shader.
+    packed_sig: PackedSignature,
+}
+
+/// Both variants share the same sidecars, but each has its own bindings and signature.
+struct Replacement {
+    unpacked: File,
+    packed: Option<File>,
     /// The structure views its `.views` file declares (none without one).
     views: Vec<View>,
     /// Its `.views` file has a `heap` line: it picks structures from the view heap.
@@ -154,7 +159,8 @@ struct File {
 }
 
 /// The usable files of the folder, or why the folder was not read.
-static FOLDER: OnceLock<Result<HashMap<(String, &'static str), File>, String>> = OnceLock::new();
+type Replacements = HashMap<(String, &'static str), Replacement>;
+static FOLDER: OnceLock<Result<Replacements, String>> = OnceLock::new();
 
 /// Programs replaced; files refused (when the folder was read, or at a
 /// program's first use); files whose program does not translate.
@@ -185,7 +191,7 @@ struct Interface {
 }
 
 /// The usable file for program `hash` of `stage`.
-fn file(hash: &str, stage: &str) -> Option<&'static File> {
+fn file(hash: &str, stage: &str) -> Option<&'static Replacement> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     files().get(&(hash.to_owned(), stage))
 }
@@ -531,7 +537,7 @@ pub(crate) fn rr_bypass(hash: &str) -> Option<&'static RrBypass> {
 }
 
 /// The usable files, read by [`open`] at the start.
-fn files() -> &'static HashMap<(String, &'static str), File> {
+fn files() -> &'static Replacements {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
 }
 
@@ -542,45 +548,52 @@ fn files() -> &'static HashMap<(String, &'static str), File> {
 pub(crate) fn fingerprint() -> Option<[u8; 32]> {
     let files = FOLDER.get()?.as_ref().ok()?;
     static FINGERPRINT: OnceLock<[u8; 32]> = OnceLock::new();
-    Some(*FINGERPRINT.get_or_init(|| {
-        let mut hash = blake3::Hasher::new();
-        let mut keys: Vec<(&String, &'static str)> = files.keys().map(|(name, stage)| (name, *stage)).collect();
-        keys.sort();
-        for (name, stage) in keys {
-            let Some(file) = files.get(&(name.clone(), stage)) else { continue };
-            hash.update(name.as_bytes());
-            hash.update(stage.as_bytes());
-            hash.update(&(file.bytes.len() as u64).to_le_bytes());
-            hash.update(&file.bytes);
-            // What its `.views` and `.interface` files declare is part of
-            // the host shader too, and so of the pipeline's root signature.
-            hash.update(&(file.views.len() as u64).to_le_bytes());
-            for view in &file.views {
-                hash.update(&[view.k, view.slot]);
-                hash.update(&view.dword.to_le_bytes());
-                hash.update(&[u8::from(view.positions)]);
+    Some(*FINGERPRINT.get_or_init(|| fingerprint_of(files)))
+}
+
+fn fingerprint_of(files: &Replacements) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    let mut keys: Vec<(&String, &'static str)> = files.keys().map(|(name, stage)| (name, *stage)).collect();
+    keys.sort();
+    for (name, stage) in keys {
+        let Some(file) = files.get(&(name.clone(), stage)) else { continue };
+        hash.update(name.as_bytes());
+        hash.update(stage.as_bytes());
+        hash.update(&(file.unpacked.bytes.len() as u64).to_le_bytes());
+        hash.update(&file.unpacked.bytes);
+        if let Some(packed) = &file.packed {
+            hash.update(b".packed");
+            hash.update(&(packed.bytes.len() as u64).to_le_bytes());
+            hash.update(&packed.bytes);
+        }
+        // What its `.views` and `.interface` files declare is part of
+        // the host shader too, and so of the pipeline's root signature.
+        hash.update(&(file.views.len() as u64).to_le_bytes());
+        for view in &file.views {
+            hash.update(&[view.k, view.slot]);
+            hash.update(&view.dword.to_le_bytes());
+            hash.update(&[u8::from(view.positions)]);
+        }
+        hash.update(&[u8::from(file.heap)]);
+        match &file.interface {
+            None => {
+                hash.update(&[0]);
             }
-            hash.update(&[u8::from(file.heap)]);
-            match &file.interface {
-                None => {
-                    hash.update(&[0]);
-                }
-                Some(interface) => {
-                    hash.update(&[1]);
-                    hash.update(&interface.group_base.unwrap_or(u32::MAX).to_le_bytes());
-                    hash.update(&[u8::from(interface.strides)]);
-                    hash.update(&(interface.samplers.len() as u64).to_le_bytes());
-                    for (words, compare) in &interface.samplers {
-                        for word in words {
-                            hash.update(&word.to_le_bytes());
-                        }
-                        hash.update(&[u8::from(*compare)]);
+            Some(interface) => {
+                hash.update(&[1]);
+                hash.update(&interface.group_base.unwrap_or(u32::MAX).to_le_bytes());
+                hash.update(&[u8::from(interface.strides)]);
+                hash.update(&(interface.samplers.len() as u64).to_le_bytes());
+                for (words, compare) in &interface.samplers {
+                    for word in words {
+                        hash.update(&word.to_le_bytes());
                     }
+                    hash.update(&[u8::from(*compare)]);
                 }
             }
         }
-        *hash.finalize().as_bytes()
-    }))
+    }
+    *hash.finalize().as_bytes()
 }
 
 /// The replacements' folder: `LARP_SHADER_REPLACE` when set, else the
@@ -604,8 +617,8 @@ fn folder() -> Result<PathBuf, String> {
     })
 }
 
-fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
-    let mut files = HashMap::new();
+fn read(dir: &Path) -> Result<Replacements, String> {
+    let mut files = Replacements::new();
     let mut refused = 0u64;
     let entries = std::fs::read_dir(dir)
         .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
@@ -615,15 +628,35 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
+    // Sorted paths put each .dxil before its optional .packed.dxil.
     for path in paths {
-        match load(&path) {
-            Ok((key, file)) => {
-                files.insert(key, file);
-            }
-            Err(why) => {
-                refused += 1;
-                tracing::warn!(file = %path.display(), "shader replacement refused: {why}; the translation is used");
-            }
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let packed = name.ends_with(".packed.dxil");
+        let suffix = if packed { ".packed.dxil" } else { ".dxil" };
+        let loaded = key(name, suffix)
+            .ok_or_else(|| "expected <16 lower-case hex digits>.<stage>[.packed].dxil".to_owned())
+            .and_then(|(hash, stage, kind)| {
+                let key = (hash, stage);
+                if packed {
+                    if kind == ShaderKind::Compute {
+                        return Err("only graphics stages have packed variants".to_owned());
+                    }
+                    let entry = files.get_mut(&key).ok_or("no usable primary .dxil beside the packed variant")?;
+                    entry.packed = Some(load(&path, stage, kind)?);
+                } else {
+                    files.insert(key, Replacement {
+                        unpacked: load(&path, stage, kind)?,
+                        packed: None,
+                        views: Vec::new(),
+                        heap: false,
+                        interface: None,
+                    });
+                }
+                Ok(())
+            });
+        if let Err(why) = loaded {
+            refused += 1;
+            tracing::warn!(file = %path.display(), "shader replacement refused: {why}; the translation is used");
         }
     }
     for path in declarations {
@@ -649,7 +682,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
                 }
                 Err(why) => {
                     // The container was written to trace these views: without them it is not used.
-                    let name = files.remove(&key).map(|f| f.path.display().to_string()).unwrap_or_default();
+                    let name = files.remove(&key).map(|f| f.unpacked.path.display().to_string()).unwrap_or_default();
                     Err(format!("{why}; the replacement {name} beside it is not used"))
                 }
             }
@@ -681,6 +714,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     tracing::info!(
         folder = %dir.display(),
         usable = files.len(),
+        packed = files.values().filter(|f| f.packed.is_some()).count(),
         with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
         refused,
@@ -796,15 +830,16 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
     Ok(f)
 }
 
-/// One `LARP_PACKED` signature row (`ISG1`/`OSG1`) used to verify that a
-/// graphics replacement agrees with the translated stage on `LARP_PACKED_HALVES`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct PackedSig {
+/// Keep the register separate so only mesh linkage can ignore its location.
+type PackedSignature = Vec<(SignatureElement, u32)>;
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SignatureElement {
     stream: u32,
+    semantic: String,
     index: u32,
     system_value: u32,
     comp_type: u32,
-    register: u32,
     mask: u8,
     min_precision: u32,
 }
@@ -817,9 +852,9 @@ fn interstage_sig_part(stage: &str) -> Option<FourCC> {
     }
 }
 
-/// Extracts every `LARP_PACKED` row from `part_id` (`ISG1`/`OSG1`), sorted for
-/// order-independent comparison.
-fn packed_signature(c: &Container, part_id: FourCC) -> Result<Vec<PackedSig>, String> {
+/// Empty for an unpacked shader. For packed PS inputs, DXC can also
+/// relocate ordinary varyings, even when the packed rows stay put.
+fn packed_signature(c: &Container, part_id: FourCC) -> Result<PackedSignature, String> {
     let Some(part) = c.part(part_id) else {
         return Ok(Vec::new());
     };
@@ -838,6 +873,10 @@ fn packed_signature(c: &Container, part_id: FourCC) -> Result<Vec<PackedSig>, St
     if table_bytes > data.len() {
         return Err(format!("a {part_id} part cut short"));
     }
+    // A packed uint4 owns a whole allocated row. A register move must
+    // never alias another input/output, even one with a different semantic.
+    let mut occupied = 0u32;
+    let mut packed = 0u32;
     let mut out = Vec::new();
     for i in 0..count {
         let at = base + i * 32;
@@ -849,36 +888,46 @@ fn packed_signature(c: &Container, part_id: FourCC) -> Result<Vec<PackedSig>, St
             .iter()
             .position(|&b| b == 0)
             .ok_or_else(|| format!("a {part_id} semantic name without a NUL terminator"))?;
-        if tail[..nul].eq_ignore_ascii_case(b"LARP_PACKED") {
-            out.push(PackedSig {
+        let register = word(at + 20)?;
+        let bit = 1u32.checked_shl(register).unwrap_or(0);
+        let is_packed = tail[..nul].eq_ignore_ascii_case(b"LARP_PACKED");
+        if packed & bit != 0 || (is_packed && (bit == 0 || occupied & bit != 0)) {
+            return Err(format!("invalid or shared {part_id} LARP_PACKED register {register}"));
+        }
+        occupied |= bit;
+        if is_packed {
+            packed |= bit;
+        }
+        let system_value = word(at + 12)?;
+        if is_packed || system_value == 0 {
+            let element = SignatureElement {
                 stream: word(at)?,
+                semantic: std::str::from_utf8(&tail[..nul])
+                    .map_err(|_| format!("invalid {part_id} semantic name"))?
+                    .to_ascii_uppercase(),
                 index: word(at + 8)?,
-                system_value: word(at + 12)?,
+                system_value,
                 comp_type: word(at + 16)?,
-                register: word(at + 20)?,
                 mask: data[at + 24] & 0x0f,
                 min_precision: word(at + 28)?,
-            });
+            };
+            out.push((element, register));
         }
+    }
+    if packed == 0 {
+        return Ok(Vec::new());
     }
     out.sort_unstable();
     Ok(out)
 }
 
-fn packed_signature_bytes(bytes: &[u8], part_id: FourCC) -> Result<Vec<PackedSig>, String> {
+fn packed_signature_bytes(bytes: &[u8], part_id: FourCC) -> Result<PackedSignature, String> {
     let c = Container::parse(bytes).map_err(|e| format!("container does not parse ({e})"))?;
     packed_signature(&c, part_id)
 }
 
-/// A file of the folder: its key (hash, stage) and contents, or why it is
-/// refused.
-fn load(path: &Path) -> Result<((String, &'static str), File), String> {
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    let Some((hash, stage, kind)) = key(name, ".dxil") else {
-        return Err(
-            "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
-        );
-    };
+/// Check each variant independently, including its stage and resource declarations.
+fn load(path: &Path, stage: &str, kind: ShaderKind) -> Result<File, String> {
     let mut bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
     let c = Container::parse(&bytes).map_err(|e| format!("its container does not parse ({e})"))?;
     if c.size != bytes.len() {
@@ -902,17 +951,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
     if digest_set {
         bytes[4..20].copy_from_slice(&digest);
     }
-    let file = File {
-        path: path.to_owned(),
-        bytes,
-        digest_set,
-        bindings,
-        packed_sig,
-        views: Vec::new(),
-        heap: false,
-        interface: None,
-    };
-    Ok(((hash, stage), file))
+    Ok(File { path: path.to_owned(), bytes, digest_set, bindings, packed_sig })
 }
 
 /// The resources a container binds by register (`PSV0`: the runtime
@@ -1316,11 +1355,61 @@ fn incompatible_reason(
     }
 }
 
+pub struct Selected<'a> {
+    file: &'a File,
+    /// This pixel shader's input registers require a mesh producer.
+    pub mesh_only: bool,
+}
+
+impl Selected<'_> {
+    pub fn path(&self) -> &Path {
+        &self.file.path
+    }
+}
+
+impl Replacement {
+    fn select(&self, stage: &str, dxil: &[u8], packed_enabled: bool) -> Result<Selected<'_>, String> {
+        let primary = Selected { file: &self.unpacked, mesh_only: false };
+        let Some(part) = interstage_sig_part(stage) else { return Ok(primary) };
+        let translated = if dxil.is_empty() {
+            Vec::new() // No translation (.interface). There is no packed ABI to match.
+        } else {
+            packed_signature_bytes(dxil, part)?
+        };
+        let file = if translated.is_empty() {
+            &self.unpacked
+        } else {
+            if !packed_enabled {
+                return Err(format!("{part} has LARP_PACKED rows with LARP_PACKED_HALVES disabled"));
+            }
+            self.packed.as_ref().ok_or_else(|| format!("{part} needs a .packed.dxil variant"))?
+        };
+        if translated == file.packed_sig {
+            return Ok(Selected { file, mesh_only: false });
+        }
+        // D3D12 Mesh Shader, Signature Linkage: MS -> PS links by semantic,
+        // not packed location. vkd3d_validate_mesh_shader_io_signatures checks
+        // type, component count and precision. Its traditional counterpart
+        // also checks the register. A cached PS can serve BOTH pipelines, so
+        // remember a register move for the vertex path in HostPipeline.
+        let moved = matches!(stage, "mesh" | "pixel")
+            && translated.len() == file.packed_sig.len()
+            && translated.iter().zip(&file.packed_sig).all(|(a, b)| a.0 == b.0);
+        if moved {
+            return Ok(Selected { file, mesh_only: stage == "pixel" });
+        }
+        Err(format!(
+            "{}: {part} packed signature elements {:?} do not match the translation's {translated:?}",
+            file.path.display(), file.packed_sig
+        ))
+    }
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
-/// declares added to the interface. The file's path when it did.
-pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
-    let file = file(hash, stage)?;
+/// declares added to the interface. Returns the file and its linkage restriction.
+pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<Selected<'static>> {
+    let entry = file(hash, stage)?;
     // A translation run once per console wave of its group (`LARP_WAVE_PARTS`): the file is no
     // edit of that code (the host would run it as many times, on rows it does not take).
     if host.user_data.iter().any(|u| u.root == RootType::Other(larp_shader::emit::USER_WAVE_PART)) {
@@ -1328,7 +1417,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         tracing::warn!(
             hash,
             stage,
-            file = %file.path.display(),
+            file = %entry.unpacked.path.display(),
             "shader replacement refused: the translation runs once per console wave of its group \
              (LARP_WAVE_PARTS); the translation is used"
         );
@@ -1339,46 +1428,15 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         tracing::info!(hash, stage, reason, "shader replacement skipped, the translation is used");
         return None;
     }
-    // Under `LARP_PACKED_HALVES` (default on hosts with `SV_Barycentrics`),
-    // translated vertex/mesh and pixel stages exchange packed 16-bit pairs via
-    // `LARP_PACKED<row>` semantics. A replacement whose inter-stage signature
-    // disagrees with the translation's `LARP_PACKED` rows cannot link with the
-    // partner stage and would fail host `CreatePipelineState` (`E_INVALIDARG`),
-    // dropping draws; refuse it cleanly so the translation stays in place.
-    if let Some(part_id) = interstage_sig_part(stage)
-        && !host.dxil.is_empty()
-    {
-        match packed_signature_bytes(&host.dxil, part_id) {
-            Ok(translated) if translated != file.packed_sig => {
-                REFUSED.fetch_add(1, Relaxed);
-                tracing::warn!(
-                    hash,
-                    stage,
-                    part = %part_id,
-                    file = %file.path.display(),
-                    translated = ?translated,
-                    replacement = ?file.packed_sig,
-                    "shader replacement refused: its {part_id} LARP_PACKED elements do not match the translation's \
-                     (LARP_PACKED_HALVES); the translation is used"
-                );
-                return None;
-            }
-            Err(why) => {
-                REFUSED.fetch_add(1, Relaxed);
-                tracing::warn!(
-                    hash,
-                    stage,
-                    part = %part_id,
-                    file = %file.path.display(),
-                    "shader replacement refused: cannot verify translated {part_id} against LARP_PACKED ({why}); \
-                     the translation is used"
-                );
-                return None;
-            }
-            Ok(_) => {}
+    let Selected { file, mesh_only } = match entry.select(stage, &host.dxil, larp_shader::emit::packed_halves()) {
+        Ok(selected) => selected,
+        Err(why) => {
+            REFUSED.fetch_add(1, Relaxed);
+            tracing::warn!(hash, stage, "shader replacement refused: {why}; the translation is used");
+            return None;
         }
-    }
-    let mut with = match with_views(host, &file.views) {
+    };
+    let mut with = match with_views(host, &entry.views) {
         Ok(with) => with,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
@@ -1449,7 +1507,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     // (nor are the translation's meetings its)
     host.lds_meetings = [0; 2];
     REPLACED.fetch_add(1, Relaxed);
-    if file.heap {
+    if entry.heap {
         let mut heap = HEAP.lock().unwrap_or_else(|e| e.into_inner());
         if !heap.iter().any(|h| h == hash) {
             heap.push(hash.to_owned());
@@ -1460,16 +1518,17 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         stage,
         file = %file.path.display(),
         size = file.bytes.len(),
+        mesh_only,
         blake3 = %&blake3::hash(&file.bytes).to_hex()[..16],
         vkd3d_hash = format_args!("{:016x}", fnv1(&file.bytes)),
         digest = if file.digest_set { "set (the file's did not match)" } else { "kept" },
-        structure_views = %views_text(&file.views),
-        heap_structures = file.heap,
+        structure_views = %views_text(&entry.views),
+        heap_structures = entry.heap,
         positions = if reads_positions(file) { "read" } else { "not read" },
         interface = %interface(host),
         "shader replaced"
     );
-    Some(&file.path)
+    Some(Selected { file, mesh_only })
 }
 
 /// Program `hash` of `stage` does not translate: said if the folder has a
@@ -1486,7 +1545,7 @@ pub fn untranslated(hash: &str, stage: &str) {
     tracing::warn!(
         hash,
         stage,
-        file = %file.path.display(),
+        file = %file.unpacked.path.display(),
         "shader replacement not used: the program does not translate, and its binding interface comes from the \
          translation"
     );
@@ -1512,7 +1571,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
     let f = file.interface.as_ref()?;
     let refuse = |why: String| {
         REFUSED.fetch_add(1, Relaxed);
-        tracing::warn!(hash, stage, file = %file.path.display(), "shader replacement refused: {why}");
+        tracing::warn!(hash, stage, file = %file.unpacked.path.display(), "shader replacement refused: {why}");
         None
     };
     if larp_shader::spill::is_spilled(native) {
@@ -1595,7 +1654,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
     tracing::debug!(
         hash,
         stage,
-        file = %file.path.display(),
+        file = %file.unpacked.path.display(),
         interface = %interface(&host),
         "shader replacement: the program does not translate, the replacement's interface is made from the console \
          layout and its .interface file"
@@ -1633,7 +1692,10 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{FourCC, PackedSig, incompatible_reason, interstage_sig_part, packed_signature_bytes, portable_heap_active};
+    use super::{
+        FourCC, SignatureElement, incompatible_reason, interstage_sig_part, packed_signature_bytes,
+        portable_heap_active,
+    };
 
     pub(crate) fn make_dxbc(parts: &[(FourCC, &[u8])]) -> Vec<u8> {
         let mut out = Vec::new();
@@ -1678,6 +1740,184 @@ pub(crate) mod tests {
         out
     }
 
+    fn make_dxil_part(kind_raw: u16) -> Vec<u8> {
+        let mut dxil = Vec::with_capacity(28);
+        dxil.extend_from_slice(&((u32::from(kind_raw) << 16) | 0x66u32).to_le_bytes());
+        dxil.extend_from_slice(&7u32.to_le_bytes());
+        dxil.extend_from_slice(b"DXIL");
+        dxil.extend_from_slice(&0x0001_0006u32.to_le_bytes());
+        dxil.extend_from_slice(&16u32.to_le_bytes());
+        dxil.extend_from_slice(&4u32.to_le_bytes());
+        dxil.extend_from_slice(b"BC\xc0\xde");
+        dxil
+    }
+
+    fn graphics_dxbc(kind: u16, sig: &[u8]) -> Vec<u8> {
+        let part = if kind == 0 { FourCC::ISG1 } else { FourCC::OSG1 };
+        make_dxbc(&[(FourCC::DXIL, &make_dxil_part(kind)), (FourCC::PSV0, &[0; 8]), (part, sig)])
+    }
+
+    #[test]
+    fn packed_siblings_load_share_sidecars_and_affect_fingerprint() {
+        use std::fs;
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-packed-{}-{nonce}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let hash = "1234567890abcdef";
+        let plain = make_sig_part(&[]);
+        let packed = make_sig_part(&[("LARP_PACKED", 3, 0, 1, 3, 15)]);
+        for (stage, kind) in [("pixel", 0), ("vertex", 1), ("mesh", 13)] {
+            let path = dir.join(format!("{hash}.{stage}.dxil"));
+            fs::write(&path, graphics_dxbc(kind, &plain)).unwrap();
+            fs::write(path.with_extension("packed.dxil"), graphics_dxbc(kind, &packed)).unwrap();
+            fs::write(path.with_extension("views"), "0 1 24\nheap").unwrap();
+            fs::write(path.with_extension("interface"), "strides").unwrap();
+        }
+        let files = super::read(&dir).unwrap();
+        assert_eq!(files.len(), 3);
+        for ((_, stage), entry) in &files {
+            assert!(entry.heap && entry.views.len() == 1 && entry.interface.as_ref().unwrap().strides);
+            let variant = entry.packed.as_ref().unwrap();
+            assert_eq!(variant.packed_sig.len(), 1);
+            assert!(entry.unpacked.packed_sig.is_empty());
+            for enabled in [false, true] {
+                let plain = entry.select(stage, &entry.unpacked.bytes, enabled).unwrap();
+                assert_eq!(plain.file.path, entry.unpacked.path);
+            }
+            assert_eq!(entry.select(stage, &[], true).unwrap().file.path, entry.unpacked.path);
+            let selected = entry.select(stage, &variant.bytes, true).unwrap();
+            assert_eq!(selected.file.path, variant.path);
+            assert!(!selected.mesh_only);
+            assert!(entry.select(stage, &variant.bytes, false).is_err());
+        }
+        let before = super::fingerprint_of(&files);
+        let path = dir.join(format!("{hash}.pixel.packed.dxil"));
+        let changed = make_sig_part(&[("larp_packed", 3, 0, 1, 3, 15)]);
+        fs::write(&path, graphics_dxbc(0, &changed)).unwrap();
+        let after = super::fingerprint_of(&super::read(&dir).unwrap());
+        assert_ne!(before, after);
+        fs::remove_file(&path).unwrap();
+        let without = super::read(&dir).unwrap();
+        assert_ne!(after, super::fingerprint_of(&without));
+        let key = (hash.to_owned(), "pixel");
+        assert!(without[&key].select("pixel", &graphics_dxbc(0, &packed), true).is_err());
+        // A wrong-stage packed file cannot displace the valid primary.
+        fs::write(&path, graphics_dxbc(1, &packed)).unwrap();
+        assert_eq!(super::fingerprint_of(&super::read(&dir).unwrap()), super::fingerprint_of(&without));
+        fs::remove_file(dir.join(format!("{hash}.pixel.dxil"))).unwrap();
+        fs::write(&path, graphics_dxbc(0, &packed)).unwrap();
+        assert!(!super::read(&dir).unwrap().contains_key(&key));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn signature_file(sig: &[u8]) -> super::File {
+        let bytes = graphics_dxbc(0, sig);
+        super::File {
+            path: "fixture".into(),
+            packed_sig: packed_signature_bytes(&bytes, FourCC::ISG1).unwrap(),
+            bytes,
+            digest_set: false,
+            bindings: Vec::new(),
+        }
+    }
+
+    fn replacement(sig: &[u8]) -> super::Replacement {
+        super::Replacement {
+            unpacked: signature_file(&make_sig_part(&[])),
+            packed: Some(signature_file(sig)),
+            views: Vec::new(),
+            heap: false,
+            interface: None,
+        }
+    }
+
+    #[test]
+    fn packed_pixel_with_only_texcoord_relocated_is_mesh_only() {
+        let packed = ("LARP_PACKED", 3, 0, 1, 3, 15);
+        let ps = graphics_dxbc(0, &make_sig_part(&[
+            ("SV_Position", 0, 1, 3, 0, 15), packed, ("TEXCOORD", 0, 0, 3, 1, 3),
+        ]));
+        let variant = |name, register| make_sig_part(&[(name, 0, 0, 3, register, 3), packed]);
+        let same = replacement(&variant("texcoord", 1));
+        assert!(!same.select("pixel", &ps, true).unwrap().mesh_only);
+        let moved = variant("TEXCOORD", 2);
+        assert!(replacement(&moved).select("pixel", &ps, true).unwrap().mesh_only);
+        assert!(replacement(&variant("COLOR", 1)).select("pixel", &ps, true).is_err());
+        assert!(replacement(&make_sig_part(&[packed])).select("pixel", &ps, true).is_err());
+        for off in [0, 8, 12, 16, 24, 28] {
+            let mut changed = moved.clone();
+            changed[8 + off] ^= 1;
+            assert!(replacement(&changed).select("pixel", &ps, true).is_err(), "row offset {off}");
+        }
+    }
+
+    #[test]
+    fn packed_vertex_with_only_texcoord_relocated_is_refused() {
+        let packed = ("LARP_PACKED", 3, 0, 1, 3, 15);
+        let vs_sig = make_sig_part(&[
+            ("SV_Position", 0, 1, 3, 0, 15), packed, ("TEXCOORD", 0, 0, 3, 1, 3),
+        ]);
+        let vs = graphics_dxbc(1, &vs_sig);
+        let ms = graphics_dxbc(13, &vs_sig);
+        let osg_replacement = |sig: &[u8]| {
+            let bytes = graphics_dxbc(1, sig);
+            super::Replacement {
+                unpacked: signature_file(&make_sig_part(&[])),
+                packed: Some(super::File {
+                    path: "vs-fixture".into(),
+                    packed_sig: packed_signature_bytes(&bytes, FourCC::OSG1).unwrap(),
+                    bytes,
+                    digest_set: false,
+                    bindings: Vec::new(),
+                }),
+                views: Vec::new(),
+                heap: false,
+                interface: None,
+            }
+        };
+        let variant = |name, register| make_sig_part(&[(name, 0, 0, 3, register, 3), packed]);
+        let same = osg_replacement(&variant("texcoord", 1));
+        assert!(!same.select("vertex", &vs, true).unwrap().mesh_only);
+        // Moving TEXCOORD0 from register 1 to 2 while keeping LARP_PACKED3 at 3 must fail vertex
+        // selection (vertex links by register) while still passing mesh selection (mesh links by semantic).
+        let moved = variant("TEXCOORD", 2);
+        assert!(osg_replacement(&moved).select("vertex", &vs, true).is_err());
+        assert!(!osg_replacement(&moved).select("mesh", &ms, true).unwrap().mesh_only);
+        assert!(osg_replacement(&variant("COLOR", 1)).select("vertex", &vs, true).is_err());
+        assert!(osg_replacement(&variant("COLOR", 1)).select("mesh", &ms, true).is_err());
+        assert!(osg_replacement(&make_sig_part(&[packed])).select("vertex", &vs, true).is_err());
+    }
+
+    #[test]
+    fn only_mesh_links_allow_packed_register_moves_and_all_other_fields_must_match() {
+        let sig = make_sig_part(&[("LARP_PACKED", 3, 0, 1, 3, 15)]);
+        let mut entry = replacement(&sig);
+        let ps = graphics_dxbc(0, &sig);
+        let ms = graphics_dxbc(13, &sig);
+        let vs = graphics_dxbc(1, &sig);
+        let moved = make_sig_part(&[("LARP_PACKED", 3, 0, 1, 0, 15)]);
+        entry.packed = Some(signature_file(&moved));
+        assert!(entry.select("pixel", &ps, true).unwrap().mesh_only);
+        assert!(entry.select("mesh", &ms, true).is_ok());
+        assert!(entry.select("vertex", &vs, true).is_err());
+        // Stream, semantic index, system value, component type, mask, minimum precision.
+        for off in [0, 8, 12, 16, 24, 28] {
+            let mut changed = moved.clone();
+            changed[8 + off] ^= 1;
+            entry.packed = Some(signature_file(&changed));
+            assert!(entry.select("pixel", &ps, true).is_err(), "row offset {off}");
+            assert!(entry.select("mesh", &ms, true).is_err(), "row offset {off}");
+        }
+        entry.packed = Some(signature_file(&make_sig_part(&[])));
+        assert!(entry.select("pixel", &ps, true).is_err());
+        assert!(entry.select("pixel", b"malformed", true).is_err());
+        let overlap = make_sig_part(&[("TEXCOORD", 0, 0, 3, 0, 3), ("LARP_PACKED", 3, 0, 1, 0, 15)]);
+        let invalid = make_sig_part(&[("LARP_PACKED", 3, 0, 1, u32::MAX, 15)]);
+        for bad in [overlap, invalid] {
+            assert!(packed_signature_bytes(&graphics_dxbc(0, &bad), FourCC::ISG1).is_err());
+        }
+    }
+
     #[test]
     fn interstage_part_maps_graphics_stages_only() {
         assert_eq!(interstage_sig_part("pixel"), Some(FourCC::ISG1));
@@ -1713,13 +1953,16 @@ pub(crate) mod tests {
         let rows_a = packed_signature_bytes(&packed_a, FourCC::ISG1).unwrap();
         let rows_b = packed_signature_bytes(&packed_b, FourCC::ISG1).unwrap();
         assert_eq!(rows_a, rows_b);
-        assert_eq!(
-            rows_a,
-            vec![
-                PackedSig { stream: 0, index: 1, system_value: 0, comp_type: 1, register: 1, mask: 0x0f, min_precision: 0 },
-                PackedSig { stream: 0, index: 3, system_value: 0, comp_type: 1, register: 3, mask: 0x0f, min_precision: 0 },
-            ]
-        );
+        let element = |index| SignatureElement {
+            stream: 0,
+            semantic: "LARP_PACKED".into(),
+            index,
+            system_value: 0,
+            comp_type: 1,
+            mask: 0x0f,
+            min_precision: 0,
+        };
+        assert_eq!(rows_a, vec![(element(1), 1), (element(3), 3)]);
         // Unpacked replacement vs packed translation must disagree.
         assert_ne!(rows_a, packed_signature_bytes(&unpacked, FourCC::ISG1).unwrap());
     }
@@ -1878,18 +2121,6 @@ pub(crate) mod tests {
             EVERY_ENTRY, ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_TABLES, StaticSampler, USER_DATA_SPACE, UserData,
         };
         use larp_shader::native::RootType;
-
-        fn make_dxil_part(kind_raw: u16) -> Vec<u8> {
-            let mut dxil = Vec::with_capacity(28);
-            dxil.extend_from_slice(&((u32::from(kind_raw) << 16) | 0x66u32).to_le_bytes());
-            dxil.extend_from_slice(&7u32.to_le_bytes());
-            dxil.extend_from_slice(b"DXIL");
-            dxil.extend_from_slice(&0x0001_0006u32.to_le_bytes());
-            dxil.extend_from_slice(&16u32.to_le_bytes());
-            dxil.extend_from_slice(&4u32.to_le_bytes());
-            dxil.extend_from_slice(b"BC\xc0\xde");
-            dxil
-        }
 
         fn make_compute_psv(threads: [u32; 3], binds: &[(u32, u32, u32, u32)]) -> Vec<u8> {
             // PSV0 v2: 4-byte info_size (=48) followed by 48 bytes of PSVRuntimeInfo2

@@ -8,7 +8,9 @@
 //! sources: each `<16 hex>.<stage>.hlsl` into `<16 hex>.<stage>.dxil` when
 //! that is missing or older than the source or than any include (`*.hlsli`,
 //! `*.h` under `shaders/`); and a `.views` or `.interface` file beside a
-//! source is copied beside the output. A file that fails, or is misnamed,
+//! source is copied beside the output. Graphics sources opting into
+//! LARP_PACKED_HALVES also produce a .packed.dxil beside it.
+//! A file that fails, or is misnamed,
 //! fails the build.
 //!
 //! The compiler is dxc: the one `DXC` names, else on a Windows host the
@@ -163,15 +165,18 @@ fn dxc() -> PathBuf {
     "dxc".into()
 }
 
-fn dxc_command(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Command {
+fn dxc_command(dxc: &Path, from: &Path, to: &Path, profile: &str, packed: bool) -> Command {
     let mut command = Command::new(dxc);
     // RenoDX declares half/uint16 helpers for SM 6.2+ (float32 path only),
     // and f8425d3c03df62a0 uses native fp16 math.
     if matches!(
         from.file_name().and_then(|s| s.to_str()),
-        Some("7c649c422f6208e4.pixel.hlsl" | "f8425d3c03df62a0.compute.hlsl")
+        Some("7c649c422f6208e4.pixel.hlsl" | "7c649c422f6208e4.pixel.packed.hlsl" | "f8425d3c03df62a0.compute.hlsl")
     ) {
         command.arg("-enable-16bit-types");
+    }
+    if packed {
+        command.args(["-D", "LARP_PACKED_HALVES=1"]);
     }
     command
         .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
@@ -183,9 +188,9 @@ fn dxc_command(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Command {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), String> {
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, packed: bool) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
-    let run = dxc_command(dxc, from, &part, profile)
+    let run = dxc_command(dxc, from, &part, profile, packed)
         .output()
         .map_err(|e| format!("dxc ({}) did not start: {e}; name the compiler in DXC", dxc.display()))?;
     if !run.status.success() {
@@ -205,7 +210,7 @@ fn compile_for_digest(
     profile: &str,
     allow_missing_dxc: bool,
 ) -> Result<Option<Vec<u8>>, String> {
-    let run = match dxc_command(dxc, from, tmp, profile).output() {
+    let run = match dxc_command(dxc, from, tmp, profile, false).output() {
         Ok(run) => run,
         Err(e) if allow_missing_dxc && e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("dxc ({}) did not start: {e}; name the compiler in DXC", dxc.display())),
@@ -441,6 +446,7 @@ fn compile_dir(
     files.sort();
     std::fs::create_dir_all(out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut expected_rr: Vec<String> = Vec::new();
+    let mut expected_packed = Vec::new();
     let mut digest_names: Vec<String> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
@@ -453,6 +459,15 @@ fn compile_dir(
                 continue;
             }
         } else if !matches!(kind, "hlsl" | "views" | "interface") {
+            continue;
+        }
+        if kind == "hlsl" && let Some(base) = name.strip_suffix(".packed") {
+            // Compiled once, from the primary's entry below.
+            if compute_only || !matches!(profile(base), Some("ps_6_6" | "vs_6_6" | "ms_6_6"))
+                || !sources.join(format!("{base}.hlsl")).is_file()
+            {
+                failed.push(format!("{}: packed variant requires a graphics .hlsl sibling", path.display()));
+            }
             continue;
         }
         let Some(profile) = profile(name) else {
@@ -470,27 +485,53 @@ fn compile_dir(
                 digest_names.push(name.to_owned());
             }
         }
-        let from = modified(path);
         if kind != "hlsl" {
             let to = out.join(format!("{name}.{kind}"));
-            if modified(&to) < from
+            if modified(&to) < modified(path)
                 && let Err(e) = std::fs::copy(path, &to)
             {
                 failed.push(format!("{}: {e}", to.display()));
             }
             continue;
         }
-        let to = out.join(format!("{name}.dxil"));
-        if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
-            continue;
-        }
-        match compile(compiler.get_or_insert_with(dxc), path, &to, profile) {
-            Ok(()) => {
-                if !compute_only && RR_PRIMARY_DIGEST_NAMES.contains(&name) {
-                    compiled_primaries.push(name.to_owned());
+        let packed_source = if profile == "cs_6_6" {
+            None
+        } else {
+            let sibling = path.with_extension("packed.hlsl");
+            if sibling.is_file() {
+                Some(sibling)
+            } else {
+                match std::fs::read_to_string(path) {
+                    Ok(text) => text.contains("LARP_PACKED_HALVES").then(|| path.clone()),
+                    Err(e) => {
+                        failed.push(format!("{}: {e}", path.display()));
+                        continue;
+                    }
                 }
             }
-            Err(e) => failed.push(e),
+        };
+        for (src, packed) in [(Some(path), false), (packed_source.as_ref(), true)] {
+            let Some(src) = src else { continue };
+            let to = if packed {
+                let to = out.join(format!("{name}.packed.dxil"));
+                expected_packed.push(to.clone());
+                to
+            } else {
+                out.join(format!("{name}.dxil"))
+            };
+            // Removing an explicit sibling can switch back to an older
+            // #ifdef source. Directory entries change even if that file didn't.
+            let newest = if packed { include.max(modified(sources)) } else { include };
+            if modified(&to).is_some_and(|made| Some(made) >= modified(src) && Some(made) >= newest) {
+                continue;
+            }
+            match compile(compiler.get_or_insert_with(dxc), src, &to, profile, packed) {
+                Ok(()) if !compute_only && RR_PRIMARY_DIGEST_NAMES.contains(&name) => {
+                    compiled_primaries.push(name.to_owned());
+                }
+                Ok(()) => {}
+                Err(e) => failed.push(e),
+            }
         }
     }
     if let Some(ctx) = rr_ctx {
@@ -558,6 +599,18 @@ fn compile_dir(
                 .is_some_and(|n| expected_rr.iter().any(|e| e == n));
             if !keep {
                 let _ = std::fs::remove_file(&path);
+            }
+        }
+    } else if failed.is_empty() {
+        // A removed source or opt-in must not leave a selectable packed variant.
+        for entry in std::fs::read_dir(out).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".packed.dxil"))
+                .and_then(profile).is_some()
+                && !expected_packed.contains(&path)
+                && let Err(e) = std::fs::remove_file(&path)
+            {
+                failed.push(format!("{}: {e}", path.display()));
             }
         }
     }
@@ -744,6 +797,80 @@ mod tests {
         overlapping_dxil[20..24].copy_from_slice(&4u32.to_le_bytes());
         let overlapping = make_dxbc(&[(b"DXIL", &overlapping_dxil)]);
         assert!(primary_container_sha256_hex(&overlapping).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn graphics_only_packed_variants_follow_sources_includes_and_precompiled_outputs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("larp-packed-build-{}", std::process::id()));
+        let sources = root.join("src");
+        let out = root.join("out");
+        std::fs::create_dir_all(&sources).unwrap();
+        let dxc = root.join("mock-dxc");
+        std::fs::write(&dxc, r#"#!/bin/sh
+set -eu
+args="$*"
+while [ "$1" != -Fo ]; do shift; done
+printf '%s' "$args" > "$2"
+"#).unwrap();
+        std::fs::set_permissions(&dxc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let build = |compiler: &Path| {
+            let mut failed = Vec::new();
+            let mut include = None;
+            newest_include(&sources, &mut include, false);
+            compile_dir(&sources, &out, include, &mut Some(compiler.to_owned()), &mut failed, None, &mut Vec::new());
+            failed
+        };
+        let pixel = sources.join("1234567890abcdef.pixel.hlsl");
+        let mesh = sources.join("1234567890abcdef.mesh.hlsl");
+        let sibling = mesh.with_extension("packed.hlsl");
+        std::fs::write(&pixel, "#ifdef LARP_PACKED_HALVES").unwrap();
+        std::fs::write(pixel.with_extension("views"), "0 1 24\nheap").unwrap();
+        std::fs::write(pixel.with_extension("interface"), "strides").unwrap();
+        std::fs::write(&mesh, "// mesh").unwrap();
+        std::fs::write(&sibling, "// explicit").unwrap();
+        std::fs::write(sources.join("1234567890abcdef.vertex.hlsl"), "// plain").unwrap();
+        std::fs::write(sources.join("1234567890abcdef.compute.hlsl"), "// LARP_PACKED_HALVES").unwrap();
+        assert_eq!(build(&dxc), Vec::<String>::new());
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 8);
+        for (stage, profile, source) in [("pixel", "ps_6_6", &pixel), ("mesh", "ms_6_6", &sibling)] {
+            let base = out.join(format!("1234567890abcdef.{stage}.dxil"));
+            let plain = std::fs::read_to_string(&base).unwrap();
+            let packed = std::fs::read_to_string(base.with_extension("packed.dxil")).unwrap();
+            let flags = format!("-nologo -T {profile} -E main -HV 2021 -O3 -Qstrip_reflect");
+            assert!(plain.starts_with(&flags) && !plain.contains("-D"));
+            assert!(packed.starts_with(&format!("-D LARP_PACKED_HALVES=1 {flags} {}", source.display())));
+        }
+        let missing = root.join("no-dxc");
+        assert!(build(&missing).is_empty());
+        let packed = out.join("1234567890abcdef.pixel.packed.dxil");
+        std::fs::remove_file(&packed).unwrap();
+        assert_eq!(build(&missing).len(), 1);
+        assert!(build(&dxc).is_empty());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(sources.join("packed_halves.hlsli"), "// changed").unwrap();
+        assert_eq!(build(&missing).len(), 6);
+        assert!(build(&dxc).is_empty());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let override_src = pixel.with_extension("packed.hlsl");
+        std::fs::write(&override_src, "// override").unwrap();
+        assert!(build(&dxc).is_empty());
+        assert!(std::fs::read_to_string(&packed).unwrap().contains(".packed.hlsl"));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::remove_file(override_src).unwrap();
+        assert!(build(&dxc).is_empty());
+        assert!(!std::fs::read_to_string(&packed).unwrap().contains(".packed.hlsl"));
+        std::fs::write(&pixel, "// plain").unwrap();
+        std::fs::remove_file(&sibling).unwrap();
+        assert!(build(&dxc).is_empty());
+        assert!(!packed.exists());
+        assert!(!out.join("1234567890abcdef.mesh.packed.dxil").exists());
+        std::fs::write(sources.join("1234567890abcdef.compute.packed.hlsl"), "").unwrap();
+        std::fs::write(sources.join("abcdef1234567890.vertex.packed.hlsl"), "").unwrap();
+        assert_eq!(build(&dxc).len(), 2);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]

@@ -362,9 +362,8 @@ pub(crate) struct Stage {
     /// The root parameters of its tables' constant views bound as constant buffers
     /// (`table_cbvs`), by position.
     pub(crate) table_cbvs: Vec<u32>,
-    /// Whether this stage uses the shader's cached unreplaced translation after
-    /// its replacement was refused by host PSO creation.
-    pub(super) fallback: bool,
+    /// Why this pipeline uses the selected or original translation.
+    pub(super) source: StageSource,
     /// The root parameter of the table its static samplers are read through,
     /// and the list's first slot in host sampler heaps
     /// (`crate::descriptor::host::sampler_list`).
@@ -544,18 +543,18 @@ impl Stage {
                 _ => None,
             };
         }
-        self.shader.dxil_bytes(super::DxilVariant::selected(self.quad, self.constant, self.fallback))
+        self.shader.dxil_bytes(super::DxilVariant::selected(self.quad, self.constant, self.source.uses_original()))
     }
 
     pub(crate) fn translated(&self) -> &Translated {
         if let Some(pruned) = &self.pruned {
             return pruned;
         }
-        if self.fallback {
+        if self.source.uses_original() {
             return self
                 .shader
                 .translate_unreplaced(self.quad)
-                .expect("fallback translation was cached before pipeline construction");
+                .expect("original translation was cached before pipeline construction");
         }
         if self.quad {
             self.shader.quad_translated()
@@ -593,6 +592,39 @@ fn translation(s: &Shader, quad: bool, constant: bool) -> Option<&Translated> {
         s.constant_translated()
     } else {
         s.translated()
+    }
+}
+
+// Both exclusions and retries use the original bindings and bytecode.
+// Only a retry means that host PSO creation refused a replacement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StageSource {
+    Selected,
+    MeshOnlyExcluded,
+    Retry,
+}
+
+impl StageSource {
+    fn select(s: &Shader, mesh: bool, retry: bool) -> Self {
+        if retry {
+            Self::Retry
+        } else if !mesh && s.stage == "pixel" && s.translated().is_some_and(|t| t.mesh_only) {
+            Self::MeshOnlyExcluded
+        } else {
+            Self::Selected
+        }
+    }
+
+    fn uses_original(self) -> bool {
+        self != Self::Selected
+    }
+}
+
+fn linked_translation(s: &Shader, quad: bool, constant: bool, mesh: bool) -> Option<&Translated> {
+    if StageSource::select(s, mesh, false).uses_original() {
+        s.translate_unreplaced(quad)
+    } else {
+        translation(s, quad, constant)
     }
 }
 
@@ -811,7 +843,7 @@ impl HostPipeline {
         }
         let constant = constant && stages.iter().any(|&(s, _, quad)| constant_of(s, quad, true));
         for &(s, _, quad) in &stages {
-            translation(s, quad, constant)?;
+            linked_translation(s, quad, constant, mesh.is_some())?;
         }
         // The synthetic pixel stage is last, after the first stage it matches.
         let quad_stage_index = quad_stage.as_ref().map(|_| stages.len() - 1);
@@ -835,9 +867,8 @@ impl HostPipeline {
             Ok(pso) => Some(pso),
             Err(BuildOutcome::PassedOver | BuildOutcome::NoRoom | BuildOutcome::MissingDxil) => None,
             Err(first_err) => {
-                let any_replaced = stages
-                    .iter()
-                    .any(|&(s, _, q)| translation(s, q, constant).is_some_and(|t| t.replaced));
+                let replaced = |s: &Shader, q| linked_translation(s, q, constant, mesh.is_some()).is_some_and(|t| t.replaced);
+                let any_replaced = stages.iter().any(|&(s, _, q)| replaced(s, q));
                 // SAFETY: plain COM query on a live device.
                 let healthy = unsafe { device.GetDeviceRemovedReason() }.is_ok();
                 if !should_retry_without_replacement(healthy, any_replaced) {
@@ -848,9 +879,7 @@ impl HostPipeline {
                 }
                 let fallbacks: Vec<bool> = stages
                     .iter()
-                    .map(|&(s, _, q)| {
-                        translation(s, q, constant).is_some_and(|t| t.replaced) && s.translate_unreplaced(q).is_some()
-                    })
+                    .map(|&(s, _, q)| replaced(s, q) && s.translate_unreplaced(q).is_some())
                     .collect();
                 if !fallbacks.iter().any(|&fallback| fallback) {
                     if !healthy || (!constant && matches!(first_err, BuildOutcome::RootSignatureRefused)) {
@@ -922,8 +951,8 @@ impl HostPipeline {
         let mut stage_samplers = Vec::new();
         let mut bound = Vec::new();
         for (k, &(shader, visibility, quad)) in stages.iter().enumerate() {
-            let fallback = fallbacks.is_some_and(|v| v[k]);
-            let cb = !fallback && constant_of(shader, quad, constant);
+            let source = StageSource::select(shader, is_mesh, fallbacks.is_some_and(|v| v[k]));
+            let cb = !source.uses_original() && constant_of(shader, quad, constant);
             let stage_pruned = if k == 0 && let Some(plan) = link.as_ref().and_then(|l| l.plan.as_ref()) {
                 let pruned = shader.mesh_pruned_translated(plan, cb);
                 if pruned.is_none() {
@@ -935,7 +964,7 @@ impl HostPipeline {
             };
             let translated = if let Some(pruned) = &stage_pruned {
                 Some(pruned.as_ref())
-            } else if fallback {
+            } else if source.uses_original() {
                 shader.translate_unreplaced(quad)
             } else {
                 translation(shader, quad, constant)
@@ -950,12 +979,12 @@ impl HostPipeline {
                 root_uavs: Vec::new(),
                 walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
-                heap_structures: !fallback && crate::shader_replace::heap_structures(&shader.hash),
+                heap_structures: !source.uses_original() && crate::shader_replace::heap_structures(&shader.hash),
                 quad,
                 constant: cb,
                 pruned: stage_pruned.clone(),
                 table_cbvs: Vec::new(),
-                fallback,
+                source,
                 sampler_table: None,
                 plan: Plan::of(translated),
             };
@@ -1203,7 +1232,7 @@ impl HostPipeline {
             // times or rows.)
             let part = larp_shader::native::RootType::Other(larp_shader::emit::USER_WAVE_PART);
             let stage = &bound[0];
-            let unparted = !stage.fallback && !stage.translated().host.user_data.iter().any(|u| u.root == part);
+            let unparted = !stage.source.uses_original() && !stage.translated().host.user_data.iter().any(|u| u.root == part);
             let second = unparted.then(|| crate::shader_replace::second(&stage.shader.hash)).flatten().filter(|bytes| {
                 crate::shader_replace::second_fits(&code_bytes(&code(0)), bytes)
                     .inspect_err(|why| tracing::warn!(?shaders, why, "second shader version: left out, it does not fit"))
@@ -1875,7 +1904,23 @@ mod replacement_fallback_tests {
             stores_images: false,
             threads: None,
             replaced,
+            mesh_only: false,
         }
+    }
+
+    #[test]
+    fn repacked_pixel_uses_original_only_for_vertex_pipelines() {
+        let mut moved = translated(HwStage::Ps, vec![1], 0, true);
+        moved.mesh_only = true;
+        let ps = Shader::for_test("pixel", "01", moved, Some(translated(HwStage::Ps, vec![2], 1, false)));
+        let vertex = StageSource::select(&ps, false, false);
+        assert!(vertex.uses_original());
+        assert_ne!(vertex, StageSource::Retry, "offline warming must count this as a successful first attempt");
+        assert!(!linked_translation(&ps, false, false, false).unwrap().replaced);
+        assert!(linked_translation(&ps, false, false, true).unwrap().replaced);
+        let same = Shader::for_test("pixel", "02", translated(HwStage::Ps, vec![3], 0, true), None);
+        assert_eq!(StageSource::select(&same, false, false), StageSource::Selected);
+        assert_eq!(StageSource::select(&same, false, true), StageSource::Retry);
     }
 
     #[test]
@@ -2001,6 +2046,7 @@ mod replacement_fallback_tests {
         .expect("healthy device should fall back to translated PS after replacement is refused");
         let fallback_blob = super::super::blobs::take_last_name().expect("fallback blob name");
 
+        assert_eq!(fallback_pso.stages[1].source, StageSource::Retry);
         assert!(!fallback_pso.stages[1].translated().replaced);
         assert_eq!(fallback_pso.stages[1].dxil_bytes().unwrap().as_ref(), ps_original);
         assert_eq!(fallback_pso.stages[1].user_data, Some((0, 4)));

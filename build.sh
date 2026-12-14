@@ -906,12 +906,20 @@ if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
     for f in "$SHADERS_SRC"/*; do
       [ -f "$f" ] || continue
       dst="$SHADER_OUT/$(basename "$f")"
-      if [ ! -f "$dst" ] || ! cmp -s "$f" "$dst"; then
+      if [[ "$dst" == *.packed.dxil ]]; then
+        # As for rr_bypass, keep the seed's age and any newer local build.
+        if [ ! -f "$dst" ] || { [ "$f" -nt "$dst" ] && ! cmp -s "$f" "$dst"; }; then
+          cp -p "$f" "$dst"
+        fi
+        # A differing local variant must pass preflight on its own timestamp.
+        cmp -s "$f" "$dst" || continue
+      elif [ ! -f "$dst" ] || ! cmp -s "$f" "$dst"; then
         cp "$f" "$dst"
       fi
       # Fresh git checkouts give shaders/replace/*.hlsl newer mtimes than precompiled
       # .dxil files; only refresh timestamps when shaders/replace is clean and newer.
-      if [ "$HLSL_DIRTY" -eq 0 ] && [ -n "$NEWEST_HLSL" ] && [ "$NEWEST_HLSL" -nt "$dst" ]; then
+      if [ "$HLSL_DIRTY" -eq 0 ] && [ -n "$NEWEST_HLSL" ] &&
+         { [ "$NEWEST_HLSL" -nt "$dst" ] || [[ "$dst" == *.packed.dxil && "$HERE/shaders/replace" -nt "$dst" ]]; }; then
         touch "$dst"
       fi
     done
@@ -985,6 +993,21 @@ stale_replacement() {
       if [ ! -s "$out" ] || [ "$src" -nt "$out" ] || { [ -n "$include" ] && [ "$include" -nt "$out" ]; }; then
         printf '%s\n' "$rel"
         return 0
+      fi
+      # A packed sibling takes precedence over the primary's #ifdef.
+      # Directory changes cover switching back after deleting a sibling.
+      if [[ "$rel" =~ ^[0-9a-f]{16}\.(pixel|vertex|mesh)\.hlsl$ ]]; then
+        out="$SHADER_OUT/${rel%.hlsl}.packed.dxil"
+        if [ -f "${src%.hlsl}.packed.hlsl" ]; then
+          src="${src%.hlsl}.packed.hlsl"
+        elif ! grep -qF LARP_PACKED_HALVES "$src"; then
+          continue
+        fi
+        if [ ! -s "$out" ] || [ "$src" -nt "$out" ] || [ "$HERE/shaders/replace" -nt "$out" ] ||
+           { [ -n "$include" ] && [ "$include" -nt "$out" ]; }; then
+          printf '%s\n' "$rel (packed)"
+          return 0
+        fi
       fi
     done
   done

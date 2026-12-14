@@ -161,6 +161,21 @@ samplers from the console's sampler words. One the translation uses for comparis
   its vertex and primitive maxima, triangles; the host draws `DispatchMesh(x, 1, 1)`. A mismatch shows as
   "host pipeline refused" after the "shader replaced" line.
 
+### Packed halves
+
+For pixel, vertex or mesh replacements, use `#ifdef LARP_PACKED_HALVES` in the primary HLSL
+or add a sibling `<hash>.<stage>.packed.hlsl` (takes precedence). The build also emits
+`<hash>.<stage>.packed.dxil` with `-D LARP_PACKED_HALVES=1`. Both variants share the primary
+`.views` and `.interface`. A translation with packed rows needs the packed variant. Missing
+or incompatible variants leave the translation in use.
+
+Match each translated `LARP_PACKED<n>` row with a `nointerpolation uint4`, where `n` is the
+parameter's first row. Mesh pipelines link these rows by semantic and index, so DXC may move
+their registers. Vertex pipelines require matching registers too. For a packed pixel shader,
+include `packed_halves.hlsli` and pass a component directly to `larp_interp_half2(row.x, bary)`
+with `float3 bary : SV_Barycentrics` in the translated interpolation mode. Use
+`larp_interp_half_lo` or `larp_interp_half_hi` for one half, or `larp_flat_half2(row.x)` for vertex 0.
+
 ## Ray tracing
 
 A host ray query traces `t<248+k> space1` (`k` 0 to 3), a root SRV the host binds at each dispatch to the host

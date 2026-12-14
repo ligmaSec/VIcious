@@ -480,6 +480,8 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+    /// Pixel replacement with repacked inputs, linkable only after a mesh shader.
+    mesh_only: bool,
     /// Host DXIL bytes, moved out of `host.dxil` once finalized so they may be
     /// shed after warm-up while keeping binding metadata resident.
     dxil: Mutex<DxilSlot>,
@@ -606,6 +608,7 @@ impl Shader {
                     Ok(t) => {
                         let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
                         t.replaced = applied.is_some();
+                        t.mesh_only = applied.as_ref().is_some_and(|a| a.mesh_only);
                         if without && applied.is_none() {
                             done = Err("it does not translate, and its replacement was refused".to_owned());
                         }
@@ -998,6 +1001,7 @@ pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shad
         stores_images: false,
         threads: None,
         replaced: false,
+        mesh_only: false,
         dxil: Mutex::new(DxilSlot::Pinned(dxil)),
     }));
     Some(Arc::new(Shader {
@@ -1086,6 +1090,7 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         stores_images,
         threads,
         replaced: false,
+        mesh_only: false,
         dxil: Mutex::new(DxilSlot::Shed([0u8; 32])),
     }
 }
@@ -1734,6 +1739,7 @@ mod shed_tests {
             stores_images: false,
             threads: None,
             replaced,
+            mesh_only: false,
             dxil: Mutex::new(DxilSlot::Shed([0u8; 32])),
         };
         t.store_dxil(replaced);
@@ -1795,6 +1801,7 @@ mod shed_tests {
             stores_images: false,
             threads: None,
             replaced: false,
+            mesh_only: false,
             dxil: Mutex::new(DxilSlot::Shed([0u8; 32])),
         };
         let before = kept();
