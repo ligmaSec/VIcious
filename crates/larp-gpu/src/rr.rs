@@ -34,7 +34,7 @@ static CREATION_REFUSED: AtomicBool = AtomicBool::new(false);
 static LAST_TAKEN: AtomicU8 = AtomicU8::new(0);
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
 static HIT: Mutex<Option<(usize, u64, u64)>> = Mutex::new(None);
-static VIEW: Mutex<Option<View>> = Mutex::new(None);
+static VIEW: Mutex<Option<(View, u64)>> = Mutex::new(None);
 
 fn env_flag(name: &str) -> Option<bool> {
     let v = std::env::var(name).ok()?;
@@ -56,7 +56,7 @@ pub fn ask(on: Option<bool>) {
     };
     ASKED_OVERRIDE.store(code, Relaxed);
     if !asked() {
-        release_guides();
+        reset_guides(false);
     }
 }
 
@@ -354,7 +354,7 @@ pub(crate) fn note_view(words: &[u32]) {
         if !SAID.swap(true, Relaxed) {
             tracing::info!(forward = ?view.view_to_world[2], position = ?view.position, "Ray Reconstruction: captured camera view");
         }
-        *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some(view);
+        *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some((view, crate::queue::presented() + 1));
     }
 }
 
@@ -396,11 +396,18 @@ pub(crate) fn expected_packed() -> Option<bool> {
     Some(map.converts() || map.roughness == Roughness::Packed)
 }
 
-pub(crate) fn view() -> Option<View> {
+fn is_fresh(now: u64, frame: u64) -> bool {
+    now.saturating_sub(frame) <= FRESH_FRAMES
+}
+
+pub(crate) fn view_at(now: u64) -> Option<View> {
     if camera_off() {
         return None;
     }
-    let mut v = (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?;
+    let (mut v, frame) = (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?;
+    if !is_fresh(now, frame) {
+        return None;
+    }
     if translation_off() {
         v.world_to_view[3] = [0.0, 0.0, 0.0, 1.0];
     }
@@ -444,7 +451,7 @@ pub(crate) fn cached_refusal(refused: bool) {
 
 pub(crate) fn creation_failed() {
     CREATION_REFUSED.store(true, Relaxed);
-    release_guides();
+    reset_guides(false);
     let _ = fallback("NGX could not create the Ray Reconstruction feature");
 }
 
@@ -452,10 +459,23 @@ pub(crate) fn release_guides() {
     convert::release_targets();
 }
 
+/// Clears cached per-frame RR guide observations (`HIT`, `VIEW`, G-buffer cache)
+/// so mode resets, upscaler switches, or RR disablement never feed stale handles.
+/// When `!keep_frame`, also releases owned conversion targets and resets denoiser switch state.
+pub(crate) fn reset_guides(keep_frame: bool) {
+    *HIT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    gbuffer::clear();
+    if !keep_frame {
+        LAST_TAKEN.store(0, Relaxed);
+        release_guides();
+    }
+}
+
 pub(crate) fn eval_failed(code: u32) {
     let _ = fallback(&format!("NGX EvaluateFeature refused Ray Reconstruction ({code:#x})"));
     if FAILED_IN_A_ROW.fetch_add(1, Relaxed) + 1 >= GIVE_UP_AFTER && !GIVEN_UP.swap(true, Relaxed) {
-        release_guides();
+        reset_guides(false);
         tracing::warn!(
             "Ray Reconstruction: {GIVE_UP_AFTER} consecutive NGX refusals; falling back to DLSS SR for this run"
         );
@@ -514,8 +534,17 @@ impl Brackets {
     }
 }
 
-const HIT_FORMATS: [u32; 2] = [41, 54];
+/// Formats accepted for direct pass-through to `DLSSD.SpecularHitDistance` (`R32F`, `R16F`).
+const HIT_FORMATS_DIRECT: [u32; 2] = [41, 54];
+/// Formats accepted when `convert` extracts `.x` into host `R16F` (`hit_out`): includes
+/// `R16G16_FLOAT` (34, the title's `t388@1/2` reflection hit-distance buffer) and matching
+/// typeless backing formats (`R16G16_TYPELESS` 33, `R32_TYPELESS` 39, `R16_TYPELESS` 53).
+const HIT_FORMATS_CONVERT: [u32; 6] = [41, 54, 34, 33, 39, 53];
 const SPECULAR_MV_FORMATS: [u32; 2] = [16, 34];
+
+fn hit_formats_for(converts: bool) -> &'static [u32] {
+    if converts { &HIT_FORMATS_CONVERT } else { &HIT_FORMATS_DIRECT }
+}
 
 /// None rejects the guide. Some(None) needs no transition.
 fn guide_transition(recorded: Option<Option<u32>>) -> Option<Option<u32>> {
@@ -651,7 +680,8 @@ pub(crate) fn gather(
         let noted = *HIT.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((res, gen_id, frame)) = noted
             && now.saturating_sub(frame) <= FRESH_FRAMES
-            && let Ok(tex) = prepared_texture(
+        {
+            match prepared_texture(
                 list,
                 res,
                 gen_id,
@@ -659,13 +689,34 @@ pub(crate) fn gather(
                 &mut held,
                 if map.converts() { &mut convert_brackets } else { &mut ngx_brackets },
                 hit_least,
-                Some(&HIT_FORMATS),
-            )
-        {
-            hit_tex = Some(tex);
+                Some(hit_formats_for(map.converts())),
+            ) {
+                Ok(tex) => {
+                    static ACTIVE: AtomicBool = AtomicBool::new(false);
+                    if !ACTIVE.swap(true, Relaxed) {
+                        // SAFETY: live D3D12 resource.
+                        let desc = unsafe { tex.GetDesc() };
+                        tracing::info!(
+                            width = desc.Width,
+                            height = desc.Height,
+                            format = desc.Format.0,
+                            "Ray Reconstruction: specular hit distance active"
+                        );
+                    }
+                    hit_tex = Some(tex);
+                }
+                Err(why) => {
+                    static REJECTED: Mutex<String> = Mutex::new(String::new());
+                    let mut last = REJECTED.lock().unwrap_or_else(|e| e.into_inner());
+                    if *last != why {
+                        tracing::warn!("Ray Reconstruction: omitted {why}");
+                        *last = why;
+                    }
+                }
+            }
         }
     }
-    let view = view();
+    let view = view_at(now);
     if map.converts() {
         let mut cache: Vec<(usize, ID3D12Resource)> = Vec::new();
         let mut get_slot = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
@@ -869,5 +920,36 @@ mod tests {
         for (actual, expected) in transformed.iter().zip([0.0f32, 0.0, 0.0, 1.0]) {
             assert!((actual - expected).abs() < 1e-5, "got {transformed:?}");
         }
+    }
+
+    #[test]
+    fn hit_formats_accept_r16g16_float_only_when_converting() {
+        assert!(hit_formats_for(true).contains(&34));
+        assert!(hit_formats_for(true).contains(&33));
+        assert!(hit_formats_for(true).contains(&41));
+        assert!(hit_formats_for(true).contains(&54));
+        assert!(!hit_formats_for(false).contains(&34));
+        assert!(hit_formats_for(false).contains(&41));
+        assert!(hit_formats_for(false).contains(&54));
+    }
+
+    #[test]
+    fn view_freshness_and_reset_guides_clear_stale_state() {
+        assert!(is_fresh(100, 100));
+        assert!(is_fresh(100 + FRESH_FRAMES, 100));
+        assert!(!is_fresh(100 + FRESH_FRAMES + 1, 100));
+        assert!(is_fresh(99, 100));
+
+        let dummy = View {
+            world_to_view: [[1.0, 0.0, 0.0, 0.0]; 4],
+            view_to_world: [[1.0, 0.0, 0.0, 0.0]; 4],
+            position: [0.0; 3],
+            scale: [1.0, 1.0],
+        };
+        *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some((dummy, 100));
+        *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((0x1234, 1, 100));
+        reset_guides(true);
+        assert!(VIEW.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+        assert!(HIT.lock().unwrap_or_else(|e| e.into_inner()).is_none());
     }
 }

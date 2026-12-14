@@ -76,7 +76,7 @@ Texture2D<float4> albedo_in : register(t0);
 Texture2D<float4> normals_in : register(t1);
 Texture2D<float4> rough_in : register(t2);
 Texture2D<float4> specular_in : register(t3);
-Texture2D<float> hit_in : register(t4);
+Texture2D<float4> hit_in : register(t4);
 Texture2D<float4> color_in : register(t5);
 RWTexture2D<float4> albedo_out : register(u0);
 RWTexture2D<float4> specular_out : register(u1);
@@ -126,7 +126,10 @@ void main(uint3 id : SV_DispatchThreadID) {
     if ((flags & 1u) != 0u) {
         uint2 hit_size;
         hit_in.GetDimensions(hit_size.x, hit_size.y);
-        hit_out[id.xy] = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
+        float h = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)].x;
+        // Title writes -1.0 for invalid/untraced rays, 0<h<10000 for valid hits, and 10000 for far misses.
+        // Sanitize negative/non-finite values to 0.0 and clamp finite positive distances to R16F max.
+        hit_out[id.xy] = (isfinite(h) && h > 0.0) ? min(h, 65504.0) : 0.0;
     }
     if ((flags & 2u) != 0u) {
         float3 c = color_in[id.xy].rgb;
@@ -508,6 +511,15 @@ fn targets(device: &ID3D12Device, size: [u32; 2], want: [bool; 2]) -> Result<Out
     .map_err(|e| format!("failed creating {}x{} RR guide textures: {e}", size[0], size[1]))
 }
 
+fn hit_srv_format(raw: DXGI_FORMAT) -> DXGI_FORMAT {
+    match raw {
+        DXGI_FORMAT_R16G16_TYPELESS => DXGI_FORMAT_R16G16_FLOAT,
+        DXGI_FORMAT_R32_TYPELESS => DXGI_FORMAT_R32_FLOAT,
+        DXGI_FORMAT_R16_TYPELESS => DXGI_FORMAT_R16_FLOAT,
+        other => other,
+    }
+}
+
 /// Writes the conversion's views into slot `slot` of `heap`, a null view
 /// for an output not made this frame (the shader's writes to it go
 /// nowhere); the slot's start for the root table.
@@ -537,7 +549,7 @@ fn make_views(
         for (i, input) in inputs.iter().enumerate() {
             device.CreateShaderResourceView(input.texture, Some(&srv(view_format(input))), at(i));
         }
-        let hit_format = hit.map_or(DXGI_FORMAT_R32_FLOAT, |h| h.GetDesc().Format);
+        let hit_format = hit.map_or(DXGI_FORMAT_R32_FLOAT, |h| hit_srv_format(h.GetDesc().Format));
         device.CreateShaderResourceView(hit, Some(&srv(hit_format)), at(4));
         let color_format = color.map_or(FORMAT, |c| c.GetDesc().Format);
         device.CreateShaderResourceView(color, Some(&srv(color_format)), at(5));
@@ -659,6 +671,11 @@ mod tests {
             assert_eq!(SOURCE.matches(write).count(), 1, "`{write}` once in the shader");
             assert!(block_after(flag).contains(write), "`{write}` sits under `{flag}`");
         }
+        assert!(block_after("if ((flags & 1u) != 0u) {").contains("isfinite(h) && h > 0.0"));
+        assert_eq!(hit_srv_format(DXGI_FORMAT_R16G16_FLOAT), DXGI_FORMAT_R16G16_FLOAT);
+        assert_eq!(hit_srv_format(DXGI_FORMAT_R16G16_TYPELESS), DXGI_FORMAT_R16G16_FLOAT);
+        assert_eq!(hit_srv_format(DXGI_FORMAT_R32_TYPELESS), DXGI_FORMAT_R32_FLOAT);
+        assert_eq!(hit_srv_format(DXGI_FORMAT_R16_TYPELESS), DXGI_FORMAT_R16_FLOAT);
     }
 
     #[test]

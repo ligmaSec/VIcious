@@ -5604,8 +5604,11 @@ impl State {
                 crate::rr::note_view(&words);
             }
         }
-        // Table 1 entry 2 (t388.x) holds reflection hit distance. Entry 7 (t331) supplies geometric weighting.
-        if p.stages.iter().any(|s| s.shader.hash == "63381c3250b287fa")
+        // Table 1 entry 2 (t388.x, R16G16_FLOAT) holds reflection hit distance for both
+        // SpatialFilter_Std (63381c3250b287fa) and general SpatialFilter (ff6fdf23ce0b9048).
+        if p.stages
+            .iter()
+            .any(|s| matches!(s.shader.hash.as_str(), "63381c3250b287fa" | "ff6fdf23ce0b9048"))
             && let Some(resource) = self.resolve_table_resource(true, 1, 16)
         {
             crate::rr::note_hit_distance(resource);

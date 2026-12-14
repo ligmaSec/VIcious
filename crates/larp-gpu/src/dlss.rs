@@ -310,7 +310,7 @@ pub fn resetting() {
         crate::overlay::perf::reset_timing();
         if was != NOT_TAKEN && upscaler_of(was) == DLSS {
             // Lists already recorded retain their guide textures and descriptor heaps.
-            crate::rr::release_guides();
+            crate::rr::reset_guides(false);
         }
         if was != NOT_TAKEN {
             crate::mips::prepare_for_reset();
@@ -320,6 +320,10 @@ pub fn resetting() {
             scale = f32::from_bits(asked as u32),
             "upscaler: the settings' choice taken at the title's frame reset"
         );
+    } else if was != NOT_TAKEN && upscaler_of(was) == DLSS {
+        // Resolution or title-context resets can keep upscaler/scale unchanged; clear
+        // cached per-frame observations while keeping owned guide targets reusable.
+        crate::rr::reset_guides(true);
     }
 }
 

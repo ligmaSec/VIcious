@@ -71,6 +71,10 @@ pub(crate) fn latest_for(render: [u32; 2]) -> Option<Bound> {
     LATEST.lock().unwrap_or_else(|e| e.into_inner()).latest_for(render)
 }
 
+pub(crate) fn clear() {
+    LATEST.lock().unwrap_or_else(|e| e.into_inner()).entries.clear();
+}
+
 pub(crate) fn pass_key(formats: &[u32]) -> String {
     let formats: Vec<String> = formats.iter().map(|&f| if f == 0 { "_".to_owned() } else { f.to_string() }).collect();
     format!("pass:{}", formats.join("/"))
