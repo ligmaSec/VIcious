@@ -253,6 +253,76 @@ fn keep_small(number: u64, (lease, list): Small, held: Vec<std::sync::Arc<crate:
     SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list, held));
 }
 
+/// Monotonic queue for newly created placed render targets
+/// (`LARP_COMMITTED_RT_PLACED=1`) requiring GPU metadata initialization
+/// (`UNDEFINED -> RENDER_TARGET` with `DISCARD` + `DiscardResource` +
+/// transition to initial layout) on the graphics queue before any title or
+/// host command list touches them.
+///
+/// Tracks `queued` vs `submitted` sequence numbers separately so callers
+/// outside `Host::submitted` (notably `Host::present` / `Host::run_own`)
+/// still observe pending work while a batch has been popped from `state` but
+/// has not yet returned from `ExecuteCommandLists`.
+struct PlacedRtInitState<T> {
+    items: Vec<T>,
+    queued_seq: u64,
+}
+
+struct PlacedRtInitQueue<T> {
+    state: Mutex<PlacedRtInitState<T>>,
+    queued: std::sync::atomic::AtomicU64,
+    submitted: std::sync::atomic::AtomicU64,
+}
+
+impl<T> PlacedRtInitQueue<T> {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(PlacedRtInitState { items: Vec::new(), queued_seq: 0 }),
+            queued: std::sync::atomic::AtomicU64::new(0),
+            submitted: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn push(&self, item: T) {
+        let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        q.items.push(item);
+        q.queued_seq += 1;
+        self.queued.store(q.queued_seq, Ordering::Release);
+    }
+
+    fn any_queued(&self) -> bool {
+        self.queued.load(Ordering::Acquire) != 0
+    }
+
+    fn has_unsubmitted(&self) -> bool {
+        // Load `queued` first so any item published before this check is
+        // visible; `submitted` only advances past its sequence strictly AFTER
+        // `ExecuteCommandLists` returns on the graphics queue.
+        let queued = self.queued.load(Ordering::Acquire);
+        self.submitted.load(Ordering::Acquire) < queued
+    }
+
+    fn take(&self) -> Option<(Vec<T>, u64)> {
+        let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if q.items.is_empty() {
+            return None;
+        }
+        Some((std::mem::take(&mut q.items), q.queued_seq))
+    }
+
+    fn mark_submitted(&self, seq: u64) {
+        self.submitted.fetch_max(seq, Ordering::Release);
+    }
+}
+
+static PENDING_PLACED_RT_INITS: PlacedRtInitQueue<(ID3D12Resource, u32)> = PlacedRtInitQueue::new();
+
+/// Queues `texture` (created in `D3D12_BARRIER_LAYOUT_UNDEFINED`) for GPU
+/// initialization into `target_layout` ahead of the next submission.
+pub(crate) fn queue_placed_rt_init(texture: ID3D12Resource, target_layout: u32) {
+    PENDING_PLACED_RT_INITS.push((texture, target_layout));
+}
+
 /// Keeps `copy`, closed and sent ahead of submission `number` on the copy
 /// queue ([`COPY_LISTS`]).
 fn keep_copy(number: u64, (lease, list): Small) {
@@ -8635,11 +8705,76 @@ fn mips_ops_need_compute_wait(ops: &[crate::mips::Op]) -> bool {
         }
     }
 
-    /// Send ready texture events ahead of the lists and return the number
-    /// blocked by split barriers at the start of this submission.
-    fn object_send(&self, number: u64) -> usize {
+    /// Runs GPU metadata initialization for any newly placed render targets
+    /// queued by `resource::try_create_placed_rt`, ahead of any submission
+    /// uploads or title lists on either queue. Must only be called while
+    /// `self.submitted` is held.
+    ///
+    /// Returns the drained batch sequence number; the caller (`Host::submit`)
+    /// defers `PENDING_PLACED_RT_INITS.mark_submitted(seq)` until after all
+    /// associated object uploads and submission lists have also executed on
+    /// `GRAPHICS`, so a concurrent `Host::present` / `run_own` cannot overtake
+    /// either initialization or an upload into a newly initialized target.
+    fn init_placed_rts(&self, number: u64) -> Option<u64> {
+        if !PENDING_PLACED_RT_INITS.has_unsubmitted() {
+            return None;
+        }
+        let (pending, batch_seq) = PENDING_PLACED_RT_INITS.take()?;
+        let Some((lease, list)) = self.small_list() else {
+            fail(format_args!("no host list to initialize newly placed render targets"));
+        };
+        crate::cardzones::layer(&list, true, "layer: initialize placed render targets");
+        let mut to_rt = Vec::with_capacity(pending.len());
+        let mut to_target = Vec::with_capacity(pending.len());
+        for (tex, target_layout) in &pending {
+            let [pre, post] = crate::barriers::placed_rt_init_barriers(tex, *target_layout);
+            to_rt.push(pre);
+            to_target.push(post);
+        }
+        // SAFETY: an open direct command list of ours; every queued texture is
+        // live now and retired below past submission `number`.
+        let sent = unsafe {
+            (|| -> windows::core::Result<()> {
+                crate::barriers::record_textures(&list, &to_rt);
+                for (tex, _) in &pending {
+                    list.DiscardResource(tex, None);
+                }
+                crate::barriers::record_textures(&list, &to_target);
+                crate::cardzones::layer_close(&list);
+                crate::submitzones::host(|| -> windows::core::Result<()> {
+                    list.Close()?;
+                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    Ok(())
+                })?;
+                Ok(())
+            })()
+        };
+        if let Err(e) = sent {
+            fail(format_args!("newly placed render targets could not be initialized ({e})"));
+        }
+        self.card_sent(crate::queues::GRAPHICS);
+        self.sends_made.store(true, Ordering::Relaxed);
+        keep_small(number, (lease, list), Vec::new());
+        for (tex, _) in pending {
+            retire(tex);
+        }
+        Some(batch_seq)
+    }
+
+    /// Send ready texture events ahead of the lists and return `(blocked, seq)`,
+    /// where `blocked` is the number of uploads blocked by split barriers at
+    /// the start of this submission and `seq` is any placed-RT init batch
+    /// drained ahead of them.
+    fn object_send(&self, number: u64) -> (usize, Option<u64>) {
         let _zone = larp_tracy::zone!("object_send");
-        let (uploads, blocked) = crate::texevents::take_objects(None);
+        let track_in_flight = crate::resource::placed_rt_enabled();
+        let (uploads, blocked) = crate::texevents::take_objects(number, None, track_in_flight);
+        // Drain newly placed RT initializations after capturing the upload
+        // batch and before executing it so concurrent threads cannot slip an
+        // upload ahead of initialization or have uploaded contents discarded.
+        // Leave `mark_submitted` to `Host::submit` after uploads and lists are
+        // queued so `Host::present` / `run_own` cannot overtake the uploads.
+        let init_seq = self.init_placed_rts(number);
         if !uploads.is_empty() {
             self.graphics_send(crate::queues::SEND_OBJECT_TEXTURES, |t| {
                 uploads.iter().any(|u| t.textures.contains_key(&(std::sync::Arc::as_ptr(&u.host) as usize)))
@@ -8651,7 +8786,7 @@ fn mips_ops_need_compute_wait(ops: &[crate::mips::Op]) -> bool {
             });
             self.card_sent(crate::queues::GRAPHICS);
         }
-        blocked
+        (blocked, init_seq)
     }
 
     /// Record the copies in event order using the layouts at this point
@@ -10826,7 +10961,10 @@ fn mips_ops_need_compute_wait(ops: &[crate::mips::Op]) -> bool {
         }
         // Uploads into title textures go ahead of the lists except where
         // a split forces them to follow the list containing its END.
-        let mut blocked_objects = self.object_send(this_submission);
+        // (`object_send` drains `init_placed_rts` after `take_objects` and
+        // before executing any uploads; `placed_rt_init_seq` is published only
+        // after this submission's uploads and lists have executed.)
+        let (mut blocked_objects, mut placed_rt_init_seq) = self.object_send(this_submission);
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -11003,9 +11141,18 @@ fn mips_ops_need_compute_wait(ops: &[crate::mips::Op]) -> bool {
                 if ends_split && blocked_objects != 0 {
                     // Append to this queue's batch. An immediate graphics
                     // send here would overtake the still-unsubmitted END.
-                    let (uploads, remaining) = crate::texevents::take_objects(Some(blocked_objects));
+                    let (uploads, remaining) = crate::texevents::take_objects(
+                        this_submission,
+                        Some(blocked_objects),
+                        crate::resource::placed_rt_enabled(),
+                    );
                     blocked_objects = remaining;
                     if !uploads.is_empty() {
+                        // Initialize any placed RTs whose uploads just drained
+                        // before `lists` executes on the GPU.
+                        if let Some(seq) = self.init_placed_rts(this_submission) {
+                            placed_rt_init_seq = Some(placed_rt_init_seq.map_or(seq, |prev| prev.max(seq)));
+                        }
                         noted.object_uploads = true;
                         lists.push(Some(self.object_list(this_submission, uploads, false)));
                     }
@@ -11121,6 +11268,11 @@ fn mips_ops_need_compute_wait(ops: &[crate::mips::Op]) -> bool {
             check_at = Some(lists.len());
             lists.push(Some(check));
         }
+        // Catch any placed render target lazily created during submission prep
+        // before signalling sends_at or dispatching graphics/compute lists.
+        if let Some(seq) = self.init_placed_rts(this_submission) {
+            placed_rt_init_seq = Some(placed_rt_init_seq.map_or(seq, |prev| prev.max(seq)));
+        }
         self.sends_signal(&mut submitted, late);
         let prepared = std::time::Instant::now();
         // What the lists touch, kept with the flight for the other queue's
@@ -11160,6 +11312,18 @@ fn mips_ops_need_compute_wait(ops: &[crate::mips::Op]) -> bool {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
+            if let Some(seq) = placed_rt_init_seq {
+                PENDING_PLACED_RT_INITS.mark_submitted(seq);
+            }
+            if queue == crate::queues::COMPUTE && noted.object_uploads {
+                // Order subsequent GRAPHICS queue work (including Host::present /
+                // run_own for FSR and Streamline) behind inline split-unblocked
+                // uploads executed on COMPUTE before releasing in-flight markers.
+                self.order(crate::queues::GRAPHICS, fence, crate::queues::WHY_SEND);
+            }
+            if crate::resource::placed_rt_enabled() {
+                crate::texevents::clear_in_flight_objects(this_submission);
+            }
             let back = declared_writes(runs);
             let closed = closed_ranges(runs);
             let mut backs = Vec::new();
@@ -11322,6 +11486,12 @@ fn mips_ops_need_compute_wait(ops: &[crate::mips::Op]) -> bool {
             let _ = (i, started);
         }
         crate::cardzones::layers_unread();
+        if let Some(seq) = placed_rt_init_seq {
+            PENDING_PLACED_RT_INITS.mark_submitted(seq);
+        }
+        if crate::resource::placed_rt_enabled() {
+            crate::texevents::clear_in_flight_objects(this_submission);
+        }
         FINISHED.store(this_submission, Ordering::Release);
         let gpu = prepared.elapsed();
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
@@ -15562,6 +15732,26 @@ impl Host {
                 );
             }
         }
+        // Initialize any lazily created placed render targets (including
+        // `shown` or `over` planes created just before present) and drain any
+        // queued or in-flight CPU-lock uploads targeting those planes with
+        // full submission serialization and fence-backed lifetime before frame
+        // generation (`dlssfg::present` / `run_own` / Streamline) or present
+        // copies read them. Because `submitted` and `in_flight_objects` clear
+        // only after `ExecuteCommandLists` returns, `Host::present` blocks via
+        // `execute(&[])` if a concurrent submission is still mid-init or
+        // mid-upload, or if an upload for `shown`/`over` was queued after an
+        // earlier submission's `take_objects` snapshot.
+        let needs_placed_drain = PENDING_PLACED_RT_INITS.has_unsubmitted()
+            || (PENDING_PLACED_RT_INITS.any_queued() && {
+                let mut targets = Vec::with_capacity(1 + over.len());
+                targets.push(std::ptr::from_ref(shown) as usize);
+                targets.extend(over.iter().map(|plane| std::ptr::from_ref(plane.0) as usize));
+                crate::texevents::has_pending_object_uploads(&targets)
+            });
+        if needs_placed_drain {
+            self.execute(&[]);
+        }
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
@@ -17356,6 +17546,61 @@ mod in_flight_tests {
         // Second independent alias and replacement source stay isolated.
         assert_eq!(super::alias_subresource_check(&gens, 0x140, 0x200, 0, 1), Some(true));
         assert_eq!(super::alias_subresource_check(&gens, 0x100, 0x300, 0, 0), Some(true));
+    }
+
+    #[test]
+    fn placed_rt_init_queue_stays_unsubmitted_until_execute_completes() {
+        let q = super::PlacedRtInitQueue::<u32>::new();
+        assert!(!q.has_unsubmitted());
+        assert!(q.take().is_none());
+
+        // Queue batch 1; taking items before ExecuteCommandLists must NOT
+        // clear `has_unsubmitted()`, preventing Host::present / run_own from
+        // overtaking an in-flight initialization batch.
+        q.push(10);
+        q.push(20);
+        assert!(q.has_unsubmitted());
+        let (batch1, seq1) = q.take().expect("batch 1");
+        assert_eq!(batch1, vec![10, 20]);
+        assert_eq!(seq1, 2);
+        assert!(q.has_unsubmitted(), "must stay unsubmitted while batch 1 is in flight");
+        assert!(q.take().is_none());
+
+        // A concurrent producer queues batch 2 while batch 1 is mid-submit.
+        q.push(30);
+        q.mark_submitted(seq1);
+        assert!(q.has_unsubmitted(), "batch 2 is still unsubmitted after batch 1 completes");
+
+        let (batch2, seq2) = q.take().expect("batch 2");
+        assert_eq!(batch2, vec![30]);
+        assert_eq!(seq2, 3);
+        assert!(q.has_unsubmitted());
+
+        // Out-of-order lower mark cannot regress `submitted`; batch 2 clears it.
+        q.mark_submitted(seq1);
+        assert!(q.has_unsubmitted());
+        q.mark_submitted(seq2);
+        assert!(!q.has_unsubmitted());
+
+        // Interleaving: submission captures an object upload, drains placed-RT
+        // init (`batch3`), executes init, and pauses BEFORE executing the
+        // upload and submission lists. Holding `mark_submitted(seq3)` until
+        // after the upload/lists execute keeps `has_unsubmitted()` true so a
+        // concurrent `Host::present` / `run_own` synchronizes via `execute(&[])`
+        // instead of reading discarded contents ahead of the upload.
+        q.push(40);
+        let (batch3, seq3) = q.take().expect("batch 3");
+        assert_eq!(batch3, vec![40]);
+        assert!(q.has_unsubmitted(), "present must block while associated upload is pending");
+        // Additional blocked-upload batch drained in the same submission merges
+        // into the highest sequence published only at submission completion.
+        q.push(50);
+        let (batch4, seq4) = q.take().expect("batch 4");
+        assert_eq!(batch4, vec![50]);
+        let merged = seq3.max(seq4);
+        assert!(q.has_unsubmitted(), "present must block until both init and blocked uploads finish");
+        q.mark_submitted(merged);
+        assert!(!q.has_unsubmitted());
     }
 }
 

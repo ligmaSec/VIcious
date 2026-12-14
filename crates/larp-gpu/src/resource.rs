@@ -2402,8 +2402,13 @@ fn host_texture(
         Flags: plain.Flags,
         SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
     };
-    let pooled = std::cell::Cell::new(false);
+    enum Placement {
+        Pooled,
+        DedicatedHeap(ID3D12Heap, u64),
+        Committed,
+    }
     let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
+    let try_placed_rt = in_pool.is_none() && placed_rt_enabled() && placed_rt_eligible(&plain, state);
     let make = |casts: &[u32]| {
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
@@ -2425,8 +2430,7 @@ fn host_texture(
             };
             match (made, texture.take()) {
                 (Ok(()), Some(t)) if crate::poolheap::hold(&t, pool_heap) => {
-                    pooled.set(true);
-                    return Ok(Some(t));
+                    return Ok(Some((t, Placement::Pooled)));
                 }
                 (made, _) => {
                     crate::poolheap::refused();
@@ -2442,6 +2446,21 @@ fn host_texture(
                     });
                 }
             }
+        }
+        if try_placed_rt
+            && let Some((t, rt_heap, heap_size)) = try_create_placed_rt(
+                host,
+                &device,
+                &heap,
+                &plain,
+                &desc1,
+                state,
+                clear_value.as_ref(),
+                casts,
+                &formats,
+            )
+        {
+            return Ok(Some((t, Placement::DedicatedHeap(rt_heap, heap_size))));
         }
         let _zone = larp_tracy::zone!("host texture: CreateCommittedResource3");
         // SAFETY: a description of the host's layout, a clear value of the
@@ -2459,7 +2478,7 @@ fn host_texture(
                 &mut texture,
             )
         };
-        made.map(|()| texture)
+        made.map(|()| texture.map(|t| (t, Placement::Committed)))
     };
     let mut made = make(&casts);
     if !casts.is_empty() && !matches!(made, Ok(Some(_))) {
@@ -2478,10 +2497,27 @@ fn host_texture(
         made = make(&casts);
     }
     match made {
-        Ok(Some(t)) => {
-            // (One placed in the alias pool's heap is counted with the heap.)
-            if !pooled.get() {
-                crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
+        Ok(Some((t, placement))) => {
+            match placement {
+                // (One placed in the alias pool's heap is counted with the heap.)
+                Placement::Pooled => {}
+                Placement::DedicatedHeap(rt_heap, heap_size) => {
+                    crate::hostmem::heap(crate::hostmem::Pool::Textures, &rt_heap);
+                    crate::host::name(&rt_heap, || format!("placed rt heap {}x{} f{}", d.width, d.height, d.format));
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| {
+                        tracing::info!(
+                            width = d.width,
+                            height = d.height,
+                            format = d.format,
+                            heap_size,
+                            "committed RT placed: placing eligible 2D render targets in dedicated heaps (LARP_COMMITTED_RT_PLACED=1)"
+                        );
+                    });
+                }
+                Placement::Committed => {
+                    crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
+                }
             }
             name(&t, !casts.is_empty());
             crate::host::note_texture(what, &t);
@@ -2489,6 +2525,170 @@ fn host_texture(
         }
         made => {
             tracing::warn!(error = ?made.err(), desc = ?d, layout = state, "no host texture");
+            None
+        }
+    }
+}
+
+/// Opt-in (`LARP_COMMITTED_RT_PLACED=1`): place eligible non-pooled single-sample
+/// 2D render targets (`RGBA8`/`RGBA8_SRGB`/`BGRA8`/`RGB10A2`) at offset 0 of a
+/// right-sized dedicated `ID3D12Heap` via `CreatePlacedResource2` instead of
+/// `CreateCommittedResource3` to avoid 3x committed VRAM over-allocation on
+/// RTX 50-series drivers (adapted from `larpcity/larp#3285`, GPL-3.0-or-later).
+pub(crate) fn placed_rt_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("LARP_COMMITTED_RT_PLACED").is_some_and(|v| {
+            let s = v.to_string_lossy();
+            matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes")
+        })
+    })
+}
+
+/// Whether `desc` and its normalized initial barrier `layout` describe a
+/// non-pooled single-sample 2D render target eligible for dedicated placement
+/// and direct-queue metadata initialization.
+fn placed_rt_eligible(desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC, layout: u32) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_TEXTURE_LAYOUT_UNKNOWN,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+        DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+        DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R10G10B10A2_UNORM,
+    };
+    let allow_uav = (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS).0 != 0;
+    desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.SampleDesc.Count == 1
+        && desc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN
+        && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET).0 != 0
+        && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL).0 == 0
+        && crate::barriers::placed_rt_layout_allowed(layout, allow_uav)
+        && matches!(
+            desc.Format,
+            DXGI_FORMAT_R8G8B8A8_TYPELESS
+                | DXGI_FORMAT_R8G8B8A8_UNORM
+                | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                | DXGI_FORMAT_B8G8R8A8_TYPELESS
+                | DXGI_FORMAT_B8G8R8A8_UNORM
+                | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+                | DXGI_FORMAT_R10G10B10A2_TYPELESS
+                | DXGI_FORMAT_R10G10B10A2_UNORM
+        )
+}
+
+/// Validates allocation info and computes `(heap_size, heap_alignment)` for a
+/// dedicated single-sample placed RT heap. `D3D12_HEAP_DESC::Alignment` only
+/// permits `0`, `64 KiB`, or `4 MiB`; restrict to `64 KiB` so invalid
+/// alignments are never passed to `CreateHeap` and small RTs are never bloated
+/// to `4 MiB`.
+fn placed_rt_heap_layout(size: u64, alignment: u64) -> Option<(u64, u64)> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    let heap_align = u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+    if size == 0 || size == u64::MAX || alignment == 0 || !alignment.is_power_of_two() || alignment > heap_align {
+        return None;
+    }
+    let heap_size = size.checked_next_multiple_of(heap_align)?;
+    (heap_size > 0).then_some((heap_size, heap_align))
+}
+
+/// Keeps `heap` alive for the exact D3D12 lifetime of `resource`.
+fn hold_placed_rt_heap(
+    resource: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    heap: &windows::Win32::Graphics::Direct3D12::ID3D12Heap,
+) -> bool {
+    // {7D4B61E8-93A2-4C1B-A60E-2E94F71B3D52}
+    const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x7d4b61e8_93a2_4c1b_a60e_2e94f71b3d52);
+    // SAFETY: plain COM private-data attachment on a live D3D12 resource; D3D12
+    // retains a reference to `heap` and releases it when destroying `resource`.
+    unsafe { resource.SetPrivateDataInterface(&KEY, heap) }.is_ok()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_create_placed_rt(
+    host: &crate::host::Host,
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device10,
+    heap_props: &windows::Win32::Graphics::Direct3D12::D3D12_HEAP_PROPERTIES,
+    plain: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    desc1: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1,
+    target_layout: u32,
+    clear_value: Option<&[u32; 5]>,
+    casts: &[u32],
+    formats: &[windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT],
+) -> Option<(
+    windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    windows::Win32::Graphics::Direct3D12::ID3D12Heap,
+    u64,
+)> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, ID3D12Heap,
+        ID3D12Resource,
+    };
+    let _zone = larp_tracy::zone!("host texture: placed committed RT");
+    // SAFETY: plain allocation-info query on a live device.
+    let info = unsafe { host.device.GetResourceAllocationInfo(0, std::slice::from_ref(plain)) };
+    let (mut size, mut align) = (info.SizeInBytes, info.Alignment);
+    if !casts.is_empty() {
+        // Require exact castable allocation info; do not guess an undersized heap.
+        let (c_size, c_align) = crate::poolheap::castable_info(host, plain, casts)?;
+        size = size.max(c_size);
+        align = align.max(c_align);
+    }
+    let (heap_size, heap_align) = placed_rt_heap_layout(size, align)?;
+    let heap_desc = D3D12_HEAP_DESC {
+        SizeInBytes: heap_size,
+        Properties: *heap_props,
+        Alignment: heap_align,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES,
+    };
+    let mut rt_heap: Option<ID3D12Heap> = None;
+    // SAFETY: plain heap creation on a live device.
+    let heap_made = unsafe { host.device.CreateHeap(&heap_desc, &mut rt_heap) };
+    let Some(rt_heap) = heap_made.as_ref().ok().and(rt_heap) else {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                error = ?heap_made.err(),
+                heap_size,
+                heap_align,
+                "committed RT placed: CreateHeap failed, falling back to committed resource (said once)"
+            );
+        });
+        return None;
+    };
+    let mut texture: Option<ID3D12Resource> = None;
+    // Create in `UNDEFINED` so `Host::init_placed_rts` guarantees placed RT
+    // metadata initialization (`DISCARD` barrier + `DiscardResource` +
+    // transition into `target_layout`) before any GPU command touches it.
+    // SAFETY: live heap sized and aligned from GetResourceAllocationInfo(3),
+    // placement at offset 0 with validated desc1, clear value, and cast list.
+    let res_made = unsafe {
+        device.CreatePlacedResource2(
+            &rt_heap,
+            0,
+            desc1,
+            D3D12_BARRIER_LAYOUT_UNDEFINED,
+            clear_value.map(|v| std::ptr::from_ref(v).cast()),
+            (!formats.is_empty()).then_some(formats),
+            &mut texture,
+        )
+    };
+    match (res_made, texture.take()) {
+        (Ok(()), Some(t)) if hold_placed_rt_heap(&t, &rt_heap) => {
+            crate::host::queue_placed_rt_init(t.clone(), target_layout);
+            Some((t, rt_heap, heap_size))
+        }
+        (res_made, _) => {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    error = ?res_made.err(),
+                    heap_size,
+                    "committed RT placed: CreatePlacedResource2 or heap-hold failed, falling back to committed resource (said once)"
+                );
+            });
             None
         }
     }
@@ -3700,5 +3900,115 @@ mod tests {
             dimension: BUFFER,
             ..photo
         }));
+    }
+
+    #[test]
+    fn placed_rt_eligibility_filters_dimensions_samples_flags_layout_and_formats() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_FLAG_NONE, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+            DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+            DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_FORMAT_R32_FLOAT, DXGI_SAMPLE_DESC,
+        };
+
+        let base = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: 1920,
+            Height: 1080,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        };
+
+        for fmt in [
+            DXGI_FORMAT_R8G8B8A8_TYPELESS,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+            DXGI_FORMAT_B8G8R8A8_TYPELESS,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+            DXGI_FORMAT_R10G10B10A2_TYPELESS,
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+        ] {
+            assert!(placed_rt_eligible(&D3D12_RESOURCE_DESC { Format: fmt, ..base }, crate::barriers::LAYOUT_COMMON), "{fmt:?}");
+        }
+        // RT + UAV on eligible 32-bpp format accepts UNORDERED_ACCESS layout; RT-only rejects it.
+        let rt_uav = D3D12_RESOURCE_DESC {
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..base
+        };
+        assert!(placed_rt_eligible(&rt_uav, crate::barriers::LAYOUT_UNORDERED_ACCESS));
+        assert!(!placed_rt_eligible(&base, crate::barriers::LAYOUT_UNORDERED_ACCESS));
+        // Raw UNDEFINED and compute-queue layouts are rejected directly by
+        // `placed_rt_eligible`. In production, `resource::texture` first
+        // normalizes the title's initial layout through `barriers::made_in`
+        // (mapping UNDEFINED -> COMMON), so a title texture created with raw
+        // UNDEFINED becomes COMMON and qualifies for dedicated placement.
+        assert_eq!(crate::barriers::made_in(crate::barriers::LAYOUT_UNDEFINED, false), crate::barriers::LAYOUT_COMMON);
+        assert!(placed_rt_eligible(&rt_uav, crate::barriers::made_in(crate::barriers::LAYOUT_UNDEFINED, false)));
+        for bad_layout in [crate::barriers::LAYOUT_UNDEFINED, 24, 25, 26, 27, 28, 29] {
+            assert!(!placed_rt_eligible(&rt_uav, bad_layout), "layout {bad_layout}");
+        }
+        // Non-target formats, MSAA, non-2D, depth/stencil, non-RT, or non-UNKNOWN layout are rejected.
+        assert!(!placed_rt_eligible(
+            &D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R16G16B16A16_FLOAT, ..base },
+            crate::barriers::LAYOUT_COMMON
+        ));
+        assert!(!placed_rt_eligible(
+            &D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R32_FLOAT, ..base },
+            crate::barriers::LAYOUT_COMMON
+        ));
+        assert!(!placed_rt_eligible(
+            &D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 }, ..base },
+            crate::barriers::LAYOUT_COMMON
+        ));
+        assert!(!placed_rt_eligible(
+            &D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..base },
+            crate::barriers::LAYOUT_COMMON
+        ));
+        assert!(!placed_rt_eligible(
+            &D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, ..base },
+            crate::barriers::LAYOUT_COMMON
+        ));
+        assert!(!placed_rt_eligible(
+            &D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..base },
+            crate::barriers::LAYOUT_COMMON
+        ));
+        assert!(!placed_rt_eligible(
+            &D3D12_RESOURCE_DESC {
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                ..base
+            },
+            crate::barriers::LAYOUT_COMMON
+        ));
+        assert!(!placed_rt_eligible(
+            &D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..base },
+            crate::barriers::LAYOUT_COMMON
+        ));
+    }
+
+    #[test]
+    fn placed_rt_heap_layout_enforces_alignment_and_rejects_invalid_info() {
+        assert_eq!(placed_rt_heap_layout(0, 65_536), None);
+        assert_eq!(placed_rt_heap_layout(u64::MAX, 65_536), None);
+        assert_eq!(placed_rt_heap_layout(65_536, 0), None);
+        assert_eq!(placed_rt_heap_layout(65_536, 100_000), None); // non-power-of-two alignment
+        assert_eq!(placed_rt_heap_layout(8_388_609, 131_072), None); // 128 KiB invalid for D3D12_HEAP_DESC
+        assert_eq!(placed_rt_heap_layout(65_536, 4_194_304), None); // > 64 KiB falls back to committed
+        assert_eq!(placed_rt_heap_layout(u64::MAX - 1, 65_536), None); // next_multiple_of overflow
+        // Alignment <= 64 KiB uses 64 KiB heap alignment and rounds size up to 64 KiB.
+        assert_eq!(placed_rt_heap_layout(4096, 4096), Some((65_536, 65_536)));
+        assert_eq!(placed_rt_heap_layout(8_388_608, 65_536), Some((8_388_608, 65_536)));
+        assert_eq!(placed_rt_heap_layout(8_388_609, 65_536), Some((8_454_144, 65_536)));
     }
 }

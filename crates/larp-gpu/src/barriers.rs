@@ -176,8 +176,10 @@ const LAYOUT_RESOLVE_DEST: u32 = 10;
 const LAYOUT_SHADING_RATE_SOURCE: u32 = 11;
 const LAYOUT_DIRECT_COMMON: u32 = 18;
 const LAYOUT_DIRECT_GENERIC_READ: u32 = 19;
+const LAYOUT_DIRECT_UNORDERED_ACCESS: u32 = 20;
 const LAYOUT_DIRECT_SHADER_RESOURCE: u32 = 21;
 const LAYOUT_DIRECT_COPY_SOURCE: u32 = 22;
+const LAYOUT_DIRECT_COPY_DEST: u32 = 23;
 const LAYOUT_COMPUTE_COMMON: u32 = 24;
 const LAYOUT_COMPUTE_GENERIC_READ: u32 = 25;
 const LAYOUT_COMPUTE_COPY_SOURCE: u32 = 28;
@@ -536,6 +538,70 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
         Ok(list7) => record(&list7, &mut [], barriers),
         Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
     }
+}
+
+/// D3D12_TEXTURE_BARRIER_FLAG_DISCARD.
+const TEXTURE_FLAG_DISCARD: u32 = 1;
+
+/// Whether `layout` (normalized by [`made_in`]) is a legal `LayoutAfter` on a
+/// DIRECT command list for a single-sample non-depth render target with
+/// `ALLOW_UNORDERED_ACCESS == allow_uav`. Rejects `LAYOUT_UNDEFINED`,
+/// `COMPUTE_QUEUE_*`, depth/stencil, shading-rate, and unknown layouts so
+/// [`placed_rt_init_barriers`] never emits an invalid direct-queue transition.
+pub(crate) fn placed_rt_layout_allowed(layout: u32, allow_uav: bool) -> bool {
+    match layout {
+        LAYOUT_COMMON
+        | LAYOUT_GENERIC_READ
+        | LAYOUT_RENDER_TARGET
+        | LAYOUT_SHADER_RESOURCE
+        | LAYOUT_COPY_SOURCE
+        | LAYOUT_COPY_DEST
+        | LAYOUT_RESOLVE_SOURCE
+        | LAYOUT_RESOLVE_DEST
+        | LAYOUT_DIRECT_COMMON
+        | LAYOUT_DIRECT_GENERIC_READ
+        | LAYOUT_DIRECT_SHADER_RESOURCE
+        | LAYOUT_DIRECT_COPY_SOURCE
+        | LAYOUT_DIRECT_COPY_DEST => true,
+        LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS => allow_uav,
+        _ => false,
+    }
+}
+
+/// Builds the two whole-resource enhanced texture barriers that initialize a
+/// newly placed render target created in `LAYOUT_UNDEFINED` around
+/// `DiscardResource(texture, None)`:
+/// 1. `UNDEFINED -> RENDER_TARGET` with `D3D12_TEXTURE_BARRIER_FLAG_DISCARD`
+///    (initializing placed render-target metadata for all subresources);
+/// 2. `RENDER_TARGET -> target_layout` (or `RENDER_TARGET` when
+///    `target_layout == LAYOUT_UNDEFINED`) with `SYNC_RENDER_TARGET -> SYNC_ALL`
+///    and `ACCESS_RENDER_TARGET -> ACCESS_COMMON`, ordering the discard before
+///    any subsequent title draw, clear, copy, or barrier on either queue.
+pub(crate) fn placed_rt_init_barriers(texture: &ID3D12Resource, target_layout: u32) -> [Texture; 2] {
+    use windows::core::Interface;
+    placed_rt_init_barriers_raw(texture.as_raw(), target_layout)
+}
+
+fn placed_rt_init_barriers_raw(resource: *mut std::ffi::c_void, target_layout: u32) -> [Texture; 2] {
+    let after_layout = if target_layout == LAYOUT_UNDEFINED { LAYOUT_RENDER_TARGET } else { target_layout };
+    [
+        Texture {
+            sync: [SYNC_NONE, SYNC_RENDER_TARGET],
+            access: [ACCESS_NO_ACCESS, ACCESS_RENDER_TARGET],
+            layout: [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET],
+            resource,
+            sub: WHOLE,
+            flags: TEXTURE_FLAG_DISCARD,
+        },
+        Texture {
+            sync: [SYNC_RENDER_TARGET, SYNC_ALL],
+            access: [ACCESS_RENDER_TARGET, ACCESS_COMMON],
+            layout: [LAYOUT_RENDER_TARGET, after_layout],
+            resource,
+            sub: WHOLE,
+            flags: 0,
+        },
+    ]
 }
 
 /// The barriers that take the whole of a depth texture from the common
@@ -3569,5 +3635,78 @@ mod layout_tests {
         assert_eq!(w3d[1], D3D12_RTV_DIMENSION_TEXTURE3D.0 as u32);
         assert_eq!([w3d[2], w3d[3], w3d[4]], [2, 0, 4]);
         assert_eq!(&w3d[5..], &[0; 5]);
+    }
+
+    #[test]
+    fn placed_rt_init_barriers_discard_and_transition_to_target_layout() {
+        let dummy = 0x1234usize as *mut std::ffi::c_void;
+
+        // Target already in RENDER_TARGET: discards metadata, then orders RT writes before ALL.
+        let [pre, post] = placed_rt_init_barriers_raw(dummy, LAYOUT_RENDER_TARGET);
+        assert_eq!(pre.sync, [SYNC_NONE, SYNC_RENDER_TARGET]);
+        assert_eq!(pre.access, [ACCESS_NO_ACCESS, ACCESS_RENDER_TARGET]);
+        assert_eq!(pre.layout, [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET]);
+        assert_eq!(pre.sub, WHOLE);
+        assert_eq!(pre.flags, TEXTURE_FLAG_DISCARD);
+        assert_eq!(post.sync, [SYNC_RENDER_TARGET, SYNC_ALL]);
+        assert_eq!(post.access, [ACCESS_RENDER_TARGET, ACCESS_COMMON]);
+        assert_eq!(post.layout, [LAYOUT_RENDER_TARGET, LAYOUT_RENDER_TARGET]);
+        assert_eq!(post.sub, WHOLE);
+        assert_eq!(post.flags, 0);
+
+        // Target in COMMON or DIRECT_GENERIC_READ: transitions from RENDER_TARGET to requested layout.
+        for target in [LAYOUT_COMMON, LAYOUT_DIRECT_GENERIC_READ, LAYOUT_UNORDERED_ACCESS] {
+            let [p0, p1] = placed_rt_init_barriers_raw(dummy, target);
+            assert_eq!(p0.layout, [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET]);
+            assert_eq!(p0.flags, TEXTURE_FLAG_DISCARD);
+            assert_eq!(p1.layout, [LAYOUT_RENDER_TARGET, target]);
+            assert_eq!(p1.flags, 0);
+        }
+
+        // UNDEFINED target never emits invalid LayoutAfter=UNDEFINED.
+        let [_, undef_post] = placed_rt_init_barriers_raw(dummy, LAYOUT_UNDEFINED);
+        assert_eq!(undef_post.layout, [LAYOUT_RENDER_TARGET, LAYOUT_RENDER_TARGET]);
+
+        // Direct-queue non-depth RT layouts are allowed; UAV layouts require ALLOW_UNORDERED_ACCESS.
+        for layout in [
+            LAYOUT_COMMON,
+            LAYOUT_GENERIC_READ,
+            LAYOUT_RENDER_TARGET,
+            LAYOUT_SHADER_RESOURCE,
+            LAYOUT_COPY_SOURCE,
+            LAYOUT_COPY_DEST,
+            LAYOUT_RESOLVE_SOURCE,
+            LAYOUT_RESOLVE_DEST,
+            LAYOUT_DIRECT_COMMON,
+            LAYOUT_DIRECT_GENERIC_READ,
+            LAYOUT_DIRECT_SHADER_RESOURCE,
+            LAYOUT_DIRECT_COPY_SOURCE,
+            LAYOUT_DIRECT_COPY_DEST,
+        ] {
+            assert!(placed_rt_layout_allowed(layout, false), "layout {layout} should be allowed");
+            assert!(placed_rt_layout_allowed(layout, true), "layout {layout} should be allowed with UAV");
+        }
+        for uav_layout in [LAYOUT_UNORDERED_ACCESS, LAYOUT_DIRECT_UNORDERED_ACCESS] {
+            assert!(!placed_rt_layout_allowed(uav_layout, false), "layout {uav_layout} requires ALLOW_UNORDERED_ACCESS");
+            assert!(placed_rt_layout_allowed(uav_layout, true), "layout {uav_layout} allowed with ALLOW_UNORDERED_ACCESS");
+        }
+        // Compute-queue, depth/stencil, shading-rate, undefined, and unknown layouts are rejected.
+        for bad in [
+            LAYOUT_UNDEFINED,
+            LAYOUT_DEPTH_STENCIL_WRITE,
+            LAYOUT_DEPTH_STENCIL_READ,
+            LAYOUT_SHADING_RATE_SOURCE,
+            LAYOUT_COMPUTE_COMMON,
+            LAYOUT_COMPUTE_GENERIC_READ,
+            26, // COMPUTE_QUEUE_UNORDERED_ACCESS
+            27, // COMPUTE_QUEUE_SHADER_RESOURCE
+            LAYOUT_COMPUTE_COPY_SOURCE,
+            29, // COMPUTE_QUEUE_COPY_DEST
+            LAYOUT_DISPLAYED,
+            99,
+        ] {
+            assert!(!placed_rt_layout_allowed(bad, false), "layout {bad} must be rejected");
+            assert!(!placed_rt_layout_allowed(bad, true), "layout {bad} must be rejected even with UAV");
+        }
     }
 }

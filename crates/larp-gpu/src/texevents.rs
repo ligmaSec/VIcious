@@ -1185,6 +1185,10 @@ struct Queue {
     /// Uploads into title texture objects' host copies (the video planes),
     /// in event order, their bytes taken at the event ([`take_objects`]).
     objects: Vec<ObjectUpload>,
+    /// `(submission, host_ptr)` pairs for object uploads popped by
+    /// [`take_objects`] whose submission has not yet finished executing on the
+    /// host queue ([`clear_in_flight_objects`]).
+    in_flight_objects: Vec<(u64, usize)>,
 }
 static QUEUE: std::sync::LazyLock<UploadQueue<Queue, ID3D12Resource>> =
     std::sync::LazyLock::new(|| UploadQueue::new(Queue::default()));
@@ -3786,11 +3790,90 @@ fn fed_check(resource: crate::object::This) {
     add(CHECK_US, began.elapsed().as_micros() as u64);
 }
 
+static IN_FLIGHT_OBJECT_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Drain in event order under the submission lock. Each subresource can
 /// run as soon as its own split ends. Retry only the blocked prefix so
 /// events queued during preparation still belong to the next submission.
-pub(crate) fn take_objects(blocked: Option<usize>) -> (Vec<ObjectUpload>, usize) {
-    with_queue(|q| take_ready(&mut q.objects, blocked, |host, sub| host.layout_of(sub).is_some()))
+/// Records popped uploads in `in_flight_objects` under the same queue lock
+/// until `clear_in_flight_objects(submission)` runs after queue execution.
+pub(crate) fn take_objects(submission: u64, blocked: Option<usize>, track_in_flight: bool) -> (Vec<ObjectUpload>, usize) {
+    with_queue(|q| {
+        let out = take_objects_tracked(
+            &mut q.objects,
+            &mut q.in_flight_objects,
+            submission,
+            blocked,
+            track_in_flight,
+            |host| Arc::as_ptr(host) as usize,
+            |host, sub| host.layout_of(sub).is_some(),
+        );
+        if track_in_flight && !out.0.is_empty() {
+            IN_FLIGHT_OBJECT_COUNT.store(q.in_flight_objects.len(), std::sync::atomic::Ordering::Release);
+        }
+        out
+    })
+}
+
+/// Clears in-flight object-upload markers for `submission` after its uploads
+/// and command lists have been submitted on the host queue.
+pub(crate) fn clear_in_flight_objects(submission: u64) {
+    if IN_FLIGHT_OBJECT_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
+    with_queue(|q| {
+        q.in_flight_objects.retain(|&(sub, _)| sub != submission);
+        IN_FLIGHT_OBJECT_COUNT.store(q.in_flight_objects.len(), std::sync::atomic::Ordering::Release);
+    });
+}
+
+/// Whether any texture in `targets` (`Arc::as_ptr(&host) as usize`) has either
+/// a ready queued object upload or an in-flight object upload whose submission
+/// has not yet completed `ExecuteCommandLists`.
+pub(crate) fn has_pending_object_uploads(targets: &[usize]) -> bool {
+    if targets.is_empty() {
+        return false;
+    }
+    with_queue(|q| {
+        has_pending_object_for(
+            &q.objects,
+            &q.in_flight_objects,
+            targets,
+            |host| Arc::as_ptr(host) as usize,
+            |host, sub| host.layout_of(sub).is_some(),
+        )
+    })
+}
+
+fn take_objects_tracked<H: Clone, B: Clone>(
+    queue: &mut Vec<ObjectUpload<H, B>>,
+    in_flight: &mut Vec<(u64, usize)>,
+    submission: u64,
+    blocked: Option<usize>,
+    track_in_flight: bool,
+    key: impl Fn(&H) -> usize,
+    ready: impl Fn(&H, u32) -> bool,
+) -> (Vec<ObjectUpload<H, B>>, usize) {
+    let (uploads, remaining) = take_ready(queue, blocked, ready);
+    if track_in_flight {
+        for u in &uploads {
+            in_flight.push((submission, key(&u.host)));
+        }
+    }
+    (uploads, remaining)
+}
+
+fn has_pending_object_for<H, B>(
+    queue: &[ObjectUpload<H, B>],
+    in_flight: &[(u64, usize)],
+    targets: &[usize],
+    key: impl Fn(&H) -> usize,
+    ready: impl Fn(&H, u32) -> bool,
+) -> bool {
+    in_flight.iter().any(|&(_, ptr)| targets.contains(&ptr))
+        || queue
+            .iter()
+            .any(|u| targets.contains(&key(&u.host)) && u.copies.iter().any(|&(sub, _)| ready(&u.host, sub)))
 }
 
 fn take_ready<H: Clone, B: Clone>(
@@ -3893,6 +3976,72 @@ mod split_uploads {
         assert!(next.is_empty());
         assert_eq!(blocked, 1);
         assert_eq!(copies(&queue), [('N', 0), ('N', 1)]);
+    }
+
+    #[test]
+    fn present_observes_uploads_queued_after_initial_submission_snapshot() {
+        // Models the cross-snapshot interleaving with placed-RT initialization:
+        // 1. Submission 1 takes its initial upload snapshot (empty).
+        // 2. Another thread creates placed RT `target = 0x1000` and queues its
+        //    initial CPU-lock upload into `queue`.
+        // 3. Submission 1 drains the placed-RT init during pre-`sends_signal`
+        //    and finishes without touching `queue` (`0x1000` remains queued).
+        // 4. `Host::present` checks `has_pending_object_for(&[0x1000])`: must
+        //    report true so `present` drains via `execute(&[])` before `run_own`.
+        // 5. Submission 2 pops `0x1000` from `queue` into `in_flight` and
+        //    pauses before `ExecuteCommandLists`: must STILL report true.
+        // 6. After Submission 2 finishes `ExecuteCommandLists` and clears
+        //    `in_flight`, `present` observes false and may proceed.
+        let mut queue: Vec<ObjectUpload<usize, Arc<char>>> = Vec::new();
+        let mut in_flight: Vec<(u64, usize)> = Vec::new();
+        let make = |host: usize, buffer: char, mips: &[u32]| ObjectUpload {
+            host,
+            buffer: Arc::new(buffer),
+            copies: mips.iter().map(|&m| (m, Default::default())).collect(),
+        };
+
+        let target = 0x1000usize;
+        let unrelated = 0x2000usize;
+
+        // Step 1: Submission 1 initial snapshot is empty.
+        let (sub1_uploads, sub1_blocked) =
+            take_objects_tracked(&mut queue, &mut in_flight, 1, None, true, |&h| h, |_, _| true);
+        assert!(sub1_uploads.is_empty());
+        assert_eq!(sub1_blocked, 0);
+
+        // Step 2: Concurrent thread queues an upload for `target` and a
+        // split-blocked upload for an unrelated texture `unrelated`.
+        queue.push(make(target, 'T', &[0]));
+        queue.push(make(unrelated, 'U', &[0]));
+        let ready = |&h: &usize, _sub: u32| h == target;
+
+        // Step 3–4: Submission 1 finishes without draining `target`; present
+        // targeting `target` must see it, while present targeting only
+        // `unrelated` (split-blocked) must not spuriously drain.
+        in_flight.retain(|&(sub, _)| sub != 1);
+        assert!(has_pending_object_for(&queue, &in_flight, &[target], |&h| h, ready));
+        assert!(!has_pending_object_for(&queue, &in_flight, &[unrelated], |&h| h, ready));
+
+        // Step 5: Submission 2 pops `target` into `in_flight` and pauses
+        // before `ExecuteCommandLists`.
+        let (sub2_uploads, sub2_blocked) =
+            take_objects_tracked(&mut queue, &mut in_flight, 2, None, true, |&h| h, ready);
+        assert_eq!(sub2_uploads.len(), 1);
+        assert_eq!(sub2_blocked, 1);
+        assert!(has_pending_object_for(&queue, &in_flight, &[target], |&h| h, ready));
+        assert!(!has_pending_object_for(&queue, &in_flight, &[unrelated], |&h| h, ready));
+
+        // Step 6: Submission 2 completes `ExecuteCommandLists` and clears
+        // its in-flight markers.
+        in_flight.retain(|&(sub, _)| sub != 2);
+        assert!(!has_pending_object_for(&queue, &in_flight, &[target], |&h| h, ready));
+
+        // Disabled mode (`track_in_flight = false`) leaves `in_flight` untouched.
+        queue.push(make(target, 'D', &[0]));
+        let (disabled_uploads, _) =
+            take_objects_tracked(&mut queue, &mut in_flight, 3, None, false, |&h| h, ready);
+        assert_eq!(disabled_uploads.len(), 1);
+        assert!(in_flight.is_empty());
     }
 }
 

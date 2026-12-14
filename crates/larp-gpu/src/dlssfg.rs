@@ -2262,8 +2262,12 @@ pub(crate) fn present(
         }
         true
     });
-    // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), matrices)));
+    // What the list names (including the title's source picture and overlay
+    // planes copied via `run_own`), until it has run.
+    let mut sources: Vec<ID3D12Resource> = Vec::with_capacity(1 + over.len());
+    sources.push(shown.texture.clone());
+    sources.extend(over.iter().map(|plane| plane.0.texture.clone()));
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), matrices, sources)));
     match made {
         Some(Ok(new)) => {
             if let Some(old) = p.feature.replace(new) {
@@ -2840,7 +2844,8 @@ fn streamline_frame(
         );
         true
     });
-    p.retire(Box::new((hudless.clone(), inputs.copies.clone())));
+    let source = hudless.as_ref().map(|_| shown.texture.clone());
+    p.retire(Box::new((hudless.clone(), inputs.copies.clone(), source)));
     if !ran || !tagged {
         return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
     }
