@@ -13,6 +13,7 @@
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 
 use crate::host::{FastMap, HostList, host};
 use crate::object::This;
@@ -155,20 +156,38 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             }
         }
     };
-    let first = list.first_use(placed as usize);
-    // Copied at the list's first use of the view and again after a write
-    // of the source in the list (its last use is then another than this
-    // read). The copy stands where the title reads the view: the source in
-    // a layout shaders read it in, which holds a copy's read
-    // (`crate::barriers`); the view's own texture is one the title does
-    // not track, in the common layout, which holds the copy's write.
+    // Copied per subresource at the list's first use of the view and again
+    // after any write of the source in the list (tracked per subresource by
+    // `Named::write_gen` so an intervening direct shader read cannot mask a
+    // prior write or injected clear). Each subresource is validated against
+    // `HostList::layout_of_now` (local recorded layout, falling back to the
+    // last submitted layout) with `barriers::layout_allows_copy_source`;
+    // subresources between split barrier halves or in a non-copy-source layout
+    // are skipped without being marked current so they refresh once readable.
+    // (Note: as in `HostList::layout_of_now`, transitions recorded only in an
+    // earlier unsubmitted list are not visible here and are treated
+    // conservatively from the last submitted layout.)
     // Use the exact `HostTexture` copies acquired above for state tracking,
     // list retention, and recording so a concurrent placed-copy eviction
     // cannot split retention from the recorded `CopyTextureRegion`.
-    let written = list.uses(source, &from_copy, COPY_SOURCE);
-    if !first && !written {
+    let write_gen = list.texture_write_gen(&from_copy);
+    let mut copy_parts: Vec<usize> = Vec::with_capacity(through.parts.len());
+    let mut _any_first = false;
+    for index in 0..through.parts.len() {
+        let Some(first) = list.alias_subresource_stale(placed as usize, &from_copy, index as u32, write_gen) else {
+            continue;
+        };
+        let ready = alias_subresource_ready(list.layout_of_now(&from_copy, index as u32));
+        if ready {
+            _any_first |= first;
+            copy_parts.push(index);
+        }
+    }
+    if copy_parts.is_empty() {
         return true;
     }
+    list.mark_alias_subresources_copied(placed as usize, &from_copy, &copy_parts, write_gen);
+    list.uses(source, &from_copy, COPY_SOURCE);
     list.uses(placed, &to_copy, COPY_DEST);
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
@@ -222,24 +241,32 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 side(from),
                 crate::host::heap_kind(&through.buffer),
                 side(to),
-                through.parts.len(),
-                if first { "the list's first read of the view" } else { "the source was used another way since the last copy" }
+                copy_parts.len(),
+                if _any_first { "the list's first read of the view" } else { "the source was written since the last copy" }
             ),
         );
     }
     // SAFETY: an open list and live resources; the buffer is as big as
     // the footprints and rests in the common state between copies.
+    // `to` stays in `LAYOUT_COMMON`, so emit explicit Enhanced Barriers
+    // ordering prior shader/copy accesses before writing `to` and making
+    // the copy writes visible to subsequent shader/copy reads.
+    let [dest_before, dest_after] = crate::barriers::alias_dest_barriers(to.as_raw(), list.is_direct);
     unsafe {
         crate::barriers::resource_barrier_host(list, &[crate::host::transition(&through.buffer, common, written)]);
-        for (index, (of_written, _)) in through.parts.iter().enumerate() {
+        for &index in &copy_parts {
+            let (of_written, _) = &through.parts[index];
             list.list
                 .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
         }
         crate::barriers::resource_barrier_host(list, &[crate::host::transition(&through.buffer, written, read)]);
-        for (index, (_, of_read)) in through.parts.iter().enumerate() {
+        crate::barriers::record_host(list, &mut [], &[dest_before]);
+        for &index in &copy_parts {
+            let (_, of_read) = &through.parts[index];
             list.list
                 .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
         }
+        crate::barriers::record_host(list, &mut [], &[dest_after]);
         crate::barriers::resource_barrier_host(list, &[crate::host::transition(&through.buffer, read, common)]);
     }
     list.keep(&through.buffer);
@@ -583,6 +610,37 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         block += n;
     }
     there
+}
+
+fn alias_subresource_ready(layout_now: Option<u32>) -> bool {
+    layout_now.is_some_and(crate::barriers::layout_allows_copy_source)
+}
+
+#[cfg(test)]
+mod alias_readiness_tests {
+    use super::alias_subresource_ready;
+    use crate::barriers::{LAYOUT_COMMON, LAYOUT_UNDEFINED, state_layout};
+
+    #[test]
+    fn alias_subresource_ready_checks_both_local_and_submitted_layouts() {
+        let copy_source = state_layout(0x800); // LAYOUT_COPY_SOURCE (7)
+        let render_target = state_layout(0x4); // LAYOUT_RENDER_TARGET (2)
+        let uav = state_layout(0x8); // LAYOUT_UNORDERED_ACCESS (3)
+        let copy_dest = state_layout(0x400); // LAYOUT_COPY_DEST (8)
+
+        // Mixed submitted layouts without local entries (`recorded_layout == None`):
+        // mip 0 in RENDER_TARGET must be rejected while mip 1 in COMMON/GENERIC_READ/COPY_SOURCE is accepted.
+        assert!(!alias_subresource_ready(Some(render_target)));
+        assert!(!alias_subresource_ready(Some(uav)));
+        assert!(!alias_subresource_ready(Some(copy_dest)));
+        assert!(!alias_subresource_ready(Some(LAYOUT_UNDEFINED)));
+        assert!(alias_subresource_ready(Some(LAYOUT_COMMON)));
+        assert!(alias_subresource_ready(Some(1))); // LAYOUT_GENERIC_READ
+        assert!(alias_subresource_ready(Some(19))); // LAYOUT_DIRECT_GENERIC_READ
+        assert!(alias_subresource_ready(Some(copy_source)));
+        // Pending split-BEGIN (`None`) must be rejected.
+        assert!(!alias_subresource_ready(None));
+    }
 }
 
 #[cfg(test)]

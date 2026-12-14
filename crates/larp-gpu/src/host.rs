@@ -3254,11 +3254,15 @@ struct Named {
     /// A command of the list writes it, or a barrier of the title's in the
     /// list takes it to a layout the title writes it in.
     write: bool,
+    /// Monotonic per-list write generation incremented on every write use
+    /// (`uses`) or injected clear (`note_injected_write`) so alias copies
+    /// never skip a refresh after an intervening direct shader read.
+    write_gen: u64,
 }
 
 impl Named {
     fn of(copy: &std::sync::Arc<crate::resource::HostTexture>) -> Named {
-        Named { _copy: copy.clone(), last: 0, seen: 0, write: false }
+        Named { _copy: copy.clone(), last: 0, seen: 0, write: false, write_gen: 0 }
     }
 }
 
@@ -4685,6 +4689,9 @@ struct Deferred {
     refreshed: FastSet<(usize, usize, usize)>,
     /// Textures the list has used ([`HostList::first_use`]).
     textures: FastSet<usize>,
+    /// Last copied source `write_gen` per `(placed_alias, source_copy_ptr, subresource)`
+    /// on this list ([`HostList::alias_subresource_stale`]).
+    alias_gen: FastMap<(usize, usize, u32), u64>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -4766,6 +4773,7 @@ impl Deferred {
             held,
             refreshed,
             textures,
+            alias_gen,
             writes,
             backs,
             wrote,
@@ -4797,6 +4805,7 @@ impl Deferred {
         held.reuse();
         refreshed.reuse();
         textures.reuse();
+        alias_gen.reuse();
         writes.reuse();
         backs.reuse();
         wrote.reuse();
@@ -11884,6 +11893,9 @@ impl HostList {
             let new = n.seen & wanted != wanted || wanted == 0 && before != class;
             n.seen |= wanted;
             n.write |= write;
+            if write {
+                n.write_gen = n.write_gen.wrapping_add(1);
+            }
             (before, new)
         };
         // Diagnostics: what the title's barriers say of the texture where
@@ -11906,6 +11918,47 @@ impl HostList {
             self.texture_writes.fetch_add(1, Ordering::Relaxed);
         }
         true
+    }
+
+    /// Records an internal write (such as an injected discard clear) to host
+    /// texture `copy` of title `resource` so alias-copy refresh, `Seen`
+    /// invalidation (`uses_changed` / `texture_writes`), cross-queue write
+    /// ordering (`Named::write`), and copyback tracking observe the new pixels
+    /// without tripping title-barrier diagnostics (`barriers::used`).
+    pub(crate) fn note_injected_write(
+        &self,
+        resource: crate::object::This,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+    ) {
+        const RENDER_TARGET: u32 = 0x4;
+        if !resource.is_null() {
+            if crate::copyback::render_target_wanted(resource) {
+                crate::copyback::buffers::note_phone_photo(resource, copy);
+                crate::copyback::buffers::note_photo_write(resource as usize);
+            }
+            self.deferred().wrote.entry(resource as usize).or_insert_with(|| copy.clone());
+            #[cfg(feature = "diagnostics")]
+            copy.note_list_write();
+        }
+        let class = use_class(RENDER_TARGET);
+        let before = {
+            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
+            let before = std::mem::replace(&mut n.last, class);
+            if before != class {
+                n.seen = 0;
+            }
+            n.seen |= RENDER_TARGET;
+            n.write = true;
+            n.write_gen = n.write_gen.wrapping_add(1);
+            before
+        };
+        if before != class {
+            self.uses_changed.fetch_add(1, Ordering::Relaxed);
+            if before != 0 {
+                self.texture_writes.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
     /// How often a texture the list names went from another use to one
@@ -11967,6 +12020,22 @@ impl HostList {
         let next = next.entries.get_mut().unwrap_or_else(|e| e.into_inner());
         next.earlier = std::mem::take(&mut entries.earlier);
         next.earlier.extend_from_slice(&entries.here);
+    }
+
+    /// Barrier entries already recorded on `self` (including carried split
+    /// entries from `earlier`) for `copy`, in recording order.
+    pub(crate) fn recorded_entries_for(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+    ) -> Vec<([u32; 6], Option<u32>)> {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries
+            .earlier
+            .iter()
+            .chain(&entries.here)
+            .filter(|(held, ..)| std::sync::Arc::ptr_eq(held, copy))
+            .map(|(_, sub, stated)| (*sub, *stated))
+            .collect()
     }
 
     /// The last host layout recorded on `self` for `subresource` of `copy`,
@@ -13187,6 +13256,49 @@ impl HostList {
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
         self.deferred().textures.insert(key)
+    }
+
+    /// Current per-list write generation of `source_copy` (0 if not written on
+    /// this list).
+    pub(crate) fn texture_write_gen(&self, source_copy: &std::sync::Arc<crate::resource::HostTexture>) -> u64 {
+        let source_ptr = std::sync::Arc::as_ptr(source_copy) as usize;
+        self.named
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&source_ptr)
+            .map_or(0, |n| n.write_gen)
+    }
+
+    /// Whether alias `placed`'s `subresource` needs a refresh from
+    /// `source_copy` at `write_gen` without marking it copied yet:
+    /// `Some(true)` on the list's first read of `(placed, source_copy,
+    /// subresource)`, `Some(false)` when `source_copy` was written since that
+    /// subresource was last copied, and `None` when already up to date.
+    pub(crate) fn alias_subresource_stale(
+        &self,
+        placed: usize,
+        source_copy: &std::sync::Arc<crate::resource::HostTexture>,
+        subresource: u32,
+        write_gen: u64,
+    ) -> Option<bool> {
+        let source_ptr = std::sync::Arc::as_ptr(source_copy) as usize;
+        alias_subresource_check(&self.deferred().alias_gen, placed, source_ptr, subresource, write_gen)
+    }
+
+    /// Records that `subresources` of alias `placed` have been copied from
+    /// `source_copy` at `write_gen`.
+    pub(crate) fn mark_alias_subresources_copied(
+        &self,
+        placed: usize,
+        source_copy: &std::sync::Arc<crate::resource::HostTexture>,
+        subresources: &[usize],
+        write_gen: u64,
+    ) {
+        let source_ptr = std::sync::Arc::as_ptr(source_copy) as usize;
+        let mut deferred = self.deferred();
+        for &sub in subresources {
+            deferred.alias_gen.insert((placed, source_ptr, sub as u32), write_gen);
+        }
     }
 
     /// Runs `work` when the list is submitted, in order with its copies.
@@ -17162,5 +17274,44 @@ mod in_flight_tests {
         });
         assert_eq!(res, Err("failed"));
         assert_eq!(tried, vec![2]);
+    }
+
+    #[test]
+    fn alias_copy_needed_tracks_source_write_generations_per_subresource() {
+        let mut gens = super::FastMap::default();
+        // First read of subresource 0 and 1 at write_gen 0 -> both stale (first = true).
+        assert_eq!(super::alias_subresource_check(&gens, 0x100, 0x200, 0, 0), Some(true));
+        assert_eq!(super::alias_subresource_check(&gens, 0x100, 0x200, 1, 0), Some(true));
+        // Only subresource 0 was copy-ready and copied -> mark 0, leave 1 unmarked.
+        gens.insert((0x100, 0x200, 0), 0);
+        assert_eq!(super::alias_subresource_check(&gens, 0x100, 0x200, 0, 0), None);
+        assert_eq!(super::alias_subresource_check(&gens, 0x100, 0x200, 1, 0), Some(true));
+        // Once subresource 1 becomes ready and copies, both are current.
+        gens.insert((0x100, 0x200, 1), 0);
+        assert_eq!(super::alias_subresource_check(&gens, 0x100, 0x200, 1, 0), None);
+        // Source written (write_gen advances 0 -> 1); intervening direct shader read
+        // leaves write_gen == 1 -> both subresources refresh (first = false).
+        assert_eq!(super::alias_subresource_check(&gens, 0x100, 0x200, 0, 1), Some(false));
+        assert_eq!(super::alias_subresource_check(&gens, 0x100, 0x200, 1, 1), Some(false));
+        gens.insert((0x100, 0x200, 0), 1);
+        assert_eq!(super::alias_subresource_check(&gens, 0x100, 0x200, 0, 1), None);
+        assert_eq!(super::alias_subresource_check(&gens, 0x100, 0x200, 1, 1), Some(false));
+        // Second independent alias and replacement source stay isolated.
+        assert_eq!(super::alias_subresource_check(&gens, 0x140, 0x200, 0, 1), Some(true));
+        assert_eq!(super::alias_subresource_check(&gens, 0x100, 0x300, 0, 0), Some(true));
+    }
+}
+
+fn alias_subresource_check(
+    alias_gen: &FastMap<(usize, usize, u32), u64>,
+    placed: usize,
+    source_ptr: usize,
+    subresource: u32,
+    write_gen: u64,
+) -> Option<bool> {
+    match alias_gen.get(&(placed, source_ptr, subresource)) {
+        None => Some(true),
+        Some(&copied_gen) if copied_gen != write_gen => Some(false),
+        Some(_) => None,
     }
 }
