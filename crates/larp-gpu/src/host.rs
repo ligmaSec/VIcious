@@ -4729,6 +4729,10 @@ struct Deferred {
     /// (`crate::heapfeed::Reads`).
     #[cfg(feature = "diagnostics")]
     fed_reads: crate::heapfeed::Reads,
+    /// Whether this list reads or writes host ray-tracing acceleration structures,
+    /// instance arrays, or the positions pool (`crate::rt`; `larpcity/larp#5507`).
+    rt_read: bool,
+    rt_write: bool,
     /// The list ends at a bottom-of-pipe value write that a queue may wait
     /// for (`crate::list`'s cut at such a write): its submission signals
     /// the host queue's fence right behind it ([`Host::submit`]).
@@ -4777,6 +4781,8 @@ impl Deferred {
             heap_constants,
             #[cfg(feature = "diagnostics")]
             fed_reads,
+            rt_read,
+            rt_write,
             ends_at_write,
         } = self;
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
@@ -4806,6 +4812,8 @@ impl Deferred {
         heap_constants.reuse();
         #[cfg(feature = "diagnostics")]
         fed_reads.reuse();
+        *rt_read = false;
+        *rt_write = false;
         *ends_at_write = false;
     }
 }
@@ -5395,6 +5403,10 @@ struct TexUse {
 struct Touch {
     /// An upload inserted after a split END runs on this flight's queue.
     object_uploads: bool,
+    /// Host ray-tracing acceleration-structure / positions-pool reads and writes
+    /// recorded on this flight (`larpcity/larp#5507`).
+    rt_read: bool,
+    rt_write: bool,
     textures: FastMap<usize, TexUse>,
     /// By host copy (its pointer): title address ranges, sorted and joined.
     reads: FastMap<usize, Vec<(usize, usize)>>,
@@ -5432,6 +5444,8 @@ impl Touch {
             }
             {
                 let deferred = list.deferred();
+                t.rt_read |= deferred.rt_read;
+                t.rt_write |= deferred.rt_write;
                 for step in &deferred.copies {
                     match step {
                         Step::Refresh(shadow, address, len, _) | Step::Exact(shadow, address, len, _) => {
@@ -5553,6 +5567,9 @@ fn meet(a: &Touch, b: &Touch) -> Shared {
     if !a.card.is_empty() && !b.card.is_empty() {
         s.order = true;
     }
+    if (a.rt_write && (b.rt_read || b.rt_write)) || (b.rt_write && a.rt_read) {
+        s.order = true;
+    }
     s.held = a.held.iter().any(|k| b.names(*k)) || b.held.iter().any(|k| a.names(*k));
     s
 }
@@ -5564,6 +5581,23 @@ fn inline_upload_orders_even_unnamed_heap_reads_on_the_other_queue() {
     assert!(meet(&upload, &other).order);
     assert!(meet(&other, &upload).order);
     assert!(!meet(&other, &other).order);
+}
+
+#[test]
+fn rt_writes_order_against_cross_queue_rt_reads_and_writes_only() {
+    let none = Touch::default();
+    let read = Touch { rt_read: true, ..Touch::default() };
+    let write = Touch { rt_write: true, ..Touch::default() };
+    let both = Touch { rt_read: true, rt_write: true, ..Touch::default() };
+    assert!(meet(&write, &read).order);
+    assert!(meet(&read, &write).order);
+    assert!(meet(&write, &write).order);
+    assert!(meet(&both, &read).order);
+    assert!(meet(&read, &both).order);
+    assert!(!meet(&read, &read).order);
+    assert!(!meet(&write, &none).order);
+    assert!(!meet(&none, &write).order);
+    assert!(!meet(&read, &none).order);
 }
 
 /// The textures of submission `t` that the layer takes to a copy layout
@@ -12657,6 +12691,16 @@ impl HostList {
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
     pub(crate) fn defer_write(&self, dst: *mut u8, what: crate::queue::Written, bytes: usize) {
         self.deferred().writes.push((dst as usize, what, bytes));
+    }
+
+    /// Records that this list reads host ray-tracing structures/positions (`crate::rt`).
+    pub(crate) fn note_rt_read(&self) {
+        self.deferred().rt_read = true;
+    }
+
+    /// Records that this list writes host ray-tracing structures/positions (`crate::rt`).
+    pub(crate) fn note_rt_write(&self) {
+        self.deferred().rt_write = true;
     }
 
     /// The list ends at a bottom-of-pipe value write a queue may wait for

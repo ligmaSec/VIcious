@@ -1559,9 +1559,11 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
             None => pool,
         };
         count(hash, P_BOUND_HOST);
+        list.note_rt_read();
         return Some((s.gpu, array));
     }
     list.keep(&ready.empty);
+    list.note_rt_read();
     count(hash, P_BOUND_EMPTY);
     // SAFETY: a live buffer.
     Some((unsafe { ready.empty.GetGPUVirtualAddress() }, pool))
@@ -2495,6 +2497,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         count(hash, P_DROPPED);
         return false;
     }
+    list.note_rt_read();
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
     // Single `HEAP_SLOTS` lock on the common path (no stale or unmade slots):
     // keep every shown slot now and snapshot `(slot key, title, is_unmade)` for
@@ -3186,6 +3189,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         unsafe { crate::barriers::resource_barrier_host(l, &post_barriers[..post_len]) };
         l.keep(&from_resource);
         l.keep(&resource);
+        l.note_rt_read();
+        l.note_rt_write();
         keep_span(l, &from_span);
         keep_span(l, &span);
         if let Some(lease) = from_lease {
@@ -4054,6 +4059,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
         if !instances_bound {
             ready.copies.instances.bind(l);
+            l.note_rt_write();
             instances_bound = true;
         }
         l.hold(Box::new(array.clone()));
@@ -4425,6 +4431,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if descs.is_empty() {
         return passes;
     }
+    l.note_rt_write();
     // The layer's scratch, for a rehydrate call's builds.
     SCRATCH_MOST.fetch_max(scratch_len, Ordering::Relaxed);
     let scratch = if scratch_len == 0 {
