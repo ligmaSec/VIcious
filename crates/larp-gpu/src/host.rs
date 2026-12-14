@@ -4705,6 +4705,9 @@ struct Deferred {
     /// For `crate::copyback`: the copies of readback objects recorded
     /// behind the list's submission, landed once it has run.
     readback_backs: Vec<crate::copyback::readbacks::Back>,
+    /// Host callbacks run once after this list's GPU work completes (`read_backs`),
+    /// and dropped without running if the list is reset or discarded unsubmitted.
+    on_complete: Vec<Box<dyn FnOnce() + Send>>,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
@@ -4765,6 +4768,7 @@ impl Deferred {
             texture_backs,
             readbacks,
             readback_backs,
+            on_complete,
             budget_zeroed,
             indirect_used,
             open_uses,
@@ -4793,6 +4797,7 @@ impl Deferred {
         texture_backs.reuse();
         readbacks.reuse();
         readback_backs.reuse();
+        on_complete.reuse();
         *budget_zeroed = false;
         *indirect_used = 0;
         open_uses.reuse();
@@ -7499,6 +7504,10 @@ fn read_backs(list: &HostList) {
     let readback_backs = std::mem::take(&mut list.deferred().readback_backs);
     if !readback_backs.is_empty() {
         crate::copyback::readbacks::land(readback_backs);
+    }
+    let on_complete = std::mem::take(&mut list.deferred().on_complete);
+    for work in on_complete {
+        work();
     }
     for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
         let mut data = std::ptr::null_mut();
@@ -12637,6 +12646,12 @@ impl HostList {
     #[cfg(test)]
     pub(crate) fn land_readbacks_for_test(&self) {
         read_backs(self);
+    }
+
+    /// Runs `work` once after this list's GPU execution finishes (`read_backs`).
+    /// Never runs if the list is reset or dropped without executing.
+    pub(crate) fn on_complete(&self, work: impl FnOnce() + Send + 'static) {
+        self.deferred().on_complete.push(Box::new(work));
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
