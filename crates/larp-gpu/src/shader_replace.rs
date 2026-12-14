@@ -1300,6 +1300,7 @@ fn incompatible_reason(
         ("f8425d3c03df62a0", "compute") => Needs::Native16,
         ("2d0cace65bc05bb2", "pixel") => Needs::Heap,
         ("456f02b52910aabc", "pixel") => Needs::Heap,
+        ("43b4c00d725ac9c7" | "3157921b1e07da2a" | "8c5d1f200e7040d9", "pixel") => Needs::Heap,
         ("eae3498e6553afa8" | "2809db6c31de483d", "compute") => Needs::Wave32,
         ("2dc364df5d3278b8" | "940c2635dc1312f4" | "34fb51b8a0312e82", "compute") => Needs::Wave32,
         ("0908c3a85098c08c" | "a25ed0e3d4d521ba", "compute") => Needs::Wave32,
@@ -1770,6 +1771,15 @@ pub(crate) mod tests {
             assert!(incompatible_reason(hash, "compute", true, false, false).is_some());
             assert!(incompatible_reason(hash, "compute", false, true, false).is_some());
             assert_eq!(incompatible_reason(hash, "pixel", false, false, false), None);
+        }
+    }
+
+    #[test]
+    fn vignette_blur_pixel_replacements_gate_on_portable_heap() {
+        for hash in ["43b4c00d725ac9c7", "3157921b1e07da2a", "8c5d1f200e7040d9"] {
+            assert_eq!(incompatible_reason(hash, "pixel", true, false, false), None);
+            assert!(incompatible_reason(hash, "pixel", false, true, true).is_some());
+            assert_eq!(incompatible_reason(hash, "compute", false, false, false), None);
         }
     }
 
