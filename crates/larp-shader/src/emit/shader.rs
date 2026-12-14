@@ -474,22 +474,25 @@ impl Shader {
     /// A compute shader written for waves of 64 lanes, rewritten for host waves of 32 whose
     /// threads each carry console lanes `n` and `n + 32` ([`super::bitcode`]'s lane pairs): it
     /// then requires waves of 32 and declares half the console's threads, in one row (a
-    /// width that is a multiple of the wave size, so the host fills its waves). A group of
-    /// several console waves gets one dword of group memory, from which its host waves take
-    /// their console wave's number behind a group barrier of `mode` in the entry block.
-    pub fn pair_lanes(&mut self, mode: u32) -> Result<(), &'static str> {
+    /// width that is a multiple of the wave size, so the host fills its waves). Single-wave
+    /// groups (`group == 64`) always use base `0`; multi-wave groups use linear flat thread IDs
+    /// when `allow_flat` is true, or fall back to a 1-dword TGSM counter behind a barrier of
+    /// `mode`.
+    pub fn pair_lanes(&mut self, mode: u32, allow_flat: bool) -> Result<(), &'static str> {
         let threads = self.threads.map(|t| t.iter().product::<u32>());
         let group = match (threads, self.wave_size, self.mesh) {
             (Some(g), Some(64), None) if g % 64 == 0 && self.lds_dwords == 0 && self.lds.is_none() => g,
             _ => return Err("lane pairs: not a compute program of whole 64-lane waves without group memory"),
         };
-        let counter = if group > 64 {
-            self.lds_dwords = 1;
-            Some((self.lds(), 0, mode))
+        let wave_base = if group <= 64 {
+            super::bitcode::PairBase::Zero
+        } else if allow_flat {
+            super::bitcode::PairBase::Flat
         } else {
-            None
+            self.lds_dwords = 1;
+            super::bitcode::PairBase::Counter(self.lds(), 0, mode)
         };
-        self.m.pair_lanes(counter)?;
+        self.m.pair_lanes(wave_base)?;
         self.threads = Some([group / 2, 1, 1]);
         self.wave_size = Some(32);
         self.flags |= flags::WAVE_OPS;

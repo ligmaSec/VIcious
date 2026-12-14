@@ -185,13 +185,23 @@ struct Run<'a> {
     limit: u64,
     /// The thread and instruction being run, for messages.
     cur: (usize, u32),
+    /// Optional per-thread `flattenedThreadIdInGroup` override for testing
+    /// non-contiguous host wave thread layouts.
+    flat_ids: Option<&'a [u32]>,
     /// The thread whose dx.op calls go to [`Outcome::trace`] (`AVJK_TRACE`).
     trace: Option<usize>,
 }
 
 /// Runs `s` as one thread group of `threads` threads in host waves of `wave` lanes.
 pub(crate) fn run(s: &Snapshot, threads: usize, wave: usize) -> Outcome {
-    run_with(s, threads, wave, 50_000_000, &|_, _| 0)
+    run_with_layout(s, threads, wave, 50_000_000, None, &|_, _| 0)
+}
+
+/// [`run`] with an explicit per-thread `flattenedThreadIdInGroup` mapping (one
+/// entry per simulated thread `0..threads`) to test non-contiguous wave layouts.
+pub(crate) fn run_with_flat_ids(s: &Snapshot, threads: usize, wave: usize, flat_ids: &[u32]) -> Outcome {
+    assert_eq!(flat_ids.len(), threads);
+    run_with_layout(s, threads, wave, 50_000_000, Some(flat_ids), &|_, _| 0)
 }
 
 /// [`run`] with every resource's memory (by a key of how it is bound, and an address)
@@ -203,6 +213,17 @@ pub(crate) fn run_with(
     threads: usize,
     wave: usize,
     limit: u64,
+    fill: &dyn Fn(u64, u64) -> u32,
+) -> Outcome {
+    run_with_layout(s, threads, wave, limit, None, fill)
+}
+
+fn run_with_layout(
+    s: &Snapshot,
+    threads: usize,
+    wave: usize,
+    limit: u64,
+    flat_ids: Option<&[u32]>,
     fill: &dyn Fn(u64, u64) -> u32,
 ) -> Outcome {
     assert!(wave <= 64);
@@ -223,6 +244,7 @@ pub(crate) fn run_with(
         ipdom: ipdoms(s),
         steps: 0,
         cur: (0, 0),
+        flat_ids,
         trace: std::env::var("AVJK_TRACE")
             .ok()
             .and_then(|t| t.parse().ok()),
@@ -931,7 +953,7 @@ impl Run<'_> {
             }
             93 => Val::S(if arg(1) == 0 { t as u64 } else { 0 }),
             95 => Val::S(if arg(1) == 0 { t as u64 } else { 0 }),
-            96 => Val::S(t as u64),
+            96 => Val::S(self.flat_ids.map_or(t as u64, |ids| u64::from(ids[t]))),
             // unary and binary integer math the lowering uses
             30 => Val::S((arg(1) as u32).reverse_bits() as u64),
             31 => Val::S((arg(1) as u32).count_ones() as u64),

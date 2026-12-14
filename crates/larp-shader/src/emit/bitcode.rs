@@ -10,6 +10,7 @@ use std::collections::HashMap;
 mod fnz;
 pub mod opt;
 mod pairs;
+pub use pairs::PairBase;
 #[cfg(test)]
 pub(crate) mod sim;
 

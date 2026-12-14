@@ -131,9 +131,10 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use f16native::{F16Native, f16_native, f16_native_setting};
 pub use sampler::StaticSampler;
 pub use lower::{
-    heap_first_lane, heap_nonuniform_programs, host_min_wave, host_uses_wave32, rcp_rounded,
-    native_f16, packed_halves, set_host_amd, set_host_barycentrics, set_host_max_wave, set_host_min_wave,
-    set_host_native16, set_host_nvidia, set_host_rdna2, wave32_fallback, with_forced_wave32,
+    flat_wave_base, heap_first_lane, heap_nonuniform_programs, host_min_wave, host_uses_wave32,
+    native_f16, packed_halves, rcp_rounded, set_host_amd, set_host_barycentrics, set_host_max_wave,
+    set_host_min_wave, set_host_native16, set_host_nvidia, set_host_rdna2, wave32_fallback,
+    with_forced_wave32,
 };
 pub use rect::rect_list_gs;
 pub use shader::{

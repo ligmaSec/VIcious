@@ -490,9 +490,9 @@ struct Lower<'a> {
     clane: Option<V>,
     /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
     pair: Option<V>,
-    /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
-    /// handed to host waves (`wave_base`), and the base made in the entry block.
-    halves: Option<u32>,
+    /// A console wave64 program in host waves of 32: how each host wave obtains its first
+    /// console thread (`wave_base`), and the base made in the entry block.
+    halves: Option<Halves>,
     wave_base: Option<V>,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword, and the row packed after it.
@@ -2751,9 +2751,55 @@ pub fn set_host_amd(on: bool) {
 }
 
 /// Tells the translator whether the host GPU is NVIDIA (`VendorId == 0x10DE`): the host
-/// [`native_f16`] is on by default for.
+/// [`native_f16`] and [`flat_wave_base`] are on by default for.
 pub fn set_host_nvidia(on: bool) {
     HOST_IS_NVIDIA.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    static FLAT_WAVE_BASE_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Parses `LARP_FLAT_WAVE_BASE`: `1` forces on, `0` forces off, anything else defaults
+/// to `nvidia` (true on NVIDIA `VendorId == 0x10DE`, false elsewhere).
+fn parse_flat_wave_base(value: Option<&str>, nvidia: bool) -> bool {
+    match value.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => nvidia,
+    }
+}
+
+/// Whether multi-wave 1D `WaveSize(32)` split/paired compute shaders derive each host
+/// wave's console thread base from `waveReadLaneFirst(flattenedThreadIdInGroup) & !31`
+/// instead of a 1-dword TGSM counter + entry barrier: on by default on NVIDIA
+/// (`set_host_nvidia`, where 1D CTAs map linearly `warp_id = tid.x / 32`,
+/// `lane_id = tid.x % 32`), off elsewhere (portable TGSM counter fallback);
+/// `LARP_FLAT_WAVE_BASE=0|1` overrides. Single-wave groups (`group <= 32`, or 64-thread
+/// paired) always use base `0` unconditionally.
+pub fn flat_wave_base() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FLAT_WAVE_BASE_TEST.with(|c| c.get()) {
+        return on;
+    }
+    parse_flat_wave_base(
+        std::env::var("LARP_FLAT_WAVE_BASE").ok().as_deref(),
+        HOST_IS_NVIDIA.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+#[cfg(test)]
+pub(super) fn with_flat_wave_base<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FLAT_WAVE_BASE_TEST.with(|c| c.set(self.0));
+        }
+    }
+    let prev = FLAT_WAVE_BASE_TEST.with(|c| c.replace(Some(on)));
+    let _reset = Reset(prev);
+    f()
 }
 
 /// Whether a reciprocal a rounding reads soon after is corrected to the correctly rounded
@@ -3767,6 +3813,55 @@ fn needed_exchange_width(
     max_words
 }
 
+/// How a split console wave64 compute shader lowered to host wave32 obtains
+/// each host wave's first console thread (`0, 32, 64, ...`) in [`Lower::wave_base`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Halves {
+    /// Single 32-lane host wave (`group <= 32`, enforced `WaveSize(32)`):
+    /// base is always `0` (zero TGSM, barriers, or atomics).
+    Zero,
+    /// Full-subgroup 1D host thread group (`host_threads == [group, 1, 1]`,
+    /// `group % 32 == 0`, enforced `WaveSize(32)`): each host wave covers a
+    /// contiguous 32-aligned run of `flattenedThreadIdInGroup`, so
+    /// `waveReadLaneFirst(flat) & !31` numbers every wave without TGSM,
+    /// barriers, or atomics (matching native wave32 `console_thread`).
+    Flat,
+    /// Fallback for 2D/3D host thread groups (e.g. `[32, 2, 1]`), non-32-aligned
+    /// multi-wave groups, or unenforced wave size: count host waves through a
+    /// 1-dword TGSM counter at `lds[slot]` behind an entry group barrier.
+    Counter(u32),
+}
+
+/// Returns `Some(Halves::Zero | Halves::Flat)` when a split console wave64
+/// shader lowered to host wave32 can number its host waves without a TGSM
+/// counter or entry barrier, or `None` when [`Halves::Counter`] is required.
+///
+/// `Halves::Zero` applies unconditionally to single-wave groups (`group <= 32`,
+/// enforced `WaveSize(32)`). `Halves::Flat` additionally requires `allow_flat`
+/// (true on NVIDIA or `LARP_FLAT_WAVE_BASE=1`), because neither Vulkan nor HLSL
+/// SM 6.6 guarantees linear subgroup-to-flat-ID mapping across arbitrary vendors.
+fn direct_halves(threads: [u32; 3], wave_size_32: bool, allow_flat: bool) -> Option<Halves> {
+    if !wave_size_32 {
+        return None;
+    }
+    let group = threads.iter().product::<u32>();
+    if group > 0 && group <= 32 {
+        return Some(Halves::Zero);
+    }
+    if !allow_flat {
+        return None;
+    }
+    // Mirrors `Shader::host_threads()` / `Shader::flat_group()` with wave=32:
+    // the emitted DXIL group is `[group, 1, 1]` iff the console group is
+    // already 1D (`y == 1 && z == 1`) or `flat_group()` flattens it (`x % 32 != 0`).
+    let host_is_1d = (threads[1] == 1 && threads[2] == 1) || !threads[0].is_multiple_of(32);
+    if group > 0 && group.is_multiple_of(32) && host_is_1d {
+        Some(Halves::Flat)
+    } else {
+        None
+    }
+}
+
 /// Chooses the per-console-wave exchange batch width (`1..=MAX_EXCHANGE_BATCH`)
 /// without pushing compute TGSM (`base_lds_dwords + 2 * width * waves +
 /// tail_lds_dwords`) past D3D12's 32 KiB limit ([`COMPUTE_GROUP_DWORDS`]).
@@ -3903,8 +3998,8 @@ impl<'a> Lower<'a> {
         let mut own_tests: Vec<bool> = Vec::new();
         let mut exchange_width: u32 = 1;
         let mut batch_blocks: Vec<bool> = Vec::new();
-        // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
-        let mut halves: Option<u32> = None;
+        // a console wave64 program in host waves of 32: how `wave_base` numbers host waves
+        let mut halves: Option<Halves> = None;
         // by hash: the blocks every lane runs are those the whole console wave reaches together
         let mut alike: Option<super::alike::Alike> = None;
         let mut batch_slots: Option<(u32, u32)> = None;
@@ -4081,8 +4176,13 @@ impl<'a> Lower<'a> {
                                 };
                                 let max_wave = HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed);
                                 let gone_wave_ok = max_wave == 0 || wave <= max_wave;
+                                let allow_flat = flat_wave_base();
                                 let tail_lds_dwords = batch_most.saturating_mul(waves)
-                                    + u32::from(wave == 32 && x.native.wave64)
+                                    + u32::from(
+                                        wave == 32
+                                            && x.native.wave64
+                                            && direct_halves(cs.threads, true, allow_flat).is_none(),
+                                    )
                                     + if needs_gone {
                                         if group.is_multiple_of(wave) && gone_wave_ok {
                                             group / wave
@@ -4122,11 +4222,6 @@ impl<'a> Lower<'a> {
                 // applies here, so 32-lane host waves are safe directly.
                 wave = 32;
             }
-            if wave == 32 && x.native.wave64 {
-                // console threads go to host waves in the order the waves take them (`wave_base`)
-                halves = Some(s.lds_dwords);
-                s.lds_dwords += 1;
-            }
             let max_wave = HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed);
             // a stripped form: one dword per host wave of a group when the group is a
             // multiple of the enforced host wave size (so `flat_group()` guarantees full,
@@ -4154,6 +4249,23 @@ impl<'a> Lower<'a> {
                 || sub_32_lds
             {
                 s.wave_size = Some(wave);
+            }
+            if wave == 32 && x.native.wave64 {
+                halves = Some(match direct_halves(cs.threads, s.wave_size == Some(32), flat_wave_base()) {
+                    Some(direct) => {
+                        if direct == Halves::Flat {
+                            debug_assert_eq!(s.host_threads(), Some([group, 1, 1]));
+                        }
+                        direct
+                    }
+                    None => {
+                        // Non-1D, non-32-aligned, unenforced wave size, or non-NVIDIA host:
+                        // fall back to counting host waves through an LDS counter (`wave_base`).
+                        let slot = s.lds_dwords;
+                        s.lds_dwords += 1;
+                        Halves::Counter(slot)
+                    }
+                });
             }
         }
         let mut no_barrier = HashSet::new();
@@ -5898,7 +6010,7 @@ impl<'a> Lower<'a> {
             return Err(unsupported(0, "a join made after the joins were filled"));
         }
         if LANE_PAIRS.get() {
-            self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
+            self.s.pair_lanes(MEETING_MODE, flat_wave_base()).map_err(|w| unsupported(0, w))?;
         }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
@@ -7815,29 +7927,44 @@ impl<'a> Lower<'a> {
     }
 
     /// A console wave64 program in host waves of 32: the first console thread of this host wave
-    /// (0, 32, 64, ...). A GPU need not give a host wave consecutive thread indices (NVIDIA's
-    /// 8 x 8 groups), so each wave takes the next 32 from an LDS counter instead: every thread
-    /// zeroes it, the group meets, each wave's first lane adds 32 and the wave takes what it
-    /// found. Branch-free, in the entry block, which every thread runs.
+    /// (0, 32, 64, ...), in the entry block.
+    ///
+    /// - `Halves::Zero` (single host wave, `group <= 32`): constant `0`.
+    /// - `Halves::Flat` (1D full-wave host group `[group, 1, 1]`, `group % 32 == 0`, enforced
+    ///   `WaveSize(32)`): `waveReadLaneFirst(flattenedThreadIdInGroup) & !31`, avoiding TGSM,
+    ///   entry barriers, and shared atomics.
+    /// - `Halves::Counter(slot)` (2D/3D host group, non-32-aligned group, or unenforced wave
+    ///   size): each host wave claims the next 32 from an LDS counter behind an entry barrier.
     fn wave_base(&mut self) -> Option<V> {
-        let slot = self.halves?;
+        let halves = self.halves?;
         if let Some(v) = self.wave_base {
             return Some(v);
         }
         let (e, i32t) = (self.s.entry, self.s.t.i32);
-        let lds = self.s.lds();
-        let k = self.s.m.i32(slot);
-        let ptr = self.s.m.element(e, lds, k);
-        let zero = self.s.m.i32(0);
-        self.s.m.store(e, ptr, zero);
-        self.group_sync(e);
-        let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
-        let first = self.s.m.cmp(e, pred::EQ, lane, zero);
-        let k32 = self.s.m.i32(32);
-        let add = self.s.m.select(e, first, k32, zero);
-        let ptr = self.s.m.element(e, lds, k);
-        let old = self.s.m.atomic(e, Rmw::Add, ptr, add);
-        let base = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
+        let base = match halves {
+            Halves::Zero => self.s.m.i32(0),
+            Halves::Flat => {
+                let flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+                let first = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[flat]);
+                let mask = self.s.m.i32(!31u32);
+                self.s.m.bin(e, Bin::And, first, mask)
+            }
+            Halves::Counter(slot) => {
+                let lds = self.s.lds();
+                let k = self.s.m.i32(slot);
+                let ptr = self.s.m.element(e, lds, k);
+                let zero = self.s.m.i32(0);
+                self.s.m.store(e, ptr, zero);
+                self.group_sync(e);
+                let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+                let first = self.s.m.cmp(e, pred::EQ, lane, zero);
+                let k32 = self.s.m.i32(32);
+                let add = self.s.m.select(e, first, k32, zero);
+                let ptr = self.s.m.element(e, lds, k);
+                let old = self.s.m.atomic(e, Rmw::Add, ptr, add);
+                self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old])
+            }
+        };
         self.s.flags |= flags::WAVE_OPS;
         self.wave_base = Some(base);
         Some(base)
@@ -7849,7 +7976,11 @@ impl<'a> Lower<'a> {
         let (e, i32t) = (self.s.entry, self.s.t.i32);
         let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         if let Some(base) = self.wave_base() {
-            return self.s.m.bin(e, Bin::Add, base, lane);
+            return if matches!(self.halves, Some(Halves::Zero)) {
+                lane
+            } else {
+                self.s.m.bin(e, Bin::Add, base, lane)
+            };
         }
         let flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
         let first = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[flat]);
@@ -21178,9 +21309,11 @@ mod active_butterfly_tests {
         full64.push(0x7E14_0212); // v_mov_b32 v10, s18
         full64.extend_from_slice(&uav_store(10, 12));
 
-        // Under wave64-as-2x32: 1 waveActiveOp.i32, 0 waveReadLaneAt, and 3 barriers total
-        // (1 entry `wave_base` barrier + 2 from one `exchange_halves`, vs 5+ if `v8`/`s17`/`s18` re-exchanged)
-        let f32 = super::with_forced_wave32(|| lower_cs_uav(&full64, [64, 1, 1], true));
+        // Under wave64-as-2x32 (portable default): 1 waveActiveOp.i32, 0 waveReadLaneAt, and 3 barriers total
+        // (1 entry `wave_base` barrier + 2 from one `exchange_halves`, vs 5+ if `v8`/`s17`/`s18` re-exchanged).
+        let f32 = super::with_flat_wave_base(false, || {
+            super::with_forced_wave32(|| lower_cs_uav(&full64, [64, 1, 1], true))
+        });
         assert_eq!(call_count(&f32.dxil, "dx.op.waveActiveOp.i32"), 1);
         assert_eq!(call_count(&f32.dxil, "dx.op.waveReadLaneAt.i32"), 0);
         assert_eq!(
@@ -21453,7 +21586,7 @@ mod wave64_exchange_batching_tests {
 
     /// Decodes the element count of the address-space-3 (`lds`) `[N x i32]`
     /// global array from the emitted DXIL bitcode.
-    fn lds_array_dwords(dxil: &[u8]) -> Option<u64> {
+    pub(super) fn lds_array_dwords(dxil: &[u8]) -> Option<u64> {
         let mut array_lens: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
         let mut type_id: u64 = 0;
         let mut lds_ty: Option<u64> = None;
@@ -21498,7 +21631,7 @@ mod wave64_exchange_batching_tests {
 
         // Normal LDS (0 blocks): 3 reductions share 1 batched exchange ->
         // 1 (wave_base) + 2 (batched exchange) = 3 barriers (down from 7).
-        let batched = lower_wave64_batch_cs(&body, [64, 1, 1], 0);
+        let batched = super::with_flat_wave_base(false, || lower_wave64_batch_cs(&body, [64, 1, 1], 0));
         assert_eq!(batched.wave_size, Some(32));
         assert_eq!(
             call_opcodes(&batched.dxil, "dx.op.barrier").len(),
@@ -21526,7 +21659,7 @@ mod wave64_exchange_batching_tests {
         for k in 0..5u32 {
             five.extend_from_slice(&emit_buffer_store(5 + k, k * 4));
         }
-        let capped = lower_wave64_batch_cs(&five, [1024, 1, 1], 63);
+        let capped = super::with_flat_wave_base(false, || lower_wave64_batch_cs(&five, [1024, 1, 1], 63));
         assert_eq!(
             call_opcodes(&capped.dxil, "dx.op.barrier").len(),
             5,
@@ -21540,9 +21673,15 @@ mod wave64_exchange_batching_tests {
         );
         assert_eq!(capped_lds, 8_161);
         assert!(matches!(
-            try_lower_wave64_batch_cs(&five, [1024, 1, 1], 64),
+            super::with_flat_wave_base(false, || try_lower_wave64_batch_cs(&five, [1024, 1, 1], 64)),
             Err(crate::ShaderError::Unsupported { what: "compute group shared memory exceeds 32 KiB", .. })
         ));
+
+        // With flat wave base enabled (NVIDIA): the freed 1 halves dword lifts width from 3 to 4
+        // (8,064 + 128 = 8,192 <= 8,192) and drops the entry barrier (5 -> 4 barriers).
+        let capped_flat = super::with_flat_wave_base(true, || lower_wave64_batch_cs(&five, [1024, 1, 1], 63));
+        assert_eq!(call_opcodes(&capped_flat.dxil, "dx.op.barrier").len(), 4);
+        assert_eq!(lds_array_dwords(&capped_flat.dxil), Some(8_192));
 
         // Multi-chunk batching: 9 independent outputs exceed MAX_EXCHANGE_BATCH (8),
         // splitting cleanly into 2 chunks (8 + 1) => 1 (wave_base) + 4 = 5 barriers
@@ -21559,7 +21698,7 @@ mod wave64_exchange_batching_tests {
         for k in 0..9u32 {
             wide.extend_from_slice(&emit_buffer_store(9 + k, k * 4));
         }
-        let chunked = lower_wave64_batch_cs(&wide, [64, 1, 1], 0);
+        let chunked = super::with_flat_wave_base(false, || lower_wave64_batch_cs(&wide, [64, 1, 1], 0));
         assert_eq!(
             call_opcodes(&chunked.dxil, "dx.op.barrier").len(),
             5,
@@ -21601,7 +21740,7 @@ mod wave64_exchange_batching_tests {
         body.extend_from_slice(&emit_buffer_store(6, 4));
         body.extend_from_slice(&emit_buffer_store(4, 8));
 
-        let lowered = lower_wave64_batch_cs(&body, [64, 1, 1], 0);
+        let lowered = super::with_flat_wave_base(false, || lower_wave64_batch_cs(&body, [64, 1, 1], 0));
         assert_eq!(lowered.wave_size, Some(32));
         // s14 & s15 batch in Round 1 (2 barriers), flushed before v4's mask
         // evaluates Atom::Opaque(s14, s15), then v4 exchanges in Round 2 (2 barriers):
@@ -21646,7 +21785,7 @@ mod wave64_exchange_batching_tests {
         body.extend_from_slice(&emit_buffer_store(3, 0));
         body.extend_from_slice(&emit_buffer_store(4, 4));
 
-        let lowered = lower_wave64_batch_cs(&body, [128, 1, 1], 0);
+        let lowered = super::with_flat_wave_base(false, || lower_wave64_batch_cs(&body, [128, 1, 1], 0));
         assert_eq!(lowered.wave_size, Some(32));
         // 1 (wave_base) + 2 (initial readlane 0) + 4 (branch A, unbatched) + 4 (branch B, unbatched) = 11 barriers.
         assert_eq!(
@@ -21659,7 +21798,7 @@ mod wave64_exchange_batching_tests {
 
         // 64-thread groups also apply the same conservative branch/loop gate so
         // divergent scalar phis across host halves cannot misalign barriers.
-        let lowered64 = lower_wave64_batch_cs(&body, [64, 1, 1], 0);
+        let lowered64 = super::with_flat_wave_base(false, || lower_wave64_batch_cs(&body, [64, 1, 1], 0));
         assert_eq!(lowered64.wave_size, Some(32));
         assert_eq!(
             call_opcodes(&lowered64.dxil, "dx.op.barrier").len(),
@@ -21747,7 +21886,7 @@ mod wave64_exchange_batching_tests {
         body.extend_from_slice(&emit_buffer_store(2, 0));
         body.extend_from_slice(&emit_buffer_store(3, 4));
 
-        let lowered = lower_wave64_batch_cs(&body, [64, 1, 1], 0);
+        let lowered = super::with_flat_wave_base(false, || lower_wave64_batch_cs(&body, [64, 1, 1], 0));
         assert_eq!(lowered.wave_size, Some(32));
         assert_eq!(
             call_opcodes(&lowered.dxil, "dx.op.waveActiveOp.f64").len(),
@@ -21759,6 +21898,344 @@ mod wave64_exchange_batching_tests {
             3,
             "f64 wave sum (both words) must emit 1 wave_base + 2 batched barriers (down from 9)"
         );
+    }
+}
+
+#[cfg(test)]
+mod wave32_flat_wave_base_tests {
+    use super::super::bitcode::sim;
+    use super::wave64_exchange_batching_tests::lds_array_dwords;
+    use super::{
+        Halves, direct_halves, lower, parse_flat_wave_base, with_flat_wave_base, with_forced_wave32,
+        with_lane_pairs,
+    };
+    use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
+    use crate::{io, ir, resource, structure};
+
+    fn dxil_call_count(dxil: &[u8], target: &str) -> usize {
+        super::image_lod_clamp_tests::call_opcodes(dxil, target).len()
+    }
+
+    fn dxil_atomic_count(dxil: &[u8]) -> usize {
+        let mut n = 0usize;
+        super::dxil_records(dxil, |blk, code, _| {
+            if blk == Some(12) && code == 38 {
+                n += 1;
+            }
+        });
+        n
+    }
+
+    /// Quad-preserving non-contiguous flat-ID permutation for 2 full 32-lane waves:
+    /// wave 0 gets quads `0..3, 8..11, ..., 56..59` (first ID 0) and
+    /// wave 1 gets quads `4..7, 12..15, ..., 60..63` (first ID 4).
+    /// Any multi-wave numbering assuming `waveReadLaneFirst(flat) & !31` collides
+    /// both waves onto base `0` under this valid Vulkan/D3D12 layout.
+    fn quad_interleaved_flat_ids_64() -> [u32; 64] {
+        let mut ids = [0u32; 64];
+        for q in 0..8usize {
+            for lane in 0..4usize {
+                ids[q * 4 + lane] = (q * 8 + lane) as u32;
+                ids[32 + q * 4 + lane] = (q * 8 + 4 + lane) as u32;
+            }
+        }
+        ids
+    }
+
+    /// Wave64 compute program with 0 native LDS and intra-quad DPP (no cross-32
+    /// ops, so `console_lanes = true`, `crosses = false`, `wave = 32` under
+    /// `host_uses_wave32()`): stores `(x | (y << 8) | (peer_x << 16))` to `out[flat * 4]`.
+    fn lower_and_sim_wave64_no_lds(
+        threads: [u32; 3],
+        lane_pairs: bool,
+        allow_flat: bool,
+    ) -> (super::Lowered, sim::Snapshot) {
+        let mut words: Vec<u32> = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            // s_load_dwordx4 s[8:11], s[4:5], 0 (UAV descriptor at table 0, offset 0)
+            (0x3D << 26) | (2 << 18) | (8 << 6) | (4 >> 1),
+            125 << 25,
+        ];
+        // v_mov_b32_dpp v2, v0 quad_perm:[1,0,3,2] (ctrl = 0xB1, row_mask=0xF, bank_mask=0xF)
+        words.push(0x7E00_02FA | (2 << 17));
+        words.push((0xF << 28) | (0xF << 24) | (0xB1 << 8));
+        if threads[1] > 1 {
+            assert!(threads[0].is_power_of_two());
+            let shift = threads[0].trailing_zeros();
+            // v_lshlrev_b32 v4, shift, v1 (VOP2 op 0x1A)
+            words.push((0x1A << 25) | (4 << 17) | (1 << 9) | (128 + shift));
+            // v_add_nc_u32 v4, v0, v4 (VOP2 op 0x25)
+            words.push((0x25 << 25) | (4 << 17) | (4 << 9) | 256);
+            // v_lshlrev_b32 v5, 8, v1
+            words.push((0x1A << 25) | (5 << 17) | (1 << 9) | (128 + 8));
+            // v_or_b32 v3, v0, v5 (VOP2 op 0x1C)
+            words.push((0x1C << 25) | (3 << 17) | (5 << 9) | 256);
+        } else {
+            // v_mov_b32 v4, v0
+            words.push(0x7E00_0200 | (4 << 17) | 256);
+            // v_mov_b32 v3, v0
+            words.push(0x7E00_0200 | (3 << 17) | 256);
+        }
+        // v_lshlrev_b32 v6, 16, v2
+        words.push((0x1A << 25) | (6 << 17) | (2 << 9) | (128 + 16));
+        // v_or_b32 v3, v3, v6
+        words.push((0x1C << 25) | (3 << 17) | (6 << 9) | (256 + 3));
+        // v_lshlrev_b32 v4, 2, v4 (byte offset = flat * 4)
+        words.push((0x1A << 25) | (4 << 17) | (4 << 9) | (128 + 2));
+        // buffer_store_dword v3, v4, s[8:11], 0 offen
+        words.push((0x38 << 26) | (0x1C << 18) | (1 << 12));
+        words.push((0x80 << 24) | ((8 >> 2) << 16) | (3 << 8) | 4);
+        words.push(0xBF81_0000); // s_endpgm
+
+        // rsrc2: user_sgpr=6 (bits 1..6), tg_id_x=1 (bit 7), tidig_comp_cnt = 1 when y>1 else 0
+        let tidig = if threads[1] > 1 { 1 << 11 } else { 0 };
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 8,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 0,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (6 << 1) | (1 << 7) | tidig,
+                threads,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = if lane_pairs {
+            let wide: std::collections::HashSet<usize> = (0..p.blocks.len()).collect();
+            structure::structure_wide(&p, &wide).expect("structure_wide")
+        } else {
+            structure::structure(&p).expect("structure")
+        };
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let parts = super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+        let (res, snaps) = with_flat_wave_base(allow_flat, || {
+            sim::capturing(|| {
+                if lane_pairs {
+                    with_lane_pairs(|| lower(&parts))
+                } else {
+                    with_forced_wave32(|| lower(&parts))
+                }
+            })
+        });
+        let lowered = res.expect("lower");
+        let snap = snaps
+            .into_iter()
+            .rev()
+            .find(|t| lowered.dxil.windows(t.bytes.len()).any(|w| w == t.bytes.as_slice()))
+            .expect("captured lowered module")
+            .snap;
+        (lowered, snap)
+    }
+
+    #[test]
+    fn flat_wave_base_switch_and_classification_matrix() {
+        assert!(crate::SWITCHES.contains(&"LARP_FLAT_WAVE_BASE"));
+        assert!(!parse_flat_wave_base(None, false));
+        assert!(parse_flat_wave_base(None, true));
+        assert!(parse_flat_wave_base(Some("1"), false));
+        assert!(!parse_flat_wave_base(Some("0"), true));
+        assert!(!parse_flat_wave_base(Some(" "), false));
+        assert!(parse_flat_wave_base(Some(" "), true));
+
+        // Single-wave groups (<= 32 threads) always use Halves::Zero regardless of allow_flat.
+        for allow_flat in [false, true] {
+            for threads in [[16, 1, 1], [24, 1, 1], [32, 1, 1], [8, 4, 1]] {
+                assert_eq!(direct_halves(threads, true, allow_flat), Some(Halves::Zero));
+                assert_eq!(direct_halves(threads, false, allow_flat), None);
+            }
+        }
+        // Multi-wave 1D / flat_group()-flattened 32-aligned groups use Halves::Flat only when allow_flat.
+        for threads in [[64, 1, 1], [8, 8, 1], [16, 16, 1], [8, 16, 1], [128, 1, 1]] {
+            assert_eq!(direct_halves(threads, true, false), None);
+            assert_eq!(direct_halves(threads, true, true), Some(Halves::Flat));
+            assert_eq!(direct_halves(threads, false, true), None);
+        }
+        // 2D/3D host groups (x % 32 == 0, not flattened) and non-32-aligned groups always keep Counter.
+        for threads in [[32, 2, 1], [64, 2, 1], [32, 1, 2], [48, 1, 1]] {
+            assert_eq!(direct_halves(threads, true, false), None);
+            assert_eq!(direct_halves(threads, true, true), None);
+        }
+    }
+
+    #[test]
+    fn single_wave_groups_always_elide_counter_and_simulate_cleanly() {
+        // 16-, 24-, and 32-thread groups (1D and 2D) always use Halves::Zero on every vendor.
+        for allow_flat in [false, true] {
+            for threads in [[16, 1, 1], [24, 1, 1], [8, 4, 1]] {
+                let group = threads.iter().product::<u32>();
+                let (lowered, snap) = lower_and_sim_wave64_no_lds(threads, false, allow_flat);
+                assert_eq!(lowered.wave_size, Some(32));
+                assert_eq!(lds_array_dwords(&lowered.dxil), None);
+                assert_eq!(dxil_call_count(&lowered.dxil, "dx.op.barrier"), 0);
+                assert_eq!(dxil_atomic_count(&lowered.dxil), 0);
+                assert_eq!(dxil_call_count(&lowered.dxil, "dx.op.flattenedThreadIdInGroup.i32"), 0);
+                let out = sim::run(&snap, group as usize, 32);
+                assert_eq!(out.hang, None);
+                let mem = out.memory();
+                for t in 0..group {
+                    let (x, y) = if threads[1] > 1 { (t % threads[0], t / threads[0]) } else { (t, 0) };
+                    let peer_x = if threads[1] > 1 { (t ^ 1) % threads[0] } else { t ^ 1 };
+                    let want = x | (y << 8) | (peer_x << 16);
+                    assert_eq!(mem.get(&(4 * u64::from(t))).copied(), Some(want), "threads={threads:?} t={t}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multi_wave_portable_counter_survives_quad_interleaved_flat_ids() {
+        let permuted = quad_interleaved_flat_ids_64();
+
+        // Portable default (allow_flat = false): multi-wave 8x8x1, 64x1x1, and paired 128x1x1
+        // keep the TGSM counter and produce all 64 / 128 unique outputs even when flat IDs
+        // interleave quads across host waves (where `waveReadLaneFirst(flat) & !31` would collide).
+        for threads in [[8, 8, 1], [64, 1, 1]] {
+            let (lowered, snap) = lower_and_sim_wave64_no_lds(threads, false, false);
+            assert_eq!(lowered.wave_size, Some(32));
+            assert_eq!(lds_array_dwords(&lowered.dxil), Some(1));
+            assert_eq!(dxil_call_count(&lowered.dxil, "dx.op.barrier"), 1);
+            assert_eq!(dxil_atomic_count(&lowered.dxil), 1);
+            let out = sim::run_with_flat_ids(&snap, 64, 32, &permuted);
+            assert_eq!(out.hang, None);
+            let mem = out.memory();
+            assert_eq!(mem.len(), 64, "portable counter must cover all 64 slots without collision");
+            for t in 0..64u32 {
+                let (x, y) = if threads[1] > 1 { (t % threads[0], t / threads[0]) } else { (t, 0) };
+                let peer_x = if threads[1] > 1 { (t ^ 1) % threads[0] } else { t ^ 1 };
+                let want = x | (y << 8) | (peer_x << 16);
+                assert_eq!(mem.get(&(4 * u64::from(t))).copied(), Some(want), "portable threads={threads:?} t={t}");
+            }
+        }
+
+        // Paired 128-thread group (64 host threads, 2 waves) under allow_flat = false.
+        let (paired_portable, paired_snap) = lower_and_sim_wave64_no_lds([128, 1, 1], true, false);
+        assert_eq!(paired_portable.wave_size, Some(32));
+        assert_eq!(lds_array_dwords(&paired_portable.dxil), Some(1));
+        assert_eq!(dxil_call_count(&paired_portable.dxil, "dx.op.barrier"), 1);
+        assert_eq!(dxil_atomic_count(&paired_portable.dxil), 1);
+        let out_paired = sim::run_with_flat_ids(&paired_snap, 64, 32, &permuted);
+        assert_eq!(out_paired.hang, None);
+        let mem_paired = out_paired.memory();
+        assert_eq!(mem_paired.len(), 128, "portable paired counter must cover all 128 slots");
+        for t in 0..128u32 {
+            let want = t | ((t ^ 1) << 16);
+            assert_eq!(mem_paired.get(&(4 * u64::from(t))).copied(), Some(want), "portable pair_lanes t={t}");
+        }
+
+        // Paired 64-thread group (32 host threads, 1 host wave) always uses PairBase::Zero.
+        for allow_flat in [false, true] {
+            let (p64, snap64) = lower_and_sim_wave64_no_lds([64, 1, 1], true, allow_flat);
+            assert_eq!(p64.wave_size, Some(32));
+            assert_eq!(lds_array_dwords(&p64.dxil), None);
+            assert_eq!(dxil_call_count(&p64.dxil, "dx.op.barrier"), 0);
+            assert_eq!(dxil_atomic_count(&p64.dxil), 0);
+            assert_eq!(dxil_call_count(&p64.dxil, "dx.op.flattenedThreadIdInGroup.i32"), 0);
+            let out64 = sim::run(&snap64, 32, 32);
+            assert_eq!(out64.hang, None);
+            let mem64 = out64.memory();
+            for t in 0..64u32 {
+                let want = t | ((t ^ 1) << 16);
+                assert_eq!(mem64.get(&(4 * u64::from(t))).copied(), Some(want), "pair_lanes 64 t={t}");
+            }
+        }
+    }
+
+    #[test]
+    fn multi_wave_nvidia_flat_elides_counter_while_2d_and_unaligned_keep_counter() {
+        let permuted = quad_interleaved_flat_ids_64();
+
+        // NVIDIA / LARP_FLAT_WAVE_BASE=1: 8x8x1 (flattened), 64x1x1, and paired 128x1x1 elide
+        // TGSM, entry barrier, and shared atomic.
+        for threads in [[8, 8, 1], [64, 1, 1]] {
+            let (lowered, snap) = lower_and_sim_wave64_no_lds(threads, false, true);
+            assert_eq!(lowered.wave_size, Some(32));
+            assert_eq!(lds_array_dwords(&lowered.dxil), None, "threads={threads:?} must allocate 0 TGSM");
+            assert_eq!(dxil_call_count(&lowered.dxil, "dx.op.barrier"), 0);
+            assert_eq!(dxil_atomic_count(&lowered.dxil), 0);
+            assert!(dxil_call_count(&lowered.dxil, "dx.op.flattenedThreadIdInGroup.i32") >= 1);
+            let out = sim::run(&snap, 64, 32);
+            assert_eq!(out.hang, None);
+            let mem = out.memory();
+            for t in 0..64u32 {
+                let (x, y) = if threads[1] > 1 { (t % threads[0], t / threads[0]) } else { (t, 0) };
+                let peer_x = if threads[1] > 1 { (t ^ 1) % threads[0] } else { t ^ 1 };
+                let want = x | (y << 8) | (peer_x << 16);
+                assert_eq!(mem.get(&(4 * u64::from(t))).copied(), Some(want), "flat threads={threads:?} t={t}");
+            }
+        }
+
+        let (paired_flat, paired_snap) = lower_and_sim_wave64_no_lds([128, 1, 1], true, true);
+        assert_eq!(paired_flat.wave_size, Some(32));
+        assert_eq!(lds_array_dwords(&paired_flat.dxil), None);
+        assert_eq!(dxil_call_count(&paired_flat.dxil, "dx.op.barrier"), 0);
+        assert_eq!(dxil_atomic_count(&paired_flat.dxil), 0);
+        let out_paired = sim::run(&paired_snap, 64, 32);
+        assert_eq!(out_paired.hang, None);
+        let mem_paired = out_paired.memory();
+        for t in 0..128u32 {
+            let want = t | ((t ^ 1) << 16);
+            assert_eq!(mem_paired.get(&(4 * u64::from(t))).copied(), Some(want), "flat pair_lanes t={t}");
+        }
+
+        // Even with allow_flat = true: 2D host group [32, 2, 1] and unaligned [48, 1, 1]
+        // retain Halves::Counter and survive permuted flat IDs cleanly.
+        let (two_d, two_d_snap) = lower_and_sim_wave64_no_lds([32, 2, 1], false, true);
+        assert_eq!(two_d.wave_size, Some(32));
+        assert_eq!(lds_array_dwords(&two_d.dxil), Some(1));
+        assert_eq!(dxil_call_count(&two_d.dxil, "dx.op.barrier"), 1);
+        assert_eq!(dxil_atomic_count(&two_d.dxil), 1);
+        let out_2d = sim::run_with_flat_ids(&two_d_snap, 64, 32, &permuted);
+        assert_eq!(out_2d.hang, None);
+        let mem_2d = out_2d.memory();
+        assert_eq!(mem_2d.len(), 64);
+        for t in 0..64u32 {
+            let (x, y) = (t % 32, t / 32);
+            let peer_x = (t ^ 1) % 32;
+            let want = x | (y << 8) | (peer_x << 16);
+            assert_eq!(mem_2d.get(&(4 * u64::from(t))).copied(), Some(want), "32x2x1 t={t}");
+        }
+
+        let (unaligned, unaligned_snap) = lower_and_sim_wave64_no_lds([48, 1, 1], false, true);
+        assert_eq!(unaligned.wave_size, Some(32));
+        assert_eq!(lds_array_dwords(&unaligned.dxil), Some(1));
+        assert_eq!(dxil_call_count(&unaligned.dxil, "dx.op.barrier"), 1);
+        assert_eq!(dxil_atomic_count(&unaligned.dxil), 1);
+        let out_unaligned = sim::run(&unaligned_snap, 48, 32);
+        assert_eq!(out_unaligned.hang, None);
+        let mem_unaligned = out_unaligned.memory();
+        for t in 0..48u32 {
+            let want = t | ((t ^ 1) << 16);
+            assert_eq!(mem_unaligned.get(&(4 * u64::from(t))).copied(), Some(want), "48x1x1 t={t}");
+        }
     }
 }
 

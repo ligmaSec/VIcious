@@ -30,6 +30,19 @@ use std::collections::{HashMap, HashSet};
 
 use super::{Attr, Bin, Inst, Module, Op, Rmw, Term, Ty, TypeDef, V, for_each_operand, map_operands, pred, successors};
 
+/// How a paired 64-lane compute shader lowered to 32-lane host waves computes
+/// each host wave's first console thread (`0, 64, 128, ...`).
+pub enum PairBase {
+    /// Single console wave (`group == 64` → 32 host threads, 1 host wave): base is `0`.
+    Zero,
+    /// Multi-wave 1D host group `[group / 2, 1, 1]` on a host whose 1D waves map
+    /// linearly across `flattenedThreadIdInGroup`: `(waveReadLaneFirst(flat) & !31) << 1`.
+    Flat,
+    /// Portable fallback for multi-wave groups: count host waves via a 1-dword TGSM
+    /// counter `(lds, slot, barrier_mode)` behind an entry group barrier.
+    Counter(V, u32, u32),
+}
+
 type Why = &'static str;
 
 // `dx.op` codes.
@@ -170,15 +183,16 @@ impl Module {
     /// Rewrites the module (one written for waves of 64 lanes, see the module notes) for
     /// host waves of 32 whose threads each run console lanes `n` and `n + 32`.
     ///
-    /// `counter`: a dword of group memory (the array and the index) from which the host waves
-    /// of a group take their console wave's number, with the mode of the group barrier that
-    /// orders it; none for a group of one console wave. A GPU need not give a host wave
-    /// consecutive thread indices, so the waves count themselves: every thread zeroes the
-    /// dword, the group meets, each wave's first lane adds 64 and the wave takes what it
-    /// found. In the entry block, which every thread runs.
-    pub fn pair_lanes(&mut self, counter: Option<(V, u32, u32)>) -> Result<(), Why> {
-        // (no group memory but the counter's)
-        let own = counter.map(|c| c.0);
+    /// `wave_base` selects how each host wave obtains its first console thread (`0, 64, ...`):
+    /// [`PairBase::Zero`] for a single console wave (`group == 64`), [`PairBase::Flat`] for
+    /// multi-wave 1D groups on hosts with linear 1D wave numbering, or [`PairBase::Counter`]
+    /// to count host waves portably through a 1-dword TGSM counter behind an entry barrier.
+    pub fn pair_lanes(&mut self, wave_base: PairBase) -> Result<(), Why> {
+        // (no group memory but an optional counter's)
+        let own = match wave_base {
+            PairBase::Counter(lds, _, _) => Some(lds),
+            PairBase::Zero | PairBase::Flat => None,
+        };
         if (0..self.globals.len()).any(|g| self.globals[g].init.is_none() && own != Some(V::Global(g as u32))) {
             return Err(MEMORY);
         }
@@ -369,9 +383,24 @@ impl Module {
         };
         let k32 = self.i32(32);
         let lane_b = self.make(&mut pro, i32t, Op::Bin(Bin::Add, lane_a, k32));
-        let base = match counter {
-            None => self.i32(0),
-            Some((lds, slot, mode)) => {
+        let (flat_a, flat_b) = match wave_base {
+            PairBase::Zero => (lane_a, lane_b),
+            PairBase::Flat => {
+                let f_flat = self.dx_func("flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, &[]);
+                let flat_code = self.i32(FLAT_THREAD_ID as u32);
+                let flat = self.make(&mut pro, i32t, Op::Call(f_flat, vec![flat_code]));
+                let f_first = self.dx_func("waveReadLaneFirst.i32", Attr::NoUnwind, i32t, &[i32t]);
+                let first_code = self.i32(WAVE_READ_FIRST as u32);
+                let first = self.make(&mut pro, i32t, Op::Call(f_first, vec![first_code, flat]));
+                let mask = self.i32(!31u32);
+                let wave32 = self.make(&mut pro, i32t, Op::Bin(Bin::And, first, mask));
+                let one = self.i32(1);
+                let base = self.make(&mut pro, i32t, Op::Bin(Bin::Shl, wave32, one));
+                let flat_a = self.make(&mut pro, i32t, Op::Bin(Bin::Add, base, lane_a));
+                let flat_b = self.make(&mut pro, i32t, Op::Bin(Bin::Add, flat_a, k32));
+                (flat_a, flat_b)
+            }
+            PairBase::Counter(lds, slot, mode) => {
                 let TypeDef::Ptr(arr, space) = self.types[self.type_of(lds).0 as usize] else {
                     return Err(MEMORY);
                 };
@@ -396,11 +425,12 @@ impl Module {
                 let old = self.make(&mut pro, i32t, Op::AtomicRmw(Rmw::Add, ptr, add));
                 let f = self.dx_func("waveReadLaneFirst.i32", Attr::NoUnwind, i32t, &[i32t]);
                 let code = self.i32(WAVE_READ_FIRST as u32);
-                self.make(&mut pro, i32t, Op::Call(f, vec![code, old]))
+                let base = self.make(&mut pro, i32t, Op::Call(f, vec![code, old]));
+                let flat_a = self.make(&mut pro, i32t, Op::Bin(Bin::Add, base, lane_a));
+                let flat_b = self.make(&mut pro, i32t, Op::Bin(Bin::Add, flat_a, k32));
+                (flat_a, flat_b)
             }
         };
-        let flat_a = self.make(&mut pro, i32t, Op::Bin(Bin::Add, base, lane_a));
-        let flat_b = self.make(&mut pro, i32t, Op::Bin(Bin::Add, flat_a, k32));
 
         let joins = join.values().copied().collect();
         let mut p = Pairing {
