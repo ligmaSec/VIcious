@@ -399,6 +399,7 @@ fn lower_thread_priority() {
 }
 
 fn run_after_warmup(replay_complete: bool) {
+    crate::host::background_thread();
     lower_thread_priority();
 
     if crate::pix::capturing() || !enabled() {

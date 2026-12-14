@@ -862,6 +862,7 @@ fn writer() -> Option<&'static Mutex<Sender<Job>>> {
                     }
                 }
                 let _close = CloseOnDrop;
+                crate::host::background_thread();
                 // Below the title's threads and ours that it waits for.
                 // SAFETY: a plain call on our own thread.
                 unsafe {

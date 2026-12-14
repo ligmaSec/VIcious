@@ -1582,6 +1582,7 @@ fn workers() -> bool {
             }
             let spawned = builder
                 .spawn(move || {
+                    crate::host::background_thread();
                     // Below the title's own threads (loading, recording).
                     // SAFETY: a plain call on our own thread.
                     unsafe {

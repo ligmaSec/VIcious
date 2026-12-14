@@ -140,8 +140,8 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{
-    alt_enter, build_name, device_removed, log_removal_context, name_build, on_every_report, on_failure,
-    on_frame_thread, on_report, on_wine,
+    alt_enter, build_name, device_removed, log_removal_context, name_build, on_background_thread, on_driver_init,
+    on_every_report, on_failure, on_frame_thread, on_report, on_wine,
 };
 pub use hostmem::title_wc_heap;
 pub use larp_shader::emit::set_reflection_stability;

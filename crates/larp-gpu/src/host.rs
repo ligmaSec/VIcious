@@ -2406,6 +2406,55 @@ pub(crate) fn frame_thread() {
     }
 }
 
+/// What each of the layer's heavy background worker threads (pipeline
+/// compiles, cache writers, cache GC) calls first (`larp-hle`'s placement:
+/// offloads it to the secondary CCD / efficiency cores when present).
+static ON_BACKGROUND_THREAD: OnceLock<fn()> = OnceLock::new();
+
+/// Sets what each of the layer's heavy background worker threads calls first.
+pub fn on_background_thread(start: fn()) {
+    let _ = ON_BACKGROUND_THREAD.set(start);
+}
+
+/// Called first by each heavy background worker thread of `larp-gpu`.
+pub(crate) fn background_thread() {
+    if let Some(start) = ON_BACKGROUND_THREAD.get() {
+        start();
+    }
+}
+
+/// Hooks called around host D3D12 device and command-queue creation so Linux/Proton
+/// `vkd3d-proton` / Vulkan driver threads do not inherit a CCD0-only thread affinity
+/// from a bound title thread.
+static ON_DRIVER_INIT: OnceLock<(fn() -> usize, fn(usize))> = OnceLock::new();
+
+/// Registers the enter/exit affinity scope callbacks around host D3D12 device and
+/// queue creation.
+pub fn on_driver_init(enter: fn() -> usize, exit: fn(usize)) {
+    let _ = ON_DRIVER_INIT.set((enter, exit));
+}
+
+struct DriverInitGuard {
+    prev: usize,
+}
+
+impl DriverInitGuard {
+    fn enter() -> Self {
+        let prev = ON_DRIVER_INIT.get().map_or(0, |(enter, _)| enter());
+        Self { prev }
+    }
+}
+
+impl Drop for DriverInitGuard {
+    fn drop(&mut self) {
+        if self.prev != 0
+            && let Some((_, exit)) = ON_DRIVER_INIT.get()
+        {
+            exit(self.prev);
+        }
+    }
+}
+
 /// A thread has claimed the run's failure report ([`claim_failure`]).
 static FAILING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -2798,6 +2847,14 @@ fn create() -> windows::core::Result<Host> {
                 dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
             }
         }
+        // Under Proton/Linux, vkd3d-proton and Vulkan driver worker threads
+        // created inside `D3D12CreateDevice`, Streamline init,
+        // `CreateCommandQueue`, and `scatter::init` inherit the calling
+        // thread's Linux affinity. Temporarily widen to the process's full
+        // mask for the duration of `Host::new` so driver threads are not
+        // pinned onto the primary V-Cache CCD, restoring the caller's mask
+        // automatically via RAII even on early error return.
+        let _driver_init_guard = DriverInitGuard::enter();
         let mut device: Option<ID3D12Device> = None;
         D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
         let device = device.ok_or_else(windows::core::Error::empty)?;

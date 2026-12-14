@@ -569,7 +569,10 @@ fn scheduler() -> Option<&'static Scheduler> {
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || {
+                        super::placement::background_thread();
+                        work(scheduler);
+                    })
                     .is_ok()
             })
             .count();
