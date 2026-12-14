@@ -243,4 +243,11 @@
     // console Wave64. Running `Rule::WaveWideMade` keeps both host waves exchanging across the
     // full 64 lanes and passed offline DXIL validation without altering any other program.
     (0xeb9a_057a_81d1_8c42, Rule::WaveWideMade),
+    // CS_RTConstantCostShadowsTileClassificationNormalCones (`2620618869072a85`, 8 x 8 threads:
+    // one console wave per 16 x 16-pixel tile of constant-cost RT local shadows). Without a
+    // wave-wide rule, its waterfall reads fail the allocation-idiom check on 32-lane hosts and
+    // fall back to approximate per-half-wave allocation, misclassifying local-shadow tiles.
+    // `Rule::LanePairs` keeps all 64 console lanes inside one 32-lane host wave with 0 group
+    // barriers (cf. skuza-oss/vodka#468).
+    (0x2620_6188_6907_2a85, Rule::LanePairs),
 ]

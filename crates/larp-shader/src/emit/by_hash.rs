@@ -855,6 +855,12 @@ mod tests {
     }
 
     #[test]
+    fn rt_shadow_tile_classifier_runs_lane_pairs() {
+        let h = 0x2620_6188_6907_2a85;
+        assert_eq!(rule_of(h), Some(Rule::LanePairs), "{h:#018x}");
+    }
+
+    #[test]
     fn tiled_shadow_cohort_a_uses_wave_parts_with_stripped_fallback() {
         let cohort_a = [
             0xab5455fc6abb804f,
