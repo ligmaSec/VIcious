@@ -14681,6 +14681,27 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 }
 
 const BUFFERS: u32 = 2;
+/// Triple-buffered swap chain when frame generation is active so presenting
+/// generated + real frames does not block `Present()` on a second back buffer
+/// (`freaky-larp ffd2557`, GPL-3.0-or-later).
+const FG_BUFFERS: u32 = 3;
+
+fn swap_chain_buffers(frame_gen: bool) -> u32 {
+    if frame_gen { FG_BUFFERS } else { BUFFERS }
+}
+
+/// Attempts swap chain creation with `wanted` back buffers, falling back once
+/// to [`BUFFERS`] (2) if a higher buffer count is rejected by the driver/proxy.
+fn create_with_buffer_fallback<T, E>(
+    wanted: u32,
+    mut make: impl FnMut(u32) -> Result<T, E>,
+) -> Result<(T, u32), E> {
+    match make(wanted) {
+        Ok(made) => Ok((made, wanted)),
+        Err(_) if wanted > BUFFERS => make(BUFFERS).map(|made| (made, BUFFERS)),
+        Err(e) => Err(e),
+    }
+}
 
 /// Whether the swap chain was made to present without waiting for the
 /// screen's refresh and with tearing allowed (the system says it can:
@@ -14709,6 +14730,7 @@ struct Presenter {
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
+    buffers: u32,
     copy: HostList,
     /// With presents sent ahead ([`late`]): a list for each
     /// present in the air, and the submission it last flew as (it is used
@@ -15389,7 +15411,8 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited
             // for. Under XeSS's proxy once its own queue work is done too.
             let swap_chain = &p.swap_chain;
-            let resize = || unsafe { swap_chain.ResizeBuffers(BUFFERS, width, height, format, swap_chain_flags()) };
+            let buffers = p.buffers;
+            let resize = || unsafe { swap_chain.ResizeBuffers(buffers, width, height, format, swap_chain_flags()) };
             let resized = match p.xefg.as_mut() {
                 Some(xefg) => match xefg.resize(resize) {
                     Some(resized) => resized,
@@ -15413,13 +15436,14 @@ impl Host {
                         width,
                         height,
                         format = format.0,
+                        buffers,
                         frame,
                         "swap chain: buffers made again for another size or format"
                     );
                     self.log_video_memory("right after the swap chain's buffers were made again");
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, width, height, "swap chain: not resized");
+                    tracing::warn!(error = %e, width, height, buffers, "swap chain: not resized");
                     if p.xefg.is_some() {
                         // ResizeBuffers itself failed after a completed wait.
                         // Fall back once instead of failing every present.
@@ -15729,7 +15753,8 @@ impl Host {
                 )
             });
             TEARING.store(asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
+            let wanted_buffers = swap_chain_buffers(crate::dlssfg::asked_generation());
+            let make_desc = |count| DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
                 Format: format,
@@ -15738,7 +15763,7 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                BufferCount: count,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
@@ -15751,23 +15776,34 @@ impl Host {
             // for (`crate::xefg`): it then presents and paces the frames. Not
             // over Streamline's proxy (left out of such a run) or under AMD's
             // swap chain (`FSR_FG_PROXY=1`: XeSS is not offered beside it).
+            let xess_desc = make_desc(wanted_buffers);
             let xess = (crate::dlssfg::xess_asked() && !streamline)
                 .then(|| {
-                    crate::xefg::Presentation::create(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc)
+                    crate::xefg::Presentation::create(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &xess_desc)
                 })
                 .flatten();
             crate::xefg::swap_chain_made(xess.is_some());
             if xess.is_none() {
                 crate::dlssfg::present_latency_for_generation();
             }
-            let (swap_chain, xefg) = match xess {
-                Some((proxy, xefg)) => (proxy, Some(xefg)),
-                None => (
-                    factory
-                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                        .cast::<IDXGISwapChain3>()?,
-                    None,
-                ),
+            let (swap_chain, xefg, buffers) = match xess {
+                Some((proxy, xefg, applied)) => (proxy, Some(xefg), applied),
+                None => {
+                    let (swap_chain, applied) = create_with_buffer_fallback(wanted_buffers, |count| {
+                        let d = make_desc(count);
+                        factory
+                            .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &d, None, None)
+                            .and_then(|sc| sc.cast::<IDXGISwapChain3>())
+                    })?;
+                    if applied != wanted_buffers {
+                        tracing::warn!(
+                            wanted = wanted_buffers,
+                            applied,
+                            "swap chain: triple-buffered creation refused; fell back to double buffering"
+                        );
+                    }
+                    (swap_chain, None, applied)
+                }
             };
             // AMD's frame generation swap chain over ours, when asked for
             // (`crate::fsrfg::wrap`): FSR frame generation then shows and
@@ -15805,6 +15841,7 @@ impl Host {
                 width,
                 height,
                 format = format.0,
+                buffers,
                 tearing = TEARING.load(Ordering::Relaxed),
                 hdr10,
                 xess = xefg.is_some(),
@@ -15817,6 +15854,7 @@ impl Host {
                 width,
                 height,
                 format,
+                buffers,
                 copy,
                 ahead: Vec::new(),
                 hwnd,
@@ -17088,5 +17126,41 @@ mod in_flight_tests {
             into: fresh.clone(),
             subresources: Vec::new(),
         }]));
+    }
+
+    #[test]
+    fn swap_chain_buffers_and_creation_fallback() {
+        use super::{BUFFERS, FG_BUFFERS, create_with_buffer_fallback, swap_chain_buffers};
+        assert_eq!(swap_chain_buffers(false), BUFFERS);
+        assert_eq!(swap_chain_buffers(false), 2);
+        assert_eq!(swap_chain_buffers(true), FG_BUFFERS);
+        assert_eq!(swap_chain_buffers(true), 3);
+
+        // 3 succeeds directly without fallback.
+        let mut tried = Vec::new();
+        let res: Result<(u32, u32), &str> = create_with_buffer_fallback(3, |n| {
+            tried.push(n);
+            Ok(n * 10)
+        });
+        assert_eq!(res, Ok((30, 3)));
+        assert_eq!(tried, vec![3]);
+
+        // 3 fails -> retries once with 2 and reports applied count 2.
+        tried.clear();
+        let res: Result<(u32, u32), &str> = create_with_buffer_fallback(3, |n| {
+            tried.push(n);
+            if n == 3 { Err("refused") } else { Ok(n * 10) }
+        });
+        assert_eq!(res, Ok((20, 2)));
+        assert_eq!(tried, vec![3, 2]);
+
+        // 2 fails -> propagates error without redundant retry.
+        tried.clear();
+        let res: Result<(u32, u32), &str> = create_with_buffer_fallback(2, |n| {
+            tried.push(n);
+            Err("failed")
+        });
+        assert_eq!(res, Err("failed"));
+        assert_eq!(tried, vec![2]);
     }
 }

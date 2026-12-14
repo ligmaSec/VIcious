@@ -520,6 +520,11 @@ fn asked() -> u32 {
     ASKED.load(Relaxed)
 }
 
+/// Whether any frame generation (DLSS, FSR, ANR, or XeSS) is currently requested.
+pub(crate) fn asked_generation() -> bool {
+    asked() > 0
+}
+
 /// The generator asked for, and the count asked for within what it offers.
 fn wanted() -> (Generator, u32) {
     let generator = chosen();

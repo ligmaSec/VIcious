@@ -680,24 +680,46 @@ impl Drop for Presentation {
     }
 }
 
+/// Attempts XeSS proxy creation with `desc`, retrying once with 2 back buffers
+/// if a higher buffer count is rejected, before any permanent failure is recorded.
+fn try_proxy_with_buffer_fallback<T>(
+    desc: &DXGI_SWAP_CHAIN_DESC1,
+    mut make: impl FnMut(&DXGI_SWAP_CHAIN_DESC1) -> Result<T, String>,
+) -> Result<(T, u32), String> {
+    match make(desc) {
+        Ok(made) => Ok((made, desc.BufferCount)),
+        Err(why) if desc.BufferCount > 2 => {
+            tracing::warn!(
+                wanted = desc.BufferCount,
+                %why,
+                "XeSS frame generation: retrying proxy creation with 2 swap chain buffers"
+            );
+            let mut fallback = *desc;
+            fallback.BufferCount = 2;
+            make(&fallback).map(|made| (made, 2))
+        }
+        Err(why) => Err(why),
+    }
+}
+
 impl Presentation {
     /// The swap chain for `hwnd` as XeSS-FG's proxy, made on `queue` (the
-    /// host's graphics queue) through `factory`, and its presentation; None
-    /// (said once, in the log and the status line) if it is not offered or
-    /// the SDK refused.
+    /// host's graphics queue) through `factory`, its presentation, and the
+    /// applied back-buffer count; None (said once, in the log and the status
+    /// line) if it is not offered or the SDK refused.
     pub(crate) fn create(
         factory: &IDXGIFactory2,
         device: &ID3D12Device,
         queue: &ID3D12CommandQueue,
         hwnd: HWND,
         desc: &DXGI_SWAP_CHAIN_DESC1,
-    ) -> Option<(IDXGISwapChain3, Self)> {
+    ) -> Option<(IDXGISwapChain3, Self, u32)> {
         if let Err(why) = offered() {
             failed(why);
             return None;
         }
-        match Self::create_proxy(factory, device, queue, hwnd, desc) {
-            Ok(made) => Some(made),
+        match try_proxy_with_buffer_fallback(desc, |d| Self::create_proxy(factory, device, queue, hwnd, d)) {
+            Ok(((proxy, pres), buffers)) => Some((proxy, pres, buffers)),
             Err(why) => {
                 failed(why);
                 None
@@ -1289,5 +1311,48 @@ mod tests {
         assert_eq!(completion.after_wait(|value| value == 1, |_| false, || unreachable!()), None::<()>);
         completion.work_added();
         assert_eq!(completion.after_wait(|value| value == 2, |value| value == 2, || ()), Some(()));
+    }
+
+    #[test]
+    fn proxy_creation_falls_back_from_three_to_two_buffers() {
+        let mut desc = DXGI_SWAP_CHAIN_DESC1::default();
+        desc.BufferCount = 3;
+
+        // 3 succeeds directly without retry.
+        let mut tried = Vec::new();
+        let ok = try_proxy_with_buffer_fallback(&desc, |d| {
+            tried.push(d.BufferCount);
+            Ok(d.BufferCount * 10)
+        });
+        assert_eq!(ok, Ok((30, 3)));
+        assert_eq!(tried, vec![3]);
+
+        // 3 refused -> retries with 2 and succeeds with applied count 2.
+        tried.clear();
+        let fallback_ok = try_proxy_with_buffer_fallback(&desc, |d| {
+            tried.push(d.BufferCount);
+            if d.BufferCount == 3 { Err("3 refused".to_owned()) } else { Ok(d.BufferCount * 10) }
+        });
+        assert_eq!(fallback_ok, Ok((20, 2)));
+        assert_eq!(tried, vec![3, 2]);
+
+        // Both 3 and 2 refused -> propagates final error after one fallback.
+        tried.clear();
+        let both_fail: Result<(u32, u32), String> = try_proxy_with_buffer_fallback(&desc, |d| {
+            tried.push(d.BufferCount);
+            Err(format!("{} refused", d.BufferCount))
+        });
+        assert_eq!(both_fail, Err("2 refused".to_owned()));
+        assert_eq!(tried, vec![3, 2]);
+
+        // 2 refused -> no redundant retry.
+        desc.BufferCount = 2;
+        tried.clear();
+        let two_fail: Result<(u32, u32), String> = try_proxy_with_buffer_fallback(&desc, |d| {
+            tried.push(d.BufferCount);
+            Err("2 refused".to_owned())
+        });
+        assert_eq!(two_fail, Err("2 refused".to_owned()));
+        assert_eq!(tried, vec![2]);
     }
 }
