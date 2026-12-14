@@ -99,8 +99,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             }
             InterlockedMax(budget[8], given.x, was);
         }
-        eff_count = 0;
+        return;
     }
+    // Single-record fast path (uniform `records == 1`) skips LDS and group
+    // barriers inside the uniform branch below (`freaky-larp 1fc386e`,
+    // GPL-3.0-or-later) without any lane-dependent return before the barriers.
     bool split = (has_count & 4u) != 0;
     if ((has_count & 1u) != 0) {
         eff_count = min(eff_count, count_buf[count_offset / 4u]);
@@ -116,10 +119,6 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint asked = 0;
     uint2 draw_counts = uint2(0, 0);
     uint3 groups = uint3(0, 0, 0);
-    if (gi == 0) {
-        largest_asked = 0;
-        all_asked = 0;
-    }
     if (active && rkind <= 1) {
         // Draws: vertex or index count, then instances.
         uint2 want = uint2(src_args[src_at], src_args[src_at + 1u]);
@@ -163,65 +162,101 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
-    costs[gi] = cost;
-    GroupMemoryBarrierWithGroupSync();
-    if (active && rkind > 2) {
-        // Diagnostics, in the budget buffer's next words (below): the
-        // largest group count a mesh record asked for, and the groups
-        // asked in all.
+    bool over = false;
+    if (records == 1u) {
+        if (!active) {
+            return;
+        }
+        if (cost > 0u) {
+            uint before;
+            InterlockedOr(budget[0], 0, before);
+            while (before < BUDGET) {
+                uint next = (BUDGET - before <= cost) ? BUDGET : (before + cost);
+                uint prev;
+                InterlockedCompareExchange(budget[0], before, next, prev);
+                if (prev == before) break;
+                before = prev;
+            }
+            over = !(before < BUDGET && BUDGET - before >= cost);
+        }
         uint was;
-        InterlockedMax(largest_asked, asked, was);
-        InterlockedAdd(all_asked, min(asked, 1u << 24), was);
-    }
-    // The group's own records: none for a group past a count buffer's
-    // count (an execution may ask for thousands and count a few), which
-    // touches the budget not at all, as its threads did not before.
-    uint first = id.x - gi;
-    uint n = eff_count > first ? min(64u, eff_count - first) : 0u;
-    if (gi == 0 && n > 0) {
-        // What the records charge, from `before` on, in lane order: a
-        // record that does not fit whole runs empty and takes the rest.
-        // Only the group's own records are walked.
-        uint before;
-        InterlockedOr(budget[0], 0, before);
-        while (before < BUDGET) {
-            uint next = before;
-            for (uint j = 0; j < n; j++) {
-                uint c = costs[j];
-                if (c > 0 && next < BUDGET) {
-                    next = (BUDGET - next <= c) ? BUDGET : (next + c);
+        if (rkind > 2u && asked > 0u) {
+            InterlockedMax(budget[1], asked, was);
+            InterlockedAdd(budget[2], min(asked, 1u << 24), was);
+        }
+        InterlockedAdd(budget[6], 1u, was);
+    } else {
+        if (gi == 0u) {
+            largest_asked = 0;
+            all_asked = 0;
+        }
+        costs[gi] = cost;
+        GroupMemoryBarrierWithGroupSync();
+        if (active && rkind > 2 && asked > 0u) {
+            // Diagnostics, in the budget buffer's next words (below): the
+            // largest group count a mesh record asked for, and the groups
+            // asked in all.
+            uint was;
+            InterlockedMax(largest_asked, asked, was);
+            InterlockedAdd(all_asked, min(asked, 1u << 24), was);
+        }
+        // The group's own records: none for a group past a count buffer's
+        // count (an execution may ask for thousands and count a few), which
+        // touches the budget not at all, as its threads did not before.
+        uint first = id.x - gi;
+        uint n = eff_count > first ? min(64u, eff_count - first) : 0u;
+        if (gi == 0 && n > 0) {
+            // What the records charge, from `before` on, in lane order: a
+            // record that does not fit whole runs empty and takes the rest.
+            // Only the group's own records are walked.
+            uint before;
+            InterlockedOr(budget[0], 0, before);
+            while (before < BUDGET) {
+                uint next = before;
+                for (uint j = 0; j < n; j++) {
+                    uint c = costs[j];
+                    if (c > 0 && next < BUDGET) {
+                        next = (BUDGET - next <= c) ? BUDGET : (next + c);
+                    }
                 }
+                if (next == before) break;
+                uint prev;
+                InterlockedCompareExchange(budget[0], before, next, prev);
+                if (prev == before) break;
+                before = prev;
             }
-            if (next == before) break;
-            uint prev;
-            InterlockedCompareExchange(budget[0], before, next, prev);
-            if (prev == before) break;
-            before = prev;
-        }
-        uint at = before;
-        for (uint k = 0; k < n; k++) {
-            uint c = costs[k];
-            uint fit = 1;
-            if (c > 0) {
-                fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
-                at = (at >= BUDGET || BUDGET - at <= c) ? BUDGET : (at + c);
+            uint at = before;
+            for (uint k = 0; k < n; k++) {
+                uint c = costs[k];
+                uint fit = 1;
+                if (c > 0) {
+                    fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
+                    at = (at >= BUDGET || BUDGET - at <= c) ? BUDGET : (at + c);
+                }
+                fits[k] = fit;
             }
-            fits[k] = fit;
         }
+        GroupMemoryBarrierWithGroupSync();
+        if (gi == 0 && n > 0) {
+            uint was;
+            if (largest_asked > 0u) {
+                InterlockedMax(budget[1], largest_asked, was);
+            }
+            if (all_asked > 0u) {
+                InterlockedAdd(budget[2], all_asked, was);
+            }
+            // Count all `n` active records in the group with one atomic
+            // instead of one per active thread.
+            InterlockedAdd(budget[6], n, was);
+        }
+        if (!active) {
+            return;
+        }
+        over = fits[gi] == 0;
     }
-    GroupMemoryBarrierWithGroupSync();
-    if (gi == 0 && n > 0) {
-        uint was;
-        InterlockedMax(budget[1], largest_asked, was);
-        InterlockedAdd(budget[2], all_asked, was);
-    }
-    if (!active) {
-        return;
-    }
-    bool over = fits[gi] == 0;
     {
-        // Diagnostics, budget words 5 and 6: the records whose counts
-        // leave here other than the title wrote them (5), all (6).
+        // Diagnostics, budget word 5: the records whose counts leave here
+        // other than the title wrote them (`budget[6]` counted above).
         bool changed;
         if (rkind <= 1) {
             uint2 out2 = over ? uint2(0, 0) : draw_counts;
@@ -230,9 +265,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             uint3 out3 = over ? uint3(0, 0, 0) : groups;
             changed = out3.x != src_args[src_at] || out3.y != src_args[src_at + 1u] || out3.z != src_args[src_at + 2u];
         }
-        uint noted;
-        InterlockedAdd(budget[6], 1u, noted);
         if (changed) {
+            uint noted;
             InterlockedAdd(budget[5], 1u, noted);
         }
     }
