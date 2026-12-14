@@ -1527,7 +1527,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
         flags |= TEXTURE;
     }
     let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
-    let old = {
+    let (met_while_made, old) = {
         let mut ranged = RANGED.lock().unwrap_or_else(|e| e.into_inner());
         let ranged = ranged.get_or_insert_with(Ranged::default);
         // A change told while it was made (after the stamp) that meets it:
@@ -1538,16 +1538,20 @@ fn take_kept(i: u32, generation: u32) -> Got {
         if kept.range.is_some_and(|range| SEQ.load(SeqCst) != kept.stamp && met_since(kept.stamp, range)) {
             moved_now();
             count(N::MetWhileMade);
-            retire(Ended::Kept(kept.clone()));
-            return Got::Staged(Taken::kept(&kept, Found::Table, true));
+            (true, None)
+        } else {
+            match kept.range {
+                Some((start, end)) => ranged.insert(i, generation, start, end),
+                None => ranged.remove(i),
+            };
+            (false, put_kept(e, &mut held, &kept, new, now))
         }
-        match kept.range {
-            Some((start, end)) => ranged.insert(i, generation, start, end),
-            None => ranged.remove(i),
-        };
-        put_kept(e, &mut held, &kept, new, now)
     };
     drop(held);
+    if met_while_made {
+        retire(Ended::Kept(kept.clone()));
+        return Got::Staged(Taken::kept(&kept, Found::Table, true));
+    }
     if let Some(old) = old {
         retire(Ended::Kept(old));
     }
@@ -1607,7 +1611,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
         flags |= TEXTURE;
     }
     let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
-    let old = {
+    let (met_while_made, old) = {
         let mut ranged = RANGED_ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
         let ranged = ranged.get_or_insert_with(Ranged::default);
         // A change told while it was made (after the stamp) that meets it:
@@ -1618,16 +1622,20 @@ fn take_entry(r: &Record, make: bool) -> Got {
         if kept.range.is_some_and(|range| SEQ.load(SeqCst) != kept.stamp && met_since(kept.stamp, range)) {
             moved_now();
             count(N::MetWhileMade);
-            retire(Ended::Kept(kept.clone()));
-            return Got::Staged(Taken::kept(&kept, Found::Table, true));
+            (true, None)
+        } else {
+            match kept.range {
+                Some((start, end)) => ranged.insert(i, generation, start, end),
+                None => ranged.remove(i),
+            };
+            (false, put_kept(e, &mut held, &kept, new, now))
         }
-        match kept.range {
-            Some((start, end)) => ranged.insert(i, generation, start, end),
-            None => ranged.remove(i),
-        };
-        put_kept(e, &mut held, &kept, new, now)
     };
     drop(held);
+    if met_while_made {
+        retire(Ended::Kept(kept.clone()));
+        return Got::Staged(Taken::kept(&kept, Found::Table, true));
+    }
     if let Some(old) = old {
         retire(Ended::Kept(old));
     }
@@ -1687,64 +1695,74 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
         return got;
     }
     // (A placed texture, or a view that runs past the heap: kept across
-    // frames, by address.)
+    // frames, by address. Retire replaced/stale views after releasing the
+    // shard and range locks, matching the idle sweep (`larpcity/larp#6491`).)
     let now = now();
-    let mut shared = shard(key).lock().unwrap_or_else(|e| e.into_inner());
-    let shared = shared.get_or_insert_with(Map::default);
-    if let Some(found) = shared.get(&key) {
-        // (A change that met its range said so on it, [`changed`].)
-        if !found.met.load(Acquire) {
-            touch(&found.used, now);
-            return Got::Staged(Taken::kept(found, Found::Fallback, false));
+    let mut to_retire: Vec<Arc<Kept>> = Vec::new();
+    let mut unindexed: Option<Arc<Kept>> = None;
+    let result = {
+        let mut shared = shard(key).lock().unwrap_or_else(|e| e.into_inner());
+        let shared = shared.get_or_insert_with(Map::default);
+        if let Some(found) = shared.get(&key) {
+            // (A change that met its range said so on it, [`changed`].)
+            if !found.met.load(Acquire) {
+                touch(&found.used, now);
+                return Got::Staged(Taken::kept(found, Found::Fallback, false));
+            }
+            // Out of its map and its index, it ends.
+            if let Some(stale) = shared.remove(&key) {
+                to_retire.push(stale);
+            }
+            unindexed = unranged(key);
+            count(N::Stale);
         }
-        // Out of its map and its index, it ends.
-        let stale = shared.remove(&key);
-        let ranged = unranged(key);
-        if let Some(stale) = stale {
-            retire(Ended::Kept(stale));
+        if !make {
+            Got::Gone
+        } else if let Some(view) = view_at(i, generation) {
+            match make_kept(view, key) {
+                Ok(kept) => {
+                    let mut met_while_made = false;
+                    if let Some((start, end)) = kept.range {
+                        let mut ranged = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner());
+                        // A change told while it was made (after the stamp) that
+                        // meets it: this bind uses it, no other finds it, and it
+                        // ends now, counted as moved ([`MOVED`]: the list that takes
+                        // its word is taken again at its next bind). (A change told
+                        // after this look finds it in `ranged` and says so on it.)
+                        if SEQ.load(SeqCst) != kept.stamp && met_since(kept.stamp, (start, end)) {
+                            moved_now();
+                            count(N::MetWhileMade);
+                            to_retire.push(kept.clone());
+                            met_while_made = true;
+                        } else if let Some(was) =
+                            ranged.get_or_insert_with(Ranged::default).insert(key, kept.clone(), start, end)
+                        {
+                            to_retire.push(was);
+                        }
+                    }
+                    if met_while_made {
+                        Got::Staged(Taken::kept(&kept, Found::Fallback, true))
+                    } else {
+                        kept.used.store(now, Relaxed);
+                        // (None is there: the map was found without one, under its lock.)
+                        if let Some(was) = shared.insert(key, kept.clone()) {
+                            to_retire.push(was);
+                        }
+                        Got::Staged(Taken::kept(&kept, Found::Fallback, true))
+                    }
+                }
+                Err(got) => got,
+            }
+        } else {
+            count(N::Gone);
+            Got::Gone
         }
-        drop(ranged);
-        count(N::Stale);
-    }
-    if !make {
-        return Got::Gone;
-    }
-    let Some(view) = view_at(i, generation) else {
-        count(N::Gone);
-        return Got::Gone;
     };
-    match make_kept(view, key) {
-        Ok(kept) => {
-            if let Some((start, end)) = kept.range {
-                let mut ranged = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner());
-                // A change told while it was made (after the stamp) that
-                // meets it: this bind uses it, no other finds it, and it
-                // ends now, counted as moved ([`MOVED`]: the list that takes
-                // its word is taken again at its next bind). (A change told
-                // after this look finds it in `ranged` and says so on it.)
-                if SEQ.load(SeqCst) != kept.stamp && met_since(kept.stamp, (start, end)) {
-                    moved_now();
-                    count(N::MetWhileMade);
-                    retire(Ended::Kept(kept.clone()));
-                    return Got::Staged(Taken::kept(&kept, Found::Fallback, true));
-                }
-                // (One left in the index under the record's words is in no
-                // map: no look finds it.)
-                let was = ranged.get_or_insert_with(Ranged::default).insert(key, kept.clone(), start, end);
-                drop(ranged);
-                if let Some(was) = was {
-                    retire(Ended::Kept(was));
-                }
-            }
-            kept.used.store(now, Relaxed);
-            // (None is there: the map was found without one, under its lock.)
-            if let Some(was) = shared.insert(key, kept.clone()) {
-                retire(Ended::Kept(was));
-            }
-            Got::Staged(Taken::kept(&kept, Found::Fallback, true))
-        }
-        Err(got) => got,
+    if !to_retire.is_empty() {
+        retire_all(to_retire.into_iter().map(Ended::Kept));
     }
+    drop(unindexed);
+    result
 }
 
 /// Makes `view`'s host view in a staging slot, as a kept view of record
@@ -2168,6 +2186,7 @@ pub(crate) fn sweep() {
     }
     let start = crate::hitch::enabled().then(std::time::Instant::now);
     let now = frame + 1;
+    let mut ended: Vec<Ended> = Vec::new();
     for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
         for (p, page) in table.0.iter().enumerate() {
             let Some(page) = page.get() else { continue };
@@ -2192,16 +2211,21 @@ pub(crate) fn sweep() {
                 // Its key cleared, then its place: it answers no more, and
                 // ends.
                 e.view.store(std::ptr::null_mut(), Release);
-                if let Some(kept) = held.take() {
-                    count(let_go);
-                    retire(Ended::Kept(kept));
-                }
+                let kept = held.take();
                 // Under the entry's lock: a making of it inserts its range so.
                 if let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                     ranged.remove((p * PAGE + n) as u32);
                 }
+                drop(held);
+                if let Some(kept) = kept {
+                    count(let_go);
+                    ended.push(Ended::Kept(kept));
+                }
             }
         }
+    }
+    if !ended.is_empty() {
+        retire_all(ended);
     }
     for shared in &SHARED {
         // (Retired and let go after the locks.)
