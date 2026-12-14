@@ -2352,17 +2352,23 @@ thread_local! {
         const { std::cell::RefCell::new(VecDeque::new()) };
 }
 
-/// The drain sent the uploads queued ahead of `handle`'s exchange
-/// (`Host::mips_send`, after its list is on the graphics queue): a loaded
-/// handle's levels are read on the card from here on ([`level_image`]),
-/// and its upload memory goes.
-pub(crate) fn sent(handle: u64) {
+/// The drain sent the uploads queued ahead of `shows`'s exchanges
+/// (`Host::mips_send`, after its list is on the graphics queue): loaded
+/// handles' levels are read on the card from here on ([`level_image`]),
+/// and their upload memory goes. Acquires the mips lock once per batch
+/// (`larpcity/larp#5698` / `freaky-larp 935b18d`, GPL-3.0-or-later).
+pub(crate) fn sent_batch(shows: &[(u64, Arc<crate::texevents::Hosted>)]) {
+    if shows.is_empty() {
+        return;
+    }
     with_mips(|m| {
-        if let Ok(r) = record(m, handle)
-            && let Some(l) = r.loaded.as_mut()
-        {
-            l.unsent = None;
-            l.sent = true;
+        for &(handle, _) in shows {
+            if let Ok(r) = record(m, handle)
+                && let Some(l) = r.loaded.as_mut()
+            {
+                l.unsent = None;
+                l.sent = true;
+            }
         }
     });
 }

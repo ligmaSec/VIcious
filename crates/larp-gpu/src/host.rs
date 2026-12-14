@@ -8297,9 +8297,19 @@ impl Host {
             crate::texevents::linger(handle, hosted, number);
         }
         if !drained.uploads.is_empty() {
-            // (Its textures are the title's streamed ones, named by views
-            // in heaps: not tracked per flight.)
-            self.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |_| false);
+            // Only wait behind in-flight compute work if at least one destination
+            // texture was already drained or handed to a descriptor slot (`Maker::Slot`)
+            // and could therefore be sampled by an in-flight compute list. Freshly
+            // streamed textures that were pre-allocated by `read_late()` (`Maker::Thread`)
+            // have never been bound to any shader slot; still mark `sends_made` so
+            // subsequent compute submissions wait for this upload (`freaky-larp 4c321ab`,
+            // GPL-3.0-or-later).
+            let any_existing = drained.uploads.iter().any(|u| u.hosted.may_be_read());
+            if any_existing {
+                self.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |_| false);
+            } else {
+                self.sends_made.store(true, Ordering::Relaxed);
+            }
             let read = crate::texevents::shader_read();
             let Some((lease, list)) = self.small_list() else {
                 fail(format_args!("no host list for the texture events' uploads"));
@@ -8385,7 +8395,19 @@ impl Host {
         }
     }
 
-    /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):
+    /// Whether a `mips_send` batch can touch any texture that a prior compute
+/// submission may still be reading. Every op that enters `seen` (including
+/// `Op::Shows`, which can emit a resource barrier) must be checked.
+fn mips_ops_need_compute_wait(ops: &[crate::mips::Op]) -> bool {
+    use crate::mips::Op;
+    ops.iter().any(|op| match op {
+        Op::Upload { into, .. } => into.may_be_read(),
+        Op::Copy { .. } => true,
+        Op::Shows { hosted, .. } => hosted.may_be_read(),
+    })
+}
+
+/// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):
     /// one list makes their queued uploads and card copies in the order
     /// they were queued, each texture moved to the copy state it needs
     /// (destination, or source for a card copy) from the state the last op
@@ -8430,7 +8452,14 @@ impl Host {
                 seen[i].state = state;
             }
         }
-        self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
+        // Same guard as `texture_drain`: skip the graphics->compute wait only
+        // when no op touches a texture that may already be read on compute (note:
+        // `Op::Shows` also enters `seen` and can emit a barrier, so check it too).
+        if Self::mips_ops_need_compute_wait(&ops) {
+            self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
+        } else {
+            self.sends_made.store(true, Ordering::Relaxed);
+        }
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the mip handles' copies"));
         };
@@ -8518,16 +8547,13 @@ impl Host {
         for s in &seen {
             s.hosted.drained();
         }
-        for (handle, hosted) in &shows {
+        for (_, hosted) in &shows {
             hosted.set_sent(number);
-            // One exchanged with no drain's copies behind it waited behind
-            // the handle's entry: it is the entry from here on, before the
-            // handle's slots are made again below.
-            crate::texevents::handle_sent(*handle, hosted);
-            // A loaded handle's upload is on the queue ahead of anything
-            // sent from here on (`crate::mips::level_image`).
-            crate::mips::sent(*handle);
         }
+        // Batch registry and mips state transitions under one lock each per
+        // submission (`larpcity/larp#5698` / `freaky-larp 935b18d`, GPL-3.0-or-later).
+        crate::texevents::handles_sent(&shows);
+        crate::mips::sent_batch(&shows);
         keep_small(number, (lease, list), Vec::new());
         self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
@@ -8536,12 +8562,10 @@ impl Host {
         }
         drop(seen);
         drop(ops);
-        for (handle, _) in shows {
-            let slots = crate::texevents::slots_showing(handle);
-            crate::mips::remade(slots.len() as u64);
-            for slot in slots {
-                crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
-            }
+        let slots = crate::texevents::slots_showing_batch(&shows);
+        crate::mips::remade(slots.len() as u64);
+        for slot in slots {
+            crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
         }
     }
 
@@ -8895,6 +8919,16 @@ impl Host {
                     None => declared.push((shadow.clone(), vec![range])),
                 }
             }
+        }
+        // Fast path: when this submission declares no card writes, has no queued
+        // card-to-card copies, and no card-backed shadow has unconsumed CPU writes,
+        // skip the compute-flight `FastSet` scan, `QUEUE_ORDER`, and `CARDED` locks
+        // (`freaky-larp 0bd090f`, GPL-3.0-or-later).
+        if declared.is_empty()
+            && !crate::shadow::has_card_dirty()
+            && CARD_COPIES.with(|c| c.borrow().is_empty())
+        {
+            return None;
         }
         // The compute flights in the air the sends below go behind
         // ([`Host::graphics_send`]): the newest, and the host copies they
@@ -17025,5 +17059,34 @@ mod in_flight_tests {
         assert!(text.starts_with(", commands 3..5 between its barriers:"), "{text}");
         assert!(text.contains("middle"), "{text}");
         assert!(!text.contains("before") && !text.contains("after"), "{text}");
+    }
+
+    #[test]
+    fn mips_ops_compute_wait_checks_shows_and_bound_textures() {
+        use super::Host;
+        use crate::mips::Op;
+        use crate::texevents::Hosted;
+        let mut desc = [0u32; 14];
+        desc[0] = 3; // Texture2D
+        desc[4] = 64; // width
+        desc[6] = 64; // height
+        desc[7] = (1 << 16) | 1; // depth_or_array_size=1, mip_levels=1
+        desc[8] = 28; // DXGI_FORMAT_R8G8B8A8_UNORM
+        desc[9] = 1; // sample_count=1
+        let shape = crate::texevents::handle_shape(&desc, 0).expect("valid shape");
+        let fresh = Hosted::for_test(&shape);
+        let bound = Hosted::for_test(&shape);
+        bound.mark_bound_for_test();
+        let drained = Hosted::for_test(&shape);
+        drained.drained();
+
+        assert!(!Host::mips_ops_need_compute_wait(&[Op::Shows { handle: 1, hosted: fresh.clone() }]));
+        assert!(Host::mips_ops_need_compute_wait(&[Op::Shows { handle: 1, hosted: bound.clone() }]));
+        assert!(Host::mips_ops_need_compute_wait(&[Op::Shows { handle: 1, hosted: drained.clone() }]));
+        assert!(Host::mips_ops_need_compute_wait(&[Op::Copy {
+            from: fresh.clone(),
+            into: fresh.clone(),
+            subresources: Vec::new(),
+        }]));
     }
 }

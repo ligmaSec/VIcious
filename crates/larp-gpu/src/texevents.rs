@@ -446,6 +446,10 @@ pub(crate) struct Hosted {
     sent: AtomicU64,
     /// Copies into it queued and not drained yet.
     queued: std::sync::atomic::AtomicU32,
+    /// Set before any shader view is created via [`Maker::Slot`] so drains can
+    /// prove no prior compute list could have bound this texture even when
+    /// `read_late()` already allocated its host resource.
+    bound: AtomicBool,
     /// Its entry left the registry (released, or replaced by a later event
     /// at its address): a slot held for it is decided again ([`due`]). A
     /// mip handle's texture may be the entry of several handles at once, and
@@ -521,6 +525,7 @@ impl Hosted {
             refused: AtomicBool::new(false),
             sent: AtomicU64::new(0),
             queued: Default::default(),
+            bound: AtomicBool::new(false),
             left: AtomicBool::new(false),
             entries: Default::default(),
             rest: SHADER_READ,
@@ -557,6 +562,7 @@ impl Hosted {
             refused: AtomicBool::new(false),
             sent: AtomicU64::new(0),
             queued: Default::default(),
+            bound: AtomicBool::new(false),
             left: AtomicBool::new(false),
             entries: Default::default(),
             rest: SHADER_READ,
@@ -596,6 +602,9 @@ impl Hosted {
     /// that asks while another makes it waits for that one's). `None`:
     /// the host had no memory for it, and has none at any later ask.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
+        if matches!(by, Maker::Slot) {
+            self.bound.store(true, std::sync::atomic::Ordering::Release);
+        }
         self.made
             .get_or_init(|| {
                 let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
@@ -673,6 +682,17 @@ impl Hosted {
         self.ready.load(Relaxed)
     }
 
+    /// Whether any prior GPU submission could have sampled this texture (either
+    /// previously drained or already handed to a descriptor slot via `Maker::Slot`).
+    pub(crate) fn may_be_read(&self) -> bool {
+        self.ready.load(std::sync::atomic::Ordering::Acquire) || self.bound.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_bound_for_test(&self) {
+        self.bound.store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// Its drain is recorded: its copy went ahead of submission `number`'s
     /// lists (the first such number is kept).
     pub(crate) fn set_sent(&self, number: u64) {
@@ -742,22 +762,22 @@ struct Registry {
     /// Title slots whose host slot shows a texture of the registry: by
     /// handle the view it was made from, and by address the handles and
     /// textures.
-    by_handle: BTreeMap<u64, Shown>,
+    by_handle: crate::host::FastMap<u64, Shown>,
     /// Title slots whose record a texture event wrote (device 0x230 through
     /// [`placed`]: the title's own view slot of the texture), with that
     /// record's key (`descriptor::record_key`). A record copied into a slot
     /// is not the slot's own ([`hold`]).
-    written: BTreeMap<u64, u64>,
+    written: crate::host::FastMap<u64, u64>,
     by_address: BTreeMap<u64, Vec<(u64, Arc<Hosted>)>>,
     /// Title slots whose host slot still shows a texture whose memory the
     /// title released ([`release`]): the view it was made from and the
     /// texture, until the slot is made again or made null ([`linger`]). The
     /// console's slot names the released memory until the title writes it.
-    lingering: BTreeMap<u64, (Shown, Arc<Hosted>)>,
+    lingering: crate::host::FastMap<u64, (Shown, Arc<Hosted>)>,
     /// By mip handle, in the order exchanged: the entries that wait behind
     /// the handle's entry until a drain has sent their texture's copies
-    /// ([`handle_shows`], [`handle_sent`]).
-    waiting: BTreeMap<u64, Vec<Entry>>,
+    /// ([`handle_shows`], [`handles_sent`]).
+    waiting: crate::host::FastMap<u64, Vec<Entry>>,
     /// Where the check goes on.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     cursor: u64,
@@ -767,12 +787,39 @@ impl Registry {
     /// The title slot at `handle` is made from `view` of the texture
     /// `found` has, or (none) shows no texture of the registry.
     fn show(&mut self, handle: u64, view: &View, found: &Found) {
-        self.forget_slot(handle);
-        let (Ok((hosted, _)), View::Placed(_, resource, desc)) = (&found.texture, view) else { return };
+        self.lingering.remove(&handle);
+        let (Ok((hosted, _)), View::Placed(_, resource, desc)) = (&found.texture, view) else {
+            self.forget_slot(handle);
+            return;
+        };
         let at = address(desc);
         let mut words = [0; 10];
         words.copy_from_slice(&desc[..10]);
-        self.by_handle.insert(handle, Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words });
+        let key = crate::resource::placed_desc_key(resource);
+        if let Some(prev) = self.by_handle.get_mut(&handle) {
+            if prev.address == at {
+                prev.key = key;
+                prev.view = words;
+                let slots = self.by_address.entry(at).or_default();
+                if let Some((_, slot_hosted)) = slots.iter_mut().find(|(h, _)| *h == handle) {
+                    *slot_hosted = hosted.clone();
+                } else {
+                    slots.push((handle, hosted.clone()));
+                }
+                return;
+            }
+            let old = prev.address;
+            *prev = Shown { address: at, key, view: words };
+            if let Some(slots) = self.by_address.get_mut(&old) {
+                slots.retain(|(h, _)| *h != handle);
+                if slots.is_empty() {
+                    self.by_address.remove(&old);
+                }
+            }
+            self.by_address.entry(at).or_default().push((handle, hosted.clone()));
+            return;
+        }
+        self.by_handle.insert(handle, Shown { address: at, key, view: words });
         self.by_address.entry(at).or_default().push((handle, hosted.clone()));
     }
 
@@ -2685,44 +2732,64 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
     }
 }
 
-/// A drain sent `hosted`'s copies ahead of its submission's lists
-/// (`Host::mips_send`, after [`Hosted::set_sent`] and before it makes the
-/// slots showing `handle` again): if it waits behind the handle's entry
-/// ([`handle_shows`]), it is the entry from now on, and those that waited
-/// before it, exchanged earlier and never shown, are passed over. One
-/// that waits behind it stays, for the drain that sends it.
-pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
-    let made = with_registry(|r| {
-        let Some(waiting) = r.waiting.get_mut(&handle) else { return false };
-        let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { return false };
-        let mut ahead: Vec<Entry> = waiting.drain(..=at).collect();
-        if waiting.is_empty() {
-            r.waiting.remove(&handle);
+/// Batched version of [`handle_sent`] acquiring the registry lock once per
+/// `Host::mips_send` submission (`larpcity/larp#5698` / `freaky-larp 935b18d`,
+/// GPL-3.0-or-later).
+pub(crate) fn handles_sent(shows: &[(u64, Arc<Hosted>)]) {
+    if shows.is_empty() {
+        return;
+    }
+    let told_handles = with_registry(|r| {
+        let mut made = Vec::new();
+        let mut seen = crate::host::FastSet::default();
+        for (handle, hosted) in shows {
+            let Some(waiting) = r.waiting.get_mut(handle) else { continue };
+            let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { continue };
+            let mut ahead: Vec<Entry> = waiting.drain(..=at).collect();
+            if waiting.is_empty() {
+                r.waiting.remove(handle);
+            }
+            let Some(entry) = ahead.pop() else { continue };
+            add(HANDLE_PASSED, ahead.len() as u64);
+            for e in ahead {
+                e.hosted.leave();
+            }
+            let Some(shown) = r.entries.get_mut(handle) else {
+                entry.hosted.leave();
+                continue;
+            };
+            std::mem::replace(shown, entry).hosted.leave();
+            add(HANDLE_SENT, 1);
+            if seen.insert(*handle) {
+                made.push(*handle);
+            }
         }
-        let Some(entry) = ahead.pop() else { return false };
-        add(HANDLE_PASSED, ahead.len() as u64);
-        for e in ahead {
-            e.hosted.leave();
-        }
-        // (The handle's entry leaves only at its release, which takes
-        // those waiting with it.)
-        let Some(shown) = r.entries.get_mut(&handle) else {
-            entry.hosted.leave();
-            return false;
-        };
-        std::mem::replace(shown, entry).hosted.leave();
-        add(HANDLE_SENT, 1);
-        true
+        made
     });
-    if made {
+    for handle in told_handles {
         told(handle);
     }
 }
 
-/// The title slots whose host slot shows a texture of the entry at
-/// `address` (a mip handle's, `crate::mips`).
-pub(crate) fn slots_showing(address: u64) -> Vec<u64> {
-    with_registry(|r| r.by_address.get(&address).map(|v| v.iter().map(|(h, _)| *h).collect()).unwrap_or_default())
+/// Batched version of [`slots_showing`] acquiring the registry lock once per
+/// `Host::mips_send` submission, deduplicating repeated handles in `shows`.
+pub(crate) fn slots_showing_batch(shows: &[(u64, Arc<Hosted>)]) -> Vec<u64> {
+    if shows.is_empty() {
+        return Vec::new();
+    }
+    let mut seen_handles = crate::host::FastSet::default();
+    with_registry(|r| {
+        let mut out = Vec::new();
+        for &(handle, _) in shows {
+            if !seen_handles.insert(handle) {
+                continue;
+            }
+            if let Some(slots) = r.by_address.get(&handle) {
+                out.extend(slots.iter().map(|(h, _)| *h));
+            }
+        }
+        out
+    })
 }
 
 /// `len` bytes of the upload memory the registry's copies are cut from: the

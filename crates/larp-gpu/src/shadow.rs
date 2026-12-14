@@ -194,12 +194,28 @@ impl Default for DirtyState {
     }
 }
 
+/// Global count of live [`DirtyState`] instances currently holding at least one
+/// unconsumed CPU-written range. Maintained under each shadow's `dirty` mutex
+/// (and decremented on `Drop`) so [`has_card_dirty`] is a race-free O(1)
+/// Acquire load (`freaky-larp 0bd090f`, GPL-3.0-or-later).
+static CARD_DIRTY_SHADOWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether any card-backed shadow currently has unconsumed CPU writes waiting
+/// for [`card_dirty`].
+pub(crate) fn has_card_dirty() -> bool {
+    CARD_DIRTY_SHADOWS.load(Ordering::Acquire) > 0
+}
+
 impl DirtyState {
     fn mark(&self, from: usize, to: usize) {
         let mut dirty = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        let was_empty = dirty.is_empty();
         match dirty.last_mut() {
             Some(last) if from <= last.1 && to >= last.0 => *last = (last.0.min(from), last.1.max(to)),
             _ => dirty.push((from, to)),
+        }
+        if was_empty {
+            CARD_DIRTY_SHADOWS.fetch_add(1, Ordering::Release);
         }
         self.has_dirty.store(true, Ordering::Release);
     }
@@ -212,6 +228,9 @@ impl DirtyState {
         }
         let mut dirty = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
         let ranges = std::mem::take(&mut *dirty);
+        if !ranges.is_empty() {
+            CARD_DIRTY_SHADOWS.fetch_sub(1, Ordering::Release);
+        }
         self.has_dirty.store(false, Ordering::Release);
         let mut sent = self.sent.lock().unwrap_or_else(|e| e.into_inner());
         sent.retain(|s| s.2 > fetched);
@@ -230,6 +249,14 @@ impl DirtyState {
             .chain(sent.iter().filter(|s| s.2 > fetched_after).map(|s| (s.0, s.1)))
             .filter(|&(a, b)| a < at + n && b > at)
             .collect()
+    }
+}
+
+impl Drop for DirtyState {
+    fn drop(&mut self) {
+        if !self.dirty.get_mut().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            CARD_DIRTY_SHADOWS.fetch_sub(1, Ordering::Release);
+        }
     }
 }
 
@@ -4812,7 +4839,11 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 crate::host::retire(old);
             }
             if copy.card.is_some() {
-                CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&copy));
+                let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+                // Reclaim expired weak entries on registration so clean submissions
+                // skipping `card_dirty()` cannot accumulate dead entries indefinitely.
+                carded.retain(|w| w.strong_count() > 0);
+                carded.push(Arc::downgrade(&copy));
             }
             note_small(&copy);
             return Some(copy);
@@ -5199,8 +5230,13 @@ mod changed_runs_tests {
         }
     }
 
+    /// Serializes tests that inspect or mutate the process-global `CARD_DIRTY_SHADOWS`
+    /// counter so parallel test execution cannot observe cross-test deltas.
+    static DIRTY_COUNTER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn dirty_state_fast_path_pruning_and_concurrent_producers() {
+        let _guard = DIRTY_COUNTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use super::{Arc, AtomicBool, DirtyState, Ordering, joined};
         let state = DirtyState::default();
         assert!(!state.has_dirty.load(Ordering::Acquire));
@@ -5277,6 +5313,33 @@ mod changed_runs_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn dirty_state_tracks_global_card_dirty_count_across_mark_take_and_drop() {
+        let _guard = DIRTY_COUNTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use super::{CARD_DIRTY_SHADOWS, DirtyState, Ordering, has_card_dirty};
+        let base = CARD_DIRTY_SHADOWS.load(Ordering::Acquire);
+        let a = DirtyState::default();
+        let b = DirtyState::default();
+        assert_eq!(CARD_DIRTY_SHADOWS.load(Ordering::Acquire), base);
+        // Repeated marks on one shadow increment the global counter once.
+        a.mark(0, 64);
+        a.mark(64, 128);
+        assert!(has_card_dirty());
+        assert_eq!(CARD_DIRTY_SHADOWS.load(Ordering::Acquire), base + 1);
+        b.mark(16, 32);
+        assert_eq!(CARD_DIRTY_SHADOWS.load(Ordering::Acquire), base + 2);
+        // Taking drains `a` and decrements by 1; taking again when empty is a no-op.
+        assert_eq!(a.take_for_send(1, 0), vec![(0, 128)]);
+        assert_eq!(CARD_DIRTY_SHADOWS.load(Ordering::Acquire), base + 1);
+        assert!(a.take_for_send(2, 0).is_empty());
+        assert_eq!(CARD_DIRTY_SHADOWS.load(Ordering::Acquire), base + 1);
+        // Dropping a still-dirty shadow decrements cleanly; dropping a clean one does not.
+        drop(b);
+        assert_eq!(CARD_DIRTY_SHADOWS.load(Ordering::Acquire), base);
+        drop(a);
+        assert_eq!(CARD_DIRTY_SHADOWS.load(Ordering::Acquire), base);
     }
 }
 
