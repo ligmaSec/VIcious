@@ -1069,8 +1069,11 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Start("the title asks for durable licences once, when its content starts"),
         env: None,
     },
+    // ambientLightingQuality (title default: medium): traced in build 1.0.2.1
+    // (zeldapkmn/larp-RT f42667c); sizes its textures per level at frame reset.
+    untested("ambient_lighting_quality", "Ambient lighting quality", "Quality of the ambient lighting.", 0x494, Kind::I32, QUALITY, When::Reset),
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
-    untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
+    untested("directional_shadow_quality", "Sun shadow quality", "Size of the sun's shadow map (low 1536, medium 1280, high 2048, ultra 4096).", 0x4a0, Kind::I32, QUALITY, When::Reset),
     untested("global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY, When::Reset),
     untested("graphics_quality_preset", "Graphics quality preset", "The title's graphics preset number; no reader of it was found.", 0x4ac, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
     untested("lighting_quality", "Lighting quality", "Quality of the lighting.", 0x4b4, Kind::I32, QUALITY, When::Now),
@@ -1113,6 +1116,9 @@ pub const SETTINGS: &[Setting] = &[
     untested("max_tex_upgrades_per_frame", "Texture upgrades a frame", "Texture detail upgrades the streamer makes a frame at most.", 0x560, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("5", 5.0), c("10", 10.0), c("20", 20.0), c("40", 40.0)], When::Now),
     untested("texture_streaming_quality", "Texture streaming quality", "Quality of texture streaming.", 0x564, Kind::I32, QUALITY, When::Now),
     untested("lens_flares_screen_res_div_exponent", "Lens flare resolution shift", "Resolution of lens flares, as a power-of-two division of the screen.", 0x568, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)], When::Now),
+    // particleLightingQuality (title default: low): traced in build 1.0.2.1
+    // (zeldapkmn/larp-RT f42667c); selects a per-level parameter row at frame reset.
+    untested("particle_lighting_quality", "Particle lighting quality", "Quality of the lighting of particles.", 0x578, Kind::I32, QUALITY, When::Reset),
     untested("ped_max_texture_quality", "People texture limit", "Highest texture quality of people.", 0x57c, Kind::I32, QUALITY, When::Now),
     untested("ped_prop_max_texture_quality", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
     untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
@@ -1120,7 +1126,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Now),
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
     untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
-    untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces.", 0x59c, Kind::I32, QUALITY, When::Now),
+    untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Resolution of shadows of see-through surfaces (low 1/4, medium 1/2, high full, ultra 1/2).", 0x59c, Kind::I32, QUALITY, When::Now),
     untested("shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Tinted shadows of see-through surfaces.", 0x5a0, Kind::Bool, SWITCH, When::Now),
     untested("shadow_grass_shadows", "Grass shadows", "Quality of grass shadows.", 0x5a4, Kind::I32, QUALITY, When::Now),
     untested("shadow_long_shadows", "Long shadows", "Long shadows.", 0x5a8, Kind::Bool, SWITCH, When::Now),
@@ -1136,6 +1142,9 @@ pub const SETTINGS: &[Setting] = &[
     untested("vehicle_max_texture_quality", "Vehicle texture limit", "Highest texture quality of vehicles.", 0x5d8, Kind::I32, QUALITY, When::Now),
     untested("vehicle_hd_count", "High-detail vehicles", "Vehicles in high detail at once.", 0x5dc, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("6", 6.0), c("8", 8.0)], When::Now),
     untested("volumetrics_lighting_quality", "Volumetric lighting quality", "Quality of the lighting of volumetric effects.", 0x5e0, Kind::I32, QUALITY, When::Reset),
+    // volumetricsRaymarchQuality (title default: medium): traced in build 1.0.2.1
+    // (zeldapkmn/larp-RT f42667c); selects a distinct ray-march tier per level at frame reset.
+    untested("volumetrics_raymarch_quality", "Volumetric ray-march quality", "Quality of the ray marching of volumetric effects.", 0x5e4, Kind::I32, QUALITY, When::Reset),
     untested("volumetrics_raymarch_resolution_unclamped", "Volumetric full resolution", "Ray marching of volumetric effects at an unclamped resolution.", 0x5e8, Kind::Bool, SWITCH, When::Reset),
     untested("water_lighting_quality", "Water lighting quality", "Quality of the lighting of water.", 0x5ec, Kind::I32, QUALITY, When::Reset),
     untested("water_reflection_res_x", "Water reflection width", "Width of the water reflection.", 0x5f0, Kind::I32, &[c("256", 256.0), c("512", 512.0), c("1024", 1024.0), c("2048", 2048.0)], When::Now),
@@ -1349,5 +1358,52 @@ mod tests {
         let bvh = SETTINGS.iter().find(|s| s.key == "bvh_quality").expect("bvh_quality");
         assert_eq!(bvh.choices, BVH_QUALITY);
         assert_eq!(bvh.target, field(0x4f8, Kind::I32));
+    }
+
+    #[test]
+    fn traced_hidden_quality_fields_are_exposed_and_non_overlapping() {
+        for (key, at) in [
+            ("ambient_lighting_quality", 0x494),
+            ("particle_lighting_quality", 0x578),
+            ("volumetrics_raymarch_quality", 0x5e4),
+        ] {
+            let s = SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("missing {key}"));
+            assert_eq!(s.page, Page::Untested, "{key}");
+            assert_eq!(s.target, field(at, Kind::I32), "{key}");
+            assert_eq!(s.when, When::Reset, "{key}");
+            assert_eq!(
+                s.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(),
+                [("low", 0.0), ("medium", 1.0), ("high", 2.0), ("ultra", 3.0)],
+                "{key}",
+            );
+        }
+
+        // Verify unique keys and non-overlapping byte spans across all field targets.
+        let mut keys = std::collections::HashSet::new();
+        let mut spans: Vec<(usize, usize, &str)> = Vec::new();
+        for s in SETTINGS {
+            assert!(keys.insert(s.key), "duplicate setting key {}", s.key);
+            match s.target {
+                Target::Field { at, kind } => {
+                    let len = match kind {
+                        Kind::Bool => 1,
+                        Kind::U32 | Kind::I32 | Kind::F32 => 4,
+                    };
+                    spans.push((at, at + len, s.key));
+                }
+                Target::OutputSize { width_at, height_at } => {
+                    spans.push((width_at, width_at + 4, s.key));
+                    spans.push((height_at, height_at + 4, s.key));
+                }
+                _ => {}
+            }
+        }
+        spans.sort_by_key(|&(start, _, _)| start);
+        for pair in spans.windows(2) {
+            let (s0, e0, k0) = pair[0];
+            let (s1, _, k1) = pair[1];
+            assert!(e0 <= s1, "field overlap: {k0} [{s0:#x}..{e0:#x}) overlaps {k1} at {s1:#x}");
+        }
+        assert_eq!(SETTINGS.iter().filter(|s| s.page == Page::Untested).count(), 84);
     }
 }
