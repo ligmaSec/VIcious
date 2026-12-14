@@ -85,7 +85,16 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
     RWTexture2D<float4> u44 = ResourceDescriptorHeap[min(rr_table_word(table1, 160u), RR_NULL_VIEW_SLOT)];
 
     uint word_in = asuint(t366.Load(int3(int2(p), 0)).x);
-    float r = 48.0f * t385.SampleLevel(s0, uv, 0.0f).x;
+    // Match `larp-shader`'s compute `image_sample` -> `sampleGrad` translation
+    // (`dx = uv[first | 1] - uv[first]`, `dy = uv[first | 2] - uv[first]` for `first = lane & ~3`),
+    // keeping each UV product and subtraction `precise` against FMA/reassociation.
+    uint2 p0 = uint2(p.x & ~3u, p.y);
+    precise float2 uv0 = (float2(p0) + 0.5f) * inv_size;
+    precise float2 uv1 = (float2(p0.x + 1u, p0.y) + 0.5f) * inv_size;
+    precise float2 uv2 = (float2(p0.x + 2u, p0.y) + 0.5f) * inv_size;
+    precise float2 ddx = uv1 - uv0;
+    precise float2 ddy = uv2 - uv0;
+    float r = 48.0f * t385.SampleGrad(s0, uv, ddx, ddy).x;
 
     // t205@0/52 (52 * 32 = 1664): packed octahedral normal; b0@1/6 (6 * 32 = 192) + 0x80: X projection row.
     Texture2D<float4> t205 = ResourceDescriptorHeap[min(rr_table_word(table0, 1664u), RR_NULL_VIEW_SLOT)];

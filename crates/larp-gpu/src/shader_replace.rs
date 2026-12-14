@@ -245,6 +245,11 @@ enum RrBypassKind {
     /// Directional shadow separable X filter (`t205@0/52`, `t16@1/0`, `t385@1/1`,
     /// `t366@1/2`, `u44@1/5`, `b0@1/6`, static sampler `s0`; uses `GroupID.xy` directly).
     DirectionalSeparableX,
+    /// Directional shadow single-pass (`3e55d5ea47dbcfb1`) and separable Y
+    /// (`58eaf4a171102e0a`) filters (`t205@0/52`, `u31@0/60`, `t16@1/0`, `t385@1/1`,
+    /// `t366@1/2`, `t368@1/4`, `u44@1/5`, `b0@1/6`, static sampler `s0`; uses
+    /// `GroupID.xy` directly and performs the logical 64-lane `u31` bit-14 RMW).
+    DirectionalSinglePassY,
     /// Opaque specular reflection spatial filter, standard material (`t90@0/22`,
     /// `t65@0/86`, `b17@0/129`, `t409@1/0`, `t388@1/2`, `t394@1/3`, `t330@1/4`,
     /// `t242@1/5`, `t410@1/6`, `t387@1/8`, `u31@1/9`, `u32@1/10`, static sampler `s0`;
@@ -260,6 +265,7 @@ impl RrBypassKind {
             }
             "b1eb5db361c10621" | "c07823591d4c66c0" => Some(Self::LocalPoisson),
             "c256ba4a5ae07ebe" => Some(Self::DirectionalSeparableX),
+            "3e55d5ea47dbcfb1" | "58eaf4a171102e0a" => Some(Self::DirectionalSinglePassY),
             "63381c3250b287fa" => Some(Self::OpaqueSpecularStd),
             _ => None,
         }
@@ -267,7 +273,10 @@ impl RrBypassKind {
 
     fn min_user_data_dwords(self) -> u32 {
         match self {
-            Self::LocalStandardLds | Self::LocalPoisson | Self::DirectionalSeparableX => 8,
+            Self::LocalStandardLds
+            | Self::LocalPoisson
+            | Self::DirectionalSeparableX
+            | Self::DirectionalSinglePassY => 8,
             Self::OpaqueSpecularStd => 12,
         }
     }
@@ -275,7 +284,7 @@ impl RrBypassKind {
     fn group_base_dword(self) -> Option<u32> {
         match self {
             Self::LocalStandardLds | Self::LocalPoisson => Some(7),
-            Self::DirectionalSeparableX => None,
+            Self::DirectionalSeparableX | Self::DirectionalSinglePassY => None,
             Self::OpaqueSpecularStd => Some(10),
         }
     }
@@ -284,6 +293,7 @@ impl RrBypassKind {
         match self {
             Self::LocalStandardLds | Self::LocalPoisson => &[],
             Self::DirectionalSeparableX => &[52],
+            Self::DirectionalSinglePassY => &[52, 60],
             Self::OpaqueSpecularStd => &[86],
         }
     }
@@ -293,12 +303,13 @@ impl RrBypassKind {
             Self::LocalStandardLds => &[0, 1, 2, 3],
             Self::LocalPoisson => &[1, 2, 3, 4, 5, 6, 7, 8, 9],
             Self::DirectionalSeparableX => &[1, 2, 5],
+            Self::DirectionalSinglePassY => &[1, 2, 4, 5],
             Self::OpaqueSpecularStd => &[0, 2, 3, 4, 5, 6, 8, 9, 10],
         }
     }
 
     fn requires_static_sampler0(self) -> bool {
-        matches!(self, Self::DirectionalSeparableX | Self::OpaqueSpecularStd)
+        matches!(self, Self::DirectionalSeparableX | Self::DirectionalSinglePassY | Self::OpaqueSpecularStd)
     }
 }
 
@@ -2181,5 +2192,201 @@ pub(crate) mod tests {
         let mut spec_missing_t1 = spec_host.clone();
         spec_missing_t1.slot_views.retain(|&(_, e)| e != 10);
         assert!(rr_bypass_fits(spec_hash, &first, &with_s0, &spec_missing_t1, false, false).is_err());
+
+        // Tier-4 directional single-pass (`3e55d5ea47dbcfb1`) and separable Y (`58eaf4a171102e0a`):
+        // GroupID.xy directly (no USER_GROUP_BASE), static sampler s0, table 0 entries {52, 60},
+        // and table 1 entries {1, 2, 4, 5}.
+        let mut dir_sy_host = dir_x_host.clone();
+        dir_sy_host.slot_views = vec![(0, 52), (0, 60), (1, 1), (1, 2), (1, 4), (1, 5)];
+        for hash in ["3e55d5ea47dbcfb1", "58eaf4a171102e0a"] {
+            assert_eq!(rr_bypass_fits(hash, &first, &with_s0, &dir_sy_host, false, false), Ok(()));
+            assert!(rr_bypass_fits(hash, &first, &with_s0, &dir_sy_host, true, false).is_err());
+            assert!(rr_bypass_fits(hash, &first, &with_s0, &dir_sy_host, false, true).is_err());
+            let mut every = dir_sy_host.clone();
+            every.slot_views = vec![(0, EVERY_ENTRY), (1, EVERY_ENTRY)];
+            assert_eq!(rr_bypass_fits(hash, &first, &with_s0, &every, false, false), Ok(()));
+            // Rejects USER_GROUP_BASE, missing/ambiguous/comparison s0, and missing t0/60 or t1/4.
+            let mut with_base = dir_sy_host.clone();
+            with_base.user_data.push(UserData {
+                index: 7,
+                slot: 0,
+                root: RootType::Other(USER_GROUP_BASE),
+                dword: 0,
+            });
+            assert!(rr_bypass_fits(hash, &first, &with_s0, &with_base, false, false).is_err());
+            let mut no_sampler = dir_sy_host.clone();
+            no_sampler.static_samplers.clear();
+            assert!(rr_bypass_fits(hash, &first, &with_s0, &no_sampler, false, false).is_err());
+            let mut multi_sampler = dir_sy_host.clone();
+            multi_sampler.static_samplers.push(StaticSampler::from_words([0; 4]));
+            assert!(rr_bypass_fits(hash, &first, &with_s0, &multi_sampler, false, false).is_err());
+            let mut cmp_sampler = dir_sy_host.clone();
+            cmp_sampler.static_samplers[0].filter |= 0x80;
+            assert!(rr_bypass_fits(hash, &first, &with_s0, &cmp_sampler, false, false).is_err());
+            let mut missing_u31 = dir_sy_host.clone();
+            missing_u31.slot_views.retain(|&entry| entry != (0, 60));
+            assert!(rr_bypass_fits(hash, &first, &with_s0, &missing_u31, false, false).is_err());
+            let mut missing_t368 = dir_sy_host.clone();
+            missing_t368.slot_views.retain(|&entry| entry != (1, 4));
+            assert!(rr_bypass_fits(hash, &first, &with_s0, &missing_t368, false, false).is_err());
+        }
+
+        // Directional single-pass/Y linear-visibility injectivity: `v = ((b / 255.0)^2)` is
+        // strictly increasing across all 256 byte values in IEEE-754 f32 (both division and
+        // reciprocal forms), so raw byte comparison is bit-exact for `v_j != v_f`.
+        for b in 0u32..255 {
+            let v0 = (b as f32 / 255.0f32).powi(2);
+            let v1 = ((b + 1) as f32 / 255.0f32).powi(2);
+            assert!(v0 < v1, "non-strict visibility step at {b}: {v0} vs {v1}");
+            let r0 = (b as f32 * (1.0f32 / 255.0f32)).powi(2);
+            let r1 = ((b + 1) as f32 * (1.0f32 / 255.0f32)).powi(2);
+            assert!(r0 < r1, "non-strict reciprocal visibility step at {b}: {r0} vs {r1}");
+        }
+
+        // Every lane in an 8x8 group maps `p >> 4` identically to `gid >> 1`, and
+        // each 4-lane quad (`first = lane & !3`) maps `(first | k)` to `(p.x & !3) + k, p.y`,
+        // producing bit-identical rounded `dx`/`dy` gradients to lane-based `waveReadLaneAt`
+        // (including non-power-of-two widths where FMA/factoring would drift by 1-2 ULPs).
+        let inv_npot = [1.0f32 / 1920.0f32, 1.0f32 / 1080.0f32];
+        for gx in 0u32..16 {
+            for gy in 0u32..16 {
+                let mut lane_uvs = [[0.0f32; 2]; 64];
+                for lane in 0u32..64 {
+                    let px = (gx << 3) + (lane & 7);
+                    let py = (gy << 3) + (lane >> 3);
+                    lane_uvs[lane as usize] = [
+                        (px as f32 + 0.5f32) * inv_npot[0],
+                        (py as f32 + 0.5f32) * inv_npot[1],
+                    ];
+                }
+                for lane in 0u32..64 {
+                    let px = (gx << 3) + (lane & 7);
+                    let py = (gy << 3) + (lane >> 3);
+                    assert_eq!(px >> 4, gx >> 1);
+                    assert_eq!(py >> 4, gy >> 1);
+                    let first = (lane & !3) as usize;
+                    for k in 0u32..3 {
+                        let q = (lane & !3) | k;
+                        assert_eq!((gx << 3) + (q & 7), (px & !3) + k);
+                        assert_eq!((gy << 3) + (q >> 3), py);
+                    }
+                    let p0x = px & !3;
+                    let uv0 = [(p0x as f32 + 0.5f32) * inv_npot[0], (py as f32 + 0.5f32) * inv_npot[1]];
+                    let uv1 = [((p0x + 1) as f32 + 0.5f32) * inv_npot[0], (py as f32 + 0.5f32) * inv_npot[1]];
+                    let uv2 = [((p0x + 2) as f32 + 0.5f32) * inv_npot[0], (py as f32 + 0.5f32) * inv_npot[1]];
+                    assert_eq!((uv1[0] - uv0[0]).to_bits(), (lane_uvs[first | 1][0] - lane_uvs[first][0]).to_bits());
+                    assert_eq!((uv1[1] - uv0[1]).to_bits(), (lane_uvs[first | 1][1] - lane_uvs[first][1]).to_bits());
+                    assert_eq!((uv2[0] - uv0[0]).to_bits(), (lane_uvs[first | 2][0] - lane_uvs[first][0]).to_bits());
+                    assert_eq!((uv2[1] - uv0[1]).to_bits(), (lane_uvs[first | 2][1] - lane_uvs[first][1]).to_bits());
+                }
+            }
+        }
+        // Explicitly pin the p0.x = 4, width = 1920 separate-rounding bit pattern (`0x3a088888`)
+        // distinct from FMA (`0x3a08888a`) and factored (`0x3a088889`).
+        let uv0_4 = 4.5f32 * inv_npot[0];
+        let uv1_4 = 5.5f32 * inv_npot[0];
+        assert_eq!((uv1_4 - uv0_4).to_bits(), 0x3a08_8888);
+        assert_eq!(5.5f32.mul_add(inv_npot[0], -uv0_4).to_bits(), 0x3a08_888a);
+        assert_eq!(inv_npot[0].to_bits(), 0x3a08_8889);
+
+        // Directional single-pass & separable Y logical 64-lane reduction + NaN projected radii.
+        const SURV: u32 = 0x100;
+        const BIG: u32 = 0x200;
+        const KZERO: u32 = 0x400;
+        let reduce_single_pass = |lanes: &[u32; 64]| -> bool {
+            let mut any_k0 = false;
+            let (mut surv_found, mut surv_first_v, mut surv_disagree) = (false, 0u32, false);
+            let (mut big_found, mut big_first_v, mut big_disagree) = (false, 0u32, false);
+            for &entry in lanes {
+                if (entry & SURV) == 0 {
+                    continue;
+                }
+                let v = entry & 255;
+                if (entry & KZERO) != 0 {
+                    any_k0 = true;
+                }
+                if !surv_found {
+                    surv_found = true;
+                    surv_first_v = v;
+                } else if v != surv_first_v {
+                    surv_disagree = true;
+                }
+                if (entry & BIG) != 0 {
+                    if !big_found {
+                        big_found = true;
+                        big_first_v = v;
+                    } else if v != big_first_v {
+                        big_disagree = true;
+                    }
+                }
+            }
+            if any_k0 { surv_disagree } else { big_disagree }
+        };
+        let reduce_separable_y = |lanes: &[u32; 64]| -> bool {
+            let (mut found, mut first_v, mut first_big, mut disagree) = (false, 0u32, false, false);
+            for &entry in lanes {
+                if (entry & SURV) == 0 {
+                    continue;
+                }
+                let v = entry & 255;
+                if !found {
+                    found = true;
+                    first_v = v;
+                    first_big = (entry & BIG) != 0;
+                    if !first_big {
+                        break;
+                    }
+                } else if v != first_v {
+                    disagree = true;
+                    break;
+                }
+            }
+            found && first_big && disagree
+        };
+
+        // 1. Cross-wave disagreement (lane 0 in wave 0 vs lane 32 in wave 1).
+        let mut cross_wave = [0u32; 64];
+        cross_wave[0] = SURV | BIG | 10;
+        cross_wave[32] = SURV | BIG | 20;
+        assert!(reduce_single_pass(&cross_wave));
+        assert!(reduce_separable_y(&cross_wave));
+
+        // 2. Late `k == 0` at lane 63 promotes all surviving lanes into single-pass heavy path.
+        let mut late_k0 = [0u32; 64];
+        late_k0[2] = SURV | 10;
+        late_k0[35] = SURV | 20;
+        assert!(!reduce_single_pass(&late_k0));
+        late_k0[63] = SURV | KZERO | 10;
+        assert!(reduce_single_pass(&late_k0));
+
+        // 3. First survivor in second wave (`f = 35`): Y gates on `f`'s radius flag, not lane 60's.
+        let mut wave1_first_small = [0u32; 64];
+        wave1_first_small[35] = SURV | 10;
+        wave1_first_small[60] = SURV | BIG | 25;
+        assert!(!reduce_separable_y(&wave1_first_small));
+        assert!(!reduce_single_pass(&wave1_first_small));
+        let mut wave1_first_big = [0u32; 64];
+        wave1_first_big[35] = SURV | BIG | 10;
+        wave1_first_big[60] = SURV | 25;
+        assert!(reduce_separable_y(&wave1_first_big));
+        assert!(!reduce_single_pass(&wave1_first_big));
+
+        // 4. NaN projected radii (`z > 1` -> NaN from `sqrt(1 - z)`): ordered `sy < 0.5` is false
+        //    (retains 12-bit packed output), `f32::max` (IEEE-754 maxNum) keeps a finite > 3.0
+        //    axis and returns false when both axes are NaN.
+        let proj = |z: f32| -> f32 {
+            (1.0f32 - z).sqrt()
+                * (1.57072878f32 + z * (-0.212114394f32 + z * (0.0742610022f32 - 0.0187292993f32 * z)))
+                * 0.636619747f32
+        };
+        let r = 10.0f32;
+        let rx_ok = r * proj(0.0);
+        let ry_nan = r * proj(1.0001);
+        let sx_ok = rx_ok + 0.25f32 * (r - rx_ok);
+        let sy_nan = ry_nan + 0.25f32 * (r - ry_nan);
+        assert!(ry_nan.is_nan() && sy_nan.is_nan());
+        assert!(!(sy_nan < 0.5f32));
+        assert!(sx_ok.max(sy_nan) > 3.0f32);
+        assert!(!(ry_nan.max(sy_nan) > 3.0f32));
     }
 }
