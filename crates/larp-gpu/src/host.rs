@@ -64,6 +64,7 @@ thread_local! {
 }
 
 pub(crate) struct Host {
+    _sampler_pins: Vec<crate::pipeline::sampler_pin::Pin>,
     pub(crate) device: ID3D12Device,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
     queues: [ID3D12CommandQueue; 2],
@@ -3094,6 +3095,8 @@ fn create() -> windows::core::Result<Host> {
         });
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
+            // Complete the ordered pass before host() publishes the device to any worker.
+            _sampler_pins: crate::pipeline::sampler_pin::init(&device),
             heap_scatter: scatter::init(&device),
             device,
             queues: [queue, compute],

@@ -160,7 +160,7 @@ fn vkd3d_host() -> Option<&'static str> {
 /// (`super::created::save`), flushes the warm pipeline manifest if it
 /// changed (`super::manifest::flush`), and says so. Returns `true` when
 /// creations had nothing pending or saved durably.
-pub(crate) fn save_created() -> bool {
+fn save_created() -> bool {
     let saved = match super::created::save() {
         Some(Ok((new, listed))) => {
             if new > 0 {
@@ -184,6 +184,7 @@ pub(crate) fn save_created() -> bool {
         Some(Err(e)) => tracing::warn!(error = %e, "pipeline warm manifest: not saved"),
         None => {}
     }
+    super::sampler_pin::flush();
     saved
 }
 
@@ -659,6 +660,8 @@ enum Job {
     /// Persists creations after world render phases finish and publishes the
     /// world-reached marker only if the save succeeds.
     WorldReached,
+    /// Acknowledge only after all earlier jobs and final cache writes.
+    End { offline: bool, done: Sender<()> },
 }
 
 /// Queues a background save of creations and, on success, publishes the
@@ -889,6 +892,17 @@ fn writer() -> Option<&'static Mutex<Sender<Job>>> {
                                 super::created::mark_world_reached();
                             }
                         }
+                        Job::End { offline, done } => {
+                            if offline {
+                                super::sampler_pin::flush();
+                            } else {
+                                save_created();
+                            }
+                            super::cache_gc::touch_active_last_used();
+                            crate::shader_cache::touch_last_used();
+                            say("the end");
+                            let _ = done.send(());
+                        }
                     }
                 }
             });
@@ -957,7 +971,11 @@ pub(crate) fn save_soon() {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && !super::manifest::dirty() && WRITTEN.load(Relaxed) == written {
+    if !super::created::waiting()
+        && !super::manifest::dirty()
+        && !super::sampler_pin::dirty()
+        && WRITTEN.load(Relaxed) == written
+    {
         return;
     }
     LAST.store(now, Relaxed);
@@ -990,7 +1008,7 @@ pub(super) fn finish_offline() -> Result<(), String> {
     while COUNTS.queue.load(Relaxed) > 0 && start.elapsed() < Duration::from_secs(60) {
         std::thread::sleep(Duration::from_millis(10));
     }
-    end();
+    finish_writes(true);
     let pending = COUNTS.queue.load(Relaxed);
     let writes = COUNTS.write_failed.load(Relaxed);
     let absent = COUNTS.blob_failed.load(Relaxed);
@@ -1000,16 +1018,18 @@ pub(super) fn finish_offline() -> Result<(), String> {
     Ok(())
 }
 
-/// At the end (`end_title`): waits up to 2 s for the
-/// writer's queue to be written, then says the counts.
-pub(crate) fn end() {
-    let began = Instant::now();
-    while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
-        std::thread::sleep(Duration::from_millis(10));
+/// At the end of gameplay, also save creations and the warm manifest.
+pub(super) fn end() {
+    finish_writes(false);
+}
+
+/// Queue the final writes behind the blobs. Even if a previous save is
+/// stuck in disk I/O, the caller never waits for a disk lock or sync.
+fn finish_writes(offline: bool) {
+    let (done, finished) = channel();
+    if send(Job::End { offline, done }) {
+        let _ = finished.recv_timeout(Duration::from_secs(2));
     }
-    super::cache_gc::touch_active_last_used();
-    crate::shader_cache::touch_last_used();
-    say("the end");
 }
 
 /// The counts' line, said `at` a save of the list, the end, or the

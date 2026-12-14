@@ -1565,6 +1565,7 @@ mod created;
 pub(crate) mod host;
 mod make;
 mod manifest;
+pub(crate) mod sampler_pin;
 mod warm;
 pub use warm::warm_pipelines;
 
@@ -1620,12 +1621,10 @@ pub(crate) fn prepare_host() {
     blobs::prepare_host();
 }
 
-/// At the end of a run: the pipelines' blobs still queued are written
-/// (`blobs::end`), and the title's creations the lists on disk lack
-/// (`created::save`).
+/// Give the background writer up to two seconds to finish queued blobs
+/// and save the title's pipeline lists and cache metadata.
 pub fn save_pipeline_cache() {
     blobs::end();
-    blobs::save_created();
 }
 
 /// The diagnostics report's line of the pipeline blobs (`blobs::report`).

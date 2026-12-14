@@ -18076,7 +18076,7 @@ fn rcp_rounded_bits(a: u32, r: u32) -> u32 {
 
 /// Symbol and named-struct strings of a DXIL bitcode stream ([`dxil_records`]).
 #[cfg(test)]
-fn dxil_names(dxil: &[u8]) -> Vec<String> {
+pub(super) fn dxil_names(dxil: &[u8]) -> Vec<String> {
     let mut names = Vec::new();
     dxil_records(dxil, |blk, code, ops| {
         if blk == Some(14) && code == 1 && ops.len() > 1 {

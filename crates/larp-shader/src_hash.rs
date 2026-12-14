@@ -1,6 +1,6 @@
 //! The translator's sources as the shader cache keys on them: each file's
 //! code as tokens, without its comments, its doc comments and its items
-//! under `#[cfg(test)]`, which no translation reads. Used by the build
+//! under `#[cfg(test)]`, and the host-only sampler probe. Used by the build
 //! scripts of larp-shader (its sources, `LARP_SHADER_SOURCES`) and of
 //! larp-gpu (`shader_cache.rs`, `LARP_SHADER_CACHE_SOURCE`), and by the
 //! tests of larp-shader. A change to those parts alone keeps the
@@ -15,8 +15,15 @@ use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
 /// without comments (no token), doc comments (`#[doc]` attributes) and
 /// items, impl items and trait items under `#[cfg(test)]`. Whitespace and
 /// layout do not show. `Err` if the file does not parse.
-pub fn canonical(text: &str) -> Result<String, String> {
+pub fn canonical(path: &str, text: &str) -> Result<String, String> {
     let mut file = syn::parse_file(text).map_err(|e| e.to_string())?;
+    // The host's never-dispatched sampler probe is independent of every
+    // translation. Omit only its external module declaration here. The
+    // emitter it uses remains keyed, as does any call from a translation.
+    if path == "src/emit/mod.rs" {
+        file.items.retain(|item| !matches!(item, syn::Item::Mod(m)
+            if m.ident == "sampler_pin" && m.content.is_none() && m.attrs.is_empty()));
+    }
     strip_items(&mut file.items);
     let mut out = String::new();
     write_tokens(&mut out, quote::ToTokens::to_token_stream(&file));
@@ -31,7 +38,7 @@ pub fn digest(root: &Path, files: &[std::path::PathBuf]) -> std::io::Result<Stri
     for file in files {
         let text = std::fs::read_to_string(root.join(file))?;
         let name = file.to_string_lossy().replace('\\', "/");
-        let body = canonical(&text).unwrap_or_else(|_| format!("unparsed\n{text}"));
+        let body = canonical(&name, &text).unwrap_or_else(|_| format!("unparsed\n{text}"));
         for part in [name.as_bytes(), body.as_bytes()] {
             hash.update(&(part.len() as u64).to_le_bytes());
             hash.update(part);

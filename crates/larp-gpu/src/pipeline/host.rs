@@ -1144,6 +1144,7 @@ impl HostPipeline {
                 return Err(BuildOutcome::RootSignatureRefused);
             }
         };
+        super::sampler_pin::observe(&samplers);
         // Own the exact variants selected above through all driver calls,
         // including both rectangle attempts and cached-blob retries.
         let dxils = if let Some(mut link) = link {
@@ -1748,12 +1749,11 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
 }
 
-fn root_signature(
-    device: &ID3D12Device,
+pub(super) fn serialize_root_signature(
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
-) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+) -> windows::core::Result<Vec<u8>> {
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
@@ -1791,18 +1791,29 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        let key = (windows::core::Interface::as_raw(device) as usize, bytes.to_vec());
-        let roots = ROOTS.get_or_init(|| Roots(std::sync::Mutex::new(std::collections::HashMap::new())));
-        // Made under the map's lock, so each is made once: a few hundred
-        // in a run, against a lookup for every pipeline.
-        let mut map = roots.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(root) = map.get(&key) {
-            return Ok((root.clone(), key.1));
-        }
-        let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
-        map.insert(key.clone(), root.clone());
-        Ok((root, key.1))
+        Ok(bytes.to_vec())
     }
+}
+
+fn root_signature(
+    device: &ID3D12Device,
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    compute: bool,
+) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+    let bytes = serialize_root_signature(params, samplers, compute)?;
+    let key = (windows::core::Interface::as_raw(device) as usize, bytes);
+    let roots = ROOTS.get_or_init(|| Roots(std::sync::Mutex::new(std::collections::HashMap::new())));
+    // Made under the map's lock, so each is made once: a few hundred
+    // in a run, against a lookup for every pipeline.
+    let mut map = roots.0.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(root) = map.get(&key) {
+        return Ok((root.clone(), key.1));
+    }
+    // SAFETY: the serialized signature stays alive through creation.
+    let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &key.1)? };
+    map.insert(key.clone(), root.clone());
+    Ok((root, key.1))
 }
 
 /// The host root signatures made, by device and serialized bytes: the

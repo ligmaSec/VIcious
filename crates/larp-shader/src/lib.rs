@@ -81,7 +81,20 @@ mod src_hash;
 
 #[cfg(test)]
 mod src_hash_tests {
-    use super::src_hash::{canonical, digest};
+    use super::src_hash::{self, digest};
+
+    fn canonical(text: &str) -> Result<String, String> {
+        src_hash::canonical("", text)
+    }
+
+    #[test]
+    fn only_the_host_probe_declaration_is_omitted_from_the_emitter() {
+        let emitter = |text| src_hash::canonical("src/emit/mod.rs", text).unwrap();
+        assert_eq!(emitter("pub mod sampler_pin;"), emitter(""));
+        assert_ne!(canonical("pub mod sampler_pin;").unwrap(), emitter(""));
+        assert_ne!(emitter("pub mod sampler_pin {}"), emitter(""));
+        assert_ne!(emitter("mod shader;"), emitter(""));
+    }
 
     /// The files build.rs keys on, in its order: sorted in each folder,
     /// folders where they sort, without the rules' data files.
@@ -103,6 +116,7 @@ mod src_hash_tests {
                         | "src/emit/constant_tests.rs"
                         | "src/emit/bitcode/sim.rs"
                         | "src/emit/latch_tests.rs"
+                        | "src/emit/sampler_pin.rs"
                 )
             {
                 out.push(rel);

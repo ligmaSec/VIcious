@@ -119,6 +119,7 @@ mod made;
 mod own_bits;
 mod rect;
 mod sampler;
+pub mod sampler_pin;
 mod shader;
 mod threading;
 pub mod validator;

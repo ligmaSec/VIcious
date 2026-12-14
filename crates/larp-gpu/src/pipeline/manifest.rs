@@ -56,7 +56,8 @@ const RECORD: usize = 32;
 /// `larp_shader::SWITCHES`, `LARP_SHADER_REPLACE`, `LARP_PIX`, `LARP_WARP`,
 /// `LARP_D3D12_*`, `LARP_SKIP_PIPELINES`, and `VKD3D_*`) is hashed into the
 /// manifest identity.
-const RUNTIME_ONLY: [&str; 27] = [
+const RUNTIME_ONLY: [&str; 28] = [
+    "LARP_SAMPLER_PIN",
     "LARP_WARM_MANIFEST",
     "LARP_CACHE_GC",
     "LARP_KEEP_DRAWN",
@@ -683,6 +684,7 @@ mod tests {
     #[test]
     fn the_environment_leaves_out_runtime_knobs() {
         let vars = [
+            "LARP_SAMPLER_PIN",
             "LARP_WARM_MANIFEST",
             "LARP_CACHE_GC",
             "LARP_KEEP_DRAWN",

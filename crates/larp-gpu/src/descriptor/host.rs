@@ -677,6 +677,23 @@ pub(crate) fn take_sampler_list_overflow() -> bool {
     SAMPLER_LIST_OVERFLOW.replace(false)
 }
 
+/// The state shared by sampler lists and pinned static samplers. Register,
+/// space and visibility describe the binding only.
+pub(crate) fn sampler_key(s: &D3D12_STATIC_SAMPLER_DESC) -> [u32; 10] {
+    [
+        s.Filter.0 as u32,
+        s.AddressU.0 as u32,
+        s.AddressV.0 as u32,
+        s.AddressW.0 as u32,
+        s.MipLODBias.to_bits(),
+        s.MaxAnisotropy,
+        s.ComparisonFunc.0 as u32,
+        s.BorderColor.0 as u32,
+        s.MinLOD.to_bits(),
+        s.MaxLOD.to_bits(),
+    ]
+}
+
 /// The first slot of the list `samplers` in every host sampler heap,
 /// registered at its first sight (and written into a heap when a bind reads
 /// it there, [`HostHeap::sampler_list_gpu`]); `None` when the lists' slots
@@ -690,23 +707,7 @@ pub(crate) fn sampler_list(samplers: &[D3D12_STATIC_SAMPLER_DESC]) -> Option<u32
     }) {
         return None;
     }
-    let key: Vec<u32> = samplers
-        .iter()
-        .flat_map(|s| {
-            [
-                s.Filter.0 as u32,
-                s.AddressU.0 as u32,
-                s.AddressV.0 as u32,
-                s.AddressW.0 as u32,
-                s.MipLODBias.to_bits(),
-                s.MaxAnisotropy,
-                s.ComparisonFunc.0 as u32,
-                s.BorderColor.0 as u32,
-                s.MinLOD.to_bits(),
-                s.MaxLOD.to_bits(),
-            ]
-        })
-        .collect();
+    let key: Vec<u32> = samplers.iter().flat_map(sampler_key).collect();
     let mut lists = SAMPLER_LISTS.lock().unwrap_or_else(|e| e.into_inner());
     let (slots, starts) = &mut *lists;
     if let Some(&at) = starts.get(&key) {
