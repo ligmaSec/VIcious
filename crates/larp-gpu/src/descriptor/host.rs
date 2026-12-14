@@ -86,7 +86,7 @@ pub(crate) struct HostHeap {
     /// with the slot's descriptor ([`HostHeap::set_shift`]): as the
     /// stride table, `SLOT_STRIDES_COUNT` dwords, its GPU address and its
     /// mapping ([`Shifts`]). Every slot of the heap lies below that count.
-    shifts: Option<(ID3D12Resource, u64, std::sync::Arc<Shifts>)>,
+    shifts: Option<(u64, std::sync::Arc<Shifts>)>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -454,12 +454,6 @@ impl HostHeap {
         tracing::debug!(count, sampler, "host descriptor heap: made");
         // SAFETY: a live shader-visible heap.
         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
-        GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
-            gpu,
-            u64::from(size) * u64::from(step),
-            u64::from(step),
-            sampler,
-        ));
         let table = |what: &'static str| {
             (!sampler)
                 .then(|| {
@@ -482,8 +476,21 @@ impl HostHeap {
                 .flatten()
         };
         let strides = table("element strides by view heap slot");
-        let shifts = table("raw view shifts by view heap slot")
-            .map(|(buffer, gpu, data)| (buffer, gpu, std::sync::Arc::new(Shifts::new(data as *mut u32))));
+        let shifts = if sampler {
+            None
+        } else {
+            let Some((buffer, gpu, data)) = table("raw view shifts by view heap slot") else {
+                tracing::warn!(count, size, "host view heap: could not allocate the shifts table");
+                return None;
+            };
+            Some((gpu, std::sync::Arc::new(Shifts::new(buffer, data as *mut u32))))
+        };
+        GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
+            gpu,
+            u64::from(size) * u64::from(step),
+            u64::from(step),
+            sampler,
+        ));
         // A view heap: [0, count) the title's, `title_null` null, the single
         // slots, the staged views, null to the end.
         let (dynamic, dynamic_base) = if sampler {
@@ -548,7 +555,7 @@ impl HostHeap {
             // uninitialized descriptor bytes on split-buffer backends.
             null_all_kinds(h.cpu(h.title_null()));
             null_all_kinds(h.cpu(size - 1));
-            let shifts = h.shifts.as_ref().map(|s| s.2.clone());
+            let shifts = h.shifts.as_ref().map(|s| s.1.clone());
             super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts);
             #[cfg(feature = "diagnostics")]
             crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
@@ -1255,12 +1262,12 @@ impl HostHeap {
     /// The GPU address of the table of raw view shifts by host slot (view
     /// heaps; see the field).
     pub(crate) fn shifts_gpu(&self) -> Option<u64> {
-        self.shifts.as_ref().map(|s| s.1)
+        self.shifts.as_ref().map(|s| s.0)
     }
 
     /// The table of raw view shifts by host slot (see the field).
     pub(crate) fn shifts_buffer(&self) -> Option<&ID3D12Resource> {
-        self.shifts.as_ref().map(|s| &s.0)
+        self.shifts.as_ref()?.1.resource.as_ref()
     }
 
     /// Host slot `index` now holds a view that begins `shift` bytes before
@@ -1273,7 +1280,7 @@ impl HostHeap {
         if let Some(gpu) = index.checked_sub(self.dynamic_base).and_then(|k| self.raw_gpu.get(k as usize)) {
             gpu.store(0, std::sync::atomic::Ordering::Relaxed);
         }
-        write_shift(self.shifts.as_ref().map(|s| &*s.2), index, shift);
+        write_shift(self.shifts.as_ref().map(|s| &*s.1), index, shift);
     }
 
     /// The table's buffer, for a list to hold.
@@ -1831,7 +1838,7 @@ impl HostHeap {
             },
         };
         self.prepare_slot(index, KIND_RAW_BUF_SRV);
-        crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
+        let _ = crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
         self.set_slot_kind(index, KIND_RAW_BUF_SRV);
         self.set_shift(index, 0);
         self.keep_shown(index, buffer);
@@ -2758,13 +2765,16 @@ fn raw_window(offset: u64, first: u64, count: u32, element: u32) -> Option<(u64,
 /// dword is stored only when its slot's shift changes, and the table is
 /// never read back.
 pub(crate) struct Shifts {
+    /// Staging can outlive the heap. Keep the mapping alive with every
+    /// shared reference to this table. The CPU test uses its own array.
+    resource: Option<ID3D12Resource>,
     card: *mut u32,
     /// The shift each dword holds (0, 4, 8 or 12: `raw_window`; or
     /// `larp_shader::emit::SHIFT_STRUCTURE`).
     held: Box<[std::sync::atomic::AtomicU8]>,
 }
-// SAFETY: the mapping stands for the run; a slot's dword has one writer at a
-// time ([`write_shift`]).
+// SAFETY: the resource keeps the mapping alive while shared. A slot's
+// dword has one writer at a time ([`write_shift`]).
 unsafe impl Send for Shifts {}
 // SAFETY: as above.
 unsafe impl Sync for Shifts {}
@@ -2776,9 +2786,9 @@ static SHIFTS_SET: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomi
 
 impl Shifts {
     /// Over the table mapped at `card`: `SLOT_STRIDES_COUNT` dwords of zero.
-    fn new(card: *mut u32) -> Self {
+    fn new(resource: ID3D12Resource, card: *mut u32) -> Self {
         let held = (0..larp_shader::emit::SLOT_STRIDES_COUNT).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
-        Self { card, held }
+        Self { resource: Some(resource), card, held }
     }
 }
 
@@ -3198,7 +3208,12 @@ fn buffer_srv_on(
         () if stride > 0 => u64::from(stride),
         () => crate::resource::element(desc.Format.0 as u32).map_or(0, |e| e.0),
     };
-    crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at);
+    if !crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at) {
+        REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        left_null(w::REFUSED, false, address, len, element, first);
+        null_buffer(w::REFUSED);
+        return None;
+    }
     #[cfg(feature = "diagnostics")]
     made_how(
         false,
@@ -4524,9 +4539,13 @@ mod tests {
     /// slot as another view takes it away.
     #[test]
     fn a_structure_slot_and_only_it_holds_the_structure_mark() {
-        use larp_shader::emit::{SHIFT_STRUCTURE, SLOT_STRIDES_COUNT};
-        let mut card = vec![0u32; SLOT_STRIDES_COUNT as usize];
-        let shifts = Shifts::new(card.as_mut_ptr());
+        use larp_shader::emit::SHIFT_STRUCTURE;
+        let mut card = [0u32; 9];
+        let shifts = Shifts {
+            resource: None,
+            card: card.as_mut_ptr(),
+            held: (0..card.len()).map(|_| std::sync::atomic::AtomicU8::new(0)).collect(),
+        };
         for (offset, first) in [(0, 0), (4, 0), (8, 0), (12, 0), (0, 3), (36, 1)] {
             let (_, _, shift) = raw_window(offset, first, 4, 4).unwrap();
             assert_ne!(shift, SHIFT_STRUCTURE, "a raw view beginning at {offset} + {first} dwords");

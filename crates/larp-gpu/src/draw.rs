@@ -470,7 +470,7 @@ fn heaps_early_preserves_lazy_init_order_for_two_heaps() {
     assert_eq!(state.host_heaps, None);
 
     // Draw-time bind materializes B only, leaving A uninitialized.
-    state.bind_heaps(&list);
+    assert!(state.bind_heaps(&list));
     assert!(heap_a.host_if_ready().is_none());
     assert!(heap_b.host_if_ready().is_some());
     assert_eq!(state.host_heaps, Some(state.heaps));
@@ -490,14 +490,17 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
         state.set_heaps(&[std::ptr::from_ref(heap.as_ref()).cast()]);
         let host = heap.host().unwrap();
         assert_eq!(state.heap_buffers(&list), host.strides_gpu());
+        assert_eq!(state.view_shifts(&list), host.shifts_gpu());
     }
     for heap in &heaps {
         assert!(list.kept_for_test(heap.host().unwrap().strides_buffer().unwrap()));
+        assert!(list.kept_for_test(heap.host().unwrap().shifts_buffer().unwrap()));
     }
     list.close();
     list.release();
     for heap in &heaps {
         assert!(!list.kept_for_test(heap.host().unwrap().strides_buffer().unwrap()));
+        assert!(!list.kept_for_test(heap.host().unwrap().shifts_buffer().unwrap()));
     }
 }
 
@@ -3073,28 +3076,33 @@ impl State {
     /// `lists_heap()` semantics. Root signatures are cleared whenever
     /// `SetDescriptorHeaps` runs because root signatures with directly indexed
     /// heaps must follow it.
-    pub(crate) fn bind_heaps(&mut self, list: &HostList) {
+    /// Returns false if a requested view heap could not be created.
+    pub(crate) fn bind_heaps(&mut self, list: &HostList) -> bool {
         // Without the static sampler lists (no_descriptor_heap) the heaps are
         // set as before them: the title's only, and none after a reset until it
         // binds some. Nothing reads our lists heap there, and binding it was
         // followed by an RDNA 3 page fault (SQC data, 0x30000) 20-30 min in.
         let wanted = crate::descriptor::host::sampler_lists_wanted();
         if !should_bind_heaps(self.host_heaps, self.heaps, wanted) {
-            return;
+            return true;
         }
-        self.bind_heaps_inner(list, wanted, true);
+        self.bind_heaps_inner(list, wanted, true)
     }
 
-    fn bind_heaps_inner(&mut self, list: &HostList, wanted: bool, allow_init: bool) {
-        let mut hosts: Vec<&crate::descriptor::host::HostHeap> = self
-            .heaps
-            .iter()
-            .filter(|&&h| h != 0)
-            .filter_map(|&h| {
-                let heap = crate::descriptor::heap(h as This);
-                if allow_init { heap.host() } else { heap.host_if_ready() }
-            })
-            .collect();
+    fn bind_heaps_inner(&mut self, list: &HostList, wanted: bool, allow_init: bool) -> bool {
+        let mut hosts = Vec::with_capacity(2);
+        for &h in self.heaps.iter().filter(|&&h| h != 0) {
+            let heap = crate::descriptor::heap(h as This);
+            let host = if allow_init { heap.host() } else { heap.host_if_ready() };
+            if let Some(host) = host {
+                hosts.push(host);
+            } else if !heap.samplers() {
+                // Never cache a partial bind. Directly indexed views also
+                // need this heap when the shader reads neither table.
+                once!("view heap: host heap could not be created");
+                return false;
+            }
+        }
         // Static samplers are read from the bound sampler heap's lists
         // (`Stage::sampler_table`): ours where the title binds none.
         if wanted
@@ -3111,6 +3119,7 @@ impl State {
         unsafe { list.list.SetDescriptorHeaps(&heaps) };
         self.host_heaps = Some(self.heaps);
         self.host_roots = [0; 2];
+        true
     }
 
     /// Early-bind variant called from `SetDescriptorHeaps` and
@@ -3846,7 +3855,9 @@ impl State {
         self.watch_picks(p, compute);
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
-        self.bind_heaps(list);
+        if !self.bind_heaps(list) {
+            return false;
+        }
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
             // SAFETY: an open list and a live root signature.
@@ -4023,7 +4034,10 @@ impl State {
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
                             Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
-                            None => once!("view heap: a shader picks buffers from one that is not set"),
+                            None => {
+                                once!("view heap: a shader picks buffers from one that is not set");
+                                return false;
+                            }
                         }
                         continue;
                     }
@@ -4034,7 +4048,10 @@ impl State {
                         match self.view_shifts(list) {
                             // SAFETY: an open list; the list holds the table.
                             Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
-                            None => once!("view heap: a shader reads buffers through one that is not set"),
+                            None => {
+                                once!("view heap: a shader reads buffers through one that is not set");
+                                return false;
+                            }
                         }
                         continue;
                     }

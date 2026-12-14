@@ -5,10 +5,10 @@
 // Preserves exact tile-list addressing at both half-resolution (`s = 1`, 1 pass)
 // and full-resolution (`global_illumination_quality = ultra`, `s = 2`, 4 passes
 // per tile matching `by_hash/code.rs`), the 4 independent `t242@1/5` GatherGreen
-// masked writes to `u31@1/9`, exposure-scaled center luminance compression,
+// masked writes to `u31@1/9`, exposure-scaled luminance compression,
 // jittered roughness sample-count distance clamping, and unconditional `u32@1/10`
-// signed-distance + 8-neighbor first-valid metadata repair while removing the
-// off-center spatial radiance loop.
+// signed-distance + 8-neighbor first-valid metadata repair. Only untraced
+// centers use neighboring radiance.
 //
 // Center-weight assumption: for finite isotropic inputs, the native geometric
 // factors satisfy `Gv >= 1` and `Gl >= 1`, so `w = Gv / (Gv + Gl - 1) > 0`
@@ -63,6 +63,14 @@ uint rr_raw_load(RrRawSrv srv, uint byte_off)
 float rr_luma(float3 c)
 {
     return 0.2125f * c.r + 0.7154f * c.g + 0.0721f * c.b;
+}
+
+float3 rr_expose(float3 L, float E0, float E1, float K)
+{
+    float3 C = E0 * L;
+    float3 T = C / (1.0f + K * rr_luma(C));
+    float3 R = (E1 * T) / (1.0f - K * rr_luma(T));
+    return all(R == 0.0f) ? float3(1e-5f, 1e-5f, 1e-5f) : R;
 }
 
 float3 rr_unpack_signed_vec(uint z)
@@ -162,14 +170,30 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
             float3 R = float3(0.0f, 0.0f, 0.0f);
             if (valid)
             {
-                float3 L = t387.Load(int3(int2(p), 0)).rgb;
-                float3 C = E0 * L;
-                float3 T = C / (1.0f + K * rr_luma(C));
-                R = (E1 * T) / (1.0f - K * rr_luma(T));
-                if (R.r == 0.0f && R.g == 0.0f && R.b == 0.0f)
+                R = rr_expose(t387.Load(int3(int2(p), 0)).rgb, E0, E1, K);
+            }
+            else
+            {
+                // Fill checkerboard holes in linear radiance before exposure.
+                float3 L_sum = float3(0.0f, 0.0f, 0.0f);
+                uint valid_count = 0u;
+                for (uint k = 0u; k < 8u; ++k)
                 {
-                    R = float3(1e-5f, 1e-5f, 1e-5f);
+                    int2 n = int2(p) + RR_REPAIR_OFFSETS[k];
+                    if (any(n < 0) || any(n >= int2(W, H)))
+                        continue;
+                    if ((asuint(t330.Load(int3(n, 0)).x) & 0x20000000u) == 0u)
+                    {
+                        float3 nL = t387.Load(int3(n, 0)).rgb;
+                        if (all(isfinite(nL)))
+                        {
+                            L_sum += nL;
+                            ++valid_count;
+                        }
+                    }
                 }
+                if (valid_count != 0u)
+                    R = rr_expose(L_sum / float(valid_count), E0, E1, K);
             }
 
             if (store_shift == 0u)

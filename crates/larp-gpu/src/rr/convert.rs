@@ -84,6 +84,26 @@ RWTexture2D<float4> normals_out : register(u2);
 RWTexture2D<float> hit_out : register(u3);
 RWTexture2D<unorm float> reactive_out : register(u4);
 
+static const int2 hit_offsets[8] = {
+    int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1),
+    int2(-1, -1), int2(1, -1), int2(-1, 1), int2(1, 1)
+};
+
+float mean_hit(int2 hc, int2 hmax, int first) {
+    float sum = 0.0;
+    uint count = 0;
+    [unroll]
+    for (int i = 0; i < 4; ++i) {
+        int2 n = clamp(hc + hit_offsets[first + i], int2(0, 0), hmax);
+        float nh = hit_in[n].x;
+        if (isfinite(nh) && nh > 0.0) {
+            sum += min(nh, 65504.0);
+            ++count;
+        }
+    }
+    return count > 0 ? sum / float(count) : 0.0;
+}
+
 float3 oct24(float3 gba) {
     uint3 b = (uint3)round(saturate(gba) * 255.0);
     uint p = b.x | (b.y << 8) | (b.z << 16);
@@ -126,10 +146,20 @@ void main(uint3 id : SV_DispatchThreadID) {
     if ((flags & 1u) != 0u) {
         uint2 hit_size;
         hit_in.GetDimensions(hit_size.x, hit_size.y);
-        float h = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)].x;
-        // Title writes -1.0 for invalid/untraced rays, 0<h<10000 for valid hits, and 10000 for far misses.
-        // Sanitize negative/non-finite values to 0.0 and clamp finite positive distances to R16F max.
-        hit_out[id.xy] = (isfinite(h) && h > 0.0) ? min(h, 65504.0) : 0.0;
+        int2 hc = int2(min(id.xy * hit_size / uint2(width, height), hit_size - 1));
+        int2 hmax = int2(hit_size) - 1;
+        float h = hit_in[hc].x;
+        if (isfinite(h) && h > 0.0) {
+            h = min(h, 65504.0);
+        } else {
+            // A checkerboard hole (-1) is not a contact hit. Prefer cardinal
+            // rays, then diagonals. Far misses (10000) are valid distances.
+            h = mean_hit(hc, hmax, 0);
+            if (h == 0.0) {
+                h = mean_hit(hc, hmax, 4);
+            }
+        }
+        hit_out[id.xy] = h;
     }
     if ((flags & 2u) != 0u) {
         float3 c = color_in[id.xy].rgb;
@@ -671,11 +701,22 @@ mod tests {
             assert_eq!(SOURCE.matches(write).count(), 1, "`{write}` once in the shader");
             assert!(block_after(flag).contains(write), "`{write}` sits under `{flag}`");
         }
-        assert!(block_after("if ((flags & 1u) != 0u) {").contains("isfinite(h) && h > 0.0"));
         assert_eq!(hit_srv_format(DXGI_FORMAT_R16G16_FLOAT), DXGI_FORMAT_R16G16_FLOAT);
         assert_eq!(hit_srv_format(DXGI_FORMAT_R16G16_TYPELESS), DXGI_FORMAT_R16G16_FLOAT);
         assert_eq!(hit_srv_format(DXGI_FORMAT_R32_TYPELESS), DXGI_FORMAT_R32_FLOAT);
         assert_eq!(hit_srv_format(DXGI_FORMAT_R16_TYPELESS), DXGI_FORMAT_R16_FLOAT);
+    }
+
+    #[test]
+    fn hit_distance_repairs_untraced_rays_before_falling_back_to_zero() {
+        let hit = block_after("if ((flags & 1u) != 0u) {");
+        assert!(hit.contains("isfinite(h) && h > 0.0"));
+        assert!(hit.contains("h = mean_hit(hc, hmax, 0);"));
+        assert!(block_after("if (h == 0.0) {").contains("h = mean_hit(hc, hmax, 4);"));
+        let mean = block_after("float mean_hit(int2 hc, int2 hmax, int first) {");
+        assert!(mean.contains("isfinite(nh) && nh > 0.0"));
+        assert!(mean.contains("sum += min(nh, 65504.0)"));
+        assert!(mean.contains("count > 0 ? sum / float(count) : 0.0"));
     }
 
     #[test]
