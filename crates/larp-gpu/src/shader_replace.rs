@@ -839,10 +839,11 @@ fn incompatible_reason(
     }
     let needs = match (hash, stage) {
         ("b1317a69b11072be", "compute") => Needs::Heap,
+        ("488b12f581b37bfc" | "fd46520032208bed", "compute") => Needs::Heap,
         ("f8425d3c03df62a0", "compute") => Needs::Native16,
         ("2d0cace65bc05bb2", "pixel") => Needs::Heap,
         ("456f02b52910aabc", "pixel") => Needs::Heap,
-        ("eae3498e6553afa8", "compute") => Needs::Wave32,
+        ("eae3498e6553afa8" | "2809db6c31de483d", "compute") => Needs::Wave32,
         ("2dc364df5d3278b8" | "940c2635dc1312f4" | "34fb51b8a0312e82", "compute") => Needs::Wave32,
         ("0908c3a85098c08c" | "a25ed0e3d4d521ba", "compute") => Needs::Wave32,
         _ => return None,
@@ -1353,5 +1354,21 @@ pub(crate) mod tests {
         assert_eq!(incompatible_reason(hash, "pixel", false, false, false), None);
         assert_eq!(incompatible_reason("002e93a6cc2aa355", "compute", false, false, false), None);
         assert!(!portable_heap_active(0, 0, 1));
+    }
+
+    #[test]
+    fn hot_compute_replacements_gate_on_portable_heap_and_wave32() {
+        // Depth dilation and auto-exposure histogram are wave-size-independent.
+        for hash in ["488b12f581b37bfc", "fd46520032208bed"] {
+            assert_eq!(incompatible_reason(hash, "compute", true, false, false), None);
+            assert!(incompatible_reason(hash, "compute", false, true, false).is_some());
+            assert_eq!(incompatible_reason(hash, "pixel", false, false, false), None);
+        }
+        // Ray-bin offsets uses [WaveSize(32)] wave intrinsics.
+        let wave32 = "2809db6c31de483d";
+        assert_eq!(incompatible_reason(wave32, "compute", true, true, false), None);
+        assert!(incompatible_reason(wave32, "compute", true, false, false).is_some());
+        assert!(incompatible_reason(wave32, "compute", false, true, false).is_some());
+        assert_eq!(incompatible_reason(wave32, "pixel", false, false, false), None);
     }
 }
