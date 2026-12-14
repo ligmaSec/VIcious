@@ -58,8 +58,6 @@ pub(crate) struct Lowered {
     pub dxil: Vec<u8>,
     #[cfg(all(test, windows))]
     pub(super) typed_buffer_accesses: Vec<(String, [i64; 2], Option<i64>)>,
-    #[cfg(test)]
-    pub(super) shift_audit: super::bitcode::ShiftAudit,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -389,7 +387,7 @@ struct Lower<'a> {
     scalar: HashMap<Site, Address>,
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
-    handles: HashMap<(usize, Site, u8, bool, (u32, u32)), (V, V)>,
+    handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
@@ -2852,16 +2850,7 @@ fn resolve_heap_first_lane(env: Option<&str>, is_amd: bool) -> bool {
     }
 }
 
-#[cfg(test)]
-std::thread_local! {
-    static TEST_HEAP_FIRST_LANE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
 pub fn heap_first_lane() -> bool {
-    #[cfg(test)]
-    if let Some(forced) = TEST_HEAP_FIRST_LANE.with(std::cell::Cell::get) {
-        return forced;
-    }
     resolve_heap_first_lane(
         std::env::var("LARP_HEAP_FIRST_LANE").ok().as_deref(),
         HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed),
@@ -6034,13 +6023,9 @@ impl<'a> Lower<'a> {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()
         };
-        #[cfg(test)]
-        let shift_audit = super::bitcode::take_post_opt_shift_audit();
         Ok(Lowered {
             #[cfg(all(test, windows))]
             typed_buffer_accesses,
-            #[cfg(test)]
-            shift_audit,
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -11280,7 +11265,7 @@ impl<'a> Lower<'a> {
         }
         // Measured: the entry is a view of the host's with a size.
         self.note_slot(&src);
-        let (h, measured_slot) = self.handle_with_slot(site, &src, false, props)?;
+        let h = self.handle(site, &src, false, props)?;
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
@@ -11333,17 +11318,11 @@ impl<'a> Lower<'a> {
             None => {
                 // A raw view counts bytes; the descriptor's record count is in elements.
                 let mut n = field(self, 0);
-                // Not the bytes a host raw view begins early by (`view_shift`),
-                // nor the extra tail elements a host typed view reaches past
-                // its declared count (`typed_tail_shift` using the exact
-                // effective heap slot passed to `createHandleFromHeap`; a null
-                // view counts none).
-                let adjust = match props.0 & 0xFF {
-                    11 => self.view_shift(&src)?,
-                    10 => measured_slot.map(|slot| self.typed_tail_shift(&src, slot)),
-                    _ => None,
-                };
-                if let Some(shift) = adjust {
+                // Not the bytes the host's raw view begins early by
+                // (`view_shift`; a null view counts none).
+                if props.0 & 0xFF == 11
+                    && let Some(shift) = self.view_shift(&src)?
+                {
                     let i32t = self.s.t.i32;
                     let most = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[n, shift]);
                     n = self.s.m.bin(c, Bin::Sub, most, shift);
@@ -11849,34 +11828,22 @@ impl<'a> Lower<'a> {
         sampler: bool,
         props: (u32, u32),
     ) -> Result<V, Why> {
-        self.handle_with_slot(site, src, sampler, props).map(|(h, _)| h)
-    }
-
-    /// Like [`Self::handle`], also returning the effective heap slot index passed
-    /// to `createHandleFromHeap` when the handle comes from a descriptor heap.
-    fn handle_with_slot(
-        &mut self,
-        site: Site,
-        src: &Source,
-        sampler: bool,
-        props: (u32, u32),
-    ) -> Result<(V, Option<V>), Why> {
         match src {
             Source::Loaded { load, first } => {
                 let key = (self.cur, *load, *first, sampler, props);
-                if let Some(&(h, slot)) = self.handles.get(&key) {
-                    return Ok((h, Some(slot)));
+                if let Some(&h) = self.handles.get(&key) {
+                    return Ok(h);
                 }
                 let index = self.heap_index(*load, *first, sampler)?;
                 let index = self.listed(src, index, sampler, props);
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
                 let per_lane = self.x.res.waterfall.loads.contains(load);
-                let (h, slot) = self
+                let h = self
                     .s
-                    .heap_handle_at(self.cur, index, sampler, per_lane, props);
-                self.handles.insert(key, (h, slot));
-                Ok((h, Some(slot)))
+                    .heap_handle(self.cur, index, sampler, per_lane, props);
+                self.handles.insert(key, h);
+                Ok(h)
             }
             Source::Constant(words) if sampler => {
                 let words: [u32; 4] = words
@@ -11904,7 +11871,7 @@ impl<'a> Lower<'a> {
                         n
                     }
                 };
-                Ok((self.s.sampler_handle(self.cur, n as u32), None))
+                Ok(self.s.sampler_handle(self.cur, n as u32))
             }
             Source::Constant(_) => Err("a constant resource descriptor"),
             Source::Built { address, .. } => {
@@ -11921,39 +11888,36 @@ impl<'a> Lower<'a> {
                     .iter()
                     .find(|u| u.user_data == rp.user_data)
                     .map(|u| u.kind);
-                let h = match (rp.root, kind, props.0) {
+                match (rp.root, kind, props.0) {
                     (RootType::Descriptor, Some(ResourceType::Cbv) | None, 13) => {
-                        self.s.root_cbv_handle(rp.slot)
+                        Ok(self.s.root_cbv_handle(rp.slot))
                     }
                     (RootType::Descriptor, Some(ResourceType::Srv), 11) => {
-                        self.s.root_srv_handle(rp.slot)
+                        Ok(self.s.root_srv_handle(rp.slot))
                     }
                     // A root UAV: a raw buffer whether the access reads
                     // (11) or writes (11 with the UAV bit). Indexed
                     // accesses reach here as raw ones at index times the
                     // entry's stride (`buffer`).
                     (RootType::Descriptor, Some(ResourceType::Uav), 11 | 0x100b) => {
-                        self.s.root_uav_handle(rp.slot)
+                        Ok(self.s.root_uav_handle(rp.slot))
                     }
                     (RootType::Descriptor, Some(ResourceType::Srv), 0x100b) => {
-                        return Err("a write through a root SRV");
+                        Err("a write through a root SRV")
                     }
-                    _ => return Err("a typed root view"),
-                };
-                Ok((h, None))
+                    _ => Err("a typed root view"),
+                }
             }
             Source::Phi { block, args } => {
                 let _ = site;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
                 let phi = self.listed(src, phi, sampler, props);
-                let (h, slot) = self.s.heap_handle_at(self.cur, phi, sampler, false, props);
-                Ok((h, Some(slot)))
+                Ok(self.s.heap_handle(self.cur, phi, sampler, false, props))
             }
             Source::Select { scc, args } => {
                 let index = self.select_index(*scc, args, sampler)?;
                 let index = self.listed(src, index, sampler, props);
-                let (h, slot) = self.s.heap_handle_at(self.cur, index, sampler, false, props);
-                Ok((h, Some(slot)))
+                Ok(self.s.heap_handle(self.cur, index, sampler, false, props))
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 // A descriptor each lane has its own of (a waterfall loop
@@ -11961,8 +11925,7 @@ impl<'a> Lower<'a> {
                 // index, non-uniform.
                 let index = self.lane_heap_index(src, sampler)?;
                 let index = self.listed(src, index, sampler, props);
-                let (h, slot) = self.s.heap_handle_at(self.cur, index, sampler, true, props);
-                Ok((h, Some(slot)))
+                Ok(self.s.heap_handle(self.cur, index, sampler, true, props))
             }
         }
     }
@@ -12435,40 +12398,16 @@ impl<'a> Lower<'a> {
         Ok(Some(self.listed_shift(src, index)))
     }
 
-    /// Extra trailing elements an extended typed buffer view reaches past its
-    /// declared `NumElements` (`shader.rs` `SLOT_SHIFTS` high halfword shifted
-    /// by `SHIFT_TYPED_TAIL_SHIFT`), subtracted from typed `GetDimensions`.
-    ///
-    /// Takes the exact effective heap `slot` passed to `createHandleFromHeap`
-    /// (including any pixel-shader `WaveReadLaneFirst` and heap-limit clamp) so
-    /// helper lanes and live lanes always subtract the measured descriptor's own
-    /// tail count.
-    fn typed_tail_shift(&mut self, src: &Source, slot: V) -> V {
-        let raw = self.shift_at(slot);
-        let k = self.s.m.i32(super::shader::SHIFT_TYPED_TAIL_SHIFT);
-        let tail = self.s.m.bin(self.cur, Bin::LShr, raw, k);
-        if !self.through_tables(src, false) {
-            return tail;
-        }
-        let (in_heap, _, _) = self.in_heap(slot);
-        let zero = self.s.m.i32(0);
-        self.s.m.select(self.cur, in_heap, zero, tail)
-    }
-
     /// [`Self::view_shift`] of `index`, the word of `src`: of a view read
     /// through a table's list, the offset of its bytes in the heap view
     /// where the word names them there ([`Self::in_heap`]), as the raw
-    /// handle of [`Self::listed`] is then the heap view's. Otherwise the
-    /// slot's raw leading byte shift (`SLOT_SHIFTS & SHIFT_RAW_MASK`),
-    /// masking off typed-tail and structure metadata bits.
+    /// handle of [`Self::listed`] is then the heap view's.
     fn listed_shift(&mut self, src: &Source, index: V) -> V {
-        let mask = self.s.m.i32(super::shader::SHIFT_RAW_MASK);
-        let raw = self.shift_at(index);
-        let shift = self.s.m.bin(self.cur, Bin::And, raw, mask);
         if !self.through_tables(src, false) {
-            return shift;
+            return self.shift_at(index);
         }
         let (in_heap, _, offset) = self.in_heap(index);
+        let shift = self.shift_at(index);
         self.s.m.select(self.cur, in_heap, offset, shift)
     }
 
@@ -22408,261 +22347,5 @@ mod rounded_point_sample_tests {
         let max_lod_7 = (7u32 << 8) << 12;
         assert_eq!(count_fdivs(&lower_sample_cs(true, [clamp, max_lod_7, 1 << 26, 0], 0x24).dxil), 2);
         assert_eq!(count_fdivs(&lower_sample_cs(false, [clamp, max_lod_7, 1 << 26, 0], 0x24).dxil), 0);
-    }
-
-    #[test]
-    fn typed_buffer_get_dimensions_subtracts_view_shift() {
-        for is_uav in [false, true] {
-            let mut code = Vec::new();
-            // s4: output UAV table -> s[8:11], s6: typed buffer table -> s[16:19].
-            code.push(s_mov_b32(5, 0x80));
-            code.push(s_mov_b32(7, 0x80));
-            code.extend_from_slice(&s_load_dwordx(2, 8, 4, 0));
-            code.extend_from_slice(&s_load_dwordx(2, 16, 6, 0));
-            code.push(0xBF8C_007F); // s_waitcnt lgkmcnt(0)
-            code.push(vop1(0x001, 1, 0x80)); // v1 = 0
-            // MUBUF buffer_load_format_x (0x00) or buffer_store_format_xyzw (0x07), idxen=1, srsrc=s[16:19], vaddr=v1, vdata=v[2:5].
-            let mubuf_op = if is_uav { 0x07u32 } else { 0x00u32 };
-            code.extend_from_slice(&[
-                (0x38 << 26) | (mubuf_op << 18) | (1 << 13),
-                (0x80 << 24) | (4 << 16) | (2 << 8) | 1,
-            ]);
-            // Read descriptor dword 2 (s18 = record count) so `read_as_numbers` emits GetDimensions.
-            if is_uav {
-                code.push(vop1(0x001, 0, 18)); // v0 = s18
-            } else {
-                // v_add_nc_u32 v0, s18, v2
-                code.push((0x25 << 25) | (0 << 17) | (2 << 9) | 18);
-            }
-            code.extend_from_slice(&buffer_store_dword(0, 8, 16));
-            code.push(S_ENDPGM);
-            let native = NativeProgram {
-                stage: HwStage::Cs,
-                wave64: false,
-                vgprs: 8,
-                layout: vec![
-                    RootParam {
-                        root: RootType::Table,
-                        table_offset_dwords: 0,
-                        sgprs: 1,
-                        base_register: 4,
-                        user_data: 4,
-                        slot: 1,
-                    },
-                    RootParam {
-                        root: RootType::Table,
-                        table_offset_dwords: 0,
-                        sgprs: 1,
-                        base_register: 6,
-                        user_data: 6,
-                        slot: 2,
-                    },
-                ],
-                used: vec![
-                    UsedResource {
-                        kind: ResourceType::Uav,
-                        root: RootType::Table,
-                        table_offset_dwords: 0,
-                        lower_bound: 0,
-                        stride: 0,
-                        dwords: 4,
-                        user_data: 4,
-                        slot: 1,
-                    },
-                    UsedResource {
-                        kind: if is_uav { ResourceType::Uav } else { ResourceType::Srv },
-                        root: RootType::Table,
-                        table_offset_dwords: 0,
-                        lower_bound: 0,
-                        stride: 0,
-                        dwords: 4,
-                        user_data: 6,
-                        slot: 2,
-                    },
-                ],
-                io: StageIo::Cs(ComputeIo {
-                    rsrc2: 8 << 1,
-                    threads: [64, 1, 1],
-                }),
-                code: code.iter().flat_map(|w| w.to_le_bytes()).collect(),
-            };
-            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-            let st = structure::structure(&p).expect("structure");
-            let res = resource::track(&p, &native.layout, native.stage, Some(&st))
-                .expect("resource::track");
-            let stage_io = io::raise(&p, &native).expect("io::raise");
-            let kind = if is_uav { "UAV" } else { "SRV" };
-            let heap_limits = [0u32, 1_000_000 - 1, crate::emit::shader::SLOT_STRIDES_COUNT - 1];
-            let opt_modes = [crate::emit::bitcode::opt::ALL, 0u32];
-            for limit in heap_limits {
-                for passes in opt_modes {
-                    let lowered = crate::emit::shader::with_test_view_heap_limit(limit, || {
-                        crate::emit::with_test_shader_opt(passes, || {
-                            super::lower(&super::Parts {
-                                native: &native,
-                                p: &p,
-                                st: &st,
-                                io: &stage_io,
-                                res: &res,
-                                inputs: Vec::new(),
-                                outputs: Vec::new(),
-                                prims: Vec::new(),
-                                mesh_stride: 0,
-                            })
-                        })
-                    })
-                    .expect("lower");
-                    assert!(
-                        lowered.slot_views.contains(&(2, 0)),
-                        "measured typed {kind} must stay slot-only (limit={limit}, passes={passes})"
-                    );
-                    assert!(
-                        lowered.root_srvs.contains(&crate::emit::shader::SLOT_SHIFTS),
-                        "measured typed {kind} must bind SLOT_SHIFTS to subtract tail reach (limit={limit}, passes={passes})"
-                    );
-                    // Post-optimization sink audit: the live rawBufferStore value must
-                    // come directly from `Sub(UMax(Extract(getDimensions(h), 0), tail), tail)`
-                    // where `tail` reads `t253` at the exact same effective post-clamp slot as `h`,
-                    // and the store's byte-offset operand must come from the masked raw shift
-                    // read at the same pre-heap-limit descriptor slot as the store handle.
-                    assert_eq!(
-                        lowered.shift_audit.typed_dim_sinks,
-                        vec![(true, false)],
-                        "expected post-opt rawBufferStore value to write tail-adjusted GetDimensions using the exact handle slot for typed {kind} (limit={limit}, passes={passes})"
-                    );
-                    assert_eq!(
-                        lowered.shift_audit.raw_addr_sinks,
-                        vec![true],
-                        "expected post-opt rawBufferStore byte-offset operand to apply SHIFT_RAW_MASK from the store handle's pre-heap-limit descriptor slot for typed {kind} (limit={limit}, passes={passes})"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn pixel_shader_first_lane_shares_effective_slot_between_handle_and_typed_tail() {
-        use super::SigElement;
-        use crate::native::{HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
-        use crate::{io, ir, resource, structure};
-
-        struct HeapFirstLaneGuard(Option<bool>);
-        impl Drop for HeapFirstLaneGuard {
-            fn drop(&mut self) {
-                super::TEST_HEAP_FIRST_LANE.with(|c| c.set(self.0));
-            }
-        }
-        let _guard = HeapFirstLaneGuard(
-            super::TEST_HEAP_FIRST_LANE.with(|c| c.replace(Some(true))),
-        );
-        assert!(super::heap_first_lane());
-
-        // Pixel shader loading a typed buffer SRV descriptor from table s0 at a
-        // dynamic index read via `v_readfirstlane_b32 s2, v0` (so helper lanes
-        // may hold a different index via `helper_reads_own`), reading a typed
-        // element so the descriptor is classified as typed, and exporting its
-        // `d[2]` (`GetDimensions`) to `mrt0`.
-        let code: [u32; 16] = [
-            0xBE84_0300, // s_mov_b32 s4, s0
-            0xBE85_0380, // s_mov_b32 s5, 0
-            0x7E04_0500, // v_readfirstlane_b32 s2, v0  (VOP1: vdst=2, op=0x02, src0=v0)
-            0x8E02_8502, // s_lshl_b32 s2, s2, 5        (SOP2 op=0x0E: s2 = idx * 32 bytes)
-            0xF408_0202,
-            0x0400_0000, // s_load_dwordx4 s[8:11], s[4:5], s2
-            0xBF8C_007F, // s_waitcnt lgkmcnt(0)
-            0xE000_2000,
-            0x8002_0200, // buffer_load_format_x v2, v0, s[8:11], 0 idxen
-            0xBF8C_0F70, // s_waitcnt vmcnt(0)
-            0x7E14_020A, // v_mov_b32 v10, s10 (measured typed GetDimensions)
-            0x7E16_0302, // v_mov_b32 v11, v2  (keep typed load live)
-            // exp mrt0 v10, v11, v10, v10 done vm
-            0x3E << 26 | 1 << 12 | 1 << 11 | 0xF,
-            0x0A0A_0B0A,
-            0xBF81_0000, // s_endpgm
-            0xBF80_0000, // s_nop 0
-        ];
-        let native = NativeProgram {
-            stage: HwStage::Ps,
-            wave64: false,
-            vgprs: 16,
-            layout: vec![RootParam {
-                root: RootType::Table,
-                table_offset_dwords: 0,
-                sgprs: 1,
-                base_register: 0,
-                user_data: 0,
-                slot: 0,
-            }],
-            used: vec![UsedResource {
-                kind: ResourceType::Srv,
-                root: RootType::Table,
-                table_offset_dwords: 0,
-                lower_bound: 0,
-                stride: 0,
-                dwords: 4,
-                user_data: 0,
-                slot: 0,
-            }],
-            io: StageIo::Ps {
-                cb_shader_mask: 0xf,
-                inputs: Vec::new(),
-                input_addr: 1 << 1, // PERSP_CENTER_ENA: v0, v1
-                db_shader_control: 0x10,
-                patches: Vec::new(),
-            },
-            code: code.iter().flat_map(|w| w.to_le_bytes()).collect(),
-        };
-        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-        let st = structure::structure(&p).expect("structure");
-        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
-            .expect("resource::track");
-        let stage_io = io::raise(&p, &native).expect("io::raise");
-        let outputs = vec![SigElement {
-            name: "SV_Target".into(),
-            index: 0,
-            kind: 16,
-            comp: 9,
-            interp: 0,
-            row: Some(0),
-            col: 0,
-            cols: 4,
-            usage: 0,
-            half: false,
-        }];
-        let heap_limits = [0u32, 1_000_000 - 1, crate::emit::shader::SLOT_STRIDES_COUNT - 1];
-        let opt_modes = [crate::emit::bitcode::opt::ALL, 0u32];
-        for limit in heap_limits {
-            for passes in opt_modes {
-                let lowered = crate::emit::shader::with_test_view_heap_limit(limit, || {
-                    crate::emit::with_test_shader_opt(passes, || {
-                        super::lower(&super::Parts {
-                            native: &native,
-                            p: &p,
-                            st: &st,
-                            io: &stage_io,
-                            res: &res,
-                            inputs: Vec::new(),
-                            outputs: outputs.clone(),
-                            prims: Vec::new(),
-                            mesh_stride: 0,
-                        })
-                    })
-                })
-                .expect("lower");
-                assert!(
-                    lowered.root_srvs.contains(&crate::emit::shader::SLOT_SHIFTS),
-                    "pixel shader typed GetDimensions must bind SLOT_SHIFTS (limit={limit}, passes={passes})"
-                );
-                // Output channels 0, 2, 3 write v10 = tail-adjusted GetDimensions (channel 1
-                // writes the typed load v11); all three adjusted output sinks must be recognized
-                // and read `t253` at the exact same `waveReadLaneFirst.i32` SSA slot passed to
-                // `createHandleFromHeap`, across all production heap limits and opt settings.
-                assert_eq!(
-                    lowered.shift_audit.typed_dim_sinks,
-                    vec![(true, true); 3],
-                    "all three pixel-shader output channels (0, 2, 3) writing tail-adjusted GetDimensions must share the exact waveReadLaneFirst handle slot (limit={limit}, passes={passes})"
-                );
-            }
-        }
     }
 }

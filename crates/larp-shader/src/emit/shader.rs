@@ -68,19 +68,8 @@ pub const VIEW_CONSTANT: u32 = VIEW_INTEGER;
 /// dword for it ([`USER_VIEW_BIAS`]).
 ///
 /// A slot that shows a host ray-tracing structure has [`SHIFT_STRUCTURE`]
-/// there instead. An extended typed buffer view stores its extra trailing
-/// element count (`0..=4096`) in the high halfword shifted left by
-/// [`SHIFT_TYPED_TAIL_SHIFT`] (bits `16..=28`), disjoint from both raw byte
-/// shifts ([`SHIFT_RAW_MASK`], bits `0..=3`) and [`SHIFT_STRUCTURE`] (bit 7).
+/// there instead.
 pub const SLOT_SHIFTS: u8 = 253;
-
-/// Mask of the low bits of a [`SLOT_SHIFTS`] dword holding a raw view's
-/// leading byte shift (`0, 4, 8, or 12`).
-pub const SHIFT_RAW_MASK: u32 = 0x0F;
-
-/// Bit shift of an extended typed buffer view's extra trailing element count
-/// (`0..=4096`) inside a [`SLOT_SHIFTS`] dword.
-pub const SHIFT_TYPED_TAIL_SHIFT: u32 = 16;
 
 /// The [`SLOT_SHIFTS`] dword of a host view heap slot that shows a host
 /// ray-tracing structure (`larp_gpu::rt::show`), and of no other slot. A
@@ -299,29 +288,8 @@ pub fn set_view_heap_limit(null_slot: u32) {
     VIEW_LIMIT.store(null_slot, std::sync::atomic::Ordering::Relaxed);
 }
 
-#[cfg(test)]
-std::thread_local! {
-    static TEST_VIEW_LIMIT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
-}
-
-#[cfg(test)]
-pub(crate) fn with_test_view_heap_limit<R>(limit: u32, f: impl FnOnce() -> R) -> R {
-    struct Guard(Option<u32>);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            TEST_VIEW_LIMIT.with(|c| c.set(self.0));
-        }
-    }
-    let _guard = Guard(TEST_VIEW_LIMIT.with(|c| c.replace(Some(limit))));
-    f()
-}
-
 /// See [`VIEW_LIMIT`]: the null slot shaders translated now clamp view indices to (0: none).
 pub fn view_heap_limit() -> u32 {
-    #[cfg(test)]
-    if let Some(limit) = TEST_VIEW_LIMIT.with(std::cell::Cell::get) {
-        return limit;
-    }
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -751,18 +719,14 @@ impl Shader {
 
     /// A descriptor heap handle, annotated with `props`; `nonuniform` when
     /// the index may differ between lanes (`NonUniformResourceIndex`).
-    /// Returns both the annotated handle and the effective slot index passed
-    /// to `createHandleFromHeap` (after any pixel-shader `WaveReadLaneFirst`
-    /// and heap-limit clamp) so `SLOT_SHIFTS` metadata lookups read the exact
-    /// same slot.
-    pub fn heap_handle_at(
+    pub fn heap_handle(
         &mut self,
         block: usize,
         index: V,
         sampler: bool,
         nonuniform: bool,
         props: (u32, u32),
-    ) -> (V, V) {
+    ) -> V {
         // On AMD (`super::lower::heap_first_lane`): in a pixel program, an index
         // without the non-uniform mark is read as one value for the wave first, ahead of
         // the clamps below, so helper lanes (which `helper_reads_own` may have given a
@@ -790,7 +754,7 @@ impl Shader {
             index
         };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
-        let limit = view_heap_limit();
+        let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
         let index = if !sampler && limit != 0 {
             let null = self.m.i32(limit);
@@ -831,18 +795,7 @@ impl Shader {
         } else {
             props.0
         };
-        (self.annotate(block, h, props0, props.1), index)
-    }
-
-    pub fn heap_handle(
-        &mut self,
-        block: usize,
-        index: V,
-        sampler: bool,
-        nonuniform: bool,
-        props: (u32, u32),
-    ) -> V {
-        self.heap_handle_at(block, index, sampler, nonuniform, props).0
+        self.annotate(block, h, props0, props.1)
     }
 
     /// Stores, in `block`, the loop report's entry of the loop at console
@@ -917,8 +870,6 @@ impl Shader {
             }
         }
         self.m.native16 = self.flags & flags::NATIVE_LOW_PRECISION != 0;
-        #[cfg(test)]
-        super::bitcode::record_post_opt_shift_audit(&self.m);
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {

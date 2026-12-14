@@ -82,12 +82,11 @@ pub(crate) struct HostHeap {
     /// View heaps: the bytes (0, 4, 8 or 12) by which the raw buffer view
     /// at each host slot begins before the console's view it was made from
     /// (`larp_shader::emit::SLOT_SHIFTS`; `SHIFT_STRUCTURE` for a slot
-    /// that shows a host structure, high halfword for extended typed buffer
-    /// tails, 0 for any other view), written with the slot's descriptor
-    /// ([`HostHeap::set_shift`]): `SLOT_STRIDES_COUNT` dwords, its GPU
-    /// address, and its owned backing resource + mapping ([`Shifts`]). Every
-    /// slot of the heap lies below that count.
-    shifts: Option<(u64, std::sync::Arc<Shifts>)>,
+    /// that shows a host structure, 0 for any other view), written
+    /// with the slot's descriptor ([`HostHeap::set_shift`]): as the
+    /// stride table, `SLOT_STRIDES_COUNT` dwords, its GPU address and its
+    /// mapping ([`Shifts`]). Every slot of the heap lies below that count.
+    shifts: Option<(ID3D12Resource, u64, std::sync::Arc<Shifts>)>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -455,6 +454,12 @@ impl HostHeap {
         tracing::debug!(count, sampler, "host descriptor heap: made");
         // SAFETY: a live shader-visible heap.
         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
+        GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
+            gpu,
+            u64::from(size) * u64::from(step),
+            u64::from(step),
+            sampler,
+        ));
         let table = |what: &'static str| {
             (!sampler)
                 .then(|| {
@@ -477,21 +482,8 @@ impl HostHeap {
                 .flatten()
         };
         let strides = table("element strides by view heap slot");
-        let shifts = if sampler {
-            None
-        } else {
-            let Some((buffer, gpu, data)) = table("raw view shifts by view heap slot") else {
-                tracing::warn!(count, size, "host view heap: shifts table could not be allocated; heap not made");
-                return None;
-            };
-            Some((gpu, std::sync::Arc::new(Shifts::new(buffer, data as *mut u32))))
-        };
-        GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
-            gpu,
-            u64::from(size) * u64::from(step),
-            u64::from(step),
-            sampler,
-        ));
+        let shifts = table("raw view shifts by view heap slot")
+            .map(|(buffer, gpu, data)| (buffer, gpu, std::sync::Arc::new(Shifts::new(data as *mut u32))));
         // A view heap: [0, count) the title's, `title_null` null, the single
         // slots, the staged views, null to the end.
         let (dynamic, dynamic_base) = if sampler {
@@ -556,7 +548,7 @@ impl HostHeap {
             // uninitialized descriptor bytes on split-buffer backends.
             null_all_kinds(h.cpu(h.title_null()));
             null_all_kinds(h.cpu(size - 1));
-            let shifts = h.shifts.as_ref().map(|s| s.1.clone());
+            let shifts = h.shifts.as_ref().map(|s| s.2.clone());
             super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts);
             #[cfg(feature = "diagnostics")]
             crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
@@ -1263,12 +1255,12 @@ impl HostHeap {
     /// The GPU address of the table of raw view shifts by host slot (view
     /// heaps; see the field).
     pub(crate) fn shifts_gpu(&self) -> Option<u64> {
-        self.shifts.as_ref().map(|s| s.0)
+        self.shifts.as_ref().map(|s| s.1)
     }
 
     /// The table of raw view shifts by host slot (see the field).
     pub(crate) fn shifts_buffer(&self) -> Option<&ID3D12Resource> {
-        self.shifts.as_ref().and_then(|s| s.1.resource())
+        self.shifts.as_ref().map(|s| &s.0)
     }
 
     /// Host slot `index` now holds a view that begins `shift` bytes before
@@ -1281,7 +1273,7 @@ impl HostHeap {
         if let Some(gpu) = index.checked_sub(self.dynamic_base).and_then(|k| self.raw_gpu.get(k as usize)) {
             gpu.store(0, std::sync::atomic::Ordering::Relaxed);
         }
-        write_shift(self.shifts.as_ref().map(|s| &*s.1), index, shift);
+        write_shift(self.shifts.as_ref().map(|s| &*s.2), index, shift);
     }
 
     /// The table's buffer, for a list to hold.
@@ -1747,7 +1739,7 @@ impl HostHeap {
         }
         let next_kind = if self.sampler { KIND_NONE } else { slot_kind_of(view) };
         self.prepare_slot(index, next_kind);
-        let kept = make(view, self.cpu(index), self.shifts.is_some());
+        let kept = make(view, self.cpu(index));
         if kept.is_none() {
             if !self.sampler {
                 self.prepare_slot(index, null_kind_of(view));
@@ -1839,7 +1831,7 @@ impl HostHeap {
             },
         };
         self.prepare_slot(index, KIND_RAW_BUF_SRV);
-        let _ = crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
+        crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
         self.set_slot_kind(index, KIND_RAW_BUF_SRV);
         self.set_shift(index, 0);
         self.keep_shown(index, buffer);
@@ -2362,7 +2354,7 @@ impl HostHeap {
                 None
             } else {
                 crate::rt::unshow(handle);
-                make(&view, self.cpu(index), self.shifts.is_some())
+                make(&view, self.cpu(index))
             };
             if kept.is_none() && !self.sampler {
                 self.prepare_slot(index, null_kind_of(&view));
@@ -2700,60 +2692,6 @@ pub(crate) fn buffer_copy_watched(
     Some((found, watch))
 }
 
-/// Pure eligibility policy for [`typed_tail_width`], factored for unit testing.
-///
-/// Only dedicated GPU-owned writable copies without a CPU readback (`only_held`
-/// and not `has_readback`, `pieces`, `window`, `uploaded`, `fed`, or `on_grid`)
-/// are extended, and only when the destination heap has a live `SLOT_SHIFTS`
-/// table (`has_shifts`) so shader `GetDimensions` can subtract the added tail.
-/// Mirrored and readback-backed copies are excluded so neither dynamically
-/// indexed heap UAVs nor fallback watched lookups can bypass writeback or
-/// refresh tracking.
-#[allow(clippy::too_many_arguments)]
-fn typed_tail_width_for(
-    width: u64,
-    flags: D3D12_RESOURCE_FLAGS,
-    on_grid: bool,
-    uploaded: bool,
-    fed: bool,
-    pieces: bool,
-    window: bool,
-    only_held: bool,
-    has_readback: bool,
-    has_shifts: bool,
-) -> Option<u64> {
-    if !only_held || has_readback || !has_shifts || on_grid || uploaded || fed || pieces || window {
-        return None;
-    }
-    if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
-        return None;
-    }
-    Some(width)
-}
-
-/// Byte bound within `shadow` eligible for typed 4 KiB tail reach, or `None`
-/// if `shadow` is not a dedicated GPU-owned writable copy without a readback,
-/// or if `has_shifts` is false.
-fn typed_tail_width(
-    shadow: &crate::shadow::Shadow,
-    width: u64,
-    on_grid: bool,
-    has_shifts: bool,
-) -> Option<u64> {
-    typed_tail_width_for(
-        width,
-        shadow.host_shape().1,
-        on_grid,
-        shadow.uploaded(),
-        shadow.fed(),
-        shadow.pieces_buffer(),
-        shadow.window(),
-        shadow.only_held(),
-        shadow.readback().is_some(),
-        has_shifts,
-    )
-}
-
 /// [`buffer_range`] of an unordered access view of memory at `base`.
 fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
     let desc = uav_desc(words);
@@ -2820,19 +2758,13 @@ fn raw_window(offset: u64, first: u64, count: u32, element: u32) -> Option<(u64,
 /// dword is stored only when its slot's shift changes, and the table is
 /// never read back.
 pub(crate) struct Shifts {
-    /// Backing mapped `ID3D12Resource` owning `card` so cloned `Arc<Shifts>`
-    /// holders (such as static staging in `super::stage`) keep the mapping
-    /// valid even if the originating `HostHeap` is dropped.
-    resource: Option<ID3D12Resource>,
     card: *mut u32,
-    /// The encoded `SLOT_SHIFTS` dword each slot holds: raw leading byte shift
-    /// (`0, 4, 8, or 12`), `SHIFT_STRUCTURE` (`0x80`), or an extended typed
-    /// view's extra element count shifted by `SHIFT_TYPED_TAIL_SHIFT` (`<< 16`).
-    held: Box<[std::sync::atomic::AtomicU32]>,
+    /// The shift each dword holds (0, 4, 8 or 12: `raw_window`; or
+    /// `larp_shader::emit::SHIFT_STRUCTURE`).
+    held: Box<[std::sync::atomic::AtomicU8]>,
 }
-// SAFETY: `resource` keeps `card`'s persistent mapping alive for the lifetime
-// of `Shifts` (COM reference counting is thread-safe); a slot's dword has one
-// writer at a time ([`write_shift`]).
+// SAFETY: the mapping stands for the run; a slot's dword has one writer at a
+// time ([`write_shift`]).
 unsafe impl Send for Shifts {}
 // SAFETY: as above.
 unsafe impl Sync for Shifts {}
@@ -2843,51 +2775,30 @@ unsafe impl Sync for Shifts {}
 static SHIFTS_SET: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 impl Shifts {
-    /// Over the table mapped at `card` inside `resource`: `SLOT_STRIDES_COUNT` dwords of zero.
-    fn new(resource: ID3D12Resource, card: *mut u32) -> Self {
-        let held = (0..larp_shader::emit::SLOT_STRIDES_COUNT)
-            .map(|_| std::sync::atomic::AtomicU32::new(0))
-            .collect();
-        Self { resource: Some(resource), card, held }
+    /// Over the table mapped at `card`: `SLOT_STRIDES_COUNT` dwords of zero.
+    fn new(card: *mut u32) -> Self {
+        let held = (0..larp_shader::emit::SLOT_STRIDES_COUNT).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
+        Self { card, held }
     }
-
-    #[cfg(test)]
-    fn new_for_test(card: *mut u32) -> Self {
-        let held = (0..larp_shader::emit::SLOT_STRIDES_COUNT)
-            .map(|_| std::sync::atomic::AtomicU32::new(0))
-            .collect();
-        Self { resource: None, card, held }
-    }
-
-    fn resource(&self) -> Option<&ID3D12Resource> {
-        self.resource.as_ref()
-    }
-}
-
-/// Encodes a typed buffer view's extra trailing element count (`0..=4096`)
-/// into the disjoint high halfword of `SLOT_SHIFTS`, preserving raw shifts
-/// (`SHIFT_RAW_MASK`) and the ray-tracing structure marker (`SHIFT_STRUCTURE`).
-fn encode_typed_tail_shift(tail_extra: u32) -> u32 {
-    debug_assert!(u64::from(tail_extra) <= TYPED_BUFFER_TAIL_REACH);
-    tail_extra << larp_shader::emit::SHIFT_TYPED_TAIL_SHIFT
 }
 
 /// Host slot `index` of the heap whose table is `shifts` (none: no table)
-/// holds `shift` ([`HostHeap::set_shift`]). By the slot's one maker at a time:
-/// the thread a staging slot is with, a list's own slot, the title's writer of
-/// a slot of its heap.
+/// holds a view that begins `shift` bytes early ([`HostHeap::set_shift`]).
+/// By the slot's one maker at a time: the thread a staging slot is with, a
+/// list's own slot, the title's writer of a slot of its heap.
 pub(super) fn write_shift(shifts: Option<&Shifts>, index: u32, shift: u32) {
     use std::sync::atomic::Ordering::Relaxed;
     let Some((shifts, held)) = shifts.and_then(|s| Some((s, s.held.get(index as usize)?))) else {
         return;
     };
-    let same = held.load(Relaxed) == shift;
+    // (A shift past a byte never equals what is held, and is stored.)
+    let same = u32::from(held.load(Relaxed)) == shift;
     #[cfg(feature = "diagnostics")]
     SHIFTS_SET[usize::from(same)].fetch_add(1, Relaxed);
     if same {
         return;
     }
-    held.store(shift, Relaxed);
+    held.store(shift as u8, Relaxed);
     // SAFETY: inside the mapping; shaders read it while we write (a
     // dword, written with the slot's descriptor, which they read at the
     // same time likewise).
@@ -2951,63 +2862,6 @@ fn elements_inside(first: u64, count: u32, element: u64, width: u64) -> u32 {
         Ok(0) | Err(_) => count,
         Ok(room) => count.min(room),
     }
-}
-
-/// Extra bytes a typed buffer view may reach past its declared `NumElements`
-/// when the backing host buffer has room (`larpcity/larp#5522`, co-authored by
-/// `Ortomanic`, GPL-3.0-or-later).
-///
-/// The console GPU does not clamp typed buffer loads or stores at a view's
-/// declared `NumElements` (for example, the atmospheric/cloud fog ray-coord
-/// generator appends 80x46 ray-tile entries into a two-class `R32` view
-/// declared as 80x45 entries per class). On D3D12 hosts, out-of-bounds typed
-/// UAV writes are dropped and SRV reads return 0, leaving sky/cloud blocks
-/// stale across frames. Extending typed SRV and UAV views by up to 4 KiB —
-/// strictly bounded by the host buffer's `width`, D3D12's clamped typed-index
-/// ceiling (`0x07FF_FFFF`), and (for SRVs) `crate::byteviews::LIMIT`
-/// (`0xFFFF_FFC0`) — lets those in-buffer tail elements land without turning
-/// valid views null or making clamped sentinel indices writable.
-const TYPED_BUFFER_TAIL_REACH: u64 = 4096;
-/// Ceiling for newly extended typed buffer views: `D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP - 1`
-/// (`(1 << 27) - 1 == 0x07FF_FFFF`).
-///
-/// Shader lowering (`larp_shader::emit::shader::Shader::op`, opcodes 68/69)
-/// clamps typed buffer indices to `0x07FF_FFFF` so out-of-range sentinel
-/// indices (such as `0xFFFF_FFFF`) stay below 2 GiB on NVIDIA/vkd3d-proton.
-/// Stopping newly extended views at `0x07FF_FFFF` keeps index `0x07FF_FFFF`
-/// strictly out of bounds (`index >= NumElements`) while preserving any view
-/// the title already declared at or above `0x07FF_FFFF`.
-const MAX_TYPED_BUFFER_ELEMENTS: u32 = (1 << 27) - 1;
-
-fn typed_elements_inside(first: u64, count: u32, element: u64, width: u64, enforce_byteviews_limit: bool) -> u32 {
-    let inside = elements_inside(first, count, element, width);
-    if inside == 0 || element == 0 {
-        return inside;
-    }
-    let room = (width / element).saturating_sub(first);
-    if room == 0 || u64::from(inside) >= room || inside >= MAX_TYPED_BUFFER_ELEMENTS {
-        return inside;
-    }
-    // For element-addressed SRVs on devices without byte-offset views, never
-    // push a view that originally ended within `byteviews::LIMIT` (0xFFFF_FFC0)
-    // past `LIMIT`, or `byteviews::srv` would replace it with a null view.
-    let ceiling = if enforce_byteviews_limit {
-        let orig_end = first.saturating_add(u64::from(inside)).saturating_mul(element);
-        if orig_end <= crate::byteviews::LIMIT {
-            width.min(crate::byteviews::LIMIT)
-        } else {
-            width
-        }
-    } else {
-        width
-    };
-    let max_room = (ceiling / element).saturating_sub(first);
-    let extra = TYPED_BUFFER_TAIL_REACH / element;
-    u64::from(inside)
-        .saturating_add(extra)
-        .min(max_room)
-        .min(u64::from(MAX_TYPED_BUFFER_ELEMENTS))
-        .max(u64::from(inside)) as u32
 }
 
 /// Diagnostics: a buffer view left null, and why (one of [`buffer_null`],
@@ -3156,13 +3010,12 @@ fn buffer_srv(
     len: u64,
     desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
-    has_shifts: bool,
 ) -> Option<(Kept, u32)> {
     let Some(shadow) = crate::shadow::found(address, len) else {
         null_buffer(buffer_null::NO_COPY);
         return None;
     };
-    let (on_grid, shift) = buffer_srv_on(&shadow, address, len, desc, at, has_shifts)?;
+    let (on_grid, shift) = buffer_srv_on(&shadow, address, len, desc, at)?;
     Some((Some(on_grid.unwrap_or_else(|| shadow.buffer.clone())), shift))
 }
 
@@ -3225,30 +3078,6 @@ pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, 
     }
 }
 
-/// Attempt SRV creation for `desc`; if a typed-tail extension (`tail_extra > 0`)
-/// is refused by the host, retry once with the original unextended `inside`
-/// element count and zero tail metadata. Returns `Some(effective_shift)` only
-/// when a live descriptor was written, or `None` so callers fall back to a null
-/// view with zero shift.
-fn create_buffer_srv_with_tail_fallback(
-    desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC,
-    inside: u32,
-    tail_extra: u32,
-    shift: u32,
-    mut create: impl FnMut(&D3D12_SHADER_RESOURCE_VIEW_DESC) -> bool,
-) -> Option<u32> {
-    if create(desc) {
-        return Some(shift);
-    }
-    if tail_extra > 0 {
-        desc.Anonymous.Buffer.NumElements = inside;
-        if create(desc) {
-            return Some(0);
-        }
-    }
-    None
-}
-
 /// [`buffer_srv`] on `shadow`, the copy of the title buffer `[address,
 /// address + len)`: the buffer of the host's on the element grid it was
 /// made on instead of the copy's own (a typed view off the copy's elements,
@@ -3260,7 +3089,6 @@ fn buffer_srv_on(
     len: u64,
     mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
-    has_shifts: bool,
 ) -> Option<(Option<ID3D12Resource>, u32)> {
     use buffer_null as w;
     let offset = shadow.offset(address);
@@ -3339,17 +3167,7 @@ fn buffer_srv_on(
     }
     let width = on_grid.as_ref().map_or_else(|| shadow.host_shape().0, |g| g.1);
     let unit = if window.is_some() { 4 } else { element };
-    let inside = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
-    let (num_elements, tail_extra) = if typed
-        && let Some(reach_width) = typed_tail_width(shadow, width, on_grid.is_some(), has_shifts)
-    {
-        let ext = typed_elements_inside(buffer.FirstElement, inside, unit, reach_width, true).max(inside);
-        (ext, ext.saturating_sub(inside))
-    } else {
-        (inside, 0)
-    };
-    buffer.NumElements = num_elements;
-    let shift = if typed { encode_typed_tail_shift(tail_extra) } else { shift };
+    buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
@@ -3380,14 +3198,7 @@ fn buffer_srv_on(
         () if stride > 0 => u64::from(stride),
         () => crate::resource::element(desc.Format.0 as u32).map_or(0, |e| e.0),
     };
-    let Some(shift) = create_buffer_srv_with_tail_fallback(&mut desc, inside, tail_extra, shift, |d| {
-        crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), d, bytes, at)
-    }) else {
-        REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        left_null(w::REFUSED, false, address, len, element, first);
-        null_buffer(w::REFUSED);
-        return None;
-    };
+    crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at);
     #[cfg(feature = "diagnostics")]
     made_how(
         false,
@@ -3409,7 +3220,6 @@ fn buffer_uav(
     len: u64,
     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
-    has_shifts: bool,
 ) -> Option<(Kept, u32)> {
     use buffer_null as w;
     let Some(shadow) = crate::shadow::found(address, len) else {
@@ -3465,20 +3275,7 @@ fn buffer_uav(
     buffer.CounterOffsetInBytes = 0;
     let width = shadow.host_shape().0;
     let unit = if window.is_some() { 4 } else { element };
-    let typed = window.is_none()
-        && buffer.StructureByteStride == 0
-        && buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 == 0;
-    let inside = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
-    let (num_elements, tail_extra) = if typed
-        && let Some(reach_width) = typed_tail_width(&shadow, width, false, has_shifts)
-    {
-        let ext = typed_elements_inside(buffer.FirstElement, inside, unit, reach_width, false).max(inside);
-        (ext, ext.saturating_sub(inside))
-    } else {
-        (inside, 0)
-    };
-    buffer.NumElements = num_elements;
-    let shift = if typed { encode_typed_tail_shift(tail_extra) } else { shift };
+    buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
     if window.is_some() {
@@ -3804,13 +3601,11 @@ fn only_sampler_records_are_kept_out_of_view_heaps() {
 }
 
 /// Makes the host descriptor for `view` at `at`: the host resource it
-/// views, and its `SLOT_SHIFTS` word — for a raw buffer view the leading bytes
-/// it begins before the title's view (`raw_window`), for an extended typed
-/// buffer view the extra trailing elements added by [`typed_elements_inside`]
-/// (subtracted from `GetDimensions` in `larp-shader`), and 0 for any other
-/// view — which the slot's entry in its heap's table of shifts must say
-/// ([`HostHeap::set_shift`]); or `None` if it cannot.
-pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, has_shifts: bool) -> Option<(Kept, u32)> {
+/// views, and for a raw buffer view the bytes by which it begins before
+/// the title's view (`raw_window`; 0 for any other view), which the slot's
+/// entry in its heap's table of shifts must say ([`HostHeap::set_shift`]);
+/// or `None` if it cannot.
+pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
     let host = host()?;
     let device = &host.device;
     match view {
@@ -3883,7 +3678,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, has_shifts: boo
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
-                buffer_srv(data as u64, len, srv_desc(desc), at, has_shifts)
+                buffer_srv(data as u64, len, srv_desc(desc), at)
             } else {
                 None
             }
@@ -3893,7 +3688,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, has_shifts: boo
             let Some(texture) = crate::resource::host_resource(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
-                        buffer_uav(data as u64, len, uav_desc(desc), at, has_shifts)
+                        buffer_uav(data as u64, len, uav_desc(desc), at)
                     }
                     _ => None,
                 };
@@ -3975,7 +3770,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, has_shifts: boo
                 return make_event(view, at).map(|(kept, _)| (kept, 0));
             }
             if let Some(view) = placed_texture_with(view, true) {
-                let made = make(&view, at, has_shifts);
+                let made = make(&view, at);
                 #[cfg(feature = "diagnostics")]
                 if made.is_none()
                     && let View::Shader(r, _) = view
@@ -4005,9 +3800,9 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, has_shifts: boo
             let (address, len) = buffer_extent(view)?;
             let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
             if *unordered {
-                buffer_uav(address, len, uav_desc(words), at, has_shifts)
+                buffer_uav(address, len, uav_desc(words), at)
             } else {
-                buffer_srv(address, len, srv_desc(words), at, has_shifts)
+                buffer_srv(address, len, srv_desc(words), at)
             }
         }
     }
@@ -4731,7 +4526,7 @@ mod tests {
     fn a_structure_slot_and_only_it_holds_the_structure_mark() {
         use larp_shader::emit::{SHIFT_STRUCTURE, SLOT_STRIDES_COUNT};
         let mut card = vec![0u32; SLOT_STRIDES_COUNT as usize];
-        let shifts = Shifts::new_for_test(card.as_mut_ptr());
+        let shifts = Shifts::new(card.as_mut_ptr());
         for (offset, first) in [(0, 0), (4, 0), (8, 0), (12, 0), (0, 3), (36, 1)] {
             let (_, _, shift) = raw_window(offset, first, 4, 4).unwrap();
             assert_ne!(shift, SHIFT_STRUCTURE, "a raw view beginning at {offset} + {first} dwords");
@@ -4836,209 +4631,5 @@ mod free_run_tests {
         assert_eq!(free_run(&ring("...."), 0, 5), None);
         assert_eq!(free_run(&ring("...."), 0, 0), None);
         assert_eq!(free_run(&ring("...."), 9, 4), Some(0));
-    }
-
-    #[test]
-    fn typed_buffer_tail_reach_extends_within_host_and_srv_limits() {
-        use super::{MAX_TYPED_BUFFER_ELEMENTS, typed_elements_inside};
-        use crate::byteviews::LIMIT;
-
-        // Atmospheric/cloud ray-coord R32 buffer: declared 80*45*2 = 7200 elements (28,800 B)
-        // inside a 64 KiB host buffer -> extended by 4096/4 = 1024 elements to 8224.
-        assert_eq!(typed_elements_inside(0, 7200, 4, 65536, true), 8224);
-        assert_eq!(typed_elements_inside(0, 7200, 4, 65536, false), 8224);
-
-        // Tight headroom: clamped strictly to host buffer byte width (partial trailing bytes excluded).
-        assert_eq!(typed_elements_inside(0, 7200, 4, 7200 * 4 + 320, true), 7280);
-        assert_eq!(typed_elements_inside(0, 7200, 4, 7200 * 4 + 323, true), 7280);
-        assert_eq!(typed_elements_inside(0, 7200, 4, 7200 * 4, true), 7200);
-
-        // Element sizes 1, 12, 16 bytes: floor(4096 / element).
-        assert_eq!(typed_elements_inside(10, 100, 1, 10000, true), 4196);
-        assert_eq!(typed_elements_inside(10, 100, 12, 100000, true), 100 + 4096 / 12);
-        assert_eq!(typed_elements_inside(10, 100, 16, 100000, true), 100 + 256);
-
-        // Zero-element, zero-stride, and past-end views remain unchanged so refusal paths stay intact.
-        assert_eq!(typed_elements_inside(0, 0, 4, 65536, true), 0);
-        assert_eq!(typed_elements_inside(0, 16, 0, 65536, true), 16);
-        assert_eq!(typed_elements_inside(20000, 16, 4, 65536, true), 16);
-
-        // Views reaching past the buffer are clamped to room (never over-extended).
-        assert_eq!(typed_elements_inside(100, 500, 4, 200 * 4, true), 100);
-
-        // Clamped typed-index ceiling (`0x07FF_FFFF`): newly extended views must
-        // stop at `0x07FF_FFFF` so shader-clamped invalid indices (`0xFFFF_FFFF`
-        // -> `0x07FF_FFFF`) stay strictly out of bounds (`clamped >= NumElements`),
-        // while views already at or above `0x07FF_FFFF` (including `1 << 27`)
-        // are preserved unchanged.
-        assert_eq!(MAX_TYPED_BUFFER_ELEMENTS, 0x07ff_ffff);
-        let extended_at_cap = typed_elements_inside(0, MAX_TYPED_BUFFER_ELEMENTS - 10, 4, 1u64 << 30, true);
-        assert_eq!(extended_at_cap, 0x07ff_ffff);
-        let clamped_invalid_index = u32::MAX.min(0x07ff_ffff);
-        assert!(clamped_invalid_index >= extended_at_cap);
-        assert_eq!(
-            typed_elements_inside(0, 1 << 27, 4, 1u64 << 30, true),
-            1 << 27
-        );
-        assert_eq!(
-            typed_elements_inside(0, (1 << 27) + 5, 4, 1u64 << 30, true),
-            (1 << 27) + 5
-        );
-
-        // Exact byteviews::LIMIT (0xFFFF_FFC0) protection for SRVs vs UAVs:
-        // An R32 view ending 64 bytes below LIMIT in a 4 GiB buffer must stop at LIMIT for SRVs
-        // (16 extra elements = 64 B, end == 0xFFFF_FFC0) so `byteviews::srv` never turns it null,
-        // while UAVs (not subject to LIMIT) may extend to the full 4 GiB width (32 extra elements).
-        let width_4g = 1u64 << 32;
-        let first = (LIMIT - 4096) / 4;
-        let count = (4096 - 64) / 4; // orig_end == LIMIT - 64 <= LIMIT
-        let srv_ext = typed_elements_inside(first, count, 4, width_4g, true);
-        assert_eq!(srv_ext, count + 16);
-        assert_eq!((first + u64::from(srv_ext)) * 4, LIMIT);
-        let uav_ext = typed_elements_inside(first, count, 4, width_4g, false);
-        assert_eq!(uav_ext, count + 32);
-        assert_eq!((first + u64::from(uav_ext)) * 4, width_4g);
-
-        // Nonzero FirstElement offset with partial remaining tail inside the host buffer.
-        assert_eq!(typed_elements_inside(512, 1000, 4, (512 + 1000) * 4 + 600, true), 1150);
-        assert_eq!(typed_elements_inside(512, 1000, 4, (512 + 1000) * 4 + 603, false), 1150);
-
-        // Encoded typed tail metadata is strictly disjoint from SHIFT_RAW_MASK and SHIFT_STRUCTURE,
-        // and `write_shift` caches the full 32-bit value so slot reuse back to 0 is never suppressed.
-        use super::{Shifts, encode_typed_tail_shift, write_shift};
-        use larp_shader::emit::{SHIFT_RAW_MASK, SHIFT_STRUCTURE, SHIFT_TYPED_TAIL_SHIFT};
-        use std::sync::atomic::AtomicU32;
-
-        for tail in 1u32..=4096 {
-            let enc = encode_typed_tail_shift(tail);
-            assert_ne!(enc, SHIFT_STRUCTURE, "tail {tail} must never collide with SHIFT_STRUCTURE");
-            assert_eq!(enc & SHIFT_RAW_MASK, 0, "tail {tail} must never set raw shift bits");
-            assert_eq!(enc >> SHIFT_TYPED_TAIL_SHIFT, tail);
-        }
-        assert_eq!(SHIFT_STRUCTURE & SHIFT_RAW_MASK, 0);
-        assert_eq!(SHIFT_STRUCTURE >> SHIFT_TYPED_TAIL_SHIFT, 0);
-
-        let mut card = [0u32; 4];
-        let shifts = Shifts {
-            resource: None,
-            card: card.as_mut_ptr(),
-            held: vec![AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)].into_boxed_slice(),
-        };
-        let tail_1024 = encode_typed_tail_shift(1024);
-        write_shift(Some(&shifts), 1, tail_1024);
-        assert_eq!(card[1], tail_1024);
-        // Reusing the slot for an aligned raw or unextended typed view (0) must overwrite card[1] to 0.
-        write_shift(Some(&shifts), 1, 0);
-        assert_eq!(card[1], 0);
-        // Reusing between SHIFT_STRUCTURE, tail=128, raw shift=4, and 0 updates card[1] every time.
-        write_shift(Some(&shifts), 1, SHIFT_STRUCTURE);
-        assert_eq!(card[1], SHIFT_STRUCTURE);
-        let tail_128 = encode_typed_tail_shift(128);
-        assert_ne!(tail_128, SHIFT_STRUCTURE);
-        write_shift(Some(&shifts), 1, tail_128);
-        assert_eq!(card[1], tail_128);
-        write_shift(Some(&shifts), 1, 4);
-        assert_eq!(card[1], 4);
-        write_shift(Some(&shifts), 1, 0);
-        assert_eq!(card[1], 0);
-
-        // `typed_tail_width_for` allows full width ONLY for dedicated GPU-owned writable copies
-        // without readbacks when the heap has a live shifts table; rejects mirrored, readback,
-        // sparse piece, loose window, CPU-truth, grid-aliased, non-UAV, and shifts-less cases.
-        use super::typed_tail_width_for;
-        use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE};
-        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        let none = D3D12_RESOURCE_FLAG_NONE;
-        // Dedicated GPU-owned buffer with UAV flag and live shifts table: full width allowed.
-        assert_eq!(typed_tail_width_for(65536, uav, false, false, false, false, false, true, false, true), Some(65536));
-        // Missing shifts table: rejected even on dedicated GPU-owned UAV buffer.
-        assert_eq!(typed_tail_width_for(65536, uav, false, false, false, false, false, true, false, false), None);
-        // Taken GPU-owned buffer with readback: rejected (prevents untracked UAV tail writes).
-        assert_eq!(typed_tail_width_for(65536, uav, false, false, false, false, false, true, true, true), None);
-        // Mirrored writable buffer: rejected (prevents untracked dynamic-heap UAV tail writes & lookup drift).
-        assert_eq!(typed_tail_width_for(65536, uav, false, false, false, false, false, false, false, true), None);
-        // Sparse pieces buffer (even though only_held + UAV): rejected.
-        assert_eq!(typed_tail_width_for(65536, uav, false, false, false, true, false, true, false, true), None);
-        // Loose 4 MiB window (both mirrored and owned): rejected.
-        assert_eq!(typed_tail_width_for(4 << 20, uav, false, false, false, false, true, false, false, true), None);
-        assert_eq!(typed_tail_width_for(4 << 20, uav, false, false, false, false, true, true, false, true), None);
-        // CPU-truth copies (`uploaded`, `fed`), grid-aliased views, and non-UAV buffers: rejected.
-        assert_eq!(typed_tail_width_for(65536, uav, true, false, false, false, false, true, false, true), None);
-        assert_eq!(typed_tail_width_for(65536, uav, false, true, false, false, false, true, false, true), None);
-        assert_eq!(typed_tail_width_for(65536, uav, false, false, true, false, false, true, false, true), None);
-        assert_eq!(typed_tail_width_for(65536, none, false, false, false, false, false, true, false, true), None);
-
-        // `create_buffer_srv_with_tail_fallback` never publishes nonzero typed-tail
-        // metadata if the extended SRV is refused: it retries the unextended count
-        // with shift 0 and returns `None` if creation still fails.
-        use super::create_buffer_srv_with_tail_fallback;
-        use windows::Win32::Graphics::Direct3D12::{
-            D3D12_BUFFER_SRV, D3D12_BUFFER_SRV_FLAG_NONE, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SRV_DIMENSION_BUFFER,
-        };
-        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
-
-        let make_desc = |count: u32| D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_UINT,
-            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                Buffer: D3D12_BUFFER_SRV {
-                    FirstElement: 0,
-                    NumElements: count,
-                    StructureByteStride: 0,
-                    Flags: D3D12_BUFFER_SRV_FLAG_NONE,
-                },
-            },
-        };
-        let inside = 7200u32;
-        let extra = 1024u32;
-        let enc_extra = encode_typed_tail_shift(extra);
-
-        // Case 1: extended SRV succeeds -> publishes encoded tail shift in one call.
-        let mut seen = Vec::new();
-        let mut d1 = make_desc(inside + extra);
-        let res1 = create_buffer_srv_with_tail_fallback(&mut d1, inside, extra, enc_extra, |d| {
-            // SAFETY: buffer SRV union member.
-            seen.push(unsafe { d.Anonymous.Buffer.NumElements });
-            true
-        });
-        assert_eq!(res1, Some(enc_extra));
-        assert_eq!(seen, vec![inside + extra]);
-
-        // Case 2: extended SRV refused -> retries unextended `inside` and publishes shift 0.
-        let mut seen = Vec::new();
-        let mut d2 = make_desc(inside + extra);
-        let res2 = create_buffer_srv_with_tail_fallback(&mut d2, inside, extra, enc_extra, |d| {
-            // SAFETY: buffer SRV union member.
-            let n = unsafe { d.Anonymous.Buffer.NumElements };
-            seen.push(n);
-            n == inside
-        });
-        assert_eq!(res2, Some(0));
-        assert_eq!(seen, vec![inside + extra, inside]);
-        assert_eq!(unsafe { d2.Anonymous.Buffer.NumElements }, inside);
-
-        // Case 3: both extended and unextended refused -> returns None (caller writes null view + shift 0).
-        let mut seen = Vec::new();
-        let mut d3 = make_desc(inside + extra);
-        let res3 = create_buffer_srv_with_tail_fallback(&mut d3, inside, extra, enc_extra, |d| {
-            // SAFETY: buffer SRV union member.
-            seen.push(unsafe { d.Anonymous.Buffer.NumElements });
-            false
-        });
-        assert_eq!(res3, None);
-        assert_eq!(seen, vec![inside + extra, inside]);
-
-        // Case 4: unextended view refused (`tail_extra == 0`) -> no redundant retry, returns None.
-        let mut seen = Vec::new();
-        let mut d4 = make_desc(inside);
-        let res4 = create_buffer_srv_with_tail_fallback(&mut d4, inside, 0, 4, |d| {
-            // SAFETY: buffer SRV union member.
-            seen.push(unsafe { d.Anonymous.Buffer.NumElements });
-            false
-        });
-        assert_eq!(res4, None);
-        assert_eq!(seen, vec![inside]);
     }
 }
