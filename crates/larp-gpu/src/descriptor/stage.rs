@@ -1789,7 +1789,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     // the heap's table of shifts.
     let next_kind = super::host::slot_kind_of(&view);
     prepare_slot(heap, slot, next_kind);
-    let resource = match super::host::make(&view, at) {
+    let resource = match super::host::make(&view, at, heap.shifts.is_some()) {
         Some((resource, shift)) => {
             set_slot_kind(heap, slot, next_kind);
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
@@ -2039,7 +2039,7 @@ impl Mine {
         }
         let next_kind = super::host::slot_kind_of(&view);
         prepare_slot(heap, slot, next_kind);
-        let Some((resource, shift)) = super::host::make(&view, cpu(heap, slot)) else {
+        let Some((resource, shift)) = super::host::make(&view, cpu(heap, slot), heap.shifts.is_some()) else {
             self.slots.push(slot);
             count(N::Refused + refused_kind(&view));
             return Err(Got::Refused(view));

@@ -366,6 +366,14 @@ fn should_bind_heaps_early(host_heaps: Option<[usize; 2]>, heaps: [usize; 2], wa
     (heaps != [0; 2] || host_heaps.is_some()) && should_bind_heaps(host_heaps, heaps, wanted)
 }
 
+/// Whether every requested non-sampler (view) heap materialized its host heap.
+///
+/// Sampler heaps may still omit or defer host state independently; view heaps
+/// are required for directly indexed resources, `SLOT_STRIDES`, and `SLOT_SHIFTS`.
+fn view_heaps_materialized(requested: impl IntoIterator<Item = (bool, bool)>) -> bool {
+    requested.into_iter().all(|(is_sampler, host_ready)| is_sampler || host_ready)
+}
+
 #[cfg(test)]
 #[test]
 fn heaps_early_flag_and_bind_predicates() {
@@ -399,6 +407,18 @@ fn heaps_early_flag_and_bind_predicates() {
     assert!(should_bind_heaps_early(Some([0x100, 0]), [0, 0], true));
     assert!(!should_bind_heaps_early(Some([0, 0]), [0, 0], false));
     assert!(!should_bind_heaps_early(Some([0, 0]), [0, 0], true));
+
+    // Failed view-heap materialization (e.g. shifts allocation OOM) must be
+    // rejected regardless of whether a shader binds SLOT_SHIFTS or only
+    // directly indexes / binds SLOT_STRIDES, and `host_heaps` stays unset so
+    // subsequent binds keep re-checking and rejecting.
+    assert!(view_heaps_materialized([]));
+    assert!(view_heaps_materialized([(false, true), (true, true)]));
+    assert!(view_heaps_materialized([(true, false)]));
+    assert!(!view_heaps_materialized([(false, false)]));
+    assert!(!view_heaps_materialized([(false, false), (true, true)]));
+    assert!(should_bind_heaps(None, [0x100, 0], false));
+    assert!(should_bind_heaps(None, [0x100, 0], true));
 }
 
 #[cfg(test)]
@@ -470,7 +490,7 @@ fn heaps_early_preserves_lazy_init_order_for_two_heaps() {
     assert_eq!(state.host_heaps, None);
 
     // Draw-time bind materializes B only, leaving A uninitialized.
-    state.bind_heaps(&list);
+    assert!(state.bind_heaps(&list));
     assert!(heap_a.host_if_ready().is_none());
     assert!(heap_b.host_if_ready().is_some());
     assert_eq!(state.host_heaps, Some(state.heaps));
@@ -3073,28 +3093,43 @@ impl State {
     /// `lists_heap()` semantics. Root signatures are cleared whenever
     /// `SetDescriptorHeaps` runs because root signatures with directly indexed
     /// heaps must follow it.
-    pub(crate) fn bind_heaps(&mut self, list: &HostList) {
+    ///
+    /// Returns `false` if any requested title view heap failed to materialize
+    /// its host heap (for example, when allocating its mandatory `shifts` table
+    /// failed), leaving `self.host_heaps` unset so dependent draws/dispatches
+    /// are rejected cleanly.
+    pub(crate) fn bind_heaps(&mut self, list: &HostList) -> bool {
         // Without the static sampler lists (no_descriptor_heap) the heaps are
         // set as before them: the title's only, and none after a reset until it
         // binds some. Nothing reads our lists heap there, and binding it was
         // followed by an RDNA 3 page fault (SQC data, 0x30000) 20-30 min in.
         let wanted = crate::descriptor::host::sampler_lists_wanted();
         if !should_bind_heaps(self.host_heaps, self.heaps, wanted) {
-            return;
+            return true;
         }
-        self.bind_heaps_inner(list, wanted, true);
+        self.bind_heaps_inner(list, wanted, true)
     }
 
-    fn bind_heaps_inner(&mut self, list: &HostList, wanted: bool, allow_init: bool) {
-        let mut hosts: Vec<&crate::descriptor::host::HostHeap> = self
-            .heaps
-            .iter()
-            .filter(|&&h| h != 0)
-            .filter_map(|&h| {
-                let heap = crate::descriptor::heap(h as This);
-                if allow_init { heap.host() } else { heap.host_if_ready() }
-            })
-            .collect();
+    fn bind_heaps_inner(&mut self, list: &HostList, wanted: bool, allow_init: bool) -> bool {
+        let mut hosts: Vec<&crate::descriptor::host::HostHeap> = Vec::with_capacity(2);
+        let mut requested: [(bool, bool); 2] = [(true, true); 2];
+        let mut requested_len = 0usize;
+        for &h in &self.heaps {
+            if h == 0 {
+                continue;
+            }
+            let heap = crate::descriptor::heap(h as This);
+            let host = if allow_init { heap.host() } else { heap.host_if_ready() };
+            requested[requested_len] = (heap.samplers(), host.is_some());
+            requested_len += 1;
+            if let Some(host) = host {
+                hosts.push(host);
+            }
+        }
+        if !view_heaps_materialized(requested[..requested_len].iter().copied()) {
+            once!("view heap: host heap could not be created; skipping dependent draws/dispatches");
+            return false;
+        }
         // Static samplers are read from the bound sampler heap's lists
         // (`Stage::sampler_table`): ours where the title binds none.
         if wanted
@@ -3111,6 +3146,7 @@ impl State {
         unsafe { list.list.SetDescriptorHeaps(&heaps) };
         self.host_heaps = Some(self.heaps);
         self.host_roots = [0; 2];
+        true
     }
 
     /// Early-bind variant called from `SetDescriptorHeaps` and
@@ -3845,8 +3881,11 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.watch_picks(p, compute);
         // Heaps first: a root signature with directly indexed heaps must be
-        // set after them.
-        self.bind_heaps(list);
+        // set after them. Reject the draw/dispatch if a requested title view
+        // heap failed to materialize.
+        if !self.bind_heaps(list) {
+            return false;
+        }
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
             // SAFETY: an open list and a live root signature.
@@ -4023,18 +4062,25 @@ impl State {
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
                             Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
-                            None => once!("view heap: a shader picks buffers from one that is not set"),
+                            None => {
+                                once!("view heap: a shader picks buffers from one that is not set");
+                                return false;
+                            }
                         }
                         continue;
                     }
                     if srv && slot == larp_shader::emit::SLOT_SHIFTS {
                         // Ours, not the title's: the bytes each raw buffer
                         // view of the bound view heap begins before the
-                        // title's view, which the shader adds to its offsets.
+                        // title's view, and typed tail element counts for
+                        // GetDimensions subtraction.
                         match self.view_shifts(list) {
                             // SAFETY: an open list; the list holds the table.
                             Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
-                            None => once!("view heap: a shader reads buffers through one that is not set"),
+                            None => {
+                                once!("view heap: a shader reads buffers through one that is not set");
+                                return false;
+                            }
                         }
                         continue;
                     }

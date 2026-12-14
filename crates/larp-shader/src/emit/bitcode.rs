@@ -227,6 +227,34 @@ pub(crate) struct Module {
     pub native16: bool,
 }
 
+#[cfg(test)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct ShiftAudit {
+    /// For each live output/store sink writing a tail-adjusted typed `GetDimensions`
+    /// result: `(slot_matches_handle, slot_is_wave_first_lane)`.
+    pub(super) typed_dim_sinks: Vec<(bool, bool)>,
+    /// For each live `rawBufferStore` whose byte offset comes from a masked
+    /// `SLOT_SHIFTS` word: whether the `SLOT_SHIFTS` lookup slot matches the
+    /// store's `createHandleFromHeap` slot.
+    pub(super) raw_addr_sinks: Vec<bool>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static LAST_SHIFT_AUDIT: std::cell::RefCell<ShiftAudit> = std::cell::RefCell::new(ShiftAudit::default());
+}
+
+#[cfg(test)]
+pub(super) fn record_post_opt_shift_audit(m: &Module) {
+    let audit = m.audit_shift_sinks();
+    LAST_SHIFT_AUDIT.with(|cell| *cell.borrow_mut() = audit);
+}
+
+#[cfg(test)]
+pub(super) fn take_post_opt_shift_audit() -> ShiftAudit {
+    LAST_SHIFT_AUDIT.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+}
+
 impl Module {
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
@@ -402,6 +430,310 @@ impl Module {
             let mask = if store { self.int_value(*args.last()?) } else { None };
             Some((name, props, mask))
         })
+    }
+
+    /// Post-optimization SSA sink audit for typed-tail `GetDimensions`
+    /// subtraction and raw-shift byte-offset masking.
+    ///
+    /// Traces live output/store sinks (`rawBufferStore`, `bufferStore`,
+    /// `storeOutput`) back to:
+    /// - `typed_dim_sinks`: `(slot_matches_handle, slot_is_wave_first_lane)` for
+    ///   each stored value equal to `Sub(UMax(Extract(getDimensions(h), 0), tail), tail)`
+    ///   where `tail = LShr(rawBufferLoad(t253, slot_byte_off), SHIFT_TYPED_TAIL_SHIFT)`.
+    /// - `raw_addr_sinks`: for each `rawBufferStore` whose byte-offset operand
+    ///   traces to `Add(..., And(rawBufferLoad(t253, raw_byte_off), SHIFT_RAW_MASK))`
+    ///   (or simplified `0 + shift`, optionally wrapped in `Select(in_heap, offset, masked)`),
+    ///   whether `raw_byte_off` uses the exact slot passed to the store's `createHandleFromHeap`.
+    #[cfg(test)]
+    pub(super) fn audit_shift_sinks(&self) -> ShiftAudit {
+        use super::shader::{
+            ROOT_CBV_SPACE, SHIFT_RAW_MASK, SHIFT_TYPED_TAIL_SHIFT, SLOT_SHIFTS,
+            SLOT_STRIDES_COUNT,
+        };
+        let peel_bitcast = |mut v: V| -> V {
+            while let V::Inst(i) = v {
+                if let Op::Cast(Cast::Bitcast, inner) = self.insts[i as usize].op {
+                    v = inner;
+                } else {
+                    break;
+                }
+            }
+            v
+        };
+        let is_shifts_handle = |mut v: V| -> bool {
+            if let V::Inst(i) = v
+                && let Op::Call(f, args) = &self.insts[i as usize].op
+                && self.funcs[*f as usize].name == "dx.op.annotateHandle"
+                && let Some(&inner) = args.get(1)
+            {
+                v = inner;
+            }
+            let V::Inst(i) = v else { return false };
+            let Op::Call(f, args) = &self.insts[i as usize].op else { return false };
+            if self.funcs[*f as usize].name != "dx.op.createHandleFromBinding" {
+                return false;
+            }
+            let Some(&V::Const(bind)) = args.get(1) else { return false };
+            let Const::Aggregate(fields) = &self.consts[bind as usize].1 else { return false };
+            if fields.len() != 4 {
+                return false;
+            }
+            let vals: Option<Vec<i64>> = fields.iter().map(|&c| self.int_value(V::Const(c))).collect();
+            vals == Some(vec![
+                i64::from(SLOT_SHIFTS),
+                i64::from(SLOT_SHIFTS),
+                i64::from(ROOT_CBV_SPACE),
+                0, // SRV
+            ])
+        };
+        let heap_handle_slot = |mut h: V| -> Option<V> {
+            if let V::Inst(i) = h
+                && let Op::Call(f, args) = &self.insts[i as usize].op
+                && self.funcs[*f as usize].name == "dx.op.annotateHandle"
+                && let Some(&inner) = args.get(1)
+            {
+                h = inner;
+            }
+            let V::Inst(i) = h else { return None };
+            let Op::Call(f, args) = &self.insts[i as usize].op else { return None };
+            if self.funcs[*f as usize].name == "dx.op.createHandleFromHeap" {
+                args.get(1).copied()
+            } else {
+                None
+            }
+        };
+        let peel_umin_const = |v: V, limit: i64| -> V {
+            if let V::Inst(i) = v
+                && let Op::Call(uf, uargs) = &self.insts[i as usize].op
+                && self.funcs.get(*uf as usize).is_some_and(|f| f.name == "dx.op.binary.i32")
+                && uargs.first().copied().and_then(|x| self.int_value(x)) == Some(40)
+                && uargs.len() == 3
+            {
+                if self.int_value(uargs[2]) == Some(limit) {
+                    return uargs[1];
+                }
+                if self.int_value(uargs[1]) == Some(limit) {
+                    return uargs[2];
+                }
+            }
+            v
+        };
+        let normalize_slot = |mut slot: V| -> V {
+            let last = i64::from(SLOT_STRIDES_COUNT - 1);
+            loop {
+                let next = peel_umin_const(slot, last);
+                if next == slot {
+                    return slot;
+                }
+                slot = next;
+            }
+        };
+        let is_wave_first_lane_slot = |mut slot: V| -> bool {
+            while let V::Inst(i) = slot
+                && let Op::Call(f, args) = &self.insts[i as usize].op
+                && self.funcs.get(*f as usize).is_some_and(|f| f.name == "dx.op.binary.i32")
+                && args.first().copied().and_then(|v| self.int_value(v)) == Some(40)
+                && args.len() == 3
+            {
+                if self.int_value(args[2]).is_some() {
+                    slot = args[1];
+                } else if self.int_value(args[1]).is_some() {
+                    slot = args[2];
+                } else {
+                    break;
+                }
+            }
+            let V::Inst(i) = slot else { return false };
+            let Op::Call(f, _) = &self.insts[i as usize].op else { return false };
+            self.funcs[*f as usize].name == "dx.op.waveReadLaneFirst.i32"
+        };
+        let shifts_word_slot = |v: V| -> Option<V> {
+            let cur = peel_bitcast(v);
+            let V::Inst(ext_i) = cur else { return None };
+            let Op::Extract(V::Inst(load_i), 0) = self.insts[ext_i as usize].op else { return None };
+            let Op::Call(f, args) = &self.insts[load_i as usize].op else { return None };
+            if !self.funcs[*f as usize].name.starts_with("dx.op.rawBufferLoad.")
+                || !args.get(1).copied().is_some_and(is_shifts_handle)
+            {
+                return None;
+            }
+            let byte_off = peel_umin_const(*args.get(2)?, 0x7fff_ffc0);
+            let V::Inst(shl_i) = byte_off else { return None };
+            let Op::Bin(Bin::Shl, slot_v, two) = self.insts[shl_i as usize].op else { return None };
+            if self.int_value(two) != Some(2) {
+                return None;
+            }
+            Some(normalize_slot(slot_v))
+        };
+        let get_dims_handle_slot = |v: V| -> Option<V> {
+            let V::Inst(ext_i) = v else { return None };
+            let Op::Extract(V::Inst(call_i), 0) = self.insts[ext_i as usize].op else { return None };
+            let Op::Call(f, args) = &self.insts[call_i as usize].op else { return None };
+            if self.funcs[*f as usize].name != "dx.op.getDimensions" {
+                return None;
+            }
+            heap_handle_slot(*args.get(1)?)
+        };
+        let typed_tail_slot = |mut v: V| -> Option<V> {
+            if let V::Inst(i) = v
+                && let Op::Select(_, t_val, f_val) = self.insts[i as usize].op
+                && self.int_value(t_val) == Some(0)
+            {
+                v = f_val;
+            }
+            let V::Inst(ti) = v else { return None };
+            let Op::Bin(Bin::LShr, word, shift) = self.insts[ti as usize].op else { return None };
+            if self.int_value(shift) != Some(i64::from(SHIFT_TYPED_TAIL_SHIFT)) {
+                return None;
+            }
+            shifts_word_slot(word)
+        };
+        let raw_mask_slot = |mut v: V| -> Option<V> {
+            if let V::Inst(i) = v
+                && let Op::Select(_, _, f_val) = self.insts[i as usize].op
+            {
+                v = f_val;
+            }
+            let V::Inst(ai) = v else { return None };
+            let Op::Bin(Bin::And, a, b) = self.insts[ai as usize].op else { return None };
+            if self.int_value(b) == Some(i64::from(SHIFT_RAW_MASK)) {
+                shifts_word_slot(a)
+            } else if self.int_value(a) == Some(i64::from(SHIFT_RAW_MASK)) {
+                shifts_word_slot(b)
+            } else {
+                None
+            }
+        };
+        let trace_typed_dim_exact = |val: V| -> Option<(bool, bool)> {
+            let val = peel_bitcast(val);
+            let V::Inst(sub_i) = val else { return None };
+            let Op::Bin(Bin::Sub, V::Inst(umax_i), tail_v) = self.insts[sub_i as usize].op else {
+                return None;
+            };
+            let tail_slot = typed_tail_slot(tail_v)?;
+            let Op::Call(f, args) = &self.insts[umax_i as usize].op else { return None };
+            if self.funcs[*f as usize].name != "dx.op.binary.i32"
+                || args.first().copied().and_then(|x| self.int_value(x)) != Some(39)
+                || args.len() != 3
+            {
+                return None;
+            }
+            let handle_slot = if args[2] == tail_v {
+                get_dims_handle_slot(args[1])?
+            } else if args[1] == tail_v {
+                get_dims_handle_slot(args[2])?
+            } else {
+                return None;
+            };
+            Some((
+                normalize_slot(tail_slot) == normalize_slot(handle_slot),
+                is_wave_first_lane_slot(handle_slot),
+            ))
+        };
+        let trace_typed_dim = |val: V| -> Option<(bool, bool)> {
+            let val = peel_bitcast(val);
+            trace_typed_dim_exact(val).or_else(|| {
+                let V::Inst(i) = val else { return None };
+                let Op::Bin(Bin::Add, a, b) = self.insts[i as usize].op else { return None };
+                trace_typed_dim_exact(a).or_else(|| trace_typed_dim_exact(b))
+            })
+        };
+        let same_slot_expr = |a: V, b: V| -> bool {
+            fn eq_rec(m: &Module, a: V, b: V, depth: u8) -> bool {
+                if a == b {
+                    return true;
+                }
+                if depth == 0 {
+                    return false;
+                }
+                let (V::Inst(ia), V::Inst(ib)) = (a, b) else {
+                    return m.int_value(a).is_some() && m.int_value(a) == m.int_value(b);
+                };
+                match (&m.insts[ia as usize].op, &m.insts[ib as usize].op) {
+                    (Op::Cast(ka, xa), Op::Cast(kb, xb)) => ka == kb && eq_rec(m, *xa, *xb, depth - 1),
+                    (Op::Extract(xa, fa), Op::Extract(xb, fb)) => fa == fb && eq_rec(m, *xa, *xb, depth - 1),
+                    (Op::Bin(ka, x1, x2), Op::Bin(kb, y1, y2)) => {
+                        ka == kb && eq_rec(m, *x1, *y1, depth - 1) && eq_rec(m, *x2, *y2, depth - 1)
+                    }
+                    (Op::Call(fa, args_a), Op::Call(fb, args_b)) => {
+                        m.funcs.get(*fa as usize).map(|f| f.name.as_str())
+                            == m.funcs.get(*fb as usize).map(|f| f.name.as_str())
+                            && args_a.len() == args_b.len()
+                            && args_a
+                                .iter()
+                                .zip(args_b.iter())
+                                .all(|(&x, &y)| eq_rec(m, x, y, depth - 1))
+                    }
+                    _ => false,
+                }
+            }
+            eq_rec(self, a, b, 8)
+        };
+        let mut audit = ShiftAudit::default();
+        for block in &self.blocks {
+            for &inst_id in &block.body {
+                let inst = &self.insts[inst_id as usize];
+                let Op::Call(f, args) = &inst.op else { continue };
+                let Some(func) = self.funcs.get(*f as usize) else { continue };
+                let name = func.name.as_str();
+                if name.starts_with("dx.op.rawBufferStore.") {
+                    if let Some(&v0) = args.get(4)
+                        && let Some(hit) = trace_typed_dim(v0)
+                    {
+                        audit.typed_dim_sinks.push(hit);
+                    }
+                    if let Some(&addr) = args.get(2)
+                        && let Some(store_slot) = args.get(1).copied().and_then(heap_handle_slot)
+                    {
+                        // Peel optional raw-buffer byte clamp `UMin(shifted, 0x7FFF_FFC0)` and
+                        // `shifted()`'s overflow guard `select(IULT(biased, shift), off, biased)`.
+                        let mut cur = peel_umin_const(addr, 0x7fff_ffc0);
+                        if let V::Inst(i) = cur
+                            && let Op::Select(V::Inst(ci), _, f_val) = self.insts[i as usize].op
+                            && matches!(self.insts[ci as usize].op, Op::Cmp(pred::IULT, _, _))
+                        {
+                            cur = f_val;
+                        }
+                        let shift_slot = match cur {
+                            V::Inst(i) => match self.insts[i as usize].op {
+                                Op::Bin(Bin::Add, a, b) => raw_mask_slot(a).or_else(|| raw_mask_slot(b)),
+                                _ => raw_mask_slot(cur),
+                            },
+                            _ => None,
+                        };
+                        if let Some(shift_slot) = shift_slot {
+                            // `listed_shift` indexes `t253` using the pre-heap-limit descriptor
+                            // slot (clamped to `SLOT_STRIDES_COUNT - 1` by `shift_at`), while
+                            // `createHandleFromHeap` clamps the store handle to `view_heap_limit()`
+                            // when nonzero. Peel the store handle's `view_heap_limit()` clamp
+                            // explicitly to verify both originate from the same underlying slot.
+                            let limit = i64::from(crate::emit::shader::view_heap_limit());
+                            let pre_limit_store = if limit != 0 {
+                                normalize_slot(peel_umin_const(store_slot, limit))
+                            } else {
+                                normalize_slot(store_slot)
+                            };
+                            audit
+                                .raw_addr_sinks
+                                .push(same_slot_expr(normalize_slot(shift_slot), pre_limit_store));
+                        }
+                    }
+                } else if name.starts_with("dx.op.bufferStore.") {
+                    if let Some(&v0) = args.get(4)
+                        && let Some(hit) = trace_typed_dim(v0)
+                    {
+                        audit.typed_dim_sinks.push(hit);
+                    }
+                } else if name.starts_with("dx.op.storeOutput.") {
+                    if let Some(&val) = args.get(4)
+                        && let Some(hit) = trace_typed_dim(val)
+                    {
+                        audit.typed_dim_sinks.push(hit);
+                    }
+                }
+            }
+        }
+        audit
     }
 
     /// Gives constant `old` the content of `new` (both stay valid).
