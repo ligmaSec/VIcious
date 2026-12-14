@@ -3623,9 +3623,12 @@ impl State {
         if list.pass_state_left() {
             self.set_again(list);
         }
-        // The program's second version in about half the frames (`crate::shader_replace::second`).
-        let second = p.second.as_ref().filter(|_| crate::pipeline::host::second_frame());
-        let pso = second.unwrap_or(&p.pso);
+        // One-tap denoiser bypass when DLSS Ray Reconstruction is actively
+        // denoising (`LARP_RR_BYPASS=1`); otherwise the program's A/B second
+        // version in about half the frames (`crate::shader_replace::second`).
+        let rr_bypass = p.rr_bypass.as_ref().filter(|_| crate::rr::bypass_active());
+        let second = p.second.as_ref().filter(|_| rr_bypass.is_none() && crate::pipeline::host::second_frame());
+        let pso = rr_bypass.or(second).unwrap_or(&p.pso);
         if compute || crate::cardzones::draws_by_pipeline() {
             crate::cardzones::mark(list, pso.as_raw() as u64, || crate::cardzones::pipeline(p, second.is_some()));
         } else {

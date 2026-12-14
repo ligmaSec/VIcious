@@ -194,7 +194,10 @@ impl Pending {
                 // one that reads: warmed without constant buffers, a draw of it compiled it
                 // anew in the world.)
                 let constant = !(warming && super::constant_buffers_compared().is_some())
-                    && self.shaders.iter().all(|s| crate::shader_replace::second(&s.hash).is_none())
+                    && self.shaders.iter().all(|s| {
+                        crate::shader_replace::second(&s.hash).is_none()
+                            && (!crate::rr::bypass_enabled() || crate::shader_replace::rr_bypass(&s.hash).is_none())
+                    })
                     && self
                         .shaders
                         .iter()

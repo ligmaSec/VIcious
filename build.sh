@@ -915,6 +915,32 @@ if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
         touch "$dst"
       fi
     done
+    if [ -d "$HERE/shaders/replace/rr_bypass" ]; then
+      mkdir -p "$SHADER_OUT/rr_bypass"
+      if [ -d "$SHADERS_SRC/rr_bypass" ]; then
+        for f in "$SHADERS_SRC/rr_bypass"/*.dxil; do
+          [ -f "$f" ] || continue
+          base="$(basename "$f")"
+          [ -f "$HERE/shaders/replace/rr_bypass/${base%.dxil}.hlsl" ] || continue
+          dst="$SHADER_OUT/rr_bypass/$base"
+          if [ ! -f "$dst" ] || { [ "$f" -nt "$dst" ] && ! cmp -s "$f" "$dst"; }; then
+            cp -p "$f" "$dst"
+          fi
+          if [ "$HLSL_DIRTY" -eq 0 ] && [ -n "$NEWEST_HLSL" ] && [ "$NEWEST_HLSL" -nt "$dst" ] && cmp -s "$f" "$dst"; then
+            touch "$dst"
+          fi
+        done
+      fi
+      for dst in "$SHADER_OUT/rr_bypass"/*; do
+        [ -f "$dst" ] || continue
+        base="$(basename "$dst")"
+        if [ "${base%.dxil}" = "$base" ] || [ ! -f "$HERE/shaders/replace/rr_bypass/${base%.dxil}.hlsl" ]; then
+          rm -f -- "$dst"
+        fi
+      done
+    elif [ -d "$SHADER_OUT/rr_bypass" ]; then
+      rm -rf -- "$SHADER_OUT/rr_bypass"
+    fi
     shopt -u nullglob
     if [ "$HLSL_DIRTY" -eq 1 ]; then
       echo "warning: shaders/replace has local edits and dxc is unavailable; install dxc to recompile modified shaders" >&2
@@ -935,21 +961,24 @@ fi
 # Match apps/larp/build.rs. Each replacement needs its own DXIL, and
 # shared includes (including RenoDX) can invalidate every replacement.
 stale_replacement() {
-  local src out include="" f
+  local src out include="" f sub rel
   while IFS= read -r -d '' f; do
     if [ -z "$include" ] || [ "$f" -nt "$include" ]; then include="$f"; fi
   done < <(
     find "$HERE/shaders" -type f \( -name '*.hlsli' -o -name '*.h' \) -print0
     find "$HERE/crates/larp-gpu/src/hdr/renodx" -type f \( -name '*.hlsli' -o -name '*.h' -o -name '*.hlsl' \) -print0
   )
-  for src in "$HERE"/shaders/replace/*.hlsl; do
-    [ -f "$src" ] || continue
-    f="${src##*/}"
-    out="$SHADER_OUT/${f%.hlsl}.dxil"
-    if [ ! -s "$out" ] || [ "$src" -nt "$out" ] || { [ -n "$include" ] && [ "$include" -nt "$out" ]; }; then
-      printf '%s\n' "$f"
-      return 0
-    fi
+  for sub in "" "rr_bypass/"; do
+    for src in "$HERE/shaders/replace/${sub}"*.hlsl; do
+      [ -f "$src" ] || continue
+      f="${src##*/}"
+      rel="${sub}${f}"
+      out="$SHADER_OUT/${rel%.hlsl}.dxil"
+      if [ ! -s "$out" ] || [ "$src" -nt "$out" ] || { [ -n "$include" ] && [ "$include" -nt "$out" ]; }; then
+        printf '%s\n' "$rel"
+        return 0
+      fi
+    done
   done
   return 1
 }
@@ -1045,7 +1074,7 @@ deploy_shaders() {
   tmp="$dest.new.$$"
   rm -rf -- "$tmp"
   mkdir -p "$tmp" || return 1
-  if ! cp -p -- "$src"/* "$tmp"/; then
+  if ! cp -Rp -- "$src"/* "$tmp"/; then
     rm -rf -- "$tmp"
     return 1
   fi

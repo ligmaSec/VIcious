@@ -175,7 +175,11 @@ pub(super) fn take_fallback() -> bool {
 /// needs the effective per-program rules (including reflection stability and
 /// mesh choices), which the global shader-cache build deliberately excludes.
 pub(super) fn pipeline_key(key: &str, shaders: &[std::sync::Arc<super::Shader>], quad: bool) -> Option<String> {
-    let constants = !quad && shaders.iter().all(|s| crate::shader_replace::second(&s.hash).is_none());
+    let constants = !quad
+        && shaders.iter().all(|s| {
+            crate::shader_replace::second(&s.hash).is_none()
+                && (!crate::rr::bypass_enabled() || crate::shader_replace::rr_bypass(&s.hash).is_none())
+        });
     let mut hash = blake3::Hasher::new();
     hash.update(key.as_bytes());
     hash.update(&[u8::from(quad)]);

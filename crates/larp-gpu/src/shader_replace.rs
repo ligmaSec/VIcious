@@ -232,6 +232,89 @@ pub(crate) fn second(hash: &str) -> Option<&'static [u8]> {
     Some(bytes)
 }
 
+/// Tier-1 local shadowmask standard/LDS compute shaders supported by
+/// `LARP_RR_BYPASS=1` (`shaders/replace/rr_bypass/`).
+const RR_BYPASS_TIER1_HASHES: [&str; 4] = [
+    "04e36794ef6fdf63",
+    "1963cfb471a3cf19",
+    "a7ea75e2653e54d1",
+    "0ea6fac38d096770",
+];
+
+fn validate_rr_bypass_container(bytes: &[u8]) -> Result<Container<'_>, String> {
+    let c = Container::parse(bytes).map_err(|e| format!("a container that does not parse ({e})"))?;
+    if c.size != bytes.len() {
+        return Err(format!("{} bytes, its container {}", bytes.len(), c.size));
+    }
+    let part = c.part(FourCC::DXIL).ok_or("a container without a DXIL part")?;
+    let program = DxilProgram::parse(part.data).map_err(|e| format!("its DXIL part does not parse: {e}"))?;
+    if program.kind != ShaderKind::Compute {
+        return Err(format!("a {:?} program, expected Compute", program.kind));
+    }
+    if c.part(FourCC::RTS0).is_some() {
+        return Err("contains an embedded root signature (RTS0)".to_owned());
+    }
+    Ok(c)
+}
+
+/// One-tap spatial denoiser bypass bytecode for compute program `hash`
+/// (`LARP_RR_BYPASS=1`), loaded from `<shader-replace>/rr_bypass/<hash>.compute.dxil`.
+/// Returns `None` with zero filesystem I/O when `LARP_RR_BYPASS` is off, when
+/// `hash` is not in the supported Tier-1 set, or when the host descriptor heap
+/// does not match the portable 1M layout baked into the shaders.
+pub(crate) fn rr_bypass(hash: &str) -> Option<&'static [u8]> {
+    if !crate::rr::bypass_enabled() || !RR_BYPASS_TIER1_HASHES.contains(&hash) {
+        return None;
+    }
+    use larp_shader::emit::{heap_view_slot, view_heap_limit, view_title_limit};
+    if !portable_heap_active(view_heap_limit(), view_title_limit(), heap_view_slot()) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                "Ray Reconstruction bypass (LARP_RR_BYPASS=1): skipped because host view heap differs from portable 1M layout"
+            );
+        });
+        return None;
+    }
+    static FILES: OnceLock<HashMap<String, Vec<u8>>> = OnceLock::new();
+    let files = FILES.get_or_init(|| {
+        let mut files = HashMap::new();
+        let Some(dir) = folder().ok().map(|d| d.join("rr_bypass")).filter(|d| d.is_dir()) else {
+            tracing::warn!("Ray Reconstruction bypass (LARP_RR_BYPASS=1): no rr_bypass shader folder found");
+            return files;
+        };
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some((hash, "compute", ShaderKind::Compute)) = key(&name, ".dxil") else {
+                continue;
+            };
+            if !RR_BYPASS_TIER1_HASHES.contains(&hash.as_str()) {
+                continue;
+            }
+            match std::fs::read(entry.path()) {
+                Ok(mut bytes) if bytes.len() >= 20 => match validate_rr_bypass_container(&bytes) {
+                    Ok(_) => {
+                        let digest = larp_shader::emit::container_digest(&bytes);
+                        bytes[4..20].copy_from_slice(&digest);
+                        files.insert(hash, bytes);
+                    }
+                    Err(why) => {
+                        tracing::warn!(
+                            file = name,
+                            why,
+                            "Ray Reconstruction bypass (LARP_RR_BYPASS=1): invalid compute container, left out"
+                        );
+                    }
+                },
+                _ => tracing::warn!(file = name, "Ray Reconstruction bypass (LARP_RR_BYPASS=1): unreadable container, left out"),
+            }
+        }
+        tracing::info!(folder = %dir.display(), programs = files.len(), "Ray Reconstruction bypass (LARP_RR_BYPASS=1): loaded compute bypass containers");
+        files
+    });
+    files.get(hash).map(Vec::as_slice)
+}
+
 /// The usable files, read by [`open`] at the start.
 fn files() -> &'static HashMap<(String, &'static str), File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
@@ -680,6 +763,91 @@ pub(crate) fn second_fits(first: &[u8], second: &[u8]) -> Result<(), String> {
     }
     if first.0 != second.0 {
         return Err(format!("binds {:?}, the first {:?}", second.0, first.0));
+    }
+    Ok(())
+}
+
+/// Whether a Tier-1 RR-bypass compute shader (`rr_bypass`) is compatible with
+/// `first` (the translated container) and `host` (the host root signature
+/// interface): not `LARP_WAVE_PARTS`-split, valid compute DXIL container with
+/// no embedded root signature (`RTS0`), matching non-zero total threads per
+/// group (`PSV0`, allowing `[64, 1, 1]` flattened translations and `[8, 8, 1]`
+/// native groups to share `SV_GroupID`/`SV_GroupIndex` one-tap bypasses),
+/// exact Tier-1 local shadowmask ABI (`ud[4]` table 0, `ud[5]` table 1,
+/// `ud[7]` `USER_GROUP_BASE`, `SLOT_TABLES` + `SLOT_SHIFTS`, no `table_cbvs`,
+/// and table-1 UAV entries `0..=3` represented as slots or covered by
+/// `EVERY_ENTRY`), and every root resource binding declared by `host`.
+pub(crate) fn rr_bypass_fits(first: &[u8], second: &[u8], host: &HostShader) -> Result<(), String> {
+    if host.user_data.iter().any(|u| u.root == RootType::Other(larp_shader::emit::USER_WAVE_PART)) {
+        return Err("the translation runs per console wave (LARP_WAVE_PARTS)".to_owned());
+    }
+    if !host.table_cbvs.is_empty() {
+        return Err("host interface binds table CBVs incompatible with one-tap bypass".to_owned());
+    }
+    if host.user_data_dwords() < 8 {
+        return Err(format!("host declares only {} user-data dwords (need >= 8)", host.user_data_dwords()));
+    }
+    let ud_at = |index: u32| host.user_data.iter().find(|u| u.index == index);
+    let Some(t0) = ud_at(4).filter(|u| u.root == RootType::Table && u.dword == 0) else {
+        return Err("user-data dword 4 is not table 0".to_owned());
+    };
+    let Some(t1) = ud_at(5).filter(|u| u.root == RootType::Table && u.dword == 0) else {
+        return Err("user-data dword 5 is not table 1".to_owned());
+    };
+    if t0.slot == t1.slot {
+        return Err("user-data dwords 4 and 5 alias the same table slot".to_owned());
+    }
+    if ud_at(7).filter(|u| u.root == RootType::Other(USER_GROUP_BASE) && u.dword == 0).is_none() {
+        return Err("user-data dword 7 is not USER_GROUP_BASE".to_owned());
+    }
+    if !host.root_srvs.contains(&SLOT_TABLES) || !host.root_srvs.contains(&SLOT_SHIFTS) {
+        return Err("host interface lacks SLOT_TABLES or SLOT_SHIFTS root SRV".to_owned());
+    }
+    let t1_all_slots = host.slot_views.contains(&(t1.slot, larp_shader::emit::EVERY_ENTRY));
+    if !t1_all_slots && !(0u32..=3).all(|entry| host.slot_views.contains(&(t1.slot, entry))) {
+        return Err(format!("table 1 (slot {}) UAV entries 0..=3 are not guaranteed slot-only", t1.slot));
+    }
+    let threads_of = |c: &Container| -> Result<[u32; 3], String> {
+        let psv = c.part(FourCC::PSV0).ok_or("no PSV0 part")?.data;
+        let word = |at: usize| psv.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")));
+        let threads = match word(0) {
+            Some(info) if info >= 48 => [word(40), word(44), word(48)],
+            _ => return Err("a PSV0 runtime info without a thread-group size (before version 2)".to_owned()),
+        };
+        match threads {
+            [Some(x), Some(y), Some(z)] => Ok([x, y, z]),
+            _ => Err("a PSV0 part cut short".to_owned()),
+        }
+    };
+    let group_size = |t: [u32; 3]| -> Option<u32> {
+        t[0].checked_mul(t[1])?.checked_mul(t[2]).filter(|&n| n > 0)
+    };
+    let c_first = Container::parse(first).map_err(|e| format!("the first version: a container that does not parse ({e})"))?;
+    let c_second = validate_rr_bypass_container(second)?;
+    let t_first = threads_of(&c_first).map_err(|e| format!("the first version: {e}"))?;
+    let t_second = threads_of(&c_second)?;
+    let (Some(n_first), Some(n_second)) = (group_size(t_first), group_size(t_second)) else {
+        return Err(format!("invalid thread-group size {t_second:?} vs {t_first:?}"));
+    };
+    if n_first != n_second {
+        return Err(format!("groups of {t_second:?} ({n_second}) threads, the first's {t_first:?} ({n_first})"));
+    }
+    let second_bindings = bindings(&c_second)?;
+    for b in &second_bindings {
+        if b.upper < b.lower || b.upper - b.lower >= 256 {
+            return Err(format!("unbounded binding kind {} space {} from {}..={}", b.kind, b.space, b.lower, b.upper));
+        }
+        for reg in b.lower..=b.upper {
+            if !declared(host, b, reg) {
+                return Err(format!(
+                    "binds undeclared kind {} register {} space {} (interface: {})",
+                    b.kind,
+                    reg,
+                    b.space,
+                    interface(host)
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -1370,5 +1538,160 @@ pub(crate) mod tests {
         assert!(incompatible_reason(wave32, "compute", true, false, false).is_some());
         assert!(incompatible_reason(wave32, "compute", false, true, false).is_some());
         assert_eq!(incompatible_reason(wave32, "pixel", false, false, false), None);
+    }
+
+    #[test]
+    fn rr_bypass_fits_checks_abi_stage_threadgroup_rts0_and_declared_subset() {
+        use super::{HostShader, SAMPLER_SPACE, USER_GROUP_BASE, rr_bypass_fits};
+        use larp_shader::HwStage;
+        use larp_shader::emit::{
+            EVERY_ENTRY, ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_TABLES, StaticSampler, USER_DATA_SPACE, UserData,
+        };
+        use larp_shader::native::RootType;
+
+        fn make_dxil_part(kind_raw: u16) -> Vec<u8> {
+            let mut dxil = Vec::with_capacity(28);
+            dxil.extend_from_slice(&((u32::from(kind_raw) << 16) | 0x66u32).to_le_bytes());
+            dxil.extend_from_slice(&7u32.to_le_bytes());
+            dxil.extend_from_slice(b"DXIL");
+            dxil.extend_from_slice(&0x0001_0006u32.to_le_bytes());
+            dxil.extend_from_slice(&16u32.to_le_bytes());
+            dxil.extend_from_slice(&4u32.to_le_bytes());
+            dxil.extend_from_slice(b"BC\xc0\xde");
+            dxil
+        }
+
+        fn make_compute_psv(threads: [u32; 3], binds: &[(u32, u32, u32, u32)]) -> Vec<u8> {
+            // PSV0 v2: 4-byte info_size (=48) followed by 48 bytes of PSVRuntimeInfo2
+            // (threads at byte offsets 40, 44, 48), then resource_count at byte 52 (=4+48)
+            // and 16-byte resource records (kind, space, lower, upper).
+            let mut psv = Vec::new();
+            psv.extend_from_slice(&48u32.to_le_bytes()); // offset 0
+            psv.resize(40, 0);
+            for t in threads {
+                psv.extend_from_slice(&t.to_le_bytes()); // offsets 40, 44, 48
+            }
+            psv.extend_from_slice(&(binds.len() as u32).to_le_bytes()); // offset 52
+            if !binds.is_empty() {
+                psv.extend_from_slice(&16u32.to_le_bytes());
+                for &(kind, space, lower, upper) in binds {
+                    psv.extend_from_slice(&kind.to_le_bytes());
+                    psv.extend_from_slice(&space.to_le_bytes());
+                    psv.extend_from_slice(&lower.to_le_bytes());
+                    psv.extend_from_slice(&upper.to_le_bytes());
+                }
+            }
+            psv
+        }
+
+        let cs_dxil = make_dxil_part(5); // ShaderKind::Compute
+        let ps_dxil = make_dxil_part(0); // ShaderKind::Pixel
+
+        let host = HostShader {
+            stage: HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: vec![
+                UserData { index: 4, slot: 0, root: RootType::Table, dword: 0 },
+                UserData { index: 5, slot: 1, root: RootType::Table, dword: 0 },
+                UserData { index: 7, slot: 0, root: RootType::Other(USER_GROUP_BASE), dword: 0 },
+            ],
+            samplers: vec![[0; 4]],
+            static_samplers: vec![StaticSampler::from_words([0; 4])],
+            root_cbvs: vec![],
+            root_srvs: vec![SLOT_TABLES, SLOT_SHIFTS],
+            root_uavs: vec![],
+            root_indexed_views: vec![],
+            half_views: vec![],
+            half_accesses: 0,
+            lds_meetings: [0, 0],
+            constant_reads: vec![],
+            table_cbvs: vec![],
+            slot_views: vec![(1, 0), (1, 1), (1, 2), (1, 3)],
+        };
+        let first_psv = make_compute_psv(
+            [64, 1, 1],
+            &[
+                (2, USER_DATA_SPACE, 0, 0),
+                (4, ROOT_CBV_SPACE, u32::from(SLOT_TABLES), u32::from(SLOT_TABLES)),
+                (4, ROOT_CBV_SPACE, u32::from(SLOT_SHIFTS), u32::from(SLOT_SHIFTS)),
+                (1, SAMPLER_SPACE, 0, 0),
+            ],
+        );
+        let first = make_dxbc(&[(FourCC::DXIL, &cs_dxil), (FourCC::PSV0, &first_psv)]);
+
+        // Subset without sampler s0 is accepted.
+        let subset_psv = make_compute_psv(
+            [64, 1, 1],
+            &[
+                (2, USER_DATA_SPACE, 0, 0),
+                (4, ROOT_CBV_SPACE, u32::from(SLOT_TABLES), u32::from(SLOT_TABLES)),
+                (4, ROOT_CBV_SPACE, u32::from(SLOT_SHIFTS), u32::from(SLOT_SHIFTS)),
+            ],
+        );
+        let subset = make_dxbc(&[(FourCC::DXIL, &cs_dxil), (FourCC::PSV0, &subset_psv)]);
+        assert_eq!(rr_bypass_fits(&first, &subset, &host), Ok(()));
+
+        // EVERY_ENTRY on table 1 is also accepted.
+        let mut every_host = host.clone();
+        every_host.slot_views = vec![(1, EVERY_ENTRY)];
+        assert_eq!(rr_bypass_fits(&first, &subset, &every_host), Ok(()));
+
+        // Equivalent total thread count ([8, 8, 1] vs [64, 1, 1]) is accepted.
+        let shaped_64 = make_dxbc(&[
+            (FourCC::DXIL, &cs_dxil),
+            (FourCC::PSV0, &make_compute_psv([8, 8, 1], &[(2, USER_DATA_SPACE, 0, 0)])),
+        ]);
+        assert_eq!(rr_bypass_fits(&first, &shaped_64, &host), Ok(()));
+
+        // Non-compute DXIL stage is rejected.
+        let wrong_stage = make_dxbc(&[(FourCC::DXIL, &ps_dxil), (FourCC::PSV0, &subset_psv)]);
+        assert!(rr_bypass_fits(&first, &wrong_stage, &host).is_err());
+
+        // Mismatched threadgroup total count is rejected.
+        let wrong_tg = make_dxbc(&[
+            (FourCC::DXIL, &cs_dxil),
+            (FourCC::PSV0, &make_compute_psv([16, 8, 1], &[(2, USER_DATA_SPACE, 0, 0)])),
+        ]);
+        assert!(rr_bypass_fits(&first, &wrong_tg, &host).is_err());
+
+        // Embedded root signature (RTS0) is rejected.
+        let rts0 = [0u8; 8];
+        let with_rts0 = make_dxbc(&[(FourCC::DXIL, &cs_dxil), (FourCC::PSV0, &subset_psv), (FourCC::RTS0, &rts0)]);
+        assert!(rr_bypass_fits(&first, &with_rts0, &host).is_err());
+
+        // Undeclared root binding is rejected.
+        let extra_psv = make_compute_psv([64, 1, 1], &[(4, ROOT_CBV_SPACE, 99, 99)]);
+        let extra = make_dxbc(&[(FourCC::DXIL, &cs_dxil), (FourCC::PSV0, &extra_psv)]);
+        assert!(rr_bypass_fits(&first, &extra, &host).is_err());
+
+        // LARP_WAVE_PARTS-split host shader is rejected.
+        let mut wave_parted = host.clone();
+        wave_parted.user_data.push(UserData {
+            index: 8,
+            slot: 0,
+            root: RootType::Other(larp_shader::emit::USER_WAVE_PART),
+            dword: 0,
+        });
+        assert!(rr_bypass_fits(&first, &subset, &wave_parted).is_err());
+
+        // Insufficient user data (< 8 dwords) is rejected.
+        let mut short_ud = host.clone();
+        short_ud.user_data = vec![UserData { index: 0, slot: 0, root: RootType::Table, dword: 0 }];
+        assert!(rr_bypass_fits(&first, &subset, &short_ud).is_err());
+
+        // Misplaced table/group-base user data is rejected.
+        let mut bad_ud = host.clone();
+        bad_ud.user_data[1].root = RootType::Constants;
+        assert!(rr_bypass_fits(&first, &subset, &bad_ud).is_err());
+
+        // Incompatible table CBVs are rejected.
+        let mut with_tcbv = host.clone();
+        with_tcbv.table_cbvs.push((0, 178));
+        assert!(rr_bypass_fits(&first, &subset, &with_tcbv).is_err());
+
+        // Missing table-1 UAV slot_views coverage is rejected.
+        let mut missing_slots = host.clone();
+        missing_slots.slot_views = vec![(1, 0), (1, 1), (1, 2)];
+        assert!(rr_bypass_fits(&first, &subset, &missing_slots).is_err());
     }
 }

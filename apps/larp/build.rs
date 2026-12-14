@@ -187,41 +187,45 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), Stri
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
 }
 
-fn replacements() {
-    let repo = manifest_dir().join("..").join("..");
-    let shaders = repo.join("shaders");
-    let sources = shaders.join("replace");
-    let out = repo.join("target").join("shader-replace");
-    println!("cargo:rerun-if-changed={}", shaders.display());
-    println!("cargo:rerun-if-changed={}", out.display());
-    println!("cargo:rerun-if-env-changed=DXC");
-    let Ok(entries) = std::fs::read_dir(&sources) else {
+fn compile_dir(
+    sources: &Path,
+    out: &Path,
+    include: Option<SystemTime>,
+    compiler: &mut Option<PathBuf>,
+    failed: &mut Vec<String>,
+    compute_only: bool,
+) {
+    let Ok(entries) = std::fs::read_dir(sources) else {
         return;
     };
-    let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
     files.sort();
-    std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
-    let mut include = None;
-    newest_include(&shaders, &mut include, false);
-    // The final composite includes the vendored RenoDX shaders here.
-    let renodx = repo.join("crates/larp-gpu/src/hdr/renodx");
-    println!("cargo:rerun-if-changed={}", renodx.display());
-    newest_include(&renodx, &mut include, true);
-    let mut compiler: Option<PathBuf> = None;
-    let mut failed: Vec<String> = Vec::new();
+    std::fs::create_dir_all(out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+    let mut expected_rr: Vec<String> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
         else {
             continue;
         };
-        if !matches!(kind, "hlsl" | "views" | "interface") {
+        if compute_only {
+            if kind != "hlsl" {
+                continue;
+            }
+        } else if !matches!(kind, "hlsl" | "views" | "interface") {
             continue;
         }
         let Some(profile) = profile(name) else {
             failed.push(format!("{}: not named <16 hex digits>.<compute|pixel|vertex|mesh>.{kind}", path.display()));
             continue;
         };
+        if compute_only && profile != "cs_6_6" {
+            failed.push(format!("{}: rr_bypass shaders must be compute (<16 hex digits>.compute.hlsl)", path.display()));
+            continue;
+        }
+        if compute_only {
+            expected_rr.push(format!("{name}.dxil"));
+        }
         let from = modified(path);
         if kind != "hlsl" {
             let to = out.join(format!("{name}.{kind}"));
@@ -239,6 +243,52 @@ fn replacements() {
         if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile) {
             failed.push(e);
         }
+    }
+    if compute_only {
+        for entry in std::fs::read_dir(out).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let keep = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| expected_rr.iter().any(|e| e == n));
+            if !keep {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+fn replacements() {
+    let repo = manifest_dir().join("..").join("..");
+    let shaders = repo.join("shaders");
+    let sources = shaders.join("replace");
+    let out = repo.join("target").join("shader-replace");
+    println!("cargo:rerun-if-changed={}", shaders.display());
+    println!("cargo:rerun-if-changed={}", out.display());
+    println!("cargo:rerun-if-env-changed=DXC");
+    if !sources.is_dir() {
+        return;
+    }
+    let mut include = None;
+    newest_include(&shaders, &mut include, false);
+    // The final composite includes the vendored RenoDX shaders here.
+    let renodx = repo.join("crates/larp-gpu/src/hdr/renodx");
+    println!("cargo:rerun-if-changed={}", renodx.display());
+    newest_include(&renodx, &mut include, true);
+    let mut compiler: Option<PathBuf> = None;
+    let mut failed: Vec<String> = Vec::new();
+    compile_dir(&sources, &out, include, &mut compiler, &mut failed, false);
+    let rr_bypass = sources.join("rr_bypass");
+    let rr_out = out.join("rr_bypass");
+    println!("cargo:rerun-if-changed={}", rr_bypass.display());
+    println!("cargo:rerun-if-changed={}", rr_out.display());
+    if rr_bypass.is_dir() {
+        compile_dir(&rr_bypass, &rr_out, include, &mut compiler, &mut failed, true);
+    } else if rr_out.is_dir() {
+        let _ = std::fs::remove_dir_all(&rr_out);
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
 }

@@ -31,7 +31,40 @@ static FAILED_IN_A_ROW: AtomicU64 = AtomicU64::new(0);
 static USED: AtomicU64 = AtomicU64::new(0);
 static FELL_BACK: AtomicU64 = AtomicU64::new(0);
 static CREATION_REFUSED: AtomicBool = AtomicBool::new(false);
+static BYPASS_GATE: Mutex<BypassGate> = Mutex::new(BypassGate::new());
 static LAST_TAKEN: AtomicU8 = AtomicU8::new(0);
+
+#[derive(Clone, Copy, Debug)]
+struct BypassGate {
+    epoch: u64,
+    armed: Option<(u64, u64)>,
+}
+
+impl BypassGate {
+    const fn new() -> Self {
+        Self { epoch: 0, armed: None }
+    }
+
+    fn disarm(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.armed = None;
+    }
+
+    fn arm(&mut self, reset: bool, expected_epoch: u64, now: u64) {
+        if !reset && self.epoch == expected_epoch {
+            self.armed = Some((now, self.epoch));
+        } else {
+            self.disarm();
+        }
+    }
+
+    fn active_at(&self, now: u64) -> bool {
+        let Some((frame, epoch)) = self.armed else {
+            return false;
+        };
+        epoch == self.epoch && now >= frame && now.saturating_sub(frame) <= 1
+    }
+}
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
 static HIT: Mutex<Option<(usize, u64, u64)>> = Mutex::new(None);
 static VIEW: Mutex<Option<(View, u64)>> = Mutex::new(None);
@@ -73,6 +106,49 @@ pub fn asked() -> bool {
 
 pub(crate) fn ready() -> bool {
     asked() && crate::dlss::upscaler() == crate::dlss::DLSS && crate::dlss::rr_available() && !GIVEN_UP.load(Relaxed)
+}
+
+/// Opt-in (`LARP_RR_BYPASS=1`): load and bind runtime-switched one-tap
+/// denoiser bypass pipelines while DLSS Ray Reconstruction is actively
+/// denoising in steady state.
+///
+/// Readiness is keyed to the frame number and reset generation of the most
+/// recent steady-state RR evaluation (`now.saturating_sub(frame) <= 1`) and
+/// invalidated on any skipped frame, reset, context transition, or failed
+/// dispatch. When `LARP_RR_BYPASS` is off, every readiness/invalidation hook
+/// short-circuits without locking or touching bypass state.
+pub(crate) fn bypass_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_flag("LARP_RR_BYPASS").unwrap_or(false))
+}
+
+pub(crate) fn bypass_gen() -> u64 {
+    if !bypass_enabled() {
+        return 0;
+    }
+    BYPASS_GATE.lock().unwrap_or_else(|e| e.into_inner()).epoch
+}
+
+pub(crate) fn disarm_bypass() {
+    if !bypass_enabled() {
+        return;
+    }
+    BYPASS_GATE.lock().unwrap_or_else(|e| e.into_inner()).disarm();
+}
+
+pub(crate) fn bypass_active() -> bool {
+    if !bypass_enabled() || !ready() || CREATION_REFUSED.load(Acquire) {
+        return false;
+    }
+    let now = crate::queue::presented() + 1;
+    let on = BYPASS_GATE.lock().unwrap_or_else(|e| e.into_inner()).active_at(now);
+    if on {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!("Ray Reconstruction: spatial denoiser bypass active (LARP_RR_BYPASS=1)");
+        }
+    }
+    on
 }
 
 pub fn status() -> String {
@@ -421,6 +497,9 @@ pub(crate) fn switching(by_rr: bool) -> bool {
 }
 
 pub(crate) fn took(by_rr: bool) {
+    if !by_rr {
+        disarm_bypass();
+    }
     let want = if by_rr { 2 } else { 1 };
     let before = LAST_TAKEN.swap(want, Relaxed);
     if before != 0 && before != want {
@@ -435,22 +514,28 @@ pub(crate) fn took(by_rr: bool) {
     }
 }
 
-pub(crate) fn eval_succeeded() {
+pub(crate) fn eval_succeeded_frame(reset: bool, expected_gen: u64) {
     FAILED_IN_A_ROW.store(0, Relaxed);
     USED.fetch_add(1, Relaxed);
+    if bypass_enabled() {
+        let now = crate::queue::presented() + 1;
+        BYPASS_GATE.lock().unwrap_or_else(|e| e.into_inner()).arm(reset, expected_gen, now);
+    }
 }
 
 /// Check the exact request each dispatch. A cached refusal skips gather
 /// and creation, so count its fallback here without retrying or relogging.
 pub(crate) fn cached_refusal(refused: bool) {
-    CREATION_REFUSED.store(refused, Relaxed);
+    CREATION_REFUSED.store(refused, Release);
     if refused {
+        disarm_bypass();
         FELL_BACK.fetch_add(1, Relaxed);
     }
 }
 
 pub(crate) fn creation_failed() {
-    CREATION_REFUSED.store(true, Relaxed);
+    CREATION_REFUSED.store(true, Release);
+    disarm_bypass();
     reset_guides(false);
     let _ = fallback("NGX could not create the Ray Reconstruction feature");
 }
@@ -463,6 +548,7 @@ pub(crate) fn release_guides() {
 /// so mode resets, upscaler switches, or RR disablement never feed stale handles.
 /// When `!keep_frame`, also releases owned conversion targets and resets denoiser switch state.
 pub(crate) fn reset_guides(keep_frame: bool) {
+    disarm_bypass();
     *HIT.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = None;
     gbuffer::clear();
@@ -473,6 +559,7 @@ pub(crate) fn reset_guides(keep_frame: bool) {
 }
 
 pub(crate) fn eval_failed(code: u32) {
+    disarm_bypass();
     let _ = fallback(&format!("NGX EvaluateFeature refused Ray Reconstruction ({code:#x})"));
     if FAILED_IN_A_ROW.fetch_add(1, Relaxed) + 1 >= GIVE_UP_AFTER && !GIVEN_UP.swap(true, Relaxed) {
         reset_guides(false);
@@ -500,6 +587,7 @@ pub(crate) struct Guides {
 }
 
 fn fallback(why: &str) -> Option<Guides> {
+    disarm_bypass();
     FELL_BACK.fetch_add(1, Relaxed);
     static LAST: Mutex<String> = Mutex::new(String::new());
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -933,8 +1021,11 @@ mod tests {
         assert!(hit_formats_for(false).contains(&54));
     }
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn view_freshness_and_reset_guides_clear_stale_state() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert!(is_fresh(100, 100));
         assert!(is_fresh(100 + FRESH_FRAMES, 100));
         assert!(!is_fresh(100 + FRESH_FRAMES + 1, 100));
@@ -951,5 +1042,43 @@ mod tests {
         reset_guides(true);
         assert!(VIEW.lock().unwrap_or_else(|e| e.into_inner()).is_none());
         assert!(HIT.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+    }
+
+    #[test]
+    fn bypass_gate_tracks_frame_expiry_reset_generation_and_disarm() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut gate = BypassGate::new();
+        assert!(!gate.active_at(10));
+
+        // Reset frame does not arm and advances reset generation.
+        let epoch0 = gate.epoch;
+        gate.arm(true, epoch0, 10);
+        assert!(!gate.active_at(10));
+        assert!(!gate.active_at(11));
+        assert_ne!(gate.epoch, epoch0);
+
+        // Steady-state RR evaluation at frame 10 arms for frame 10 and 11,
+        // and automatically expires if frame 11 is skipped (frame 12).
+        let epoch1 = gate.epoch;
+        gate.arm(false, epoch1, 10);
+        assert!(gate.active_at(10));
+        assert!(gate.active_at(11));
+        assert!(!gate.active_at(12));
+        assert!(!gate.active_at(9));
+
+        // Concurrent invalidation between snapshot and arm prevents arming.
+        let stale_epoch = gate.epoch;
+        gate.disarm();
+        assert!(!gate.active_at(11));
+        gate.arm(false, stale_epoch, 11);
+        assert!(!gate.active_at(11));
+        assert!(!gate.active_at(12));
+
+        // Fresh generation after disarm arms cleanly, then explicit disarm clears it.
+        let epoch2 = gate.epoch;
+        gate.arm(false, epoch2, 20);
+        assert!(gate.active_at(21));
+        gate.disarm();
+        assert!(!gate.active_at(21));
     }
 }

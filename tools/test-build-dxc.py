@@ -70,6 +70,117 @@ command() { return 1; }
             write(replacement, 800)
             check(False)
 
+            # Nested rr_bypass compute replacements must also be present and current.
+            rr_src_dir = sources / 'rr_bypass'
+            rr_out_dir = out / 'rr_bypass'
+            rr_src_dir.mkdir(parents=True)
+            rr_out_dir.mkdir(parents=True)
+            rr_source = rr_src_dir / '04e36794ef6fdf63.compute.hlsl'
+            rr_replacement = rr_out_dir / '04e36794ef6fdf63.compute.dxil'
+            write(rr_source, 900)
+            check(True)
+            write(rr_replacement, 950)
+            check(False)
+            write(rr_source, 1000)
+            check(True)
+            write(rr_replacement, 1050)
+            check(False)
+            write(rr_src_dir / 'local_shadowmask_onetap.hlsli', 1100)
+            # Refresh the top-level output first so the assertion isolates nested include invalidation.
+            write(replacement, 1150)
+            check(True)
+            write(rr_replacement, 1150)
+            check(False)
+
+    def test_nested_seeding_preserves_timestamps_and_rejects_dirty_stale_seed(self):
+        script = (ROOT / 'build.sh').read_text()
+        block = script[
+            script.index('# Use an existing dxc when available; otherwise seed precompiled replacement'):
+            script.index("# The F10 menu's optional run-time pieces")
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            out = root / 'target/shader-replace'
+            sources = root / 'shaders/replace'
+            rr_src = sources / 'rr_bypass'
+            seed = root / 'seed'
+            seed_rr = seed / 'rr_bypass'
+            hdr = root / 'crates/larp-gpu/src/hdr/renodx'
+            for directory in (out, rr_src, seed_rr, hdr):
+                directory.mkdir(parents=True)
+
+            def write(path, stamp, data=b'fixture'):
+                path.write_bytes(data)
+                os.utime(path, (stamp, stamp))
+
+            top_hlsl = sources / '1234567890abcdef.compute.hlsl'
+            rr_hlsl = rr_src / '04e36794ef6fdf63.compute.hlsl'
+            write(top_hlsl, 200, b'top')
+            write(rr_hlsl, 200, b'rr-v1')
+            subprocess.run(['git', '-C', folder, 'init', '-q'], check=True)
+            subprocess.run(['git', '-C', folder, 'config', 'user.email', 'test@example.invalid'], check=True)
+            subprocess.run(['git', '-C', folder, 'config', 'user.name', 'Test'], check=True)
+            subprocess.run(['git', '-C', folder, 'add', 'shaders/replace'], check=True)
+            subprocess.run(['git', '-C', folder, 'commit', '-q', '-m', 'init'], check=True)
+
+            # Older precompiled seeds (mtime 100) + an obsolete nested seed with no HLSL source.
+            write(seed / '1234567890abcdef.compute.dxil', 100, b'seed-top')
+            write(seed_rr / '04e36794ef6fdf63.compute.dxil', 100, b'seed-rr-old')
+            write(seed_rr / 'deadbeefdeadbeef.compute.dxil', 100, b'seed-orphan')
+
+            def run_seed_and_preflight():
+                code = """
+dxc_usable() { return 1; }
+fetch_dxc() { return 1; }
+command() {
+  if [ "${1:-}" = "-v" ] && [ "${2:-}" = "dxc" ]; then return 1; fi
+  builtin command "$@"
+}
+""" + block
+                env = {
+                    'HERE': folder,
+                    'SHADER_OUT': str(out),
+                    'SHADER_REPLACE_DIR': str(seed),
+                    'DXC_FETCH': '0',
+                    'DXC_DIR': str(root / 'no-dxc'),
+                    'PATH': os.environ['PATH'],
+                }
+                return subprocess.run(['bash', '-euo', 'pipefail', '-c', code], env=env, text=True, capture_output=True)
+
+            # 1. Dirty nested HLSL + older seed + missing destination must preserve old seed mtime and fail preflight.
+            write(rr_hlsl, 300, b'rr-v2-dirty')
+            res = run_seed_and_preflight()
+            self.assertNotEqual(res.returncode, 0, res.stderr)
+            self.assertIn('rr_bypass/04e36794ef6fdf63.compute.hlsl', res.stderr)
+            self.assertEqual(int((out / 'rr_bypass/04e36794ef6fdf63.compute.dxil').stat().st_mtime), 100)
+            self.assertFalse((out / 'rr_bypass/deadbeefdeadbeef.compute.dxil').exists())
+
+            # 2. A newer locally compiled nested DXIL must not be overwritten by an older seed.
+            write(out / '1234567890abcdef.compute.dxil', 400, b'local-top')
+            write(out / 'rr_bypass/04e36794ef6fdf63.compute.dxil', 400, b'local-rr-new')
+            write(out / 'rr_bypass/stale_removed.compute.dxil', 400, b'orphan-local')
+            res = run_seed_and_preflight()
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual((out / 'rr_bypass/04e36794ef6fdf63.compute.dxil').read_bytes(), b'local-rr-new')
+            self.assertFalse((out / 'rr_bypass/stale_removed.compute.dxil').exists())
+
+            # 3. Clean checkout must NOT mark a differing stale local DXIL current.
+            subprocess.run(['git', '-C', folder, 'checkout', '--', 'shaders/replace'], check=True)
+            write(top_hlsl, 500, b'top')
+            write(rr_hlsl, 500, b'rr-v1')
+            res = run_seed_and_preflight()
+            self.assertNotEqual(res.returncode, 0, res.stderr)
+            self.assertIn('rr_bypass/04e36794ef6fdf63.compute.hlsl', res.stderr)
+            self.assertEqual((out / 'rr_bypass/04e36794ef6fdf63.compute.dxil').read_bytes(), b'local-rr-new')
+            self.assertEqual(int((out / 'rr_bypass/04e36794ef6fdf63.compute.dxil').stat().st_mtime), 400)
+
+            # 4. Removing the differing local DXIL lets clean-checkout reseeding refresh and pass preflight.
+            (out / 'rr_bypass/04e36794ef6fdf63.compute.dxil').unlink()
+            res = run_seed_and_preflight()
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual((out / 'rr_bypass/04e36794ef6fdf63.compute.dxil').read_bytes(), b'seed-rr-old')
+            self.assertGreaterEqual((out / 'rr_bypass/04e36794ef6fdf63.compute.dxil').stat().st_mtime, 500)
+
 class TargetCpuTests(unittest.TestCase):
     FUNC = re.search(r'(?ms)^validate_target_cpu\(\) \{.*?^\}', (ROOT / 'build.sh').read_text()).group(0)
 

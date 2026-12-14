@@ -656,6 +656,9 @@ pub(crate) struct HostPipeline {
     /// The pipeline of the program's second version (`crate::shader_replace::second`), bound
     /// in about half the frames ([`second_frame`]).
     pub(crate) second: Option<ID3D12PipelineState>,
+    /// One-tap denoiser bypass pipeline (`LARP_RR_BYPASS=1`), bound strictly
+    /// when DLSS Ray Reconstruction is actively denoising (`crate::rr::bypass_active`).
+    pub(crate) rr_bypass: Option<ID3D12PipelineState>,
     /// The pipeline made a second time to compare with this one, bound in about half the frames
     /// (`crate::pipeline::constant_buffers_compared`); it has none itself.
     pub(crate) alt: Option<Box<HostPipeline>>,
@@ -1221,11 +1224,54 @@ impl HostPipeline {
                 .inspect_err(|e| tracing::warn!(error = %e, ?shaders, "second shader version: host pipeline refused"))
                 .ok()
             });
+            let rr_bypass = unparted
+                .then(|| crate::shader_replace::rr_bypass(&stage.shader.hash))
+                .flatten()
+                .filter(|bytes| {
+                    crate::shader_replace::rr_bypass_fits(&code_bytes(&code(0)), bytes, &stage.translated().host)
+                        .inspect_err(|why| {
+                            tracing::warn!(
+                                hash = %stage.shader.hash,
+                                why,
+                                "Ray Reconstruction bypass (LARP_RR_BYPASS=1): left out, shader does not fit"
+                            );
+                        })
+                        .is_ok()
+                })
+                .and_then(|bytes| {
+                    let cs = D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
+                    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        // SAFETY: a borrowed pointer the description never releases.
+                        pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                        CS: cs,
+                        ..Default::default()
+                    };
+                    let name = super::blobs::name("compute", &root_blob, &[&code_bytes(&cs)], "");
+                    // SAFETY: the description points at live data; the cached blob outlives the call.
+                    super::blobs::pipeline(&name, "compute", |cached| unsafe {
+                        device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+                    })
+                    .inspect(|_| {
+                        tracing::info!(
+                            hash = %stage.shader.hash,
+                            "Ray Reconstruction bypass (LARP_RR_BYPASS=1): one-tap compute PSO ready"
+                        );
+                    })
+                    .inspect_err(|e| {
+                        tracing::warn!(
+                            error = %e,
+                            hash = %stage.shader.hash,
+                            "Ray Reconstruction bypass (LARP_RR_BYPASS=1): host pipeline refused"
+                        );
+                    })
+                    .ok()
+                });
             return Ok(HostPipeline {
                 compute: true,
                 mesh: false,
                 pso,
                 second,
+                rr_bypass,
                 alt: None,
                 is_alt: false,
                 root,
@@ -1292,6 +1338,7 @@ impl HostPipeline {
                 mesh: true,
                 pso,
                 second: None,
+                rr_bypass: None,
                 alt: None,
                 is_alt: false,
                 root,
@@ -1431,6 +1478,7 @@ impl HostPipeline {
             mesh: false,
             pso,
             second: None,
+            rr_bypass: None,
             alt: None,
             is_alt: false,
             root,

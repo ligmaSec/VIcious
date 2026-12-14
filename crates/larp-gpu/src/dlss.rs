@@ -1118,6 +1118,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         once_unknown("create", header_type(desc));
         return FFX_UNKNOWN_DESCTYPE;
     }
+    crate::rr::disarm_bypass();
     crate::hostmem::upscaler_event("before context creation");
     let mut upscaler = match upscaler_of(taken()) {
         OWN => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
@@ -1195,6 +1196,7 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
     if ctx.is_null() {
         return FFX_PARAMETER;
     }
+    crate::rr::disarm_bypass();
     // The logical context can release its share while submitted lists
     // still own SDK resources. These samples do not imply GPU retirement.
     crate::hostmem::upscaler_event("before context drop");
@@ -1647,6 +1649,16 @@ pub(crate) fn output_resource(list: &crate::host::HostList, resource: This) -> O
 /// title's list stands.
 pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u32 {
     let _zone = larp_tracy::zone!("upscaler: evaluate");
+    struct DisarmBypassUnlessRr(bool);
+    impl Drop for DisarmBypassUnlessRr {
+        fn drop(&mut self) {
+            if !self.0 {
+                crate::rr::disarm_bypass();
+            }
+        }
+    }
+    let mut rr_bypass_guard = DisarmBypassUnlessRr(false);
+    let bypass_gen = crate::rr::bypass_gen();
     if context.is_null() || desc.is_null() {
         return FFX_PARAMETER;
     }
@@ -1865,7 +1877,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         }
                     }
                     crate::rr::took(true);
-                    crate::rr::eval_succeeded();
+                    crate::rr::eval_succeeded_frame(rr_reset, bypass_gen);
+                    rr_bypass_guard.0 = true;
                     EVALUATED.fetch_add(1, Relaxed);
                     RESETS.fetch_add(u64::from(rr_reset), Relaxed);
                     code = FFX_OK;
