@@ -861,6 +861,13 @@ mod tests {
     }
 
     #[test]
+    fn hair_screen_space_shadow_masks_run_wave_wide() {
+        for h in [0x2889_c213_28c6_9e58, 0x888a_f37a_584a_cf98] {
+            assert_eq!(rule_of(h), Some(Rule::WaveWide), "{h:#018x}");
+        }
+    }
+
+    #[test]
     fn tiled_shadow_cohort_a_uses_wave_parts_with_stripped_fallback() {
         let cohort_a = [
             0xab5455fc6abb804f,

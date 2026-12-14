@@ -250,4 +250,10 @@
     // `Rule::LanePairs` keeps all 64 console lanes inside one 32-lane host wave with 0 group
     // barriers (cf. skuza-oss/vodka#468).
     (0x2620_6188_6907_2a85, Rule::LanePairs),
+    // CS_GenerateShadowMasks*_SampleHairScreenSpace (`2889c21328c69e58`, `888af37a584acf98`):
+    // without a wave-wide rule, their Wave32 exchange path strips skips, discarding full-wave
+    // empty-region decisions in screen-space hair shadow masks. `Rule::WaveWide` preserves
+    // full-wave skips and falls back cleanly if widening does not complete.
+    (0x2889_c213_28c6_9e58, Rule::WaveWide),
+    (0x888a_f37a_584a_cf98, Rule::WaveWide),
 ]
