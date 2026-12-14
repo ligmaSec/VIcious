@@ -115,18 +115,23 @@ command() { return 1; }
 
             top_hlsl = sources / '1234567890abcdef.compute.hlsl'
             rr_hlsl = rr_src / '04e36794ef6fdf63.compute.hlsl'
+            poisson_hlsl = rr_src / 'b1eb5db361c10621.compute.hlsl'
             write(top_hlsl, 200, b'top')
             write(rr_hlsl, 200, b'rr-v1')
+            write(poisson_hlsl, 200, b'poisson-v1')
             subprocess.run(['git', '-C', folder, 'init', '-q'], check=True)
             subprocess.run(['git', '-C', folder, 'config', 'user.email', 'test@example.invalid'], check=True)
             subprocess.run(['git', '-C', folder, 'config', 'user.name', 'Test'], check=True)
             subprocess.run(['git', '-C', folder, 'add', 'shaders/replace'], check=True)
             subprocess.run(['git', '-C', folder, 'commit', '-q', '-m', 'init'], check=True)
 
-            # Older precompiled seeds (mtime 100) + an obsolete nested seed with no HLSL source.
+            # Older precompiled seeds (mtime 100) + Poisson primary digest sidecar + obsolete orphan seeds.
             write(seed / '1234567890abcdef.compute.dxil', 100, b'seed-top')
             write(seed_rr / '04e36794ef6fdf63.compute.dxil', 100, b'seed-rr-old')
+            write(seed_rr / 'b1eb5db361c10621.compute.dxil', 100, b'seed-poisson-old')
+            write(seed_rr / 'b1eb5db361c10621.compute.primary.sha256', 100, b'a' * 64 + b'\n')
             write(seed_rr / 'deadbeefdeadbeef.compute.dxil', 100, b'seed-orphan')
+            write(seed_rr / 'deadbeefdeadbeef.compute.primary.sha256', 100, b'b' * 64 + b'\n')
 
             def run_seed_and_preflight():
                 code = """
@@ -148,26 +153,43 @@ command() {
                 return subprocess.run(['bash', '-euo', 'pipefail', '-c', code], env=env, text=True, capture_output=True)
 
             # 1. Dirty nested HLSL + older seed + missing destination must preserve old seed mtime and fail preflight.
+            # Poisson primary digest sidecar is seeded with preserved provenance while orphan seeds are skipped.
             write(rr_hlsl, 300, b'rr-v2-dirty')
             res = run_seed_and_preflight()
             self.assertNotEqual(res.returncode, 0, res.stderr)
             self.assertIn('rr_bypass/04e36794ef6fdf63.compute.hlsl', res.stderr)
             self.assertEqual(int((out / 'rr_bypass/04e36794ef6fdf63.compute.dxil').stat().st_mtime), 100)
+            self.assertEqual(
+                (out / 'rr_bypass/b1eb5db361c10621.compute.primary.sha256').read_bytes(),
+                b'a' * 64 + b'\n',
+            )
+            self.assertEqual(int((out / 'rr_bypass/b1eb5db361c10621.compute.primary.sha256').stat().st_mtime), 100)
             self.assertFalse((out / 'rr_bypass/deadbeefdeadbeef.compute.dxil').exists())
+            self.assertFalse((out / 'rr_bypass/deadbeefdeadbeef.compute.primary.sha256').exists())
 
-            # 2. A newer locally compiled nested DXIL must not be overwritten by an older seed.
+            # 2. A newer locally compiled nested DXIL and sidecar must not be overwritten by an older seed,
+            # while orphan local sidecars/DXILs are pruned.
             write(out / '1234567890abcdef.compute.dxil', 400, b'local-top')
             write(out / 'rr_bypass/04e36794ef6fdf63.compute.dxil', 400, b'local-rr-new')
+            write(out / 'rr_bypass/b1eb5db361c10621.compute.dxil', 400, b'local-poisson-new')
+            write(out / 'rr_bypass/b1eb5db361c10621.compute.primary.sha256', 400, b'0' * 64 + b'\n')
             write(out / 'rr_bypass/stale_removed.compute.dxil', 400, b'orphan-local')
+            write(out / 'rr_bypass/stale_removed.compute.primary.sha256', 400, b'1' * 64 + b'\n')
             res = run_seed_and_preflight()
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual((out / 'rr_bypass/04e36794ef6fdf63.compute.dxil').read_bytes(), b'local-rr-new')
+            self.assertEqual(
+                (out / 'rr_bypass/b1eb5db361c10621.compute.primary.sha256').read_bytes(),
+                b'0' * 64 + b'\n',
+            )
             self.assertFalse((out / 'rr_bypass/stale_removed.compute.dxil').exists())
+            self.assertFalse((out / 'rr_bypass/stale_removed.compute.primary.sha256').exists())
 
             # 3. Clean checkout must NOT mark a differing stale local DXIL current.
             subprocess.run(['git', '-C', folder, 'checkout', '--', 'shaders/replace'], check=True)
             write(top_hlsl, 500, b'top')
             write(rr_hlsl, 500, b'rr-v1')
+            write(poisson_hlsl, 500, b'poisson-v1')
             res = run_seed_and_preflight()
             self.assertNotEqual(res.returncode, 0, res.stderr)
             self.assertIn('rr_bypass/04e36794ef6fdf63.compute.hlsl', res.stderr)
@@ -176,10 +198,26 @@ command() {
 
             # 4. Removing the differing local DXIL lets clean-checkout reseeding refresh and pass preflight.
             (out / 'rr_bypass/04e36794ef6fdf63.compute.dxil').unlink()
+            (out / 'rr_bypass/b1eb5db361c10621.compute.dxil').unlink()
             res = run_seed_and_preflight()
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual((out / 'rr_bypass/04e36794ef6fdf63.compute.dxil').read_bytes(), b'seed-rr-old')
             self.assertGreaterEqual((out / 'rr_bypass/04e36794ef6fdf63.compute.dxil').stat().st_mtime, 500)
+            self.assertEqual((out / 'rr_bypass/b1eb5db361c10621.compute.dxil').read_bytes(), b'seed-poisson-old')
+            self.assertGreaterEqual((out / 'rr_bypass/b1eb5db361c10621.compute.dxil').stat().st_mtime, 500)
+
+    def test_build_rs_primary_digest_provenance_and_dxbc_validation(self):
+        (ROOT / 'cache/build-work').mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=ROOT / 'cache/build-work', prefix='build-rs-test-') as folder:
+            bin_path = Path(folder) / 'build_rs_tests'
+            compile_res = subprocess.run(
+                ['rustc', '--edition', '2024', '--test', str(ROOT / 'apps/larp/build.rs'), '-o', str(bin_path)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(compile_res.returncode, 0, compile_res.stderr)
+            run_res = subprocess.run([str(bin_path)], capture_output=True, text=True)
+            self.assertEqual(run_res.returncode, 0, run_res.stdout + run_res.stderr)
 
 class TargetCpuTests(unittest.TestCase):
     FUNC = re.search(r'(?ms)^validate_target_cpu\(\) \{.*?^\}', (ROOT / 'build.sh').read_text()).group(0)

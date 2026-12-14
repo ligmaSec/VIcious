@@ -1227,8 +1227,16 @@ impl HostPipeline {
             let rr_bypass = unparted
                 .then(|| crate::shader_replace::rr_bypass(&stage.shader.hash))
                 .flatten()
-                .filter(|bytes| {
-                    crate::shader_replace::rr_bypass_fits(&code_bytes(&code(0)), bytes, &stage.translated().host)
+                .filter(|bypass| {
+                    let translated = stage.translated();
+                    crate::shader_replace::rr_bypass_fits(
+                        &stage.shader.hash,
+                        &code_bytes(&code(0)),
+                        bypass,
+                        &translated.host,
+                        translated.replaced,
+                        second.is_some(),
+                    )
                         .inspect_err(|why| {
                             tracing::warn!(
                                 hash = %stage.shader.hash,
@@ -1238,7 +1246,8 @@ impl HostPipeline {
                         })
                         .is_ok()
                 })
-                .and_then(|bytes| {
+                .and_then(|bypass| {
+                    let bytes = &bypass.bytes;
                     let cs = D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
                     let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                         // SAFETY: a borrowed pointer the description never releases.

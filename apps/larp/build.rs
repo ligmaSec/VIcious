@@ -32,6 +32,8 @@
 //! source, the script also runs again when any of that source changes and
 //! when the checkout moves to another commit.
 
+#![cfg_attr(test, allow(dead_code))]
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
@@ -161,10 +163,7 @@ fn dxc() -> PathBuf {
     "dxc".into()
 }
 
-/// One file compiled; written beside the output and renamed, so a reader
-/// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), String> {
-    let part = to.with_extension("dxil.part");
+fn dxc_command(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Command {
     let mut command = Command::new(dxc);
     // RenoDX declares half/uint16 helpers for SM 6.2+ (float32 path only),
     // and f8425d3c03df62a0 uses native fp16 math.
@@ -174,11 +173,19 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), Stri
     ) {
         command.arg("-enable-16bit-types");
     }
-    let run = command
+    command
         .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
         .arg(from)
         .arg("-Fo")
-        .arg(&part)
+        .arg(to);
+    command
+}
+
+/// One file compiled; written beside the output and renamed, so a reader
+/// never sees half a file, and on failure the old output stays.
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), String> {
+    let part = to.with_extension("dxil.part");
+    let run = dxc_command(dxc, from, &part, profile)
         .output()
         .map_err(|e| format!("dxc ({}) did not start: {e}; name the compiler in DXC", dxc.display()))?;
     if !run.status.success() {
@@ -187,14 +194,246 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), Stri
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
 }
 
+/// Compiles `from` into a temporary file purely to derive its primary-contract
+/// digest, without touching `target/shader-replace/<name>.dxil`. When
+/// `allow_missing_dxc` is true (precompiled no-DXC builds), a missing `dxc`
+/// binary returns `Ok(None)` instead of failing the build.
+fn compile_for_digest(
+    dxc: &Path,
+    from: &Path,
+    tmp: &Path,
+    profile: &str,
+    allow_missing_dxc: bool,
+) -> Result<Option<Vec<u8>>, String> {
+    let run = match dxc_command(dxc, from, tmp, profile).output() {
+        Ok(run) => run,
+        Err(e) if allow_missing_dxc && e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("dxc ({}) did not start: {e}; name the compiler in DXC", dxc.display())),
+    };
+    if !run.status.success() {
+        let _ = std::fs::remove_file(tmp);
+        return Err(format!("{}:\n{}", from.display(), String::from_utf8_lossy(&run.stderr)));
+    }
+    let bytes = std::fs::read(tmp).map_err(|e| format!("{}: {e}", tmp.display()));
+    let _ = std::fs::remove_file(tmp);
+    bytes.map(Some)
+}
+
+/// RR-bypass shaders whose output encoding depends on the repository's matching
+/// compiled primary replacement; each gets a `<name>.primary.sha256` sidecar
+/// beside its bypass `.dxil` recording the SHA-256 of the primary DXBC
+/// container with its 16-byte DXBC digest field (`bytes[4..20]`) zeroed.
+const RR_PRIMARY_DIGEST_NAMES: [&str; 2] = ["b1eb5db361c10621.compute", "c07823591d4c66c0.compute"];
+
+/// Standard FIPS 180-4 SHA-256 over a sequence of byte slices.
+fn sha256(chunks: &[&[u8]]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let compress = |st: &mut [u32; 8], block: &[u8; 64]| {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([block[i * 4], block[i * 4 + 1], block[i * 4 + 2], block[i * 4 + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *st;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (dst, add) in st.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *dst = dst.wrapping_add(add);
+        }
+    };
+    let mut buf = [0u8; 64];
+    let mut len = 0usize;
+    let mut total_bytes = 0u64;
+    for chunk in chunks {
+        total_bytes = total_bytes.checked_add(chunk.len() as u64).expect("sha256 length overflow");
+        let mut rest = *chunk;
+        while !rest.is_empty() {
+            let take = rest.len().min(64 - len);
+            buf[len..len + take].copy_from_slice(&rest[..take]);
+            len += take;
+            rest = &rest[take..];
+            if len == 64 {
+                compress(&mut state, &buf);
+                len = 0;
+            }
+        }
+    }
+    buf[len] = 0x80;
+    len += 1;
+    if len > 56 {
+        buf[len..64].fill(0);
+        compress(&mut state, &buf);
+        len = 0;
+    }
+    buf[len..56].fill(0);
+    buf[56..64].copy_from_slice(&total_bytes.checked_mul(8).expect("sha256 bit length overflow").to_be_bytes());
+    compress(&mut state, &buf);
+    let mut out = [0u8; 32];
+    for (i, word) in state.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Validates DXBC container framing, exact container size, absence of an
+/// embedded root signature (`RTS0`), and presence of a well-formed Compute
+/// (`ShaderKind::Compute == 5`) DXIL program before emitting a primary digest
+/// sidecar.
+fn validate_compute_dxbc(bytes: &[u8]) -> Result<(), String> {
+    const HEADER_SIZE: usize = 32;
+    const MAX_PARTS: usize = 64;
+    const SHADER_KIND_COMPUTE: u16 = 5;
+
+    let u32_at = |buf: &[u8], off: usize| -> Result<u32, String> {
+        let slice = buf.get(off..off + 4).ok_or_else(|| "truncated DXBC container".to_owned())?;
+        Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    };
+
+    if bytes.len() < HEADER_SIZE || &bytes[..4] != b"DXBC" {
+        return Err("missing DXBC header".to_owned());
+    }
+    let total = u32_at(bytes, 24)? as usize;
+    if total != bytes.len() {
+        return Err(format!("DXBC declared size {total} disagrees with file size {}", bytes.len()));
+    }
+    let count = u32_at(bytes, 28)? as usize;
+    if count > MAX_PARTS {
+        return Err(format!("implausible DXBC part count {count}"));
+    }
+    let table_end = count
+        .checked_mul(4)
+        .and_then(|n| HEADER_SIZE.checked_add(n))
+        .filter(|&end| end <= bytes.len())
+        .ok_or_else(|| "truncated DXBC part offset table".to_owned())?;
+
+    let mut has_compute_dxil = false;
+    for i in 0..count {
+        let off = u32_at(bytes, HEADER_SIZE + i * 4)? as usize;
+        if off < table_end {
+            return Err("DXBC part offset overlaps header".to_owned());
+        }
+        let body_start = off
+            .checked_add(8)
+            .filter(|&end| end <= bytes.len())
+            .ok_or_else(|| "truncated DXBC part header".to_owned())?;
+        let fourcc = &bytes[off..off + 4];
+        let part_size = u32_at(bytes, off + 4)? as usize;
+        let body_end = body_start
+            .checked_add(part_size)
+            .filter(|&end| end <= bytes.len())
+            .ok_or_else(|| "truncated DXBC part body".to_owned())?;
+        if fourcc == b"RTS0" {
+            return Err("contains an embedded root signature (RTS0)".to_owned());
+        }
+        if fourcc == b"DXIL" {
+            let part = &bytes[body_start..body_end];
+            if part.len() < 24 {
+                return Err("truncated DXIL part".to_owned());
+            }
+            let version = u32_at(part, 0)?;
+            let kind = (version >> 16) as u16;
+            if kind != SHADER_KIND_COMPUTE {
+                return Err(format!("DXIL program kind {kind} is not Compute"));
+            }
+            let prog_bytes = (u32_at(part, 4)? as usize)
+                .checked_mul(4)
+                .filter(|&s| s >= 24 && s <= part.len())
+                .ok_or_else(|| "DXIL program size disagrees with part size".to_owned())?;
+            if &part[8..12] != b"DXIL" {
+                return Err("missing DXIL program magic".to_owned());
+            }
+            let bc_off = 8usize
+                .checked_add(u32_at(part, 16)? as usize)
+                .filter(|&off| off >= 24)
+                .ok_or_else(|| "DXIL bitcode offset overlaps header or overflows".to_owned())?;
+            let bc_len = u32_at(part, 20)? as usize;
+            let bc_end = bc_off
+                .checked_add(bc_len)
+                .filter(|&end| bc_len >= 4 && end <= prog_bytes)
+                .ok_or_else(|| "DXIL bitcode range out of bounds".to_owned())?;
+            if &part[bc_off..bc_off + 4] != b"BC\xc0\xde" || bc_end > part.len() {
+                return Err("missing LLVM bitcode magic in DXIL part".to_owned());
+            }
+            has_compute_dxil = true;
+        }
+    }
+    if !has_compute_dxil {
+        return Err("DXBC container has no Compute DXIL part".to_owned());
+    }
+    Ok(())
+}
+
+fn primary_container_sha256_hex(bytes: &[u8]) -> Result<String, String> {
+    validate_compute_dxbc(bytes)?;
+    let digest = sha256(&[&bytes[..4], &[0u8; 16], &bytes[20..]]);
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+struct RrBypassContext<'a> {
+    primary_sources: &'a Path,
+    primary_out: &'a Path,
+    compiled_primaries: &'a [String],
+    allow_missing_dxc: bool,
+}
+
+fn write_digest_if_changed(out: &Path, name: &str, digest_path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let hex = primary_container_sha256_hex(bytes)?;
+    let expected = format!("{hex}\n");
+    if std::fs::read_to_string(digest_path).ok().as_deref() != Some(expected.as_str()) {
+        let part = out.join(format!("{name}.primary.sha256.part"));
+        if let Err(e) = std::fs::write(&part, &expected).and_then(|()| std::fs::rename(&part, digest_path)) {
+            let _ = std::fs::remove_file(&part);
+            return Err(format!("{}: {e}", digest_path.display()));
+        }
+    }
+    Ok(())
+}
+
 fn compile_dir(
     sources: &Path,
     out: &Path,
     include: Option<SystemTime>,
     compiler: &mut Option<PathBuf>,
     failed: &mut Vec<String>,
-    compute_only: bool,
+    rr_ctx: Option<&RrBypassContext<'_>>,
+    compiled_primaries: &mut Vec<String>,
 ) {
+    let compute_only = rr_ctx.is_some();
     let Ok(entries) = std::fs::read_dir(sources) else {
         return;
     };
@@ -202,6 +441,7 @@ fn compile_dir(
     files.sort();
     std::fs::create_dir_all(out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut expected_rr: Vec<String> = Vec::new();
+    let mut digest_names: Vec<String> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -225,6 +465,10 @@ fn compile_dir(
         }
         if compute_only {
             expected_rr.push(format!("{name}.dxil"));
+            if RR_PRIMARY_DIGEST_NAMES.contains(&name) {
+                expected_rr.push(format!("{name}.primary.sha256"));
+                digest_names.push(name.to_owned());
+            }
         }
         let from = modified(path);
         if kind != "hlsl" {
@@ -240,11 +484,69 @@ fn compile_dir(
         if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
             continue;
         }
-        if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile) {
-            failed.push(e);
+        match compile(compiler.get_or_insert_with(dxc), path, &to, profile) {
+            Ok(()) => {
+                if !compute_only && RR_PRIMARY_DIGEST_NAMES.contains(&name) {
+                    compiled_primaries.push(name.to_owned());
+                }
+            }
+            Err(e) => failed.push(e),
         }
     }
-    if compute_only {
+    if let Some(ctx) = rr_ctx {
+        for name in &digest_names {
+            let digest_path = out.join(format!("{name}.primary.sha256"));
+            if ctx.compiled_primaries.iter().any(|c| c == name) {
+                // This build just compiled the repository's own primary HLSL:
+                // validate and record its digest as the expected association.
+                let primary = ctx.primary_out.join(format!("{name}.dxil"));
+                let bytes = match std::fs::read(&primary) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        failed.push(format!("{}: missing compiled primary replacement ({e})", primary.display()));
+                        continue;
+                    }
+                };
+                if let Err(e) = write_digest_if_changed(out, name, &digest_path, &bytes) {
+                    failed.push(format!("{}: {e}", primary.display()));
+                }
+            } else if !digest_path.is_file() {
+                // Never hash an unverified existing primary DXIL from disk.
+                // When DXC is available (e.g. upgrading an existing build tree
+                // or recovering a deleted sidecar), compile the repository's
+                // primary HLSL to a temporary file to derive the authentic
+                // digest; when DXC is absent (precompiled build without a
+                // sidecar), leave the sidecar absent so runtime disables only
+                // the unverified Poisson bypass.
+                let primary_src = ctx.primary_sources.join(format!("{name}.hlsl"));
+                if !primary_src.is_file() {
+                    failed.push(format!("{}: missing primary HLSL source for rr_bypass digest", primary_src.display()));
+                    continue;
+                }
+                let tmp = out.join(format!("{name}.primary.dxil.tmp"));
+                match compile_for_digest(
+                    compiler.get_or_insert_with(dxc),
+                    &primary_src,
+                    &tmp,
+                    "cs_6_6",
+                    ctx.allow_missing_dxc,
+                ) {
+                    Ok(Some(bytes)) => {
+                        if let Err(e) = write_digest_if_changed(out, name, &digest_path, &bytes) {
+                            failed.push(format!("{}: {e}", primary_src.display()));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => failed.push(e),
+                }
+            }
+            // Otherwise: the primary was not compiled in this run and a sidecar
+            // already exists. Preserve the existing association verbatim so a
+            // substituted custom primary DXIL can never overwrite it.
+            if digest_path.is_file() {
+                println!("cargo:rerun-if-changed={}", digest_path.display());
+            }
+        }
         for entry in std::fs::read_dir(out).into_iter().flatten().flatten() {
             let path = entry.path();
             if !path.is_file() {
@@ -280,13 +582,21 @@ fn replacements() {
     newest_include(&renodx, &mut include, true);
     let mut compiler: Option<PathBuf> = None;
     let mut failed: Vec<String> = Vec::new();
-    compile_dir(&sources, &out, include, &mut compiler, &mut failed, false);
+    let mut compiled_primaries: Vec<String> = Vec::new();
+    compile_dir(&sources, &out, include, &mut compiler, &mut failed, None, &mut compiled_primaries);
     let rr_bypass = sources.join("rr_bypass");
     let rr_out = out.join("rr_bypass");
     println!("cargo:rerun-if-changed={}", rr_bypass.display());
     println!("cargo:rerun-if-changed={}", rr_out.display());
     if rr_bypass.is_dir() {
-        compile_dir(&rr_bypass, &rr_out, include, &mut compiler, &mut failed, true);
+        let rr_ctx = RrBypassContext {
+            primary_sources: &sources,
+            primary_out: &out,
+            compiled_primaries: &compiled_primaries,
+            allow_missing_dxc: std::env::var_os("DXC").filter(|d| !d.is_empty()).is_none(),
+        };
+        let mut unused = Vec::new();
+        compile_dir(&rr_bypass, &rr_out, include, &mut compiler, &mut failed, Some(&rr_ctx), &mut unused);
     } else if rr_out.is_dir() {
         let _ = std::fs::remove_dir_all(&rr_out);
     }
@@ -351,5 +661,178 @@ fn push_res_entry(out: &mut Vec<u8>, res_type: u16, res_id: u16, flags: u16, dat
     out.extend_from_slice(data);
     while out.len() % 4 != 0 {
         out.push(0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_dxbc(parts: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let header_end = 32 + parts.len() * 4;
+        let mut offsets = Vec::with_capacity(parts.len());
+        let mut body = Vec::new();
+        for (fourcc, data) in parts {
+            offsets.push((header_end + body.len()) as u32);
+            body.extend_from_slice(*fourcc);
+            body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            body.extend_from_slice(data);
+        }
+        let total = (header_end + body.len()) as u32;
+        let mut out = Vec::with_capacity(total as usize);
+        out.extend_from_slice(b"DXBC");
+        out.extend_from_slice(&[0u8; 16]);
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&total.to_le_bytes());
+        out.extend_from_slice(&(parts.len() as u32).to_le_bytes());
+        for off in offsets {
+            out.extend_from_slice(&off.to_le_bytes());
+        }
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn make_dxil_part(kind_raw: u16, extra_word: u32) -> Vec<u8> {
+        let mut dxil = Vec::with_capacity(32);
+        dxil.extend_from_slice(&((u32::from(kind_raw) << 16) | 0x66u32).to_le_bytes());
+        dxil.extend_from_slice(&8u32.to_le_bytes()); // 8 dwords = 32 bytes
+        dxil.extend_from_slice(b"DXIL");
+        dxil.extend_from_slice(&0x0001_0006u32.to_le_bytes());
+        dxil.extend_from_slice(&16u32.to_le_bytes());
+        dxil.extend_from_slice(&8u32.to_le_bytes());
+        dxil.extend_from_slice(b"BC\xc0\xde");
+        dxil.extend_from_slice(&extra_word.to_le_bytes());
+        dxil
+    }
+
+    #[test]
+    fn primary_container_validation_rejects_truncated_and_invalid_containers() {
+        let mut truncated = b"DXBC".to_vec();
+        truncated.resize(20, 0);
+        assert!(primary_container_sha256_hex(&truncated).is_err());
+
+        let valid_cs = make_dxbc(&[(b"DXIL", &make_dxil_part(5, 1))]);
+        let hex = primary_container_sha256_hex(&valid_cs).expect("valid compute DXBC");
+        assert_eq!(hex.len(), 64);
+
+        // Signed digest slot bytes[4..20] must not affect the digest.
+        let mut signed = valid_cs.clone();
+        signed[4..20].fill(0xCC);
+        assert_eq!(primary_container_sha256_hex(&signed).unwrap(), hex);
+
+        // Trailing garbage / mismatched declared size rejected.
+        let mut extra = valid_cs.clone();
+        extra.push(0);
+        assert!(primary_container_sha256_hex(&extra).is_err());
+
+        // Pixel DXIL rejected.
+        let pixel_dxbc = make_dxbc(&[(b"DXIL", &make_dxil_part(0, 1))]);
+        assert!(primary_container_sha256_hex(&pixel_dxbc).is_err());
+
+        // Missing DXIL part rejected.
+        let no_dxil = make_dxbc(&[(b"PSV0", &[0u8; 8])]);
+        assert!(primary_container_sha256_hex(&no_dxil).is_err());
+
+        // Embedded RTS0 rejected.
+        let with_rts0 = make_dxbc(&[(b"DXIL", &make_dxil_part(5, 1)), (b"RTS0", &[0u8; 8])]);
+        assert!(primary_container_sha256_hex(&with_rts0).is_err());
+
+        // Bitcode offset overlapping the 24-byte DXIL program header (relative offset 4 -> byte 12) rejected.
+        let mut overlapping_dxil = make_dxil_part(5, 1);
+        overlapping_dxil[12..16].copy_from_slice(b"BC\xc0\xde");
+        overlapping_dxil[16..20].copy_from_slice(&4u32.to_le_bytes());
+        overlapping_dxil[20..24].copy_from_slice(&4u32.to_le_bytes());
+        let overlapping = make_dxbc(&[(b"DXIL", &overlapping_dxil)]);
+        assert!(primary_container_sha256_hex(&overlapping).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn substituted_primary_dxil_is_never_blessed_by_incremental_build() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let unique = format!(
+            "larp-build-rs-test-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let sources = root.join("shaders/replace");
+        let rr_sources = sources.join("rr_bypass");
+        let out = root.join("target/shader-replace");
+        let rr_out = out.join("rr_bypass");
+        std::fs::create_dir_all(&rr_sources).unwrap();
+        std::fs::create_dir_all(&rr_out).unwrap();
+
+        let repo_dxbc = make_dxbc(&[(b"DXIL", &make_dxil_part(5, 0x1111_2222))]);
+        let custom_dxbc = make_dxbc(&[(b"DXIL", &make_dxil_part(5, 0x9999_AAAA))]);
+        let repo_hex = primary_container_sha256_hex(&repo_dxbc).unwrap();
+        let custom_hex = primary_container_sha256_hex(&custom_dxbc).unwrap();
+        assert_ne!(repo_hex, custom_hex);
+
+        let fixture_bin = root.join("repo-primary.dxil");
+        std::fs::write(&fixture_bin, &repo_dxbc).unwrap();
+
+        let mock_dxc = root.join("mock-dxc.sh");
+        std::fs::write(
+            &mock_dxc,
+            format!(
+                "#!/bin/sh\nout=''\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-Fo\" ]; then out=\"$2\"; shift 2; continue; fi\n  shift\ndone\ncp '{}' \"$out\"\n",
+                fixture_bin.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&mock_dxc).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&mock_dxc, perms).unwrap();
+
+        let primary_hlsl = sources.join("b1eb5db361c10621.compute.hlsl");
+        let rr_hlsl = rr_sources.join("b1eb5db361c10621.compute.hlsl");
+        std::fs::write(&primary_hlsl, "// repo linear primary\n").unwrap();
+        std::fs::write(&rr_hlsl, "// repo bypass\n").unwrap();
+
+        let run_build = |compiler_path: PathBuf, allow_missing_dxc: bool| -> Vec<String> {
+            let mut compiler = Some(compiler_path);
+            let mut failed = Vec::new();
+            let mut compiled_primaries = Vec::new();
+            compile_dir(&sources, &out, None, &mut compiler, &mut failed, None, &mut compiled_primaries);
+            let rr_ctx = RrBypassContext {
+                primary_sources: &sources,
+                primary_out: &out,
+                compiled_primaries: &compiled_primaries,
+                allow_missing_dxc,
+            };
+            let mut unused = Vec::new();
+            compile_dir(&rr_sources, &rr_out, None, &mut compiler, &mut failed, Some(&rr_ctx), &mut unused);
+            failed
+        };
+
+        // 1. Clean build with DXC compiles the repo primary and writes its digest sidecar.
+        assert_eq!(run_build(mock_dxc.clone(), false), Vec::<String>::new());
+        let sidecar = rr_out.join("b1eb5db361c10621.compute.primary.sha256");
+        assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), format!("{repo_hex}\n"));
+
+        // 2. Substitute a newer custom primary DXIL and run an incremental build:
+        // compile_dir skips recompiling the primary, and the sidecar MUST still hold repo_hex.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let out_primary = out.join("b1eb5db361c10621.compute.dxil");
+        std::fs::write(&out_primary, &custom_dxbc).unwrap();
+        assert_eq!(run_build(mock_dxc.clone(), false), Vec::<String>::new());
+        assert_eq!(std::fs::read(&out_primary).unwrap(), custom_dxbc);
+        assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), format!("{repo_hex}\n"));
+
+        // 3. Even if the sidecar is deleted while the custom primary sits on disk:
+        // - With DXC, build.rs derives the sidecar from repo HLSL (repo_hex), never custom_dxbc.
+        std::fs::remove_file(&sidecar).unwrap();
+        assert_eq!(run_build(mock_dxc.clone(), false), Vec::<String>::new());
+        assert_eq!(std::fs::read(&out_primary).unwrap(), custom_dxbc);
+        assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), format!("{repo_hex}\n"));
+
+        // - Without DXC, build.rs succeeds without synthesizing a sidecar from unverified custom_dxbc.
+        std::fs::remove_file(&sidecar).unwrap();
+        assert_eq!(run_build(root.join("missing-dxc"), true), Vec::<String>::new());
+        assert!(!sidecar.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

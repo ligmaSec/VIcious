@@ -232,14 +232,36 @@ pub(crate) fn second(hash: &str) -> Option<&'static [u8]> {
     Some(bytes)
 }
 
-/// Tier-1 local shadowmask standard/LDS compute shaders supported by
-/// `LARP_RR_BYPASS=1` (`shaders/replace/rr_bypass/`).
-const RR_BYPASS_TIER1_HASHES: [&str; 4] = [
-    "04e36794ef6fdf63",
-    "1963cfb471a3cf19",
-    "a7ea75e2653e54d1",
-    "0ea6fac38d096770",
-];
+/// Supported compute shader families for `LARP_RR_BYPASS=1`
+/// (`shaders/replace/rr_bypass/`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RrBypassKind {
+    /// Local shadowmask standard/LDS variants (`u48@1/0`, `u43@1/1`, `u44@1/2`, `u38@1/3`).
+    LocalStandardLds,
+    /// Local shadowmask Poisson variants (`t371..t378@1/1..7`, `u48@1/8`, `u44@1/9`).
+    /// Requires the linear-visibility primary replacement to be active so steady-state
+    /// bypass frames and reset/fallback frames share identical output encoding.
+    LocalPoisson,
+}
+
+impl RrBypassKind {
+    fn for_hash(hash: &str) -> Option<Self> {
+        match hash {
+            "04e36794ef6fdf63" | "1963cfb471a3cf19" | "a7ea75e2653e54d1" | "0ea6fac38d096770" => {
+                Some(Self::LocalStandardLds)
+            }
+            "b1eb5db361c10621" | "c07823591d4c66c0" => Some(Self::LocalPoisson),
+            _ => None,
+        }
+    }
+
+    fn required_table1_slot_entries(self) -> std::ops::RangeInclusive<u32> {
+        match self {
+            Self::LocalStandardLds => 0..=3,
+            Self::LocalPoisson => 1..=9,
+        }
+    }
+}
 
 fn validate_rr_bypass_container(bytes: &[u8]) -> Result<Container<'_>, String> {
     let c = Container::parse(bytes).map_err(|e| format!("a container that does not parse ({e})"))?;
@@ -257,13 +279,136 @@ fn validate_rr_bypass_container(bytes: &[u8]) -> Result<Container<'_>, String> {
     Ok(c)
 }
 
+/// Loaded one-tap RR-bypass compute shader and its optional primary-contract digest.
+pub(crate) struct RrBypass {
+    pub(crate) bytes: Vec<u8>,
+    /// Expected SHA-256 of the active primary replacement container (`bytes[0..4]`
+    /// + zeroed `bytes[4..20]` + `bytes[20..]`) for bypasses whose output encoding
+    /// depends on the repository's primary replacement (`RrBypassKind::LocalPoisson`).
+    pub(crate) primary_sha256: Option<[u8; 32]>,
+}
+
+/// Standard FIPS 180-4 SHA-256 over a sequence of byte slices.
+fn sha256(chunks: &[&[u8]]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let compress = |st: &mut [u32; 8], block: &[u8; 64]| {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([block[i * 4], block[i * 4 + 1], block[i * 4 + 2], block[i * 4 + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *st;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (dst, add) in st.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *dst = dst.wrapping_add(add);
+        }
+    };
+    let mut buf = [0u8; 64];
+    let mut len = 0usize;
+    let mut total_bytes = 0u64;
+    for chunk in chunks {
+        total_bytes = total_bytes.checked_add(chunk.len() as u64).expect("sha256 length overflow");
+        let mut rest = *chunk;
+        while !rest.is_empty() {
+            let take = rest.len().min(64 - len);
+            buf[len..len + take].copy_from_slice(&rest[..take]);
+            len += take;
+            rest = &rest[take..];
+            if len == 64 {
+                compress(&mut state, &buf);
+                len = 0;
+            }
+        }
+    }
+    buf[len] = 0x80;
+    len += 1;
+    if len > 56 {
+        buf[len..64].fill(0);
+        compress(&mut state, &buf);
+        len = 0;
+    }
+    buf[len..56].fill(0);
+    buf[56..64].copy_from_slice(&total_bytes.checked_mul(8).expect("sha256 bit length overflow").to_be_bytes());
+    compress(&mut state, &buf);
+    let mut out = [0u8; 32];
+    for (i, word) in state.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// SHA-256 of a DXBC container with its 16-byte DXBC digest slot (`bytes[4..20]`)
+/// zeroed, matching `apps/larp/build.rs` so the digest is invariant to whether
+/// the container was signed by DXC or signed in memory by [`load`].
+fn primary_container_sha256(bytes: &[u8]) -> Option<[u8; 32]> {
+    if bytes.len() < 20 || &bytes[..4] != b"DXBC" {
+        return None;
+    }
+    Some(sha256(&[&bytes[..4], &[0u8; 16], &bytes[20..]]))
+}
+
+fn parse_sha256_hex(text: &str) -> Result<[u8; 32], String> {
+    let hex = text.trim();
+    if hex.len() != 64 {
+        return Err(format!("expected 64 hex chars, got {}", hex.len()));
+    }
+    let nibble = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = [0u8; 32];
+    let bytes = hex.as_bytes();
+    for i in 0..32 {
+        let (Some(hi), Some(lo)) = (nibble(bytes[i * 2]), nibble(bytes[i * 2 + 1])) else {
+            return Err("contains non-hex character".to_owned());
+        };
+        out[i] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
 /// One-tap spatial denoiser bypass bytecode for compute program `hash`
 /// (`LARP_RR_BYPASS=1`), loaded from `<shader-replace>/rr_bypass/<hash>.compute.dxil`.
 /// Returns `None` with zero filesystem I/O when `LARP_RR_BYPASS` is off, when
-/// `hash` is not in the supported Tier-1 set, or when the host descriptor heap
+/// `hash` is not in the supported bypass set, or when the host descriptor heap
 /// does not match the portable 1M layout baked into the shaders.
-pub(crate) fn rr_bypass(hash: &str) -> Option<&'static [u8]> {
-    if !crate::rr::bypass_enabled() || !RR_BYPASS_TIER1_HASHES.contains(&hash) {
+pub(crate) fn rr_bypass(hash: &str) -> Option<&'static RrBypass> {
+    if !crate::rr::bypass_enabled() || RrBypassKind::for_hash(hash).is_none() {
         return None;
     }
     use larp_shader::emit::{heap_view_slot, view_heap_limit, view_title_limit};
@@ -276,7 +421,7 @@ pub(crate) fn rr_bypass(hash: &str) -> Option<&'static [u8]> {
         });
         return None;
     }
-    static FILES: OnceLock<HashMap<String, Vec<u8>>> = OnceLock::new();
+    static FILES: OnceLock<HashMap<String, RrBypass>> = OnceLock::new();
     let files = FILES.get_or_init(|| {
         let mut files = HashMap::new();
         let Some(dir) = folder().ok().map(|d| d.join("rr_bypass")).filter(|d| d.is_dir()) else {
@@ -288,15 +433,35 @@ pub(crate) fn rr_bypass(hash: &str) -> Option<&'static [u8]> {
             let Some((hash, "compute", ShaderKind::Compute)) = key(&name, ".dxil") else {
                 continue;
             };
-            if !RR_BYPASS_TIER1_HASHES.contains(&hash.as_str()) {
+            let Some(kind) = RrBypassKind::for_hash(&hash) else {
                 continue;
-            }
+            };
             match std::fs::read(entry.path()) {
                 Ok(mut bytes) if bytes.len() >= 20 => match validate_rr_bypass_container(&bytes) {
                     Ok(_) => {
+                        let primary_sha256 = if kind == RrBypassKind::LocalPoisson {
+                            let digest_path = dir.join(format!("{hash}.compute.primary.sha256"));
+                            match std::fs::read_to_string(&digest_path)
+                                .map_err(|e| format!("unreadable ({e})"))
+                                .and_then(|text| parse_sha256_hex(&text))
+                            {
+                                Ok(expected) => Some(expected),
+                                Err(why) => {
+                                    tracing::warn!(
+                                        file = name,
+                                        sidecar = %digest_path.display(),
+                                        why,
+                                        "Ray Reconstruction bypass (LARP_RR_BYPASS=1): missing or invalid primary digest sidecar, left out"
+                                    );
+                                    continue;
+                                }
+                            }
+                        } else {
+                            None
+                        };
                         let digest = larp_shader::emit::container_digest(&bytes);
                         bytes[4..20].copy_from_slice(&digest);
-                        files.insert(hash, bytes);
+                        files.insert(hash, RrBypass { bytes, primary_sha256 });
                     }
                     Err(why) => {
                         tracing::warn!(
@@ -312,7 +477,7 @@ pub(crate) fn rr_bypass(hash: &str) -> Option<&'static [u8]> {
         tracing::info!(folder = %dir.display(), programs = files.len(), "Ray Reconstruction bypass (LARP_RR_BYPASS=1): loaded compute bypass containers");
         files
     });
-    files.get(hash).map(Vec::as_slice)
+    files.get(hash)
 }
 
 /// The usable files, read by [`open`] at the start.
@@ -767,17 +932,53 @@ pub(crate) fn second_fits(first: &[u8], second: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether a Tier-1 RR-bypass compute shader (`rr_bypass`) is compatible with
-/// `first` (the translated container) and `host` (the host root signature
-/// interface): not `LARP_WAVE_PARTS`-split, valid compute DXIL container with
-/// no embedded root signature (`RTS0`), matching non-zero total threads per
-/// group (`PSV0`, allowing `[64, 1, 1]` flattened translations and `[8, 8, 1]`
-/// native groups to share `SV_GroupID`/`SV_GroupIndex` one-tap bypasses),
-/// exact Tier-1 local shadowmask ABI (`ud[4]` table 0, `ud[5]` table 1,
-/// `ud[7]` `USER_GROUP_BASE`, `SLOT_TABLES` + `SLOT_SHIFTS`, no `table_cbvs`,
-/// and table-1 UAV entries `0..=3` represented as slots or covered by
-/// `EVERY_ENTRY`), and every root resource binding declared by `host`.
-pub(crate) fn rr_bypass_fits(first: &[u8], second: &[u8], host: &HostShader) -> Result<(), String> {
+/// Whether an RR-bypass compute shader (`bypass`) for `hash` is compatible
+/// with `first` (the primary container), `host` (the host root signature
+/// interface), `replaced` (whether the primary shader came from
+/// `shaders/replace/`), and `has_ab_second` (whether `LARP_SHADER_AB` bound a
+/// second compute pipeline that can alternate on bypass-inactive frames):
+/// supported bypass hash, no active `LARP_SHADER_AB` secondary, matching
+/// primary output contract (`LocalPoisson` requires `replaced == true` and an
+/// exact `primary_sha256` match against `first`), not `LARP_WAVE_PARTS`-split,
+/// valid compute DXIL container with no embedded root signature (`RTS0`),
+/// matching non-zero total threads per group (`PSV0`, allowing `[64, 1, 1]`
+/// flattened translations and `[8, 8, 1]` native groups to share
+/// `SV_GroupID`/`SV_GroupIndex` one-tap bypasses), exact local shadowmask ABI
+/// (`ud[4]` table 0, `ud[5]` table 1, `ud[7]` `USER_GROUP_BASE`, `SLOT_TABLES`
+/// + `SLOT_SHIFTS`, no `table_cbvs`, and required table-1 `slot_views` entries
+/// or `EVERY_ENTRY`), and every root resource binding declared by `host`.
+pub(crate) fn rr_bypass_fits(
+    hash: &str,
+    first: &[u8],
+    bypass: &RrBypass,
+    host: &HostShader,
+    replaced: bool,
+    has_ab_second: bool,
+) -> Result<(), String> {
+    let Some(kind) = RrBypassKind::for_hash(hash) else {
+        return Err(format!("program {hash} is not in the supported RR-bypass set"));
+    };
+    if has_ab_second {
+        return Err("LARP_SHADER_AB second version is active on this program".to_owned());
+    }
+    if kind == RrBypassKind::LocalPoisson {
+        if !replaced {
+            return Err(
+                "local Poisson RR bypass requires the linear-visibility primary replacement to be active".to_owned(),
+            );
+        }
+        let Some(expected) = bypass.primary_sha256 else {
+            return Err("local Poisson RR bypass is missing its expected primary replacement digest".to_owned());
+        };
+        let Some(actual) = primary_container_sha256(first) else {
+            return Err("the primary container is too short or lacks a DXBC header".to_owned());
+        };
+        if actual != expected {
+            return Err(
+                "the active primary replacement does not match the expected linear-visibility build".to_owned(),
+            );
+        }
+    }
     if host.user_data.iter().any(|u| u.root == RootType::Other(larp_shader::emit::USER_WAVE_PART)) {
         return Err("the translation runs per console wave (LARP_WAVE_PARTS)".to_owned());
     }
@@ -804,8 +1005,9 @@ pub(crate) fn rr_bypass_fits(first: &[u8], second: &[u8], host: &HostShader) -> 
         return Err("host interface lacks SLOT_TABLES or SLOT_SHIFTS root SRV".to_owned());
     }
     let t1_all_slots = host.slot_views.contains(&(t1.slot, larp_shader::emit::EVERY_ENTRY));
-    if !t1_all_slots && !(0u32..=3).all(|entry| host.slot_views.contains(&(t1.slot, entry))) {
-        return Err(format!("table 1 (slot {}) UAV entries 0..=3 are not guaranteed slot-only", t1.slot));
+    let required = kind.required_table1_slot_entries();
+    if !t1_all_slots && !required.clone().all(|entry| host.slot_views.contains(&(t1.slot, entry))) {
+        return Err(format!("table 1 (slot {}) entries {required:?} are not guaranteed slot-only", t1.slot));
     }
     let threads_of = |c: &Container| -> Result<[u32; 3], String> {
         let psv = c.part(FourCC::PSV0).ok_or("no PSV0 part")?.data;
@@ -823,7 +1025,7 @@ pub(crate) fn rr_bypass_fits(first: &[u8], second: &[u8], host: &HostShader) -> 
         t[0].checked_mul(t[1])?.checked_mul(t[2]).filter(|&n| n > 0)
     };
     let c_first = Container::parse(first).map_err(|e| format!("the first version: a container that does not parse ({e})"))?;
-    let c_second = validate_rr_bypass_container(second)?;
+    let c_second = validate_rr_bypass_container(&bypass.bytes)?;
     let t_first = threads_of(&c_first).map_err(|e| format!("the first version: {e}"))?;
     let t_second = threads_of(&c_second)?;
     let (Some(n_first), Some(n_second)) = (group_size(t_first), group_size(t_second)) else {
@@ -1541,8 +1743,39 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn sha256_and_primary_container_digest_match_nist_vectors_and_ignore_dxbc_digest_slot() {
+        use super::{parse_sha256_hex, primary_container_sha256, sha256};
+
+        let empty = parse_sha256_hex("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855").unwrap();
+        assert_eq!(sha256(&[]), empty);
+        assert_eq!(sha256(&[b""]), empty);
+
+        let abc = parse_sha256_hex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad").unwrap();
+        assert_eq!(sha256(&[b"abc"]), abc);
+        assert_eq!(sha256(&[b"a", b"bc"]), abc);
+
+        // Two-block NIST vector ("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", 56 bytes -> 2 blocks).
+        let two_block =
+            parse_sha256_hex("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1").unwrap();
+        assert_eq!(sha256(&[b"abcdbcdecdefdefgefghfghighij", b"hijkijkljklmklmnlmnomnopnopq"]), two_block);
+
+        assert!(parse_sha256_hex("short").is_err());
+        assert!(parse_sha256_hex(&"g".repeat(64)).is_err());
+
+        // Changing bytes[4..20] (the DXBC digest field signed by load()) does not change primary_container_sha256;
+        // changing any byte in bytes[20..] does.
+        let mut unsigned = make_dxbc(&[(FourCC::DXIL, b"DXIL_PAYLOAD_A")]);
+        let mut signed = unsigned.clone();
+        signed[4..20].fill(0xA5);
+        assert_eq!(primary_container_sha256(&unsigned), primary_container_sha256(&signed));
+        unsigned[20] ^= 0x01;
+        assert_ne!(primary_container_sha256(&unsigned), primary_container_sha256(&signed));
+        assert!(primary_container_sha256(b"short").is_none());
+    }
+
+    #[test]
     fn rr_bypass_fits_checks_abi_stage_threadgroup_rts0_and_declared_subset() {
-        use super::{HostShader, SAMPLER_SPACE, USER_GROUP_BASE, rr_bypass_fits};
+        use super::{HostShader, RrBypass, SAMPLER_SPACE, USER_GROUP_BASE, primary_container_sha256, rr_bypass_fits};
         use larp_shader::HwStage;
         use larp_shader::emit::{
             EVERY_ENTRY, ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_TABLES, StaticSampler, USER_DATA_SPACE, UserData,
@@ -1618,8 +1851,15 @@ pub(crate) mod tests {
             ],
         );
         let first = make_dxbc(&[(FourCC::DXIL, &cs_dxil), (FourCC::PSV0, &first_psv)]);
+        let first_digest = primary_container_sha256(&first).expect("valid DXBC");
 
-        // Subset without sampler s0 is accepted.
+        let std_hash = "04e36794ef6fdf63";
+        let poisson_wide = "b1eb5db361c10621";
+        let poisson_packed = "c07823591d4c66c0";
+
+        let make_bypass = |bytes: Vec<u8>, primary_sha256: Option<[u8; 32]>| RrBypass { bytes, primary_sha256 };
+
+        // Subset without sampler s0 is accepted for Tier-1 standard/LDS.
         let subset_psv = make_compute_psv(
             [64, 1, 1],
             &[
@@ -1628,41 +1868,89 @@ pub(crate) mod tests {
                 (4, ROOT_CBV_SPACE, u32::from(SLOT_SHIFTS), u32::from(SLOT_SHIFTS)),
             ],
         );
-        let subset = make_dxbc(&[(FourCC::DXIL, &cs_dxil), (FourCC::PSV0, &subset_psv)]);
-        assert_eq!(rr_bypass_fits(&first, &subset, &host), Ok(()));
+        let subset_bytes = make_dxbc(&[(FourCC::DXIL, &cs_dxil), (FourCC::PSV0, &subset_psv)]);
+        let subset = make_bypass(subset_bytes.clone(), None);
+        let poisson_bypass = make_bypass(subset_bytes.clone(), Some(first_digest));
+        assert_eq!(rr_bypass_fits(std_hash, &first, &subset, &host, false, false), Ok(()));
+
+        // Active LARP_SHADER_AB secondary disables RR bypass to avoid alternating incompatible encodings.
+        assert!(rr_bypass_fits(std_hash, &first, &subset, &host, false, true).is_err());
+
+        // Unknown hash is rejected.
+        assert!(rr_bypass_fits("deadbeefdeadbeef", &first, &subset, &host, true, false).is_err());
 
         // EVERY_ENTRY on table 1 is also accepted.
         let mut every_host = host.clone();
         every_host.slot_views = vec![(1, EVERY_ENTRY)];
-        assert_eq!(rr_bypass_fits(&first, &subset, &every_host), Ok(()));
+        assert_eq!(rr_bypass_fits(std_hash, &first, &subset, &every_host, false, false), Ok(()));
+
+        // Tier-2 Poisson (both full-width and packed) requires active replacement, matching primary digest,
+        // no LARP_SHADER_AB secondary, and table-1 entries 1..=9 (or EVERY_ENTRY).
+        for poisson_hash in [poisson_wide, poisson_packed] {
+            assert!(rr_bypass_fits(poisson_hash, &first, &poisson_bypass, &every_host, false, false).is_err());
+            assert!(rr_bypass_fits(poisson_hash, &first, &subset, &every_host, true, false).is_err());
+            assert!(rr_bypass_fits(poisson_hash, &first, &poisson_bypass, &every_host, true, true).is_err());
+            assert_eq!(rr_bypass_fits(poisson_hash, &first, &poisson_bypass, &every_host, true, false), Ok(()));
+
+            // Signing bytes[4..20] in memory (as shader_replace::load does) still matches the expected digest.
+            let mut signed_first = first.clone();
+            signed_first[4..20].fill(0x5A);
+            assert_eq!(rr_bypass_fits(poisson_hash, &signed_first, &poisson_bypass, &every_host, true, false), Ok(()));
+
+            // ABI-compatible custom primary with different DXIL body is rejected by primary digest check.
+            let mut custom_dxil = cs_dxil.clone();
+            *custom_dxil.last_mut().unwrap() ^= 0xFF;
+            let custom_first = make_dxbc(&[(FourCC::DXIL, &custom_dxil), (FourCC::PSV0, &first_psv)]);
+            assert!(rr_bypass_fits(poisson_hash, &custom_first, &poisson_bypass, &every_host, true, false).is_err());
+
+            let mut poisson_host = host.clone();
+            poisson_host.slot_views = (1u32..=9).map(|e| (1, e)).collect();
+            assert_eq!(rr_bypass_fits(poisson_hash, &first, &poisson_bypass, &poisson_host, true, false), Ok(()));
+            // Drop an interior entry (t366@1/5).
+            let mut missing_interior = poisson_host.clone();
+            missing_interior.slot_views.retain(|&(_, e)| e != 5);
+            assert!(rr_bypass_fits(poisson_hash, &first, &poisson_bypass, &missing_interior, true, false).is_err());
+            // Drop trailing entry (u44@1/9).
+            poisson_host.slot_views.pop();
+            assert!(rr_bypass_fits(poisson_hash, &first, &poisson_bypass, &poisson_host, true, false).is_err());
+        }
 
         // Equivalent total thread count ([8, 8, 1] vs [64, 1, 1]) is accepted.
-        let shaped_64 = make_dxbc(&[
-            (FourCC::DXIL, &cs_dxil),
-            (FourCC::PSV0, &make_compute_psv([8, 8, 1], &[(2, USER_DATA_SPACE, 0, 0)])),
-        ]);
-        assert_eq!(rr_bypass_fits(&first, &shaped_64, &host), Ok(()));
+        let shaped_64 = make_bypass(
+            make_dxbc(&[
+                (FourCC::DXIL, &cs_dxil),
+                (FourCC::PSV0, &make_compute_psv([8, 8, 1], &[(2, USER_DATA_SPACE, 0, 0)])),
+            ]),
+            None,
+        );
+        assert_eq!(rr_bypass_fits(std_hash, &first, &shaped_64, &host, false, false), Ok(()));
 
         // Non-compute DXIL stage is rejected.
-        let wrong_stage = make_dxbc(&[(FourCC::DXIL, &ps_dxil), (FourCC::PSV0, &subset_psv)]);
-        assert!(rr_bypass_fits(&first, &wrong_stage, &host).is_err());
+        let wrong_stage = make_bypass(make_dxbc(&[(FourCC::DXIL, &ps_dxil), (FourCC::PSV0, &subset_psv)]), None);
+        assert!(rr_bypass_fits(std_hash, &first, &wrong_stage, &host, false, false).is_err());
 
         // Mismatched threadgroup total count is rejected.
-        let wrong_tg = make_dxbc(&[
-            (FourCC::DXIL, &cs_dxil),
-            (FourCC::PSV0, &make_compute_psv([16, 8, 1], &[(2, USER_DATA_SPACE, 0, 0)])),
-        ]);
-        assert!(rr_bypass_fits(&first, &wrong_tg, &host).is_err());
+        let wrong_tg = make_bypass(
+            make_dxbc(&[
+                (FourCC::DXIL, &cs_dxil),
+                (FourCC::PSV0, &make_compute_psv([16, 8, 1], &[(2, USER_DATA_SPACE, 0, 0)])),
+            ]),
+            None,
+        );
+        assert!(rr_bypass_fits(std_hash, &first, &wrong_tg, &host, false, false).is_err());
 
         // Embedded root signature (RTS0) is rejected.
         let rts0 = [0u8; 8];
-        let with_rts0 = make_dxbc(&[(FourCC::DXIL, &cs_dxil), (FourCC::PSV0, &subset_psv), (FourCC::RTS0, &rts0)]);
-        assert!(rr_bypass_fits(&first, &with_rts0, &host).is_err());
+        let with_rts0 = make_bypass(
+            make_dxbc(&[(FourCC::DXIL, &cs_dxil), (FourCC::PSV0, &subset_psv), (FourCC::RTS0, &rts0)]),
+            None,
+        );
+        assert!(rr_bypass_fits(std_hash, &first, &with_rts0, &host, false, false).is_err());
 
         // Undeclared root binding is rejected.
         let extra_psv = make_compute_psv([64, 1, 1], &[(4, ROOT_CBV_SPACE, 99, 99)]);
-        let extra = make_dxbc(&[(FourCC::DXIL, &cs_dxil), (FourCC::PSV0, &extra_psv)]);
-        assert!(rr_bypass_fits(&first, &extra, &host).is_err());
+        let extra = make_bypass(make_dxbc(&[(FourCC::DXIL, &cs_dxil), (FourCC::PSV0, &extra_psv)]), None);
+        assert!(rr_bypass_fits(std_hash, &first, &extra, &host, false, false).is_err());
 
         // LARP_WAVE_PARTS-split host shader is rejected.
         let mut wave_parted = host.clone();
@@ -1672,26 +1960,26 @@ pub(crate) mod tests {
             root: RootType::Other(larp_shader::emit::USER_WAVE_PART),
             dword: 0,
         });
-        assert!(rr_bypass_fits(&first, &subset, &wave_parted).is_err());
+        assert!(rr_bypass_fits(std_hash, &first, &subset, &wave_parted, false, false).is_err());
 
         // Insufficient user data (< 8 dwords) is rejected.
         let mut short_ud = host.clone();
         short_ud.user_data = vec![UserData { index: 0, slot: 0, root: RootType::Table, dword: 0 }];
-        assert!(rr_bypass_fits(&first, &subset, &short_ud).is_err());
+        assert!(rr_bypass_fits(std_hash, &first, &subset, &short_ud, false, false).is_err());
 
         // Misplaced table/group-base user data is rejected.
         let mut bad_ud = host.clone();
         bad_ud.user_data[1].root = RootType::Constants;
-        assert!(rr_bypass_fits(&first, &subset, &bad_ud).is_err());
+        assert!(rr_bypass_fits(std_hash, &first, &subset, &bad_ud, false, false).is_err());
 
         // Incompatible table CBVs are rejected.
         let mut with_tcbv = host.clone();
         with_tcbv.table_cbvs.push((0, 178));
-        assert!(rr_bypass_fits(&first, &subset, &with_tcbv).is_err());
+        assert!(rr_bypass_fits(std_hash, &first, &subset, &with_tcbv, false, false).is_err());
 
         // Missing table-1 UAV slot_views coverage is rejected.
         let mut missing_slots = host.clone();
         missing_slots.slot_views = vec![(1, 0), (1, 1), (1, 2)];
-        assert!(rr_bypass_fits(&first, &subset, &missing_slots).is_err());
+        assert!(rr_bypass_fits(std_hash, &first, &subset, &missing_slots, false, false).is_err());
     }
 }

@@ -918,15 +918,19 @@ if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
     if [ -d "$HERE/shaders/replace/rr_bypass" ]; then
       mkdir -p "$SHADER_OUT/rr_bypass"
       if [ -d "$SHADERS_SRC/rr_bypass" ]; then
-        for f in "$SHADERS_SRC/rr_bypass"/*.dxil; do
+        for f in "$SHADERS_SRC/rr_bypass"/*.dxil "$SHADERS_SRC/rr_bypass"/*.primary.sha256; do
           [ -f "$f" ] || continue
           base="$(basename "$f")"
-          [ -f "$HERE/shaders/replace/rr_bypass/${base%.dxil}.hlsl" ] || continue
+          stem="${base%.dxil}"
+          if [ "$stem" = "$base" ]; then
+            stem="${base%.primary.sha256}"
+          fi
+          [ -f "$HERE/shaders/replace/rr_bypass/${stem}.hlsl" ] || continue
           dst="$SHADER_OUT/rr_bypass/$base"
           if [ ! -f "$dst" ] || { [ "$f" -nt "$dst" ] && ! cmp -s "$f" "$dst"; }; then
             cp -p "$f" "$dst"
           fi
-          if [ "$HLSL_DIRTY" -eq 0 ] && [ -n "$NEWEST_HLSL" ] && [ "$NEWEST_HLSL" -nt "$dst" ] && cmp -s "$f" "$dst"; then
+          if [ "${base%.dxil}" != "$base" ] && [ "$HLSL_DIRTY" -eq 0 ] && [ -n "$NEWEST_HLSL" ] && [ "$NEWEST_HLSL" -nt "$dst" ] && cmp -s "$f" "$dst"; then
             touch "$dst"
           fi
         done
@@ -934,7 +938,11 @@ if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
       for dst in "$SHADER_OUT/rr_bypass"/*; do
         [ -f "$dst" ] || continue
         base="$(basename "$dst")"
-        if [ "${base%.dxil}" = "$base" ] || [ ! -f "$HERE/shaders/replace/rr_bypass/${base%.dxil}.hlsl" ]; then
+        if [ "${base%.dxil}" != "$base" ]; then
+          [ -f "$HERE/shaders/replace/rr_bypass/${base%.dxil}.hlsl" ] || rm -f -- "$dst"
+        elif [ "${base%.primary.sha256}" != "$base" ]; then
+          [ -f "$HERE/shaders/replace/rr_bypass/${base%.primary.sha256}.hlsl" ] || rm -f -- "$dst"
+        else
           rm -f -- "$dst"
         fi
       done
