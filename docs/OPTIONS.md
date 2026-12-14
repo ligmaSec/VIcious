@@ -53,6 +53,7 @@ Warming reads `reflection_stability` from the title's `settings.ini`. The filter
 | Variable | Default | Purpose |
 |---|---|---|
 | `PROFILE` | `release` | Build profile: `release` or `diag`. |
+| `TARGET_CPU` | `x86-64-v3` | LLVM target CPU passed to `rustc -C target-cpu=<cpu>` (validated against `^[a-zA-Z0-9][a-zA-Z0-9._-]*$`; e.g. `x86-64-v4`, `znver5`, `native` for local-machine builds). |
 | `CARGO_TARGET_DIR` | `./target` | Override Cargo target directory. |
 | `MSVC_SDK` | `./deps/msvc` | Existing MSVC + Windows SDK sysroot in `--use-winsysroot-style` layout (also checks `../deps/msvc`, `../../deps/msvc`). |
 | `XWIN_ACCEPT_LICENSE` | prompt | `1` accepts the Microsoft license and downloads the SDK via `xwin`; `0` never downloads (same as `MSVC_SDK_FETCH=0`). |

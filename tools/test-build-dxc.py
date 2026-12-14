@@ -70,4 +70,25 @@ command() { return 1; }
             write(replacement, 800)
             check(False)
 
+class TargetCpuTests(unittest.TestCase):
+    FUNC = re.search(r'(?ms)^validate_target_cpu\(\) \{.*?^\}', (ROOT / 'build.sh').read_text()).group(0)
+
+    def check_cpu(self, value):
+        return subprocess.run(
+            ['bash', '-euo', 'pipefail', '-c', self.FUNC + '\nvalidate_target_cpu "$1"', '--', value],
+            capture_output=True,
+            text=True,
+        )
+
+    def test_valid_target_cpus_accepted(self):
+        for cpu in ('x86-64-v3', 'x86-64-v4', 'znver5', 'native', 'x86_64', 'skylake.avx512'):
+            res = self.check_cpu(cpu)
+            self.assertEqual(res.returncode, 0, f'{cpu!r} rejected: {res.stderr}')
+
+    def test_invalid_target_cpus_rejected(self):
+        for cpu in ('', '-native', '.znver5', 'x86-64-v3", "-C', 'znver5 foo', 'znver5\nfoo', 'znver5;id', 'znver5é'):
+            res = self.check_cpu(cpu)
+            self.assertNotEqual(res.returncode, 0, f'{cpu!r} unexpectedly accepted')
+            self.assertIn('invalid TARGET_CPU', res.stderr)
+
 if __name__=='__main__':unittest.main()

@@ -53,10 +53,12 @@ Environment variables:
   DLSS_VERSION=310.9.16                NVIDIA DLSS release to fetch
   STREAMLINE_VERSION=2.14.16           NVIDIA Streamline release to fetch
   PROFILE=release|diag                 Build profile (default: release)
+  TARGET_CPU=x86-64-v3                 LLVM target CPU for rustc (default: x86-64-v3; e.g. znver5, native)
 EOF
 }
 
 PROFILE="${PROFILE:-release}"
+TARGET_CPU="${TARGET_CPU:-x86-64-v3}"
 XWIN_VERSION="${XWIN_VERSION:-0.10.0}"
 XWIN_CACHE_DIR="${XWIN_CACHE_DIR:-$HERE/cache/xwin}"
 DXC_DIR="${DXC_DIR:-$HERE/deps/dxc}"
@@ -124,6 +126,17 @@ while [ $# -gt 0 ]; do
       ;;
   esac
 done
+
+validate_target_cpu() {
+  local LC_ALL=C
+  local cpu="${1:-}"
+  if [ -z "$cpu" ] || [[ "$cpu" == *$'\n'* ]] || ! [[ "$cpu" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]]; then
+    echo "error: invalid TARGET_CPU='$cpu' (expected [a-zA-Z0-9][a-zA-Z0-9._-]*)" >&2
+    return 1
+  fi
+}
+
+validate_target_cpu "$TARGET_CPU" || exit 1
 
 for tool in cargo clang-cl lld-link llvm-lib; do
   if ! command -v "$tool" >/dev/null 2>&1; then
@@ -979,7 +992,7 @@ SDK_TOML="${SDK_TOML//\"/\\\"}"
 cd "$HERE"
 CARGO_ARGS=(
   build --locked -p larp
-  --config "target.x86_64-pc-windows-msvc.rustflags=[\"-C\", \"target-cpu=x86-64-v3\", \"-Clink-arg=/winsysroot:${SDK_TOML}\"]"
+  --config "target.x86_64-pc-windows-msvc.rustflags=[\"-C\", \"target-cpu=${TARGET_CPU}\", \"-Clink-arg=/winsysroot:${SDK_TOML}\"]"
 )
 case "$PROFILE" in
   release)
@@ -996,7 +1009,7 @@ case "$PROFILE" in
     ;;
 esac
 
-echo "Building larp.exe (profile=$PROFILE, sdk=$SDK) ..."
+echo "Building larp.exe (profile=$PROFILE, target_cpu=$TARGET_CPU, sdk=$SDK) ..."
 cargo "${CARGO_ARGS[@]}"
 
 if [ ! -f "$OUT_BIN" ]; then
