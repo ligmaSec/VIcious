@@ -242,6 +242,14 @@ enum RrBypassKind {
     /// Requires the linear-visibility primary replacement to be active so steady-state
     /// bypass frames and reset/fallback frames share identical output encoding.
     LocalPoisson,
+    /// Directional shadow separable X filter (`t205@0/52`, `t16@1/0`, `t385@1/1`,
+    /// `t366@1/2`, `u44@1/5`, `b0@1/6`, static sampler `s0`; uses `GroupID.xy` directly).
+    DirectionalSeparableX,
+    /// Opaque specular reflection spatial filter, standard material (`t90@0/22`,
+    /// `t65@0/86`, `b17@0/129`, `t409@1/0`, `t388@1/2`, `t394@1/3`, `t330@1/4`,
+    /// `t242@1/5`, `t410@1/6`, `t387@1/8`, `u31@1/9`, `u32@1/10`, static sampler `s0`;
+    /// 12 user-data dwords with `USER_GROUP_BASE` at `ud[10]`).
+    OpaqueSpecularStd,
 }
 
 impl RrBypassKind {
@@ -251,15 +259,46 @@ impl RrBypassKind {
                 Some(Self::LocalStandardLds)
             }
             "b1eb5db361c10621" | "c07823591d4c66c0" => Some(Self::LocalPoisson),
+            "c256ba4a5ae07ebe" => Some(Self::DirectionalSeparableX),
+            "63381c3250b287fa" => Some(Self::OpaqueSpecularStd),
             _ => None,
         }
     }
 
-    fn required_table1_slot_entries(self) -> std::ops::RangeInclusive<u32> {
+    fn min_user_data_dwords(self) -> u32 {
         match self {
-            Self::LocalStandardLds => 0..=3,
-            Self::LocalPoisson => 1..=9,
+            Self::LocalStandardLds | Self::LocalPoisson | Self::DirectionalSeparableX => 8,
+            Self::OpaqueSpecularStd => 12,
         }
+    }
+
+    fn group_base_dword(self) -> Option<u32> {
+        match self {
+            Self::LocalStandardLds | Self::LocalPoisson => Some(7),
+            Self::DirectionalSeparableX => None,
+            Self::OpaqueSpecularStd => Some(10),
+        }
+    }
+
+    fn required_table0_slot_entries(self) -> &'static [u32] {
+        match self {
+            Self::LocalStandardLds | Self::LocalPoisson => &[],
+            Self::DirectionalSeparableX => &[52],
+            Self::OpaqueSpecularStd => &[86],
+        }
+    }
+
+    fn required_table1_slot_entries(self) -> &'static [u32] {
+        match self {
+            Self::LocalStandardLds => &[0, 1, 2, 3],
+            Self::LocalPoisson => &[1, 2, 3, 4, 5, 6, 7, 8, 9],
+            Self::DirectionalSeparableX => &[1, 2, 5],
+            Self::OpaqueSpecularStd => &[0, 2, 3, 4, 5, 6, 8, 9, 10],
+        }
+    }
+
+    fn requires_static_sampler0(self) -> bool {
+        matches!(self, Self::DirectionalSeparableX | Self::OpaqueSpecularStd)
     }
 }
 
@@ -943,10 +982,11 @@ pub(crate) fn second_fits(first: &[u8], second: &[u8]) -> Result<(), String> {
 /// valid compute DXIL container with no embedded root signature (`RTS0`),
 /// matching non-zero total threads per group (`PSV0`, allowing `[64, 1, 1]`
 /// flattened translations and `[8, 8, 1]` native groups to share
-/// `SV_GroupID`/`SV_GroupIndex` one-tap bypasses), exact local shadowmask ABI
-/// (`ud[4]` table 0, `ud[5]` table 1, `ud[7]` `USER_GROUP_BASE`, `SLOT_TABLES`
-/// + `SLOT_SHIFTS`, no `table_cbvs`, and required table-1 `slot_views` entries
-/// or `EVERY_ENTRY`), and every root resource binding declared by `host`.
+/// `SV_GroupID`/`SV_GroupIndex` one-tap bypasses), exact per-family ABI
+/// (`ud[4]` table 0, `ud[5]` table 1, family-specific `USER_GROUP_BASE` and
+/// static sampler `s0`, `SLOT_TABLES` + `SLOT_SHIFTS`, no `table_cbvs`, and
+/// required table-0/table-1 `slot_views` entries or `EVERY_ENTRY`), and every
+/// root resource binding declared by `host`.
 pub(crate) fn rr_bypass_fits(
     hash: &str,
     first: &[u8],
@@ -978,6 +1018,10 @@ pub(crate) fn rr_bypass_fits(
                 "the active primary replacement does not match the expected linear-visibility build".to_owned(),
             );
         }
+    } else if replaced {
+        return Err(format!(
+            "program {hash} uses a primary replacement whose output contract is unverified for RR bypass"
+        ));
     }
     if host.user_data.iter().any(|u| u.root == RootType::Other(larp_shader::emit::USER_WAVE_PART)) {
         return Err("the translation runs per console wave (LARP_WAVE_PARTS)".to_owned());
@@ -985,8 +1029,9 @@ pub(crate) fn rr_bypass_fits(
     if !host.table_cbvs.is_empty() {
         return Err("host interface binds table CBVs incompatible with one-tap bypass".to_owned());
     }
-    if host.user_data_dwords() < 8 {
-        return Err(format!("host declares only {} user-data dwords (need >= 8)", host.user_data_dwords()));
+    let min_ud = kind.min_user_data_dwords();
+    if host.user_data_dwords() < min_ud {
+        return Err(format!("host declares only {} user-data dwords (need >= {min_ud})", host.user_data_dwords()));
     }
     let ud_at = |index: u32| host.user_data.iter().find(|u| u.index == index);
     let Some(t0) = ud_at(4).filter(|u| u.root == RootType::Table && u.dword == 0) else {
@@ -998,17 +1043,48 @@ pub(crate) fn rr_bypass_fits(
     if t0.slot == t1.slot {
         return Err("user-data dwords 4 and 5 alias the same table slot".to_owned());
     }
-    if ud_at(7).filter(|u| u.root == RootType::Other(USER_GROUP_BASE) && u.dword == 0).is_none() {
-        return Err("user-data dword 7 is not USER_GROUP_BASE".to_owned());
+    match kind.group_base_dword() {
+        Some(base_dw) => {
+            if ud_at(base_dw).filter(|u| u.root == RootType::Other(USER_GROUP_BASE) && u.dword == 0).is_none() {
+                return Err(format!("user-data dword {base_dw} is not USER_GROUP_BASE"));
+            }
+        }
+        None => {
+            if host.user_data.iter().any(|u| u.root == RootType::Other(USER_GROUP_BASE)) {
+                return Err("host interface expects USER_GROUP_BASE on a GroupID.xy RR bypass".to_owned());
+            }
+        }
+    }
+    if kind.requires_static_sampler0() {
+        if host.static_samplers.len() != 1 {
+            return Err(format!(
+                "host interface declares {} static samplers (need exactly 1 unambiguous non-comparison s0)",
+                host.static_samplers.len()
+            ));
+        }
+        // D3D12_FILTER reduction type occupies bits 7..=8: 0 = standard, 1 = comparison,
+        // 2 = minimum, 3 = maximum (`emit/mod.rs` ORs 0x80 for comparison samplers).
+        if ((host.static_samplers[0].filter >> 7) & 3) != 0 {
+            return Err(format!(
+                "static sampler s0 is not a standard non-comparison sampler (filter 0x{:x})",
+                host.static_samplers[0].filter
+            ));
+        }
     }
     if !host.root_srvs.contains(&SLOT_TABLES) || !host.root_srvs.contains(&SLOT_SHIFTS) {
         return Err("host interface lacks SLOT_TABLES or SLOT_SHIFTS root SRV".to_owned());
     }
-    let t1_all_slots = host.slot_views.contains(&(t1.slot, larp_shader::emit::EVERY_ENTRY));
-    let required = kind.required_table1_slot_entries();
-    if !t1_all_slots && !required.clone().all(|entry| host.slot_views.contains(&(t1.slot, entry))) {
-        return Err(format!("table 1 (slot {}) entries {required:?} are not guaranteed slot-only", t1.slot));
-    }
+    let check_table_slots = |table_label: &str, slot: u8, required: &[u32]| -> Result<(), String> {
+        if required.is_empty() || host.slot_views.contains(&(slot, larp_shader::emit::EVERY_ENTRY)) {
+            return Ok(());
+        }
+        if !required.iter().all(|&entry| host.slot_views.contains(&(slot, entry))) {
+            return Err(format!("{table_label} (slot {slot}) entries {required:?} are not guaranteed slot-only"));
+        }
+        Ok(())
+    };
+    check_table_slots("table 0", t0.slot, kind.required_table0_slot_entries())?;
+    check_table_slots("table 1", t1.slot, kind.required_table1_slot_entries())?;
     let threads_of = |c: &Container| -> Result<[u32; 3], String> {
         let psv = c.part(FourCC::PSV0).ok_or("no PSV0 part")?.data;
         let word = |at: usize| psv.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")));
@@ -1981,5 +2057,129 @@ pub(crate) mod tests {
         let mut missing_slots = host.clone();
         missing_slots.slot_views = vec![(1, 0), (1, 1), (1, 2)];
         assert!(rr_bypass_fits(std_hash, &first, &subset, &missing_slots, false, false).is_err());
+
+        // Non-Poisson bypasses refuse unverified custom primary replacements.
+        assert!(rr_bypass_fits(std_hash, &first, &subset, &host, true, false).is_err());
+
+        // Tier-3 directional separable X (`c256ba4a5ae07ebe`): GroupID.xy directly (no USER_GROUP_BASE),
+        // static sampler s0, table 0 entry 52, and table 1 entries 1, 2, 5.
+        let dir_x_hash = "c256ba4a5ae07ebe";
+        let with_s0_psv = make_compute_psv(
+            [64, 1, 1],
+            &[
+                (2, USER_DATA_SPACE, 0, 0),
+                (4, ROOT_CBV_SPACE, u32::from(SLOT_TABLES), u32::from(SLOT_TABLES)),
+                (4, ROOT_CBV_SPACE, u32::from(SLOT_SHIFTS), u32::from(SLOT_SHIFTS)),
+                (1, SAMPLER_SPACE, 0, 0),
+            ],
+        );
+        let with_s0 = make_bypass(make_dxbc(&[(FourCC::DXIL, &cs_dxil), (FourCC::PSV0, &with_s0_psv)]), None);
+        let mut dir_x_host = host.clone();
+        dir_x_host.user_data = vec![
+            UserData { index: 4, slot: 0, root: RootType::Table, dword: 0 },
+            UserData { index: 5, slot: 1, root: RootType::Table, dword: 0 },
+        ];
+        dir_x_host.slot_views = vec![(0, 52), (1, 1), (1, 2), (1, 5)];
+        assert_eq!(rr_bypass_fits(dir_x_hash, &first, &with_s0, &dir_x_host, false, false), Ok(()));
+        assert!(rr_bypass_fits(dir_x_hash, &first, &with_s0, &dir_x_host, true, false).is_err());
+        assert!(rr_bypass_fits(dir_x_hash, &first, &with_s0, &dir_x_host, false, true).is_err());
+        // Rejects USER_GROUP_BASE on a GroupID.xy bypass.
+        let mut dir_x_with_base = dir_x_host.clone();
+        dir_x_with_base.user_data.push(UserData {
+            index: 7,
+            slot: 0,
+            root: RootType::Other(USER_GROUP_BASE),
+            dword: 0,
+        });
+        assert!(rr_bypass_fits(dir_x_hash, &first, &with_s0, &dir_x_with_base, false, false).is_err());
+        // Rejects missing, ambiguous (> 1), or comparison static sampler s0, and missing table-0 / table-1 slot_views.
+        let mut dir_x_no_sampler = dir_x_host.clone();
+        dir_x_no_sampler.static_samplers.clear();
+        assert!(rr_bypass_fits(dir_x_hash, &first, &with_s0, &dir_x_no_sampler, false, false).is_err());
+        let mut dir_x_multi_sampler = dir_x_host.clone();
+        dir_x_multi_sampler.static_samplers.push(StaticSampler::from_words([0; 4]));
+        assert!(rr_bypass_fits(dir_x_hash, &first, &with_s0, &dir_x_multi_sampler, false, false).is_err());
+        let mut dir_x_cmp_sampler = dir_x_host.clone();
+        dir_x_cmp_sampler.static_samplers[0].filter |= 0x80;
+        assert!(rr_bypass_fits(dir_x_hash, &first, &with_s0, &dir_x_cmp_sampler, false, false).is_err());
+        let mut dir_x_missing_t0 = dir_x_host.clone();
+        dir_x_missing_t0.slot_views.retain(|&(s, _)| s != 0);
+        assert!(rr_bypass_fits(dir_x_hash, &first, &with_s0, &dir_x_missing_t0, false, false).is_err());
+        let mut dir_x_missing_t1 = dir_x_host.clone();
+        dir_x_missing_t1.slot_views.retain(|&(_, e)| e != 5);
+        assert!(rr_bypass_fits(dir_x_hash, &first, &with_s0, &dir_x_missing_t1, false, false).is_err());
+
+        // Directional X exceptional-value parity: `z > 1` yields NaN from `sqrt(1 - z)` so ordered
+        // `sx < 0.5` fails and selects `word_in & 0xfff`, stripping populated upper bits (spec §4.1).
+        let dir_x_out = |word_in: u32, r: f32, zx: f32| -> u32 {
+            let ax = (1.0f32 - zx).sqrt()
+                * (1.57072878f32 + zx * (-0.212114394f32 + zx * (0.0742610022f32 - 0.0187292993f32 * zx)))
+                * 0.636619747f32;
+            let rx = r * ax;
+            let sx = rx + 0.25f32 * (r - rx);
+            if sx < 0.5f32 { word_in } else { word_in & 0xfff }
+        };
+        assert_eq!(dir_x_out(0xCAFE_0123, 1.0, 1.0001), 0x0000_0123);
+        assert_eq!(dir_x_out(0xCAFE_0123, 1.0, 1.0), 0xCAFE_0123);
+
+        // Tier-3 opaque specular standard (`63381c3250b287fa`): 12 user-data dwords with USER_GROUP_BASE
+        // at ud[10], static sampler s0, table 0 entry 86, and table 1 entries {0,2,3,4,5,6,8,9,10}.
+        let spec_hash = "63381c3250b287fa";
+        let mut spec_host = host.clone();
+        spec_host.user_data = vec![
+            UserData { index: 4, slot: 0, root: RootType::Table, dword: 0 },
+            UserData { index: 5, slot: 1, root: RootType::Table, dword: 0 },
+            UserData { index: 10, slot: 0, root: RootType::Other(USER_GROUP_BASE), dword: 0 },
+        ];
+        spec_host.slot_views = vec![
+            (0, 86),
+            (1, 0),
+            (1, 2),
+            (1, 3),
+            (1, 4),
+            (1, 5),
+            (1, 6),
+            (1, 8),
+            (1, 9),
+            (1, 10),
+        ];
+        assert_eq!(rr_bypass_fits(spec_hash, &first, &with_s0, &spec_host, false, false), Ok(()));
+        assert!(rr_bypass_fits(spec_hash, &first, &with_s0, &spec_host, true, false).is_err());
+        // EVERY_ENTRY on both tables is accepted.
+        let mut spec_every = spec_host.clone();
+        spec_every.slot_views = vec![(0, EVERY_ENTRY), (1, EVERY_ENTRY)];
+        assert_eq!(rr_bypass_fits(spec_hash, &first, &with_s0, &spec_every, false, false), Ok(()));
+        // Rejects < 12 user-data dwords.
+        let mut spec_short = spec_host.clone();
+        spec_short.user_data[2].index = 7;
+        assert_eq!(spec_short.user_data_dwords(), 8);
+        assert!(rr_bypass_fits(spec_hash, &first, &with_s0, &spec_short, false, false).is_err());
+        // Rejects misplaced USER_GROUP_BASE while retaining 12 user-data dwords.
+        let mut spec_misplaced_base = spec_host.clone();
+        spec_misplaced_base.user_data[2].index = 9;
+        spec_misplaced_base.user_data.push(UserData {
+            index: 11,
+            slot: 0,
+            root: RootType::Constants,
+            dword: 0,
+        });
+        assert_eq!(spec_misplaced_base.user_data_dwords(), 12);
+        assert!(rr_bypass_fits(spec_hash, &first, &with_s0, &spec_misplaced_base, false, false).is_err());
+        // Rejects missing, ambiguous (> 1), or comparison static sampler s0, and missing table-0 / table-1 slot_views.
+        let mut spec_no_sampler = spec_host.clone();
+        spec_no_sampler.static_samplers.clear();
+        assert!(rr_bypass_fits(spec_hash, &first, &with_s0, &spec_no_sampler, false, false).is_err());
+        let mut spec_multi_sampler = spec_host.clone();
+        spec_multi_sampler.static_samplers.push(StaticSampler::from_words([0; 4]));
+        assert!(rr_bypass_fits(spec_hash, &first, &with_s0, &spec_multi_sampler, false, false).is_err());
+        let mut spec_cmp_sampler = spec_host.clone();
+        spec_cmp_sampler.static_samplers[0].filter |= 0x80;
+        assert!(rr_bypass_fits(spec_hash, &first, &with_s0, &spec_cmp_sampler, false, false).is_err());
+        let mut spec_missing_t0 = spec_host.clone();
+        spec_missing_t0.slot_views.retain(|&(s, _)| s != 0);
+        assert!(rr_bypass_fits(spec_hash, &first, &with_s0, &spec_missing_t0, false, false).is_err());
+        let mut spec_missing_t1 = spec_host.clone();
+        spec_missing_t1.slot_views.retain(|&(_, e)| e != 10);
+        assert!(rr_bypass_fits(spec_hash, &first, &with_s0, &spec_missing_t1, false, false).is_err());
     }
 }
