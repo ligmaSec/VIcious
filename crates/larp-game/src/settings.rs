@@ -462,6 +462,17 @@ const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
+/// [`QUALITY`] plus the title's level 4 as `ultra+`, for `bvh_quality` alone
+/// (`+0x4F8`: full-detail meshes across all 16/16 slices and wider RT build
+/// radii; cf. `zeldapkmn/larp-RT` `60d5d4a`, GPL-3.0-or-later, & `sov87`).
+/// Larger structures use more of the RT positions pool (`LARP_RT_POSITIONS_MB`).
+const BVH_QUALITY: &[Choice] = &[
+    c("low", 0.0),
+    c("medium", 1.0),
+    c("high", 2.0),
+    c("ultra", 3.0),
+    c("ultra+", 4.0),
+];
 
 const fn field(at: usize, kind: Kind) -> Target {
     Target::Field { at, kind }
@@ -1074,7 +1085,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("water_quality", "Water quality", "Quality of water.", 0x4dc, Kind::I32, QUALITY, When::Now),
     untested("async_compute_enabled", "Asynchronous compute", "Lets the title run work on its asynchronous compute queue.", 0x4f0, Kind::Bool, SWITCH, When::Now),
     untested("alpha_transmission", "Light through thin surfaces", "Quality of light through thin surfaces (leaves, cloth).", 0x4f4, Kind::I32, QUALITY, When::Now),
-    untested("bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures.", 0x4f8, Kind::I32, QUALITY, When::Now),
+    untested("bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures (`ultra+` enables full-detail RT meshes and uses more of the RT positions pool).", 0x4f8, Kind::I32, BVH_QUALITY, When::Now),
     untested("damage_models_enabled", "Damage models", "Damage models of vehicles and objects.", 0x4fc, Kind::Bool, SWITCH, When::Now),
     untested("decal_quality", "Decal quality", "Quality of decals.", 0x500, Kind::I32, QUALITY, When::Now),
     untested("decoration_resolution_shift", "Decoration texture shift", "Resolution of decoration textures, as a power-of-two shift down.", 0x504, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Reset),
@@ -1321,5 +1332,22 @@ mod tests {
                 "{w}x{h} pool budget {total_bytes} exceeds 512 MiB"
             );
         }
+    }
+
+    #[test]
+    fn level_4_is_offered_for_the_ray_tracing_structures_alone() {
+        use super::{BVH_QUALITY, Kind, QUALITY, SETTINGS, field};
+
+        assert_eq!(&BVH_QUALITY[..QUALITY.len()], QUALITY);
+        assert_eq!(BVH_QUALITY.len(), QUALITY.len() + 1);
+        let top = BVH_QUALITY[QUALITY.len()];
+        assert_eq!((top.text, top.value), ("ultra+", 4.0));
+        for s in SETTINGS.iter() {
+            let offered = s.choices.iter().any(|c| c.text == "ultra+");
+            assert_eq!(offered, s.key == "bvh_quality", "{}", s.key);
+        }
+        let bvh = SETTINGS.iter().find(|s| s.key == "bvh_quality").expect("bvh_quality");
+        assert_eq!(bvh.choices, BVH_QUALITY);
+        assert_eq!(bvh.target, field(0x4f8, Kind::I32));
     }
 }
