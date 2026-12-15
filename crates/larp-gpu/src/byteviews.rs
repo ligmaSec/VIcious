@@ -104,11 +104,29 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
         .as_ref()
 }
 
+/// Whether a buffer SRV placed by element ends within the 4 GiB limit of
+/// Microsoft's runtime.
+fn by_element_fits(first: u64, count: u32, element: u64) -> bool {
+    element == 0 || first.saturating_add(u64::from(count)).saturating_mul(element) <= LIMIT
+}
+
+/// Handles a byte-offset SRV creation result: on refusal, invokes `on_refuse`
+/// so the caller overwrites the slot with a null buffer view instead of
+/// leaving a stale descriptor behind.
+fn finish_by_offset(ok: bool, on_refuse: impl FnOnce()) -> bool {
+    if ok {
+        return true;
+    }
+    on_refuse();
+    false
+}
+
 /// The buffer view `desc` (dimension BUFFER) of `buffer` into the slot `at`:
 /// by byte offset where the device has it, else by element. `element` is the
 /// bytes of one of its elements (4 for a raw view, the stride of a
 /// structured one, the format's size of a typed one). A view the runtime
-/// refuses by byte offset leaves the slot as it was, said once.
+/// refuses (or that ends past 4 GiB without byte-offset views) is overwritten
+/// with a null buffer view, said once, and returns `false`.
 pub(crate) fn srv(
     device: &ID3D12Device,
     buffer: &ID3D12Resource,
@@ -123,8 +141,8 @@ pub(crate) fn srv(
         // that faulted. It is made a null view instead, said once.
         // SAFETY: the caller's view is a buffer's.
         let view = unsafe { desc.Anonymous.Buffer };
-        let end = (view.FirstElement + u64::from(view.NumElements)).saturating_mul(element);
-        if element > 0 && end > LIMIT {
+        if !by_element_fits(view.FirstElement, view.NumElements, element) {
+            let end = view.FirstElement.saturating_add(u64::from(view.NumElements)).saturating_mul(element);
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
                 tracing::warn!(
@@ -135,9 +153,7 @@ pub(crate) fn srv(
                     "buffer view by element ending past 4 GiB (no byte offset views on this device): made null (said once)"
                 );
             });
-            // SAFETY: a null view of the same kind into a slot of a heap of ours.
-            unsafe { device.CreateShaderResourceView(None, Some(desc), at) };
-            crate::shows::wrote(at, None, "as a null buffer view");
+            crate::descriptor::host::null_buffer_view(device, at);
             return false;
         }
         // SAFETY: a live buffer and a slot of a heap of ours.
@@ -151,28 +167,54 @@ pub(crate) fn srv(
         format: desc.Format,
         dimension: BYTE_OFFSET,
         mapping: desc.Shader4ComponentMapping,
-        offset: view.FirstElement * element,
-        size: u64::from(view.NumElements) * element,
+        offset: view.FirstElement.saturating_mul(element),
+        size: u64::from(view.NumElements).saturating_mul(element),
         stride: view.StructureByteStride,
         flags: view.Flags,
     };
     // SAFETY: the device's own method, a live buffer, a slot of a heap of ours.
     let made = unsafe { (by_offset.create)(by_offset.device.as_raw(), buffer.as_raw(), &by_bytes, at) };
-    if made.is_ok() {
+    if finish_by_offset(made.is_ok(), || {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                error = %windows::core::Error::from(made),
+                format = desc.Format.0,
+                offset = format_args!("{:#x}", by_bytes.offset),
+                size = format_args!("{:#x}", by_bytes.size),
+                stride = by_bytes.stride,
+                flags = by_bytes.flags.0,
+                "buffer view by byte offset: refused, made null (said once)"
+            );
+        });
+        crate::descriptor::host::null_buffer_view(device, at);
+    }) {
         crate::shows::wrote(at, Some(buffer), "as a buffer view");
         return true;
     }
-    static SAID: std::sync::Once = std::sync::Once::new();
-    SAID.call_once(|| {
-        tracing::warn!(
-            error = %windows::core::Error::from(made),
-            format = desc.Format.0,
-            offset = format_args!("{:#x}", by_bytes.offset),
-            size = format_args!("{:#x}", by_bytes.size),
-            stride = by_bytes.stride,
-            flags = by_bytes.flags.0,
-            "buffer view by byte offset: refused, its slot is left as it was"
-        );
-    });
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn by_element_limit_handles_boundary_and_overflow() {
+        assert!(by_element_fits(0, 0, 0));
+        assert!(by_element_fits(u64::MAX, u32::MAX, 0));
+        assert!(by_element_fits(0, (LIMIT / 4) as u32, 4));
+        assert!(!by_element_fits(1, (LIMIT / 4) as u32, 4));
+        assert!(!by_element_fits(u64::MAX - 1, 8, 4));
+    }
+
+    #[test]
+    fn finish_by_offset_clears_only_on_refusal() {
+        let mut cleared = 0u32;
+        assert!(finish_by_offset(true, || cleared += 1));
+        assert_eq!(cleared, 0);
+
+        assert!(!finish_by_offset(false, || cleared += 1));
+        assert_eq!(cleared, 1);
+    }
 }

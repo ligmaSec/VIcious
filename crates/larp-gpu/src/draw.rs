@@ -6828,7 +6828,10 @@ impl State {
             let view = self.single(heap_key, host)?;
             // SAFETY: a live buffer.
             let width = unsafe { buffer.GetDesc() }.Width;
-            host.raw_at(view, &buffer, 0, width);
+            if !host.raw_at(view, &buffer, 0, width) {
+                self.recycle_single(heap_key, view);
+                return None;
+            }
             self.list_views.insert((heap_key, chunk), view);
         }
         Some((chunk, offset, to.cast()))
@@ -7072,12 +7075,23 @@ impl State {
                     constants(larp_shader::emit::CONSTANTS_IN_HEAP | units)
                 }
                 Some(Constants::At(buffer, offset)) => {
-                    let index = self.single(heap_key, host)?;
                     // (With the room a constant buffer view of them had:
                     // each source holds them on 256 bytes.)
-                    host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256));
+                    let (index, made) = self.constant_slot(
+                        heap_key,
+                        host,
+                        &buffer,
+                        offset,
+                        u64::from(size).next_multiple_of(256),
+                    )?;
                     count(constant_kind);
-                    count(constant_made_kind);
+                    if made {
+                        count(constant_made_kind);
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    if !made {
+                        drawstat::add(drawstat::CONSTANTS_NULL, 1);
+                    }
                     constants(index)
                 }
                 None => {
@@ -7187,6 +7201,33 @@ impl State {
             && !list.noted_open_use(object)
         {
             repeat_differs("a buffer object's use under an open write lock", address, self.seen.opened);
+        }
+    }
+
+    /// Makes a dynamic raw view for a table's constant buffer at `(buffer,
+    /// offset, len)`, falling back to the list's shared null raw view (and
+    /// recycling the unused dynamic slot) if the host refuses the view.
+    fn constant_slot(
+        &mut self,
+        heap_key: usize,
+        host: &crate::descriptor::host::HostHeap,
+        buffer: &ID3D12Resource,
+        offset: u64,
+        len: u64,
+    ) -> Option<(u32, bool)> {
+        let index = self.single(heap_key, host)?;
+        if host.raw_at(index, buffer, offset, len) {
+            return Some((index, true));
+        }
+        self.recycle_single(heap_key, index);
+        Some((self.null_constants(heap_key, host)?, false))
+    }
+
+    /// Returns a freshly allocated, unpublished dynamic slot back to
+    /// `self.singles` when making its view failed.
+    fn recycle_single(&mut self, heap_key: usize, index: u32) {
+        if self.singles.0 == heap_key {
+            self.singles.1.push(index);
         }
     }
 

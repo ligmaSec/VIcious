@@ -1229,7 +1229,9 @@ impl HostHeap {
         };
         *tried = true;
         let len = len.min(larp_shader::emit::CONSTANTS_REACH);
-        self.raw_at(self.dynamic_base, &buffer, 0, len);
+        if !self.raw_at(self.dynamic_base, &buffer, 0, len) {
+            return None;
+        }
         // SAFETY: a live buffer (the fed heap's, held for the run).
         self.heap_view_gpu.store(unsafe { buffer.GetGPUVirtualAddress() }, Release);
         tracing::debug!(
@@ -1821,9 +1823,11 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
     /// size, whose reads past it return zeros instead of reaching whatever
-    /// the host placed after the buffer.
-    pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
-        let Some(host) = host() else { return };
+    /// the host placed after the buffer. Returns `false` if the host refused
+    /// the view (after clearing the slot to a null buffer view and resetting
+    /// its tracking metadata).
+    pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) -> bool {
+        let Some(host) = host() else { return false };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
@@ -1839,7 +1843,19 @@ impl HostHeap {
             },
         };
         self.prepare_slot(index, KIND_RAW_BUF_SRV);
-        let _ = crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
+        if !crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index)) {
+            REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.set_slot_kind(index, KIND_NONE);
+            self.set_shift(index, 0);
+            if let Some(k) = index.checked_sub(self.dynamic_base).map(|k| k as usize)
+                && let (Some(gpu), Some(end)) = (self.raw_gpu.get(k), self.raw_end.get(k))
+            {
+                end.store(0, std::sync::atomic::Ordering::Relaxed);
+                gpu.store(0, std::sync::atomic::Ordering::Release);
+            }
+            self.keep(index, None);
+            return false;
+        }
         self.set_slot_kind(index, KIND_RAW_BUF_SRV);
         self.set_shift(index, 0);
         self.keep_shown(index, buffer);
@@ -1853,6 +1869,7 @@ impl HostHeap {
             end.store(at + u64::from(elements) * 4, std::sync::atomic::Ordering::Relaxed);
             gpu.store(at, std::sync::atomic::Ordering::Release);
         }
+        true
     }
 
     /// The host GPU address of the constants a list's word names for a table's
@@ -1891,9 +1908,17 @@ impl HostHeap {
     /// zeros.
     pub(crate) fn null_raw_at(&self, index: u32) {
         self.prepare_slot(index, KIND_RAW_BUF_SRV);
-        null_buffer_view(self.cpu(index));
+        if let Some(host) = host() {
+            null_buffer_view(&host.device, self.cpu(index));
+        }
         self.set_slot_kind(index, KIND_NONE);
         self.set_shift(index, 0);
+        if let Some(k) = index.checked_sub(self.dynamic_base).map(|k| k as usize)
+            && let (Some(gpu), Some(end)) = (self.raw_gpu.get(k), self.raw_end.get(k))
+        {
+            end.store(0, std::sync::atomic::Ordering::Relaxed);
+            gpu.store(0, std::sync::atomic::Ordering::Release);
+        }
         self.keep(index, None);
     }
 
@@ -4085,9 +4110,9 @@ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         // the hardware does not survive in general (GPU-based validation
         // reports it).
         View::Shader(r, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => {
-            return null_buffer_view(at);
+            return null_buffer_view(&host.device, at);
         }
-        View::Placed(false, resource, _) if resource[0] == 1 => return null_buffer_view(at),
+        View::Placed(false, resource, _) if resource[0] == 1 => return null_buffer_view(&host.device, at),
         // Textures: a null view of the title's dimension (1D, arrays, 3D,
         // cubes), not always 2D.
         View::Shader(_, Some(desc)) => return null_like(desc, at),
@@ -4302,7 +4327,7 @@ pub(super) fn null_kind(kind: u8, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             };
             crate::shows::wrote(at, None, "null");
         }
-        KIND_RAW_BUF_SRV => null_buffer_view(at),
+        KIND_RAW_BUF_SRV => null_buffer_view(&host.device, at),
         KIND_RAW_BUF_UAV => {
             let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_TYPELESS,
@@ -4395,8 +4420,7 @@ fn null_all_kinds(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 
 /// A buffer view that reads zeros (raw, as translated shaders mostly read
 /// buffers).
-fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    let Some(host) = host() else { return };
+pub(crate) fn null_buffer_view(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R32_TYPELESS,
         ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -4411,8 +4435,7 @@ fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     };
     // SAFETY: a slot of our heap; a null resource is allowed with a desc.
     unsafe {
-        host.device
-            .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
+        device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
     };
     crate::shows::wrote(at, None, "null");
 }
