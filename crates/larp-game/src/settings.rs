@@ -95,6 +95,8 @@ pub enum Target {
     FovScale,
     /// Add the native first-person camera to the view cycle.
     FirstPerson,
+    /// Multiplier for the exterior pause map's zoom-out range.
+    MapUnzoom,
     /// Presentation-only HUD preferences. No title fields or device reset.
     HudMode,
     HudLayout,
@@ -154,6 +156,7 @@ impl Target {
             Target::HudSlot(i) => Some(HUD_VIEWS[i as usize].text),
             Target::FovScale => Some("1"),
             Target::FirstPerson => Some("off"),
+            Target::MapUnzoom => Some("2x"),
             Target::Vignette | Target::HeatHaze => Some("on"),
         }
     }
@@ -221,6 +224,7 @@ impl Target {
             | Target::HudCycleCount | Target::HudSlot(_)
             | Target::FovScale
             | Target::FirstPerson
+            | Target::MapUnzoom
             | Target::Vignette
             | Target::HeatHaze => false,
         }
@@ -283,6 +287,26 @@ pub fn parse_output_size(text: &str) -> Option<(u32, u32)> {
     let width = w.trim().parse::<u32>().ok()?;
     let height = h.trim().parse::<u32>().ok()?;
     validate_output_size(width, height)
+}
+
+pub const DEFAULT_MAP_UNZOOM: f32 = 2.0;
+
+/// The environment also accepts factors between the menu's presets.
+pub fn parse_map_unzoom(text: &str) -> Option<f64> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "off" | "stock" => Some(1.0),
+        "default" => Some(DEFAULT_MAP_UNZOOM.into()),
+        s => s.strip_suffix('x').unwrap_or(s).parse().ok().filter(|v| (1.0..=6.0).contains(v)),
+    }
+}
+
+/// Scale the title's computed minimum once, staying above the projection
+/// limit without raising a stock floor that is already smaller.
+pub fn effective_min_zoom(stock_floor: f32, unzoom: f32, interior: bool) -> f32 {
+    if interior || !stock_floor.is_finite() || stock_floor <= 0.0 || !unzoom.is_finite() || unzoom <= 1.0 {
+        return stock_floor;
+    }
+    (stock_floor / unzoom.min(6.0)).clamp(0.005_f32.min(stock_floor), stock_floor)
 }
 
 /// Computes the aspect-matched UI overlay plane dimensions for output `(w, h)`.
@@ -575,6 +599,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: Some("LARP_FIRST_PERSON"),
+    },
+    Setting {
+        key: "map_unzoom",
+        page: Page::Picture,
+        label: "Map zoom-out",
+        about: "How much further out the pause map can zoom beyond the title's default limit (1x = title's limit, default 2x; applies to the exterior map for both mouse wheel and controller triggers).",
+        target: Target::MapUnzoom,
+        choices: &[c("1x", 1.0), c("1.5x", 1.5), c("2x", 2.0), c("2.5x", 2.5), c("3x", 3.0), c("4x", 4.0)],
+        when: When::Now,
+        env: Some("LARP_MAP_UNZOOM"),
     },
     Setting {
         key: "frame_rate",
@@ -1256,6 +1290,48 @@ mod tests {
         assert_eq!(fp.page, Page::Picture);
         assert_eq!(fp.env, Some("LARP_FIRST_PERSON"));
         assert_eq!(fp.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), [("off", 0.), ("on", 1.)]);
+    }
+
+    #[test]
+    fn map_unzoom_is_live_and_defaults_to_double() {
+        let s = setting("map_unzoom");
+        assert_eq!(s.target, Target::MapUnzoom);
+        assert_eq!(s.target.layer_default(), Some("2x"));
+        assert!(!s.target.in_block());
+        assert!(!s.target.default_is_a_mode());
+        assert_eq!(s.target.only(), None);
+        assert_eq!(s.when, When::Now);
+        assert_eq!(s.page, Page::Picture);
+        assert_eq!(s.env, Some("LARP_MAP_UNZOOM"));
+        assert_eq!(s.choices.iter().map(|c| c.value).collect::<Vec<_>>(), [1., 1.5, 2., 2.5, 3., 4.]);
+        for choice in s.choices {
+            assert_eq!(parse_map_unzoom(choice.text), Some(choice.value));
+        }
+        for (text, value) in [("off", 1.), ("STOCK", 1.), ("1", 1.), ("default", 2.), (" 3.25X ", 3.25), ("5.5", 5.5), ("6x", 6.)] {
+            assert_eq!(parse_map_unzoom(text), Some(value), "{text}");
+        }
+        for text in ["", "x", "2xx", "NaN", "inf", "-inf", "0.99", "6.01x", "on"] {
+            assert_eq!(parse_map_unzoom(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn map_zoom_floor_is_bounded_and_preserves_stock_bits() {
+        assert_eq!(effective_min_zoom(0.1, DEFAULT_MAP_UNZOOM, false), 0.05);
+        assert_eq!(effective_min_zoom(0.1, 4., false), 0.025);
+        assert_eq!(effective_min_zoom(0.1, 9., false), 0.1 / 6.);
+        assert_eq!(effective_min_zoom(0.01, 4., false), 0.005);
+        assert_eq!(effective_min_zoom(0.003, 2., false), 0.003);
+        for floor in [0.1, 0., -0., -1., f32::from_bits(0x7fc01234), f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(effective_min_zoom(floor, 1., false).to_bits(), floor.to_bits());
+            assert_eq!(effective_min_zoom(floor, 4., true).to_bits(), floor.to_bits());
+            if !floor.is_finite() || floor <= 0. {
+                assert_eq!(effective_min_zoom(floor, 2., false).to_bits(), floor.to_bits());
+            }
+        }
+        for factor in [-1., 0., 0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(effective_min_zoom(0.1, factor, false), 0.1);
+        }
     }
 
     #[test]

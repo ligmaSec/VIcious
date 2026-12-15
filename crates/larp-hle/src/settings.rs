@@ -29,10 +29,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+use crate::modules::gameinput::menuhook;
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{
-    AUTO_OUTPUT_SIZE, BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, is_stock_output_size,
-    parse_output_size, size, size_of, ui_overlay_size, validate_output_size,
+    AUTO_OUTPUT_SIZE, BLOCK_SIZE, DEFAULT_MAP_UNZOOM, Kind, SETTINGS, Setting, Target, When, is_stock_output_size,
+    parse_map_unzoom, parse_output_size, size, size_of, ui_overlay_size, validate_output_size,
 };
 
 pub use menu::{BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input};
@@ -503,6 +504,9 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         return Some(Some(i));
     }
     let n = value.parse::<f64>().ok()?;
+    if s.target == Target::MapUnzoom && !(1.0..=6.0).contains(&n) {
+        return None;
+    }
     s.choices
         .iter()
         .position(|c| (c.value - n).abs() < 1e-4)
@@ -585,6 +589,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::HudMode => Some(larp_gpu::overlay::perf::startup_mode(&text) as u8 as f64),
         Target::HudScale => larp_gpu::overlay::perf::parse_scale_env(&text).map(f64::from),
         Target::HudLayout | Target::HudTransparency | Target::HudCycleCount | Target::HudSlot(_) => None,
+        Target::MapUnzoom => parse_map_unzoom(&text),
         // Camera FOV multiplier (`0.5` to `2.0`).
         Target::FovScale => text
             .trim()
@@ -764,6 +769,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HudTransparency => larp_gpu::overlay::perf::transparency(value.unwrap_or(10.0) as u8),
         Target::HudCycleCount => larp_gpu::overlay::perf::cycle_count(value.unwrap_or(8.) as u8),
         Target::HudSlot(i) => larp_gpu::overlay::perf::cycle_slot(i, value.map_or(i + 1, |v| v as u8)),
+        Target::MapUnzoom => menuhook::ask_map_unzoom(value.map_or(DEFAULT_MAP_UNZOOM, |v| v as f32)),
         Target::FirstPerson => FIRST_PERSON.store(value == Some(1.0), Ordering::Relaxed),
         Target::FovScale => set_fov_scale(value.unwrap_or(1.0) as f32),
         Target::Vignette => larp_gpu::vignette::ask(value.map_or(0, |v| v as u32)),
@@ -848,6 +854,21 @@ fn ours_status(target: Target) -> String {
         Target::SpeakerGain => larp_loader::haptics::speaker_status(),
         Target::HdrMode | Target::HdrTonemapper | Target::HdrPeak | Target::HdrPaperWhite => larp_gpu::hdr::status(),
         Target::Prompts => crate::modules::prompts::status(),
+        Target::MapUnzoom => {
+            if !menuhook::map_min_zoom_hooked() {
+                "Map zoom-out hook unavailable for this build; stock limit kept.".to_owned()
+            } else if !menuhook::map_lifecycle_hooked() {
+                match menuhook::current_unzoom() {
+                    1.0 => "Stock pause-map zoom-out limit (live refresh unavailable).".to_owned(),
+                    u => format!("Exterior pause map: {u}x further than stock (reopen map on change)."),
+                }
+            } else {
+                match menuhook::current_unzoom() {
+                    1.0 => "Stock pause-map zoom-out limit.".to_owned(),
+                    u => format!("The exterior pause map can zoom out {u}x further than stock."),
+                }
+            }
+        }
         Target::Vignette => larp_gpu::vignette::status(),
         Target::HeatHaze => larp_gpu::heat_haze::status(),
         Target::DlcUltimateEdition => crate::modules::xstore::dlc_status(crate::modules::xstore::Dlc::UltimateEdition),
@@ -879,10 +900,11 @@ fn safe_mode() -> bool {
     std::env::var("LARP_SAFE_MODE").is_ok_and(|v| v.trim() == "1")
 }
 
-// Keep the stock reflection filter available even with no settings file.
+// Restore the stock reflection filter and map zoom even with no settings file.
 // The restart menu uses this same choice when previewing safe mode.
 fn safe_pick(def: &Setting) -> Pick {
     match def.target {
+        Target::MapUnzoom => parse(def, "1x").expect("map zoom-out has a stock choice"),
         Target::ReflectionStability => parse(def, "off").expect("reflection stability has an off choice"),
         _ => None,
     }
@@ -907,6 +929,39 @@ pub fn warm_shader_settings(path: Option<&Path>) {
     let enabled = warm_reflection_stability(&text, safe_mode());
     larp_gpu::set_reflection_stability(enabled);
     println!("warm           reflection_stability={}", if enabled { "on" } else { "off" });
+}
+
+fn apply_file_entry(o: &mut Opt, value: &str) -> bool {
+    match parse(o.def, value) {
+        Some(pick) => {
+            o.wanted = pick;
+            o.custom_wanted = None;
+            true
+        }
+        None => match o.def.target {
+            Target::OutputSize { .. } if let Some((w, h)) = parse_output_size(value) => {
+                o.wanted = None;
+                o.custom_wanted = Some((format!("{w}x{h}"), size(w, h)));
+                true
+            }
+            Target::FovScale
+                if let Some(v) = value
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && (0.5..=2.0).contains(v)) =>
+            {
+                o.wanted = None;
+                o.custom_wanted = Some((value.to_owned(), v));
+                true
+            }
+            Target::MapUnzoom if let Some(v) = parse_map_unzoom(value) => {
+                o.wanted = None;
+                o.custom_wanted = Some((value.trim().to_owned(), v));
+                true
+            }
+            _ => false,
+        },
+    }
 }
 
 /// Reads the settings file at `path`, writing it with its defaults first
@@ -970,35 +1025,15 @@ pub fn load(path: PathBuf) {
             );
             continue;
         };
-        match parse(o.def, e.value) {
-            Some(pick) => {
-                o.wanted = pick;
-                o.custom_wanted = None;
-            }
-            None => match o.def.target {
-                Target::OutputSize { .. } if let Some((w, h)) = parse_output_size(e.value) => {
-                    o.wanted = None;
-                    o.custom_wanted = Some((format!("{w}x{h}"), size(w, h)));
-                }
-                Target::FovScale
-                    if let Some(v) = e
-                        .value
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|v| v.is_finite() && (0.5..=2.0).contains(v)) =>
-                {
-                    o.wanted = None;
-                    o.custom_wanted = Some((e.value.to_owned(), v));
-                }
-                _ => tracing::warn!(
-                    "settings: {} line {}: `{}` is not a value of {} ({}), ignored",
-                    path.display(),
-                    e.line,
-                    e.value,
-                    e.key,
-                    file::values(o.def)
-                ),
-            },
+        if !apply_file_entry(o, e.value) {
+            tracing::warn!(
+                "settings: {} line {}: `{}` is not a value of {} ({}), ignored",
+                path.display(),
+                e.line,
+                e.value,
+                e.key,
+                file::values(o.def)
+            );
         }
     }
     for o in &mut opts {
@@ -1316,6 +1351,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::HudCycleCount | Target::HudSlot(_)
             | Target::FovScale
             | Target::FirstPerson
+            | Target::MapUnzoom
             | Target::Vignette
             | Target::HeatHaze => None,
         }
@@ -1365,6 +1401,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::HudCycleCount | Target::HudSlot(_)
             | Target::FovScale
             | Target::FirstPerson
+            | Target::MapUnzoom
             | Target::Vignette
             | Target::HeatHaze => {}
         }
@@ -1776,6 +1813,54 @@ mod tests {
         }
     }
 
+    #[test]
+    fn map_unzoom_file_choices_and_safe_mode() {
+        let def = SETTINGS.iter().find(|s| s.target == Target::MapUnzoom).unwrap();
+        assert_eq!(parse(def, "default"), Some(None));
+        for (i, choice) in def.choices.iter().enumerate() {
+            assert_eq!(parse(def, choice.text), Some(Some(i)));
+        }
+        assert_eq!(parse(def, "1"), parse(def, "1x"));
+        assert_eq!(parse(def, "2.5X"), parse(def, "2.5"));
+        assert_eq!(parse(def, "0.99995"), None);
+        assert_eq!(parse(def, "0.99995x"), None);
+        assert_eq!(parse(def, "6"), None);
+        assert_eq!(parse(def, "3.25x"), None);
+        assert_eq!(parse_map_unzoom("0.99995"), None);
+        assert_eq!(parse_map_unzoom("0.99995x"), None);
+        assert_eq!(parse_map_unzoom("1"), Some(1.0));
+        assert_eq!(parse_map_unzoom("3.25x"), Some(3.25));
+        assert_eq!(parse_map_unzoom("6"), Some(6.0));
+        assert_eq!(parse_map_unzoom("6x"), Some(6.0));
+        assert_eq!(parse_map_unzoom("6.5x"), None);
+        assert_eq!(parse_map_unzoom("0.5x"), None);
+        assert_eq!(def.choices[safe_pick(def).unwrap()].value, 1.0);
+
+        let mut opt = Opt {
+            def,
+            wanted: None,
+            custom_wanted: None,
+            running: None,
+            custom_running: None,
+            queued: None,
+            title: None,
+            env: None,
+        };
+        assert!(apply_file_entry(&mut opt, "4x"));
+        let four = opt.wanted;
+        assert!(four.is_some());
+        assert!(!apply_file_entry(&mut opt, "0.99995"));
+        assert!(!apply_file_entry(&mut opt, "0.99995x"));
+        assert_eq!(opt.wanted, four);
+        assert_eq!(opt.custom_wanted, None);
+        assert!(apply_file_entry(&mut opt, "6"));
+        assert_eq!(opt.wanted, None);
+        assert_eq!(opt.custom_wanted, Some(("6".to_owned(), 6.0)));
+        assert!(apply_file_entry(&mut opt, "1"));
+        assert_eq!(opt.wanted, parse(def, "1x").unwrap());
+        assert_eq!(opt.custom_wanted, None);
+    }
+
     /// `target`'s option read from a variable of the test's own, so no
     /// other test or the user's environment races it.
     fn from_env(target: Target, value: &str) -> Option<(String, f64)> {
@@ -1791,7 +1876,10 @@ mod tests {
     }
 
     #[test]
-    fn the_generator_variable_takes_anr_and_xess_by_name_or_number() {
+    fn environment_overrides_use_each_options_values() {
+        for (text, value) in [("off", Some(1.)), ("default", Some(2.)), (" 5.25X ", Some(5.25)), ("7", None)] {
+            assert_eq!(from_env(Target::MapUnzoom, text).map(|(_, v)| v), value, "{text:?}");
+        }
         for (text, value) in [("anr", Some(3.0)), (" ANR ", Some(3.0)), ("3", Some(3.0)), ("fsr", Some(2.0)), ("1", Some(1.0)), ("5", None), ("junk", None)] {
             assert_eq!(from_env(Target::FrameGenerator, text).map(|(_, v)| v), value, "{text:?}");
         }

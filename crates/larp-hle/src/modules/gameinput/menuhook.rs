@@ -2,10 +2,11 @@
 //! Series 1.0.2.1 (`b99f876b`), ported from Darner / parent `larp`.
 
 use std::cell::RefCell;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
+use larp_game::settings::{DEFAULT_MAP_UNZOOM, effective_min_zoom};
 use larp_loader::callhook::{self, Regs};
 
 use super::menumouse::{self as mm, UiMode};
@@ -122,8 +123,15 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 static MAP_CAM_AFTER: AtomicUsize = AtomicUsize::new(0);
 static LIVE_MAP_HANDLER: AtomicUsize = AtomicUsize::new(0);
 static LIVE_MAP_CAM: AtomicUsize = AtomicUsize::new(0);
+static MAP_UNZOOM: AtomicU32 = AtomicU32::new(DEFAULT_MAP_UNZOOM.to_bits());
+// Coherent `(camera_addr, stock_floor)` snapshot recorded when the title computes
+// the floor and cleared whenever the map closes or unbinds. F10 changes only
+// `MAP_UNZOOM` and never dereferences a saved camera address.
+static FLOOR_SNAPSHOT: Mutex<Option<(u64, f32)>> = Mutex::new(None);
 static LAST_MAP_UPDATE_US: AtomicU64 = AtomicU64::new(0);
 static MAP_HOOKED: AtomicBool = AtomicBool::new(false);
+static MAP_LIFECYCLE_HOOKED: AtomicBool = AtomicBool::new(false);
+static MAP_MIN_ZOOM_HOOKED: AtomicBool = AtomicBool::new(false);
 static MAP_ZOOM_HOOKED: AtomicBool = AtomicBool::new(false);
 static MAP_HELPERS_OK: AtomicBool = AtomicBool::new(false);
 static MAP_RAYCAST_OK: AtomicBool = AtomicBool::new(false);
@@ -179,6 +187,83 @@ pub fn ui_mode() -> UiMode {
 /// Whether the wheel zooms the map about the cursor via the native pivot hook.
 pub fn map_zoom_hooked() -> bool {
     MAP_ZOOM_HOOKED.load(Ordering::Relaxed)
+}
+
+pub fn set_map_min_zoom_hooked(hooked: bool) {
+    MAP_MIN_ZOOM_HOOKED.store(hooked, Ordering::Release);
+}
+
+pub(crate) fn map_min_zoom_hooked() -> bool {
+    MAP_MIN_ZOOM_HOOKED.load(Ordering::Acquire)
+}
+
+pub(crate) fn map_lifecycle_hooked() -> bool {
+    MAP_LIFECYCLE_HOOKED.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+pub(crate) static MAP_ZOOM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn set_map_lifecycle_hooked(hooked: bool) {
+    MAP_LIFECYCLE_HOOKED.store(hooked, Ordering::Release);
+}
+
+pub(crate) fn ask_map_unzoom(factor: f32) {
+    let factor = if factor.is_finite() { factor.clamp(1.0, 6.0) } else { DEFAULT_MAP_UNZOOM };
+    if MAP_UNZOOM.swap(factor.to_bits(), Ordering::Relaxed) != factor.to_bits() {
+        tracing::info!("settings: exterior map zoom-out set to {factor}x");
+    }
+}
+
+pub(crate) fn current_unzoom() -> f32 {
+    f32::from_bits(MAP_UNZOOM.load(Ordering::Relaxed))
+}
+
+fn clear_floor_snapshot() {
+    *FLOOR_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// # Safety
+/// Called on the map thread with the live camera's map field at +0x1c0
+/// and the unmodified result of the checked minimum-zoom call.
+pub unsafe fn map_min_zoom(map_field: *const u8, stock: f32) -> f32 {
+    let cam = (map_field as u64).wrapping_sub(0x1c0);
+    // SAFETY: the title checked this field before calling. A null or
+    // underflowing field address also fails the camera address check.
+    if !ptr_ok(cam) || cam & 0xf != 0 || unsafe { map_field.cast::<usize>().read() } == 0 {
+        clear_floor_snapshot();
+        return stock;
+    }
+    *FLOOR_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = Some((cam, stock));
+    // SAFETY: the caller holds this camera through the subsequent floor store.
+    let interior = unsafe { ((cam + 0x3cc) as *const u8).read() != 0 };
+    effective_min_zoom(stock, current_unzoom(), interior)
+}
+
+unsafe fn refresh_map_zoom(cam: u64) {
+    if cam == 0 || !MAP_LIFECYCLE_HOOKED.load(Ordering::Acquire) {
+        return;
+    }
+    let Some((recorded_cam, stock)) = *FLOOR_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) else {
+        return;
+    };
+    if cam != recorded_cam || !stock.is_finite() || stock <= 0.0 {
+        return;
+    }
+    // SAFETY: the bound handler's current camera matches the one that
+    // computed the floor. Leave the actual zoom and its interpolation alone.
+    unsafe {
+        if ((cam + 0x1c0) as *const usize).read() == 0 {
+            return;
+        }
+        let interior = ((cam + 0x3cc) as *const u8).read() != 0;
+        let desired = effective_min_zoom(stock, current_unzoom(), interior);
+        let floor = (cam + 0x3a4) as *mut f32;
+        if floor.read() != desired {
+            floor.write(desired);
+        }
+    }
 }
 
 #[repr(C, align(16))]
@@ -278,6 +363,7 @@ pub fn map_active() -> bool {
 }
 
 fn forget_map() {
+    clear_floor_snapshot();
     LIVE_MAP_HANDLER.store(0, Ordering::Release);
     LIVE_MAP_CAM.store(0, Ordering::Release);
     LAST_MAP_UPDATE_US.store(0, Ordering::Release);
@@ -297,6 +383,12 @@ unsafe extern "C" fn map_update_entered(regs: *mut Regs) {
             return;
         }
         if map_handler_bound(base, handler) {
+            // Resolve the current camera from the live handler, even with
+            // mouse input disabled or suppressed by the settings menu.
+            if let Some(cam) = widget_from_holder(((handler + 0x30) as *const u64).read_unaligned())
+            {
+                refresh_map_zoom(cam);
+            }
             LIVE_MAP_HANDLER.store(handler as usize, Ordering::Release);
             LAST_MAP_UPDATE_US.store(now_us().max(1), Ordering::Release);
         } else if LIVE_MAP_HANDLER.load(Ordering::Relaxed) == handler as usize {
@@ -327,7 +419,8 @@ unsafe extern "C" fn map_bind_entered(regs: *mut Regs) {
 unsafe extern "C" fn map_unbound(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved registers.
     let handler = unsafe { (*regs).rcx as usize };
-    if handler != 0 && LIVE_MAP_HANDLER.load(Ordering::Acquire) == handler {
+    let live = LIVE_MAP_HANDLER.load(Ordering::Acquire);
+    if handler != 0 && (live == handler || live == 0) {
         forget_map();
     }
 }
@@ -447,7 +540,7 @@ unsafe fn drag_world_delta(base: usize, cam: u64, step: mm::DragStep) -> Option<
 
 fn drag_pixels_delta(dx: i32, dy: i32, heading_deg: f32, zoom: f32) -> [f32; 2] {
     let (u, v) = (-(dx as f32), dy as f32);
-    let zoom = if zoom.is_finite() && zoom > 0.05 {
+    let zoom = if zoom.is_finite() && zoom >= 0.005 {
         zoom
     } else {
         1.0
@@ -1424,26 +1517,22 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     // SAFETY: verified retail image before title threads run.
     unsafe { install_map_reticle_stage_hooks(base) };
 
-    if std::env::var("LARP_MENU_MOUSE")
+    let menus_on = !std::env::var("LARP_MENU_MOUSE")
         .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
-    {
-        tracing::info!("menu mouse: disabled via LARP_MENU_MOUSE");
-        return;
-    }
-
-    MENUS_ON.store(true, Ordering::Release);
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"));
+    MENUS_ON.store(menus_on, Ordering::Release);
     let same = |rva: usize, bytes: &[u8]| image_bytes(base, rva, bytes.len()) == bytes;
 
+    // Controller zoom needs both the map update and close/dtor invalidation
+    // hooks even when menu mouse is off, so a recreated camera at the same
+    // address never inherits a stale stock floor.
     // SAFETY: verified retail image before title threads run; every prologue checked.
     match unsafe {
         callhook::hook_entry(base + MAP_UPDATE_ENTRY, &MAP_UPDATE_PROLOGUE, map_update_entered)
     } {
         Ok(()) => {
-            let bind = unsafe {
-                callhook::hook_entry(base + MAP_BIND_INPUT, &MAP_BIND_PROLOGUE, map_bind_entered)
-            };
-            let unbind = if same(MAP_UNBIND_INPUT, &MAP_UNBIND_CHECK) {
+            let unbind_matched = same(MAP_UNBIND_INPUT, &MAP_UNBIND_CHECK);
+            let unbind = if unbind_matched {
                 unsafe {
                     callhook::hook_entry(base + MAP_UNBIND_INPUT, &MAP_UNBIND_PROLOGUE, map_unbound)
                 }
@@ -1453,12 +1542,31 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
             let dtor = unsafe {
                 callhook::hook_entry(base + MAP_DTOR_ENTRY, &MAP_DTOR_PROLOGUE, map_unbound)
             };
-            if let Err(e) = bind.and(unbind).and(dtor) {
-                tracing::warn!("menu mouse: partial map hooks ({e})");
+            let lifecycle_ok = unbind_matched && unbind.is_ok() && dtor.is_ok();
+            MAP_LIFECYCLE_HOOKED.store(lifecycle_ok, Ordering::Release);
+            if !unbind_matched {
+                tracing::warn!("pause map: unbind signature mismatch; live zoom-out refresh disabled");
             }
-            MAP_HOOKED.store(true, Ordering::Release);
+            if menus_on {
+                let bind = unsafe {
+                    callhook::hook_entry(base + MAP_BIND_INPUT, &MAP_BIND_PROLOGUE, map_bind_entered)
+                };
+                if let Err(e) = bind.and(unbind).and(dtor) {
+                    tracing::warn!("menu mouse: partial map hooks ({e})");
+                }
+                MAP_HOOKED.store(true, Ordering::Release);
+            } else if let Err(e) = unbind.and(dtor) {
+                tracing::warn!("pause map: partial lifecycle hooks ({e})");
+            }
         }
-        Err(e) => tracing::warn!("menu mouse: map update hook skipped ({e})"),
+        Err(e) => {
+            MAP_LIFECYCLE_HOOKED.store(false, Ordering::Release);
+            tracing::warn!("pause map: update hook skipped ({e})");
+        }
+    }
+    if !menus_on {
+        tracing::info!("menu mouse: disabled via LARP_MENU_MOUSE");
+        return;
     }
 
     if MAP_HOOKED.load(Ordering::Relaxed)
@@ -1604,6 +1712,77 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
 #[cfg(test)]
 mod tests {
     use super::{screen_norm_to_stage_norm_for, stage_margin_for};
+
+    #[test]
+    fn map_unzoom_refresh_uses_the_matching_cameras_stock_floor() {
+        use super::{ask_map_unzoom, current_unzoom, map_min_zoom, refresh_map_zoom};
+        let _guard = super::MAP_ZOOM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let mut camera = [0u128; 64];
+        let cam = camera.as_mut_ptr() as u64;
+        let map = (cam + 0x1c0) as *mut usize;
+        let floor = (cam + 0x3a4) as *mut f32;
+        let interior = (cam + 0x3cc) as *mut u8;
+        // SAFETY: all fields are aligned and in this test's camera buffer.
+        // The map field is checked for nonzero but never followed.
+        unsafe {
+            super::MAP_LIFECYCLE_HOOKED.store(false, std::sync::atomic::Ordering::Release);
+            ask_map_unzoom(f32::NAN);
+            assert_eq!(current_unzoom(), 2.);
+            assert_eq!(map_min_zoom(map.cast(), 0.1), 0.1);
+            map.write(cam as usize);
+            floor.write(map_min_zoom(map.cast(), 0.1));
+            assert_eq!(floor.read(), 0.05);
+            // Without both lifecycle invalidation hooks installed, live refresh
+            // stays disabled so a reused camera address can never inherit a stale floor.
+            ask_map_unzoom(4.);
+            refresh_map_zoom(cam);
+            assert_eq!(floor.read(), 0.05);
+            super::MAP_LIFECYCLE_HOOKED.store(true, std::sync::atomic::Ordering::Release);
+            refresh_map_zoom(cam + 16);
+            assert_eq!(floor.read(), 0.05);
+            refresh_map_zoom(cam);
+            refresh_map_zoom(cam);
+            assert_eq!(floor.read(), 0.025);
+            interior.write(1);
+            refresh_map_zoom(cam);
+            assert_eq!(floor.read(), 0.1);
+            interior.write(0);
+            refresh_map_zoom(cam);
+            assert_eq!(floor.read(), 0.025);
+            ask_map_unzoom(1.);
+            refresh_map_zoom(cam);
+            assert_eq!(floor.read(), 0.1);
+            ask_map_unzoom(2.);
+            assert!(map_min_zoom(map.cast(), f32::NAN).is_nan());
+            refresh_map_zoom(cam);
+            assert_eq!(floor.read(), 0.1);
+            assert_eq!(map_min_zoom(map.cast(), 0.1), 0.05);
+            // Closing the map clears the snapshot so a new camera at the exact
+            // same address cannot inherit the previous session's stock floor.
+            super::forget_map();
+            floor.write(0.2);
+            refresh_map_zoom(cam);
+            assert_eq!(floor.read(), 0.2);
+            map.write(0);
+            refresh_map_zoom(cam);
+            assert_eq!(floor.read(), 0.2);
+            assert_eq!(map_min_zoom(map.cast(), 0.1), 0.1);
+            super::MAP_LIFECYCLE_HOOKED.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn fallback_drag_scales_smoothly_down_to_extended_map_zoom_floor() {
+        let [dx_stock, _] = super::drag_pixels_delta(10, 0, 0.0, 0.05);
+        let [dx_wide, _] = super::drag_pixels_delta(10, 0, 0.0, 0.025);
+        let [dx_floor, _] = super::drag_pixels_delta(10, 0, 0.0, 0.005);
+        let [dx_below, _] = super::drag_pixels_delta(10, 0, 0.0, 0.004);
+        assert!((dx_stock - (-500.0)).abs() < 1e-3);
+        assert!((dx_wide - (-1000.0)).abs() < 1e-3);
+        assert!((dx_floor - (-5000.0)).abs() < 1e-2);
+        assert!((dx_below - (-25.0)).abs() < 1e-3);
+    }
 
     #[test]
     fn stage_margin_matches_centered_16_9_ui_plane() {

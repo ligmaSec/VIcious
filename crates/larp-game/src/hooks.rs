@@ -1456,6 +1456,8 @@ pub struct Hooks {
     pub upscaler_mode: Option<UpscalerMode>,
     pub capacities: Option<Capacities>,
     pub widescreen: Option<Widescreen>,
+    /// Computes the pause map's shared wheel and trigger zoom floor.
+    pub map_min_zoom: Option<CallSite>,
     pub range_allocator: Option<RangeAllocator>,
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
@@ -1953,6 +1955,10 @@ const HOOKS: &[Hooks] = &[Hooks {
         devcfg_output: 0xA94_38CC,
         devcfg_ui: 0xA94_38EC,
         devcfg_ui_overlay: 0xA94_38F4,
+    }),
+    map_min_zoom: Some(CallSite {
+        rva: 0x022C_9808,
+        bytes: [0xE8, 0xA3, 0x37, 0xFA, 0xFF], // call 0x0226_CFB0
     }),
     widescreen: Some(Widescreen {
         boot_mode_lookup: CallSite {
@@ -2702,6 +2708,17 @@ pub struct WeatherGlobals {
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
 pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
     HOOKS.iter().find(|h| h.blake3.eq_ignore_ascii_case(blake3_hex))
+}
+
+#[cfg(test)]
+#[test]
+fn map_min_zoom_calls_the_retail_floor_calculation() {
+    let site = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+        .and_then(|h| h.map_min_zoom)
+        .unwrap();
+    assert_eq!(site.bytes[0], 0xE8);
+    let rel = i32::from_le_bytes(site.bytes[1..].try_into().unwrap());
+    assert_eq!((site.rva + 5).wrapping_add_signed(rel as isize), 0x0226_CFB0);
 }
 
 #[cfg(test)]

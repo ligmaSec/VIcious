@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use larp_game::settings::{Page, Target, When};
 use larp_gpu::overlay::{self, Badge, Band, Panel, Row, Span, Tone};
 
-use crate::modules::gameinput::bindings;
+use crate::modules::gameinput::{bindings, menuhook};
 
 use super::{Opt, Pick, QUEUED, State, file, save, state};
 
@@ -158,6 +158,9 @@ struct Change {
     to: String,
     /// Not in effect in this run: it waits for the next start.
     waits: bool,
+    /// Saved to `settings.ini`, but neither active immediately nor awaiting a restart
+    /// (for example an unavailable hook or a setting waiting for the map to reopen).
+    saved_only: bool,
 }
 
 /// The colours of a value gained and of one lost.
@@ -489,6 +492,7 @@ fn changed(s: &State) -> Vec<Change> {
                             from: was.clone(),
                             to: control.keys.clone(),
                             waits: false,
+                            saved_only: false,
                         });
                     }
                 }
@@ -501,12 +505,17 @@ fn changed(s: &State) -> Vec<Change> {
                     if *pick == opt.wanted && custom.as_deref() == custom_now {
                         continue;
                     }
+                    let saved_only = matches!(
+                        effective_timing(s, opt, opt.wanted),
+                        Timing::MapUnavailable | Timing::MapReopen
+                    );
                     out.push(Change {
                         group: PAGE_NAMES[page],
                         label: opt.def.label.to_owned(),
                         from: custom.clone().unwrap_or_else(|| opt.text(*pick)),
                         to: opt.wanted_text(),
-                        waits: opt.differs_from_running(),
+                        waits: !saved_only && opt.differs_from_running(),
+                        saved_only,
                     });
                 }
             }
@@ -528,6 +537,7 @@ fn custom(s: &State) -> Vec<Change> {
             from: value.clone(),
             to: "default".to_owned(),
             waits: false,
+            saved_only: false,
         })
         .collect();
     for (page, tab) in PAGES.iter().enumerate() {
@@ -546,6 +556,7 @@ fn custom(s: &State) -> Vec<Change> {
                 from: opt.wanted_text(),
                 to: opt.text(safe),
                 waits: false,
+                saved_only: false,
             });
         }
     }
@@ -571,11 +582,13 @@ fn restart_list(s: &State, kind: Exit) -> (String, Vec<Change>, bool) {
         Exit::Keep => {
             let lines = changed(s);
             let waiting = lines.iter().filter(|c| c.waits).count();
-            let heading = match (lines.len(), waiting) {
-                (0, _) => "Nothing was changed in this menu since the game started.".to_owned(),
-                (n, 0) => format!("{n} changed since the game started, in effect already:"),
-                (n, w) if n == w => format!("{n} changed since the game started, taking effect with this restart:"),
-                (n, w) => format!("{n} changed since the game started, {w} taking effect with this restart:"),
+            let saved_only = lines.iter().filter(|c| c.saved_only).count();
+            let heading = match (lines.len(), waiting, saved_only) {
+                (0, _, _) => "Nothing was changed in this menu since the game started.".to_owned(),
+                (n, 0, 0) => format!("{n} changed since the game started, in effect already:"),
+                (n, 0, _) => format!("{n} changed since the game started, saved to settings.ini:"),
+                (n, w, 0) if n == w => format!("{n} changed since the game started, taking effect with this restart:"),
+                (n, w, _) => format!("{n} changed since the game started, {w} taking effect with this restart:"),
             };
             (heading, lines, true)
         }
@@ -671,6 +684,57 @@ fn keep_row_in_view(menu: &mut Menu, page: usize, at: usize) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Timing {
+    When(When),
+    MapReopen,
+    MapUnavailable,
+}
+
+fn effective_timing(s: &State, opt: &Opt, pick: Pick) -> Timing {
+    if opt.def.target == Target::MapUnzoom {
+        if !menuhook::map_min_zoom_hooked() {
+            return Timing::MapUnavailable;
+        }
+        if s.launch.safe {
+            return Timing::When(When::Start("safe mode keeps the stock map zoom-out limit"));
+        }
+        if !menuhook::map_lifecycle_hooked() {
+            return Timing::MapReopen;
+        }
+    }
+    Timing::When(opt.when_for(s.live, pick))
+}
+
+fn timing_badge(timing: Timing) -> Badge {
+    match timing {
+        Timing::When(w) => when_badge(w),
+        Timing::MapReopen => BADGE_REOPEN,
+        Timing::MapUnavailable => BADGE_UNAVAIL,
+    }
+}
+
+fn timing_effect(timing: Timing) -> (String, Tone) {
+    match timing {
+        Timing::When(w) => (
+            file::when(w),
+            match w {
+                When::Now => Tone::Now,
+                When::Reset => Tone::Later,
+                When::Start(_) => Tone::Fixed,
+            },
+        ),
+        Timing::MapReopen => (
+            "Takes effect next time the pause map opens (live refresh unavailable).".to_owned(),
+            Tone::Later,
+        ),
+        Timing::MapUnavailable => (
+            "Saved to settings.ini; inactive on this build.".to_owned(),
+            Tone::Fixed,
+        ),
+    }
+}
+
 /// The file's value of option `o` becomes `to`: written to the file at
 /// once, and given to the title at once or at the next start.
 fn change(s: &mut State, o: usize, to: Pick) {
@@ -685,7 +749,9 @@ fn change(s: &mut State, o: usize, to: Pick) {
     let start_only = matches!(def.target, Target::DlcUltimateEdition | Target::DlcViceCityPack);
     // These choices only take effect from the saved file. If the write
     // fails, leave the old choice in the menu so the player can retry.
-    let file_only = start_only || def.target == Target::ReflectionStability;
+    let map_unavail = def.target == Target::MapUnzoom && !menuhook::map_min_zoom_hooked();
+    let safe_map = s.launch.safe && def.target == Target::MapUnzoom;
+    let file_only = start_only || map_unavail || safe_map || def.target == Target::ReflectionStability;
     let before = file_only.then(|| (opt.wanted, opt.custom_wanted.clone(), s.file.clone()));
     opt.wanted = to;
     opt.custom_wanted = None;
@@ -710,28 +776,33 @@ fn change(s: &mut State, o: usize, to: Pick) {
             saved
         }
     };
-    let opt = &mut s.opts[o];
-    // A frame generator of the other kind than this run's swap chain is for
-    // the next start only (`super::restart_bound`): this run keeps its own,
-    // and the restart page lists the change.
-    let when = match (start_only, opt.when_for(s.live, to)) {
-        (true, _) => When::Start("the title asks for durable licences once, when its content starts"),
-        (false, when) => when,
+    let timing = if start_only {
+        Timing::When(When::Start("the title asks for durable licences once, when its content starts"))
+    } else {
+        effective_timing(s, &s.opts[o], to)
     };
-    let when = match when {
-        w @ (When::Now | When::Reset) if !def.target.in_block() => {
+    let opt = &mut s.opts[o];
+    let when = match timing {
+        Timing::When(w @ (When::Now | When::Reset)) if !def.target.in_block() => {
             opt.running = to;
             opt.custom_running = None;
             super::ours(def.target, to.map(|i| def.choices[i].value));
             if w == When::Now { "at once, by the layer" } else { "at the title's frame reset, which the layer asks for" }
                 .to_owned()
         }
-        w @ (When::Now | When::Reset) => {
+        Timing::MapReopen => {
+            opt.running = to;
+            opt.custom_running = None;
+            super::ours(def.target, to.map(|i| def.choices[i].value));
+            "on next pause-map open (live refresh unavailable)".to_owned()
+        }
+        Timing::MapUnavailable => "saved (map zoom-out hook unavailable for this build)".to_owned(),
+        Timing::When(w @ (When::Now | When::Reset)) => {
             opt.queued = Some(to);
             QUEUED.store(true, std::sync::atomic::Ordering::Release);
             if w == When::Now { "at once" } else { "at once, by the title's frame reset" }.to_owned()
         }
-        When::Start(why) => format!("at the next start ({why})"),
+        Timing::When(When::Start(why)) => format!("at the next start ({why})"),
     };
     println!(
         "settings       menu: {} {} -> {}, {when}; {saved}",
@@ -856,6 +927,18 @@ const BADGE_ENV: Badge = Badge {
     fg: [252, 165, 165],
     bg: [38, 14, 20],
     border: [118, 36, 48],
+};
+const BADGE_REOPEN: Badge = Badge {
+    text: "REOPEN",
+    fg: [216, 180, 254],
+    bg: [26, 16, 38],
+    border: [86, 48, 128],
+};
+const BADGE_UNAVAIL: Badge = Badge {
+    text: "UNAVAIL",
+    fg: [161, 161, 170],
+    bg: [28, 28, 32],
+    border: [72, 72, 82],
 };
 
 fn when_badge(when: When) -> Badge {
@@ -1169,6 +1252,10 @@ fn show(s: &State) {
         show_bindings(s);
         return;
     }
+    overlay::show(settings_panel(s, page, this_page));
+}
+
+fn settings_panel(s: &State, page: usize, this_page: Page) -> Panel {
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let top = s.menu.top[page];
@@ -1231,12 +1318,12 @@ fn show(s: &State) {
                 if step_at + step.len() as u16 <= WHEN_AT + 2 {
                     spans.push(span(step_at, step, Tone::Dim));
                 }
-                Some(when_badge(opt.when_for(s.live, edited.unwrap_or(opt.wanted))))
+                Some(timing_badge(effective_timing(s, opt, edited.unwrap_or(opt.wanted))))
             }
             (None, None) => {
                 let val_tone = if modified { Tone::Value } else { Tone::Dim };
                 spans.push(span(VALUE_AT, value_text(opt), val_tone));
-                Some(when_badge(opt.when_for(s.live, opt.wanted)))
+                Some(timing_badge(effective_timing(s, opt, opt.wanted)))
             }
         };
         rows.push(row(
@@ -1267,22 +1354,22 @@ fn show(s: &State) {
                 super::opt_status(&s.opts, o),
             ),
             _ => {
-                let when = o.when_for(s.live, o.wanted);
+                let current = effective_timing(s, o, o.wanted);
                 // When the value being chosen takes effect, as its badge
-                // says ([`when_badge`]); the file's while nothing is.
+                // says ([`timing_badge`]); the file's while nothing is.
                 let edited = s.menu.edit.and_then(|e| pick_at(o, e)).unwrap_or(o.wanted);
-                let shown = o.when_for(s.live, edited);
-                let tone = match shown {
-                    When::Now => Tone::Now,
-                    When::Reset => Tone::Later,
-                    When::Start(_) => Tone::Fixed,
-                };
+                let shown = effective_timing(s, o, edited);
+                let (effect, tone) = timing_effect(shown);
                 // In safe mode not even a value that takes effect at once
                 // was given to the title. A frame generator for the next
-                // start only says what this run keeps meanwhile.
-                let held = s.launch.safe || !matches!(when, When::Now | When::Reset);
+                // start only says what this run keeps meanwhile. When the
+                // map zoom-out hook is unavailable, keep showing that status
+                // rather than shadowing it with safe mode's `This run`.
+                let held = s.launch.safe || matches!(current, Timing::When(When::Start(_)));
                 let wanted = o.wanted.map(|i| o.def.choices[i].value);
-                let running = if o.differs_from_running() && held {
+                let running = if matches!(current, Timing::MapUnavailable) {
+                    super::opt_status(&s.opts, o)
+                } else if o.differs_from_running() && held {
                     match super::restart_bound(o.def.target, wanted) {
                         Some(_) if !s.launch.safe => super::next_start_status(o.def.target, wanted),
                         _ => format!("This run: {}.", o.running_text()),
@@ -1290,7 +1377,7 @@ fn show(s: &State) {
                 } else {
                     super::opt_status(&s.opts, o)
                 };
-                (file::when(shown), tone, running)
+                (effect, tone, running)
             }
         },
         None => (String::new(), Tone::Dim, String::new()),
@@ -1314,10 +1401,10 @@ fn show(s: &State) {
         "Up/Down move  Left/Right page  A/Enter edit  F10 hide"
     };
     rows.push(footer_row(hints));
-    overlay::show(Panel {
+    Panel {
         columns: COLUMNS,
         rows,
-    });
+    }
 }
 
 #[cfg(test)]
@@ -2040,14 +2127,26 @@ mod tests {
     fn safe_mode_lists_the_launchers_options_then_the_files() {
         let mut s = fresh("restart-safe");
         let reflection = option(&s, "reflection_stability");
+        let zoom = option(&s, "map_unzoom");
         let preview = restart_list(&s, Exit::Safe).1;
-        assert_eq!(preview.len(), 1);
-        assert_eq!(preview[0].label, s.opts[reflection].def.label);
-        assert_eq!((preview[0].from.as_str(), preview[0].to.as_str()), ("default (on)", "off"));
+        assert_eq!(preview.len(), 2);
+        assert_eq!(preview[0].label, s.opts[zoom].def.label);
+        assert_eq!((preview[0].from.as_str(), preview[0].to.as_str()), ("default (2x)", "1x"));
+        assert_eq!(preview[1].label, s.opts[reflection].def.label);
+        assert_eq!((preview[1].from.as_str(), preview[1].to.as_str()), ("default (on)", "off"));
         s.launch.safe = true;
         let back = restart_list(&s, Exit::Keep).1;
-        assert_eq!((back[0].from.as_str(), back[0].to.as_str()), ("off", "default (on)"));
+        assert_eq!((back[0].from.as_str(), back[0].to.as_str()), ("1x", "default (2x)"));
+        assert_eq!((back[1].from.as_str(), back[1].to.as_str()), ("off", "default (on)"));
+        let stock = choice(&s, zoom, "1x");
+        s.opts[zoom].running = stock;
+        let wide = choice(&s, zoom, "4x");
+        change(&mut s, zoom, wide);
+        assert_eq!(s.opts[zoom].running, stock);
+        assert_eq!(s.opts[zoom].wanted, wide);
+        std::fs::remove_file(&s.path).unwrap();
         s.launch.safe = false;
+        s.opts[zoom].wanted = stock;
         s.opts[reflection].wanted = choice(&s, reflection, "off");
         assert!(restart_list(&s, Exit::Safe).1.is_empty());
         s.launch.launcher = super::super::launcher_options("gamescope=1\tVKD3D_CONFIG=dxr11\tbroken\t");
@@ -2233,6 +2332,111 @@ mod tests {
         assert_eq!(s.menu.edit, None);
         assert_eq!(s.opts[0].wanted, None);
         assert!(s.opts[0].custom_wanted.is_none());
+        let _ = std::fs::remove_file(&s.path);
+    }
+
+    #[test]
+    fn map_unzoom_menu_timing_and_status_reflect_hook_state() {
+        let _guard = menuhook::MAP_ZOOM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_floor = menuhook::map_min_zoom_hooked();
+        let prev_life = menuhook::map_lifecycle_hooked();
+        let prev_factor = menuhook::current_unzoom();
+
+        let mut s = fresh("map-unzoom-hook-state");
+        let opt_idx = option(&s, "map_unzoom");
+        let opt_page = s.opts[opt_idx].def.page;
+        let page = PAGES.iter().position(|p| *p == Some(opt_page)).unwrap();
+        let row_pos = on_page(&s, page).iter().position(|&o| o == opt_idx).unwrap();
+        s.menu.page = page;
+        s.menu.cursor[page] = row_pos;
+        sync_scroll_for_active_page(&mut s.menu);
+
+        let selected_badge = |panel: &Panel| -> Option<Badge> {
+            panel.rows.iter().find_map(|r| match r.band {
+                Band::MenuRow { selected: true, badge, .. } => badge,
+                _ => None,
+            })
+        };
+
+        // 1. Floor hook unavailable: never claims LIVE, even in safe mode with differing saved value.
+        menuhook::set_map_min_zoom_hooked(false);
+        menuhook::set_map_lifecycle_hooked(false);
+        menuhook::ask_map_unzoom(2.0);
+        let panel = settings_panel(&s, page, opt_page);
+        assert_eq!(selected_badge(&panel), Some(BADGE_UNAVAIL));
+        let text = drawn(&panel);
+        assert!(text.contains("Saved to settings.ini; inactive on this build."), "{text}");
+        assert!(text.contains("Map zoom-out hook unavailable for this build; stock limit kept."), "{text}");
+        assert!(!text.contains("Takes effect at once."), "{text}");
+
+        let four = super::super::parse(s.opts[opt_idx].def, "4x").unwrap();
+        let one = super::super::parse(s.opts[opt_idx].def, "1x").unwrap();
+        change(&mut s, opt_idx, four);
+        assert_eq!(s.opts[opt_idx].wanted, four);
+        assert_eq!(s.opts[opt_idx].running, None);
+        assert_eq!(menuhook::current_unzoom(), 2.0);
+        let (heading, lines, _) = restart_list(&s, Exit::Keep);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].saved_only && !lines[0].waits);
+        assert!(heading.contains("saved to settings.ini"), "{heading}");
+        assert!(!heading.contains("taking effect with this restart"), "{heading}");
+
+        s.launch.safe = true;
+        s.opts[opt_idx].running = one;
+        let panel = settings_panel(&s, page, opt_page);
+        assert_eq!(selected_badge(&panel), Some(BADGE_UNAVAIL));
+        let text = drawn(&panel);
+        assert!(text.contains("Map zoom-out hook unavailable for this build; stock limit kept."), "{text}");
+        assert!(!text.contains("This run: 1x."), "{text}");
+
+        // 2. Floor hook installed, lifecycle refresh unavailable: REOPEN badge + applies for next open.
+        s.launch.safe = false;
+        s.opts[opt_idx].wanted = None;
+        s.opts[opt_idx].running = None;
+        menuhook::set_map_min_zoom_hooked(true);
+        menuhook::set_map_lifecycle_hooked(false);
+        menuhook::ask_map_unzoom(2.0);
+        let panel = settings_panel(&s, page, opt_page);
+        assert_eq!(selected_badge(&panel), Some(BADGE_REOPEN));
+        let text = drawn(&panel);
+        assert!(text.contains("Takes effect next time the pause map opens (live refresh unavailable)."), "{text}");
+        assert!(text.contains("reopen map on change"), "{text}");
+        assert!(!text.contains("Takes effect at once."), "{text}");
+        change(&mut s, opt_idx, four);
+        assert_eq!(s.opts[opt_idx].running, four);
+        assert_eq!(menuhook::current_unzoom(), 4.0);
+        let (heading, lines, _) = restart_list(&s, Exit::Keep);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].saved_only && !lines[0].waits);
+        assert!(heading.contains("saved to settings.ini"), "{heading}");
+        assert!(!heading.contains("in effect already"), "{heading}");
+
+        // 3. Both floor and lifecycle hooks installed: LIVE badge + immediate effect.
+        menuhook::set_map_lifecycle_hooked(true);
+        let panel = settings_panel(&s, page, opt_page);
+        assert_eq!(selected_badge(&panel), Some(BADGE_LIVE));
+        let text = drawn(&panel);
+        assert!(text.contains("Takes effect at once."), "{text}");
+        assert!(text.contains("The exterior pause map can zoom out 4x further than stock."), "{text}");
+        let (heading, lines, _) = restart_list(&s, Exit::Keep);
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].saved_only && !lines[0].waits);
+        assert!(heading.contains("in effect already"), "{heading}");
+
+        // 4. Both hooks installed in safe mode: RESTART badge + keeps stock 1x for this run.
+        s.launch.safe = true;
+        s.opts[opt_idx].running = one;
+        menuhook::ask_map_unzoom(1.0);
+        let panel = settings_panel(&s, page, opt_page);
+        assert_eq!(selected_badge(&panel), Some(BADGE_RESTART));
+        let text = drawn(&panel);
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("safe mode keeps the stock map zoom-out limit"), "{text}");
+        assert!(text.contains("This run: 1x."), "{text}");
+
+        menuhook::set_map_min_zoom_hooked(prev_floor);
+        menuhook::set_map_lifecycle_hooked(prev_life);
+        menuhook::ask_map_unzoom(prev_factor);
         let _ = std::fs::remove_file(&s.path);
     }
 }

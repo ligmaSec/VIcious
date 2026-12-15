@@ -9,6 +9,37 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 /// The retail build the title patches here are for (its image's BLAKE3), as gamingwithhomie's main names it.
 const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
+static MAP_MIN_ZOOM_TARGET: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "system" fn map_min_zoom_hook(minimum: f32, map_field: *const u8) -> f32 {
+    // SAFETY: the checked call passes the configured minimum in xmm0 and
+    // the live camera's map field in rdx. Preserve the title's calculation.
+    unsafe {
+        let original: unsafe extern "system" fn(f32, *const u8) -> f32 =
+            std::mem::transmute(MAP_MIN_ZOOM_TARGET.load(Ordering::Acquire));
+        let stock = original(minimum, map_field);
+        larp_hle::modules::gameinput::menuhook::map_min_zoom(map_field, stock)
+    }
+}
+
+/// Redirect just the call whose result is stored at camera + 0x3a4.
+pub fn map_min_zoom(blake3_hex: &str, base: usize) {
+    let Some(site) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.map_min_zoom) else {
+        tracing::warn!("hook: no pause map zoom-out site for this build");
+        return;
+    };
+    let [_, a, b, c, d] = site.bytes;
+    let target = (base + site.rva + 5).wrapping_add_signed(i32::from_le_bytes([a, b, c, d]) as isize);
+    MAP_MIN_ZOOM_TARGET.store(target, Ordering::Release);
+    // SAFETY: before title threads start, call_site verifies the opcode
+    // and the same displacement used to resolve the original above.
+    let hook = map_min_zoom_hook as *const () as usize;
+    match unsafe { larp_loader::call_site(base + site.rva, &site.bytes, hook) } {
+        Ok(()) => larp_hle::modules::gameinput::menuhook::set_map_min_zoom_hooked(true),
+        Err(e) => tracing::warn!("hook: pause map zoom-out at title+{:#x} skipped ({e})", site.rva),
+    }
+}
+
 /// Lets the retail build's per-object tint lookup (`+0x50EB750`) give up
 /// when the object is not in the table. The title probes the table's
 /// 16-slot groups until it finds the key and never stops at an empty slot,

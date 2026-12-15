@@ -144,6 +144,9 @@ pub(super) fn values(setting: &Setting) -> String {
         larp_game::settings::Target::FovScale => {
             out.push_str(", or any number 0.5 to 2.0");
         }
+        larp_game::settings::Target::MapUnzoom => {
+            out.push_str(", or any factor 1 to 6 (optional x)");
+        }
         _ => {}
     }
     out
