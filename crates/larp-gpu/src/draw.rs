@@ -3550,6 +3550,9 @@ impl State {
         if kind == crate::hdr::USER_SCENE_HDR {
             return crate::hdr::scene_word(dword);
         }
+        if kind == crate::heat_haze::USER_HEAT_HAZE {
+            return crate::heat_haze::user_word(dword);
+        }
         // Set between the parts of a large dispatch (`group_base`), and between the console
         // waves of a group run as host groups of their own (`wave_parts`).
         if kind == USER_GROUP_BASE || kind == USER_WAVE_PART {

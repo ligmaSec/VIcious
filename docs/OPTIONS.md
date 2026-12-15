@@ -172,6 +172,7 @@ Warming reads `reflection_stability` from the title's `settings.ini`. The filter
 | **Picture** | `hdr_paper_white` | `80`–`500` nits (default `203`; `80`–`1000` via env) | Live | `LARP_HDR_PAPER_WHITE` (env: `HDR_PAPER_WHITE`) |
 | **Picture** | `taa` | `0` off, `1` or `2` on. Leave at default for the title’s TAA with its own renderer and no extra TAA with DLSS, FSR or XeSS. | Next start | — |
 | **Picture** | `vignette` | `on` (default, mask `0`), `off` (`3`), `scene off` (`1`), `final off` (`2`). The mask selects effects to remove. Requires the matching final composite replacement shader. | Live | `LARP_VIGNETTE` |
+| **Picture** | `heat_haze` | `on` (default, `0`) keeps the title's heat shimmer. `off` (`1`) skips mask generation on the supported build and keeps scene diffusion. `enhanced` (`2`) adds directional turbulence, foreground depth checks and subtle colour dispersion. Enhanced mode requires the matching compute replacements, Wave32 and the portable 1M view heap. | Live | `LARP_HEAT_HAZE` |
 | **Picture** | `scaling_mode`, `motion_blur`, `motion_blur_limit`, `motion_blur_scale`, `gamma`, `sync_interval` | Title graphics fields (see `settings.ini` comments) | Live / Reset | — |
 | **Picture** | `speaker_gain` | `0 dB`–`24 dB` (default `10 dB`, DualSense USB speaker) | Live | `LARP_SPEAKER_GAIN_DB` (env: `SPEAKER_GAIN_DB`) |
 | **HUD** | `hud_mode` | `off` (default), `compact`, `standard`, `full`. Selects the current and startup mode. | Live | `LARP_PERF_OVERLAY` |

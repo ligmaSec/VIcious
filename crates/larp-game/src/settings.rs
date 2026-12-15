@@ -111,6 +111,8 @@ pub enum Target {
     /// (`larp_gpu::vignette`): a mask of those removed, 0 none, 1 the scene
     /// vignette, 2 the final one, 3 both.
     Vignette,
+    /// The heat-haze predicate and the diffusion composite's distortion mode.
+    HeatHaze,
 }
 
 impl Target {
@@ -152,7 +154,7 @@ impl Target {
             Target::HudSlot(i) => Some(HUD_VIEWS[i as usize].text),
             Target::FovScale => Some("1"),
             Target::FirstPerson => Some("off"),
-            Target::Vignette => Some("on"),
+            Target::Vignette | Target::HeatHaze => Some("on"),
         }
     }
 
@@ -219,7 +221,8 @@ impl Target {
             | Target::HudCycleCount | Target::HudSlot(_)
             | Target::FovScale
             | Target::FirstPerson
-            | Target::Vignette => false,
+            | Target::Vignette
+            | Target::HeatHaze => false,
         }
     }
 }
@@ -834,6 +837,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_VIGNETTE"),
     },
     Setting {
+        key: "heat_haze",
+        page: Page::Picture,
+        label: "Heat haze",
+        about: "Atmospheric heat shimmer: on (the title's), off (skips the heat-haze pass), or enhanced (depth-aware anisotropic convection shimmer with foreground silhouette protection and subtle spectral micro-dispersion).",
+        target: Target::HeatHaze,
+        choices: &[c("on", 0.0), c("off", 1.0), c("enhanced", 2.0)],
+        when: When::Now,
+        env: Some("LARP_HEAT_HAZE"),
+    },
+    Setting {
         key: "gamma",
         page: Page::Picture,
         label: "Gamma",
@@ -1243,6 +1256,21 @@ mod tests {
         assert_eq!(fp.page, Page::Picture);
         assert_eq!(fp.env, Some("LARP_FIRST_PERSON"));
         assert_eq!(fp.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), [("off", 0.), ("on", 1.)]);
+    }
+
+    #[test]
+    fn heat_haze_is_live_and_defaults_to_on() {
+        let s = setting("heat_haze");
+        assert_eq!(s.target, Target::HeatHaze);
+        assert_eq!(s.target.layer_default(), Some("on"));
+        assert!(!s.target.in_block());
+        assert!(!s.target.default_is_a_mode());
+        assert_eq!(s.target.only(), None);
+        assert_eq!(s.when, When::Now);
+        assert_eq!(s.page, Page::Picture);
+        assert_eq!(s.env, Some("LARP_HEAT_HAZE"));
+        let modes: Vec<_> = s.choices.iter().map(|c| (c.text, c.value)).collect();
+        assert_eq!(modes, [("on", 0.0), ("off", 1.0), ("enhanced", 2.0)]);
     }
 
     #[test]

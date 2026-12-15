@@ -2233,6 +2233,35 @@ pub fn rain_height_range(blake3_hex: &str, base: usize) {
     }
 }
 
+static HEAT_HAZE: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "system" fn heat_haze_enabled(config: *const u8) -> u8 {
+    if larp_hle::heat_haze::disabled() {
+        return 0;
+    }
+    // SAFETY: detour publishes the trampoline before installing the jump.
+    // Forward the original configuration pointer and return the predicate's byte unchanged.
+    unsafe {
+        let original: unsafe extern "system" fn(*const u8) -> u8 = std::mem::transmute(HEAT_HAZE.load(Ordering::Acquire));
+        original(config)
+    }
+}
+
+/// Let the title skip mask generation and select its fallback texture when
+/// heat haze is off. Install before the title runs so the mode can change live.
+pub fn heat_haze(blake3_hex: &str, base: usize) {
+    let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.heat_haze.as_ref()) else {
+        tracing::warn!("hook: no heat haze predicate for this build");
+        return;
+    };
+    // SAFETY: the hash selects this image and detour checks both complete instructions.
+    let hook = heat_haze_enabled as *const () as usize;
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &HEAT_HAZE) } {
+        Ok(()) => tracing::debug!("hook: heat haze predicate at title+{:#x}", f.rva),
+        Err(e) => tracing::warn!("hook: heat haze predicate at title+{:#x} unchanged: {e}", f.rva),
+    }
+}
+
 /// Detours the title's settings apply and its settings manager's update
 /// in the image at `base`, if it is a build we have them for: the layer's
 /// settings (the settings file and the menu, `larp_hle::settings`,

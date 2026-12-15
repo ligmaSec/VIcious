@@ -59,6 +59,11 @@ valid non-degenerate linear-nits LUT and finite, monotonic anchors with
 sufficient Naka-Rushton headroom; any rejected state and other shader
 variants fall back to the title's exact native LUT lookup.
 
+The heat haze composites `731a39171b568298` (indirect) and `2c2075d881142585`
+(direct) take the live mode in `ud[0].x` (`heat_haze::USER_HEAT_HAZE`, 0 on,
+1 off, 2 enhanced). Both require Wave32 and the portable 1M view heap.
+If the translation uses dword 0, the host keeps the translation.
+
 ### User data: `b0, space0`
 
 ```hlsl

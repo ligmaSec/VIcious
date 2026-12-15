@@ -608,6 +608,12 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" | "final off" | "final_off" => Some(2.0),
             _ => None,
         },
+        Target::HeatHaze => match text.trim().to_ascii_lowercase().as_str() {
+            "on" | "true" | "default" | "0" => Some(0.0),
+            "off" | "false" | "none" | "1" => Some(1.0),
+            "enhanced" | "2" => Some(2.0),
+            _ => None,
+        },
         Target::HdrTonemapper => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "title" | "native" | "off" | "none" => Some(0.0),
             "1" | "psychov" | "psycho" => Some(1.0),
@@ -761,6 +767,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FirstPerson => FIRST_PERSON.store(value == Some(1.0), Ordering::Relaxed),
         Target::FovScale => set_fov_scale(value.unwrap_or(1.0) as f32),
         Target::Vignette => larp_gpu::vignette::ask(value.map_or(0, |v| v as u32)),
+        Target::HeatHaze => larp_gpu::heat_haze::ask(value.map_or(larp_gpu::heat_haze::ON, |v| v.round() as u32)),
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
@@ -842,6 +849,7 @@ fn ours_status(target: Target) -> String {
         Target::HdrMode | Target::HdrTonemapper | Target::HdrPeak | Target::HdrPaperWhite => larp_gpu::hdr::status(),
         Target::Prompts => crate::modules::prompts::status(),
         Target::Vignette => larp_gpu::vignette::status(),
+        Target::HeatHaze => larp_gpu::heat_haze::status(),
         Target::DlcUltimateEdition => crate::modules::xstore::dlc_status(crate::modules::xstore::Dlc::UltimateEdition),
         Target::DlcViceCityPack => crate::modules::xstore::dlc_status(crate::modules::xstore::Dlc::ViceCityPack),
         Target::ReflectionStability
@@ -1308,7 +1316,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::HudCycleCount | Target::HudSlot(_)
             | Target::FovScale
             | Target::FirstPerson
-            | Target::Vignette => None,
+            | Target::Vignette
+            | Target::HeatHaze => None,
         }
     }
 }
@@ -1356,7 +1365,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::HudCycleCount | Target::HudSlot(_)
             | Target::FovScale
             | Target::FirstPerson
-            | Target::Vignette => {}
+            | Target::Vignette
+            | Target::HeatHaze => {}
         }
     }
 }

@@ -83,6 +83,7 @@ mod fillclose;
 mod formatviews;
 mod halves;
 pub mod hdr;
+pub mod heat_haze;
 pub mod vignette;
 mod host;
 mod indirect;

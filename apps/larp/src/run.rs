@@ -167,6 +167,7 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    crate::hooks::heat_haze(&hash, image.base());
     crate::hooks::first_person::install(&hash, image.base());
     crate::mousehook::install(&hash, image.base());
     crate::prompthook::install(&hash, image.base(), image.info().size_of_image as usize);

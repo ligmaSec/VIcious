@@ -1343,6 +1343,7 @@ fn incompatible_reason(
         ("eae3498e6553afa8" | "2809db6c31de483d", "compute") => Needs::Wave32,
         ("2dc364df5d3278b8" | "940c2635dc1312f4" | "34fb51b8a0312e82", "compute") => Needs::Wave32,
         ("0908c3a85098c08c" | "a25ed0e3d4d521ba", "compute") => Needs::Wave32,
+        ("731a39171b568298" | "2c2075d881142585", "compute") => Needs::Wave32,
         _ => return None,
     };
     if !portable_heap {
@@ -1470,6 +1471,24 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<Selected<
                 dword: index,
             });
         }
+    }
+    if matches!((hash, stage), ("731a39171b568298" | "2c2075d881142585", "compute")) {
+        if with.user_data.iter().any(|u| u.index == 0) {
+            REFUSED.fetch_add(1, Relaxed);
+            tracing::warn!(
+                hash,
+                stage,
+                file = %file.path.display(),
+                "shader replacement refused: heat haze user word 0 is occupied; the translation is used"
+            );
+            return None;
+        }
+        with.user_data.push(UserData {
+            index: 0,
+            slot: 0,
+            root: RootType::Other(crate::heat_haze::USER_HEAT_HAZE),
+            dword: 0,
+        });
     }
     let undeclared = file.bindings.iter().find_map(|b| {
         let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
@@ -2000,6 +2019,16 @@ pub(crate) mod tests {
     #[test]
     fn volumetric_compute_replacements_gate_on_portable_heap_and_wave32() {
         for hash in ["0908c3a85098c08c", "a25ed0e3d4d521ba"] {
+            assert_eq!(incompatible_reason(hash, "compute", true, true, false), None);
+            assert!(incompatible_reason(hash, "compute", true, false, false).is_some());
+            assert!(incompatible_reason(hash, "compute", false, true, false).is_some());
+            assert_eq!(incompatible_reason(hash, "pixel", false, false, false), None);
+        }
+    }
+
+    #[test]
+    fn heat_haze_replacements_gate_on_portable_heap_and_wave32() {
+        for hash in ["731a39171b568298", "2c2075d881142585"] {
             assert_eq!(incompatible_reason(hash, "compute", true, true, false), None);
             assert!(incompatible_reason(hash, "compute", true, false, false).is_some());
             assert!(incompatible_reason(hash, "compute", false, true, false).is_some());
