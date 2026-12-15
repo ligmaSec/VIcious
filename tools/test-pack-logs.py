@@ -210,9 +210,16 @@ class PackLogsTest(unittest.TestCase):
         self.assertIn("second crash", files["crashes/larp-crashes-7952987A.log"])
         self.assertIn("upscaler=fsr", files["settings-7952987A.ini"])
         self.assertIn("### Latest entry of larp-crashes-7952987A.log\n````text\nunix time 2, process 2\nsecond crash\n````", summary)
+        # Default VIcious mode points bug reports to GitHub issues without suggesting rad.
+        self.assertIn("https://github.com/ligmaSec/VIcious/issues", out)
+        self.assertNotIn("rad issue comment", out)
+        self.assertIn("look them over", out)
+        # Opt-in Radicle mode (LARP_UPDATE_RID set) still prints Radicle issue guidance.
+        shutil.rmtree(self.tmp / "out")
+        self.env["LARP_UPDATE_RID"] = "zTestRepo"
+        out, files, summary = self.pack()
         self.assertIn("Your rad (rad 1.10.3) cannot attach files", out)
         self.assertIn("rad issue comment ISSUE_ID", out)
-        self.assertIn("look them over", out)
         # Another program named rad is not asked who the tester is, and its command is not suggested.
         rad = self.tmp / "bin" / "rad"
         rad.write_text('#!/bin/sh\necho "usage: rad [-dfhv]"\necho did:key:z6MkNotARadicleNode\n')
@@ -221,6 +228,7 @@ class PackLogsTest(unittest.TestCase):
         self.assertIn("The Radicle CLI is not installed here", out)
         self.assertNotIn("rad issue comment", out)
         self.assertNotIn("Your rad", out)
+        self.env.pop("LARP_UPDATE_RID", None)
         shutil.rmtree(self.tmp / "out")
         out, files, summary = self.pack("--sessions", "2")
         self.assertEqual(

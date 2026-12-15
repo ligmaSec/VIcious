@@ -1120,6 +1120,36 @@ class GitDefaultUpstreamTest(Harness):
         self.assertEqual(code, 1, out)
         self.assertIn("diverged", out)
 
+    def test_default_upstream_is_strictly_ff_only_on_non_main_branches(self):
+        # Even when a non-main branch has commits pushed to a personal remote, default Git mode
+        # must NEVER reset on remote rewind or divergence.
+        self.git("checkout", "-q", "-b", "my-branch", self.commits["B"], cwd=self.checkout)
+        personal = self.tmp / "personal.git"
+        self.git("init", "-q", "--bare", str(personal))
+        self.git("remote", "add", "personal", str(personal), cwd=self.checkout)
+        self.git("push", "-q", "personal", "my-branch", cwd=self.checkout)
+        self.git("fetch", "-q", "personal", cwd=self.checkout)
+        self.git("update-ref", "refs/larp-update/my-branch", self.commits["B"], cwd=self.checkout)
+
+        # Remote rewinds my-branch to A: local stays ahead at B, never reset.
+        self.publish("mirror", "A", "refs/heads/my-branch")
+        code, out = self.run_update("--no-build")
+        self.assertEqual(code, 0, out)
+        self.assertIn("ahead of the published", out)
+        self.assertEqual(self.head(), self.commits["B"])
+
+        # Remote diverges to an independent commit D: refused cleanly, local stays at B.
+        self.git("checkout", "-q", "--detach", self.commits["A"], cwd=self.dev)
+        (self.dev / "other").write_text("diverge")
+        self.git("add", "other", cwd=self.dev)
+        self.git("commit", "-q", "-m", "D", cwd=self.dev)
+        self.commits["D"] = self.git("rev-parse", "HEAD", cwd=self.dev)
+        self.publish("mirror", "D", "refs/heads/my-branch")
+        code, out = self.run_update("--no-build")
+        self.assertEqual(code, 1, out)
+        self.assertIn("local my-branch has diverged", out)
+        self.assertEqual(self.head(), self.commits["B"])
+
     def test_default_url_points_to_vicious_github(self):
         text = (ROOT / "update.sh").read_text()
         self.assertIn("https://github.com/ligmaSec/VIcious.git", text)

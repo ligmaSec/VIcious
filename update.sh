@@ -17,7 +17,7 @@ Actions:
   --rebuild          update and build even if larp.exe is already current
   --list-branches    list the branches you can switch to, with what each is for
   --switch           choose a branch to switch to from a list
-  --switch BRANCH    switch to BRANCH (main, or a test branch such as xid109-rt), update it and
+  --switch BRANCH    switch to BRANCH (main, or a published test branch), update it and
                      build it; --no-build and --rebuild go with it
   --pack-logs        pack the logs of the last play session, crash reports and a system summary
                      for a bug report, with your user name, host name and other identifiers replaced
@@ -29,8 +29,8 @@ Options of --pack-logs:
   --out DIR          where to write the report (default: DIR/logs)
 
 Examples:
-  ./update.sh --switch xid109-rt          try the test branch fix/xid109-rt
-  ./update.sh --switch main               go back to the released version
+  ./update.sh --yes                       update and build main
+  ./update.sh --switch main               switch back to the released version
   ./update.sh --pack-logs --sessions 2    pack the last two play sessions"
 
 # ----------------------------------- Branch list -----------------------------------
@@ -803,15 +803,16 @@ fetch_published() {
 # and sets main's move to none, ff (fast-forward) or reset (take a test branch the maintainer
 # rewrote). Prints what it found; returns 1, saying why, when the branch must stay as it is.
 plan_update() {
-  local own last=""
-  if [ "$target" != main ]; then
+  local own last="" allow_rewrite=0
+  if [ -n "$rid" ] && [ "$target" != main ]; then
+    allow_rewrite=1
     last="$(git rev-parse -q --verify "refs/larp-update/$target")" || last=""
   fi
   if git merge-base --is-ancestor "$new" "$old"; then
     move=none
-    # A test branch the maintainer moved back to an older commit: take it when every commit it
+    # A Radicle test branch the maintainer moved back to an older commit: take it when every commit it
     # drops is one update.sh put here, and both the seeds and the mirror say so.
-    if [ "$new" != "$old" ] && [ -n "$last" ] && [ -z "$mirror_newer" ] &&
+    if [ "$allow_rewrite" = 1 ] && [ "$new" != "$old" ] && [ -n "$last" ] && [ -z "$mirror_newer" ] &&
        [ "${from_source#Radicle storage}" = "$from_source" ]; then
       own="$(git rev-list --count "$old" --not "$new" "$last" --remotes)"
       if [ "$own" = 0 ]; then
@@ -839,11 +840,11 @@ plan_update() {
     fi
   elif git merge-base --is-ancestor "$old" "$new"; then
     move=ff
-  elif [ "$target" = main ]; then
-    err "local main has diverged from the published ${new:0:7}; rebase it by hand"
+  elif [ "$allow_rewrite" = 0 ]; then
+    err "local $target has diverged from the published ${new:0:7}; rebase it by hand"
     return 1
   else
-    # Test branches get rebased and force-pushed. Commits that update.sh put here, or that a
+    # Radicle test branches get rebased and force-pushed. Commits that update.sh put here, or that a
     # remote has, are the maintainer's; any other commit is the tester's and is never dropped.
     own="$(git rev-list --count "$old" --not "$new" ${last:+"$last"} --remotes)"
     if [ "$own" != 0 ]; then
@@ -1462,10 +1463,16 @@ named() {
   printf '%s\t%s\n' "$1" "$2"
 }
 
-# Says how to get the report onto a Radicle issue, from what the installed rad can do.
+# Says how to attach the report to a GitHub issue (default VIcious mode) or a Radicle issue (when LARP_UPDATE_RID is set).
 share_help() {
   local summary="$1" archive="$2"
   local can="" rad_version
+  if [ -z "${LARP_UPDATE_RID:-}" ]; then
+    headline "To share it on a GitHub issue (https://github.com/ligmaSec/VIcious/issues)"
+    hang "  1. " 5 "Paste the text of $summary into the issue or comment (it is already formatted in Markdown code blocks)."
+    hang "  2. " 5 "Attach $archive directly to the GitHub issue for the full logs and crash reports."
+    return 0
+  fi
   headline "To share it on a Radicle issue"
   hang "  1. " 5 "Paste the summary as a comment (it is short enough for one, and its logs are in code blocks):"
   if have_radicle; then

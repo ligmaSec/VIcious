@@ -234,11 +234,38 @@ command() {
             self.assertEqual((out / 'rr_bypass/04e36794ef6fdf63.compute.dxil').read_bytes(), b'local-rr-new')
             self.assertEqual(int((out / 'rr_bypass/04e36794ef6fdf63.compute.dxil').stat().st_mtime), 400)
 
-            # 4. Removing the differing local DXILs lets clean-checkout reseeding refresh and pass preflight.
+            # 4. Clean checkout WITHOUT matching .sources.sha256 must NOT bless an older seed.
             (out / '1234567890abcdef.compute.dxil').unlink()
             (out / '1234567890abcdef.compute.2m.dxil').unlink()
             (out / 'rr_bypass/04e36794ef6fdf63.compute.dxil').unlink()
             (out / 'rr_bypass/b1eb5db361c10621.compute.dxil').unlink()
+            res = run_seed_and_preflight()
+            self.assertNotEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(int((out / '1234567890abcdef.compute.dxil').stat().st_mtime), 100)
+            self.assertEqual(int((out / '1234567890abcdef.compute.2m.dxil').stat().st_mtime), 100)
+
+            # A mismatched .sources.sha256 (e.g. after a committed include change) must also reject the stale seed.
+            (seed / '.sources.sha256').write_text('0' * 64 + '\n')
+            res = run_seed_and_preflight()
+            self.assertNotEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(int((out / '1234567890abcdef.compute.2m.dxil').stat().st_mtime), 100)
+
+            def write_matching_seed_hash():
+                hash_cmd = (
+                    re.search(r'(?ms)^shader_sources_hash\(\) \{.*?^\}', script).group(0)
+                    + '\nshader_sources_hash\n'
+                )
+                h = subprocess.run(
+                    ['bash', '-euo', 'pipefail', '-c', hash_cmd],
+                    env={'HERE': folder, 'PATH': os.environ['PATH']},
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                ).stdout.strip()
+                (seed / '.sources.sha256').write_text(h + '\n')
+
+            # Once .sources.sha256 matches the checkout's sources/includes/build.rs, clean-checkout reseeding passes.
+            write_matching_seed_hash()
             res = run_seed_and_preflight()
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual((out / '1234567890abcdef.compute.dxil').read_bytes(), b'seed-top')
@@ -247,6 +274,20 @@ command() {
             self.assertGreaterEqual((out / 'rr_bypass/04e36794ef6fdf63.compute.dxil').stat().st_mtime, 500)
             self.assertEqual((out / 'rr_bypass/b1eb5db361c10621.compute.dxil').read_bytes(), b'seed-poisson-old')
             self.assertGreaterEqual((out / 'rr_bypass/b1eb5db361c10621.compute.dxil').stat().st_mtime, 500)
+
+            # A committed include edit invalidates the previous .sources.sha256 so stale seeds fail preflight.
+            shared_inc = root / 'shaders/shared.hlsli'
+            write(shared_inc, 550, b'// new committed include\n')
+            subprocess.run(['git', '-C', folder, 'add', 'shaders/shared.hlsli'], check=True)
+            subprocess.run(['git', '-C', folder, 'commit', '-q', '-m', 'include'], check=True)
+            (out / '1234567890abcdef.compute.dxil').unlink()
+            (out / '1234567890abcdef.compute.2m.dxil').unlink()
+            res = run_seed_and_preflight()
+            self.assertNotEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(int((out / '1234567890abcdef.compute.2m.dxil').stat().st_mtime), 100)
+            write_matching_seed_hash()
+            res = run_seed_and_preflight()
+            self.assertEqual(res.returncode, 0, res.stderr)
 
             # Dirty packed source, current primary and missing variant. Copying
             # the stale seed must not make it appear freshly compiled.
@@ -274,9 +315,10 @@ command() {
             self.assertEqual(packed_2m.read_bytes(), b'local-packed-2m')
             self.assertEqual(packed_2m.stat().st_mtime, 700)
 
-            # A clean checkout can refresh an identical seed only.
+            # A clean checkout can refresh an identical seed only when .sources.sha256 matches.
             subprocess.run(['git', '-C', folder, 'add', 'shaders/replace'], check=True)
             subprocess.run(['git', '-C', folder, 'commit', '-q', '-m', 'pixel'], check=True)
+            write_matching_seed_hash()
             os.utime(sources, (750, 750))
             res = run_seed_and_preflight()
             self.assertNotEqual(res.returncode, 0, res.stderr)

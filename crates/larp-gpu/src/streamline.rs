@@ -367,22 +367,45 @@ pub(crate) fn init(device: &ID3D12Device) {
     }
 }
 
-/// The folder of Streamline's files: `LARP_STREAMLINE_DIR`, else `streamline\`
-/// or `bin\streamline\` beside the program.
-fn folder() -> Option<std::path::PathBuf> {
-    if let Some(dir) = std::env::var_os("LARP_STREAMLINE_DIR").filter(|d| !d.is_empty()) {
+/// Resolves the Streamline plugin folder: explicit `LARP_STREAMLINE_DIR`, else
+/// the first of `streamline\` and `bin\streamline\` beside `larp.exe` containing
+/// `sl.interposer.dll` (falling back to `streamline\` so missing-file errors stay clear).
+fn resolve_folder(env_sl: Option<&std::ffi::OsStr>, exe_dir: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    if let Some(dir) = env_sl.filter(|d| !d.is_empty()) {
         return Some(dir.into());
     }
-    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    let beside = exe_dir.join("streamline");
-    if beside.is_dir() {
-        return Some(beside);
+    let exe_dir = exe_dir?;
+    let candidates = [exe_dir.join("streamline"), exe_dir.join("bin").join("streamline")];
+    if let Some(found) = candidates.iter().find(|p| p.join("sl.interposer.dll").is_file()) {
+        return Some(found.clone());
     }
-    let in_bin = exe_dir.join("bin").join("streamline");
-    if in_bin.is_dir() {
-        return Some(in_bin);
+    Some(candidates[0].clone())
+}
+
+/// The folder of Streamline's files.
+fn folder() -> Option<std::path::PathBuf> {
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+    resolve_folder(std::env::var_os("LARP_STREAMLINE_DIR").as_deref(), exe_dir.as_deref())
+}
+
+/// Resolves the secondary DLSS plugin folder for Streamline: explicit
+/// `LARP_DLSS_PATH`, else the first of `dlss\` and `bin\dlss\` beside `larp.exe`
+/// containing `nvngx_dlss.dll` or `nvngx_dlssd.dll`, else the first existing one.
+fn resolve_dlss_plugin_dir(
+    env_dlss: Option<&std::ffi::OsStr>,
+    exe_dir: Option<&std::path::Path>,
+) -> Option<std::ffi::OsString> {
+    if let Some(dir) = env_dlss.filter(|d| !d.is_empty()) {
+        return Some(dir.to_owned());
     }
-    Some(beside)
+    let exe_dir = exe_dir?;
+    let candidates = [exe_dir.join("dlss"), exe_dir.join("bin").join("dlss")];
+    let has_model = |p: &std::path::Path| p.join("nvngx_dlss.dll").is_file() || p.join("nvngx_dlssd.dll").is_file();
+    candidates
+        .iter()
+        .find(|p| has_model(p))
+        .or_else(|| candidates.iter().find(|p| p.is_dir()))
+        .map(|p| p.as_os_str().to_owned())
 }
 
 fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
@@ -629,16 +652,8 @@ fn load(device: &ID3D12Device) -> Result<Api, String> {
     // Kept for the run: Streamline may read the preferences' strings later.
     // Its own folder first, then DLSS's (explicit `LARP_DLSS_PATH`, else
     // `dlss\` or `bin\dlss\` beside `larp.exe`).
-    let dlss = std::env::var_os("LARP_DLSS_PATH")
-        .filter(|p| !p.is_empty())
-        .or_else(|| {
-            let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-            ["dlss", "bin/dlss"]
-                .into_iter()
-                .map(|rel| exe_dir.join(rel))
-                .find(|p| p.is_dir())
-                .map(std::path::PathBuf::into_os_string)
-        });
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+    let dlss = resolve_dlss_plugin_dir(std::env::var_os("LARP_DLSS_PATH").as_deref(), exe_dir.as_deref());
     let paths: &'static [*const u16] = Box::leak(
         std::iter::once(dir.as_os_str())
             .chain(dlss.as_deref())
@@ -1183,5 +1198,29 @@ mod tests {
         assert_eq!(classify_ngx_log_hint("ptr=0x123bad0000c0"), None);
         assert_eq!(classify_ngx_log_hint("0xbad00004 feature not found"), None);
         assert_eq!(classify_ngx_log_hint(""), None);
+    }
+
+    #[test]
+    fn relative_folder_discovery_skips_empty_dir_for_populated_fallback() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("larp-sl-dirs-{}-{nonce}", std::process::id()));
+        let empty_sl = root.join("streamline");
+        let populated_sl = root.join("bin").join("streamline");
+        let empty_dlss = root.join("dlss");
+        let populated_dlss = root.join("bin").join("dlss");
+        std::fs::create_dir_all(&empty_sl).unwrap();
+        std::fs::create_dir_all(&populated_sl).unwrap();
+        std::fs::create_dir_all(&empty_dlss).unwrap();
+        std::fs::create_dir_all(&populated_dlss).unwrap();
+        std::fs::write(populated_sl.join("sl.interposer.dll"), b"stub").unwrap();
+        std::fs::write(populated_dlss.join("nvngx_dlss.dll"), b"stub").unwrap();
+
+        assert_eq!(resolve_folder(None, Some(&root)), Some(populated_sl));
+        assert_eq!(
+            resolve_folder(Some(std::ffi::OsStr::new("C:\\custom\\sl")), Some(&root)),
+            Some(std::path::PathBuf::from("C:\\custom\\sl"))
+        );
+        assert_eq!(resolve_dlss_plugin_dir(None, Some(&root)), Some(populated_dlss.into_os_string()));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

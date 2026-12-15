@@ -44,10 +44,23 @@ float4 row(ByteAddressBuffer buf, uint base, uint off)
     return asfloat(buf.Load4(min(base + off, 2147483584u)));
 }
 
-uint2 pixel_coord(uint3 gid, uint gi, ByteAddressBuffer K, uint kBase)
+uint2 pixel_coord(uint3 gid, uint gi, ByteAddressBuffer K, uint kBase, bool enhanced)
 {
-    uint lane = gi;
-    uint2 local = uint2(lane & 7u, (lane >> 3u) & 7u);
+    uint lane = (WaveReadLaneFirst(gi) & ~31u) + WaveGetLaneIndex();
+    // Legacy mode keeps the title's row-major 8x8 tile layout; enhanced mode maps
+    // each 4-lane wave quad (q..q+3) to an explicit 2x2 pixel quad so SM 6.6
+    // quad-local derivatives (q+1 = +X, q+2 = +Y) stay exact regardless of how a
+    // GPU driver orders 4-lane quads inside a Wave32 wave.
+    uint2 local;
+    if (enhanced)
+    {
+        uint qIdx = lane >> 2u;
+        local = uint2(((qIdx & 3u) << 1u) | (lane & 1u), ((qIdx >> 2u) << 1u) | ((lane >> 1u) & 1u));
+    }
+    else
+    {
+        local = uint2(lane & 7u, (lane >> 3u) & 7u);
+    }
 #if HEAT_HAZE_INDIRECT
     uint g = gid.x + ud[1].z;
     uint2 factors = K.Load2(min(kBase + 0xd0u, 2147483584u));
@@ -135,16 +148,17 @@ float4 sample_quad(Texture2D<float4> tex, SamplerState samplerState, float2 v)
     return tex.SampleGrad(samplerState, v, gx, gy);
 }
 
-// True 2x2 screen-space quad gradients for the row-major 8x8 tile mapping
-// (q in {0,2,4,6,16,18,20,22}, q+1 = +X, q+8 = +Y; all stay within Wave32).
+// True 2x2 screen-space quad gradients for the explicit 2x2 quad tile mapping
+// used by enhanced mode (q = lane & ~3, q+1 = +X, q+2 = +Y; guaranteed quad-local
+// under SM 6.6 Wave32 on NVIDIA, AMD RDNA, and Intel).
 // When wrapX is set, unwrap unit-period horizontal seam crossings (+-0.5 turns)
 // so spherical turbulence mip selection stays smooth across the azimuth seam.
 float4 sample_quad_enhanced(Texture2D<float4> tex, SamplerState samplerState, float2 v, bool wrapX)
 {
-    uint q = WaveGetLaneIndex() & ~9u;
+    uint q = WaveGetLaneIndex() & ~3u;
     float2 origin = WaveReadLaneAt(v, q);
     float2 gx = WaveReadLaneAt(v, q + 1u) - origin;
-    float2 gy = WaveReadLaneAt(v, q + 8u) - origin;
+    float2 gy = WaveReadLaneAt(v, q + 2u) - origin;
     if (wrapX)
     {
         gx.x -= round(gx.x);
@@ -284,7 +298,7 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     float4 projection = row(P, pBase, 0x1a0);
     float2 size = asfloat(uint2(raw_word(screen, 0x44), raw_word(screen, 0x48)));
     float2 invSize = asfloat(uint2(raw_word(screen, 0x4c), raw_word(screen, 0x50)));
-    uint2 pixel = pixel_coord(gid, gi, K, kBase);
+    uint2 pixel = pixel_coord(gid, gi, K, kBase, enhanced);
     float2 uv = (float2(pixel) + 0.5) * invSize;
     bool inside = all(pixel < uint2(size));
     uint2 maskBounds = max(1u, uint2(raw_word(globals, 0x384), raw_word(globals, 0x388))) - 1u;

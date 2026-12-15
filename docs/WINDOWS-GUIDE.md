@@ -57,7 +57,7 @@ target\release\
     └── d3d12SDKLayers.dll   (optional, for debug layer)
 ```
 
-*(If running from `target\release\`, `larp.exe` automatically discovers `target\shader-replace\` two levels up. If you copy `larp.exe` to a standalone folder, also copy `target\shader-replace\` as `shader-replace\` beside `larp.exe` and `bindings.ini` beside `larp.exe`.)*
+*(When running from `target\release\`, `larp.exe` automatically discovers `target\shader-replace\` one level up (`..\shader-replace\`). If you copy `larp.exe` to a standalone folder, also copy `target\shader-replace\` as `shader-replace\` beside `larp.exe`, or point `LARP_SHADER_REPLACE` at it.)*
 
 ---
 
@@ -68,7 +68,7 @@ Drop the optional vendor DLLs into subfolders beside `larp.exe` — **no environ
 ```text
 <folder containing larp.exe>\
 ├── larp.exe
-├── bindings.ini             (copied from repo root)
+├── bindings.ini             (optional custom KBM bindings override; defaults are embedded)
 ├── D3D12\
 │   └── D3D12Core.dll        (REQUIRED — Agility SDK 1.620.2)
 ├── shader-replace\          (only needed if moved out of target\release\)
@@ -94,9 +94,11 @@ Drop the optional vendor DLLs into subfolders beside `larp.exe` — **no environ
 
 ### GPU Notes
 
-- **NVIDIA (RTX 20/30/40/50):** Uses the 1M portable descriptor heap (`*.dxil`) and Wave32 replacements automatically. Place `nvngx_dlss.dll` in `dlss\` for DLSS Super Resolution, `nvngx_dlssd.dll` in `dlss\` for DLSS Ray Reconstruction, and matching Streamline 2.x DLLs in `streamline\` for DLSS Frame Generation + Reflex.
-- **AMD Radeon (RX 6000 / 7000 / 9000):** Uses the 2M uncapped descriptor heap (`*.2m.dxil`) automatically; Streamline/NGX are skipped automatically on non-NVIDIA adapters. Place AMD FidelityFX DX12 DLLs in `fsr\` for FSR 3.1/4 upscaling and FSR Frame Generation. RDNA 2 (RX 6000) hardware workarounds are auto-detected by PCI device ID / capability probe.
-- **Intel Arc (A-series / B-series):** Automatically selects matching heap variants (`*.dxil` or `*.2m.dxil`), checks Wave32/FP16 container capabilities against `D3D12_OPTIONS1`/`OPTIONS4`, skips NVIDIA Streamline/NGX, and supports Intel XeSS (`xess\`) and AMD FSR (`fsr\`).
+At startup `larp.exe` probes whether the host D3D12 adapter accepts an uncapped 2M shader-visible view heap (`2,097,152` descriptors) or caps at the portable 1M limit (`1,000,000` descriptors), selects the matching `*.2m.dxil` or `*.dxil` replacement shaders, and validates each container's `PSV0`/`SFI0` Wave32 and native-16-bit requirements against the adapter automatically.
+
+- **NVIDIA (RTX 20/30/40/50):** Typically caps view heaps at 1M (`*.dxil`) with Wave32 replacements. Place `nvngx_dlss.dll` in `dlss\` for DLSS Super Resolution, `nvngx_dlssd.dll` in `dlss\` for DLSS Ray Reconstruction, and matching Streamline 2.x DLLs in `streamline\` for DLSS Frame Generation + Reflex.
+- **AMD Radeon (RX 6000 / 7000 / 9000):** Typically accepts the 2M view heap (`*.2m.dxil`); NVIDIA Streamline/NGX init is skipped automatically on non-NVIDIA adapters. Place AMD FidelityFX DX12 DLLs in `fsr\` for FSR 3.1/4 upscaling and FSR Frame Generation. RDNA 2 (RX 6000) hardware workarounds are auto-detected by PCI device ID / capability probe.
+- **Intel Arc (A-series / B-series):** Selects whichever 1M/2M heap layout the driver accepts, checks Wave32/FP16 container capabilities against `D3D12_OPTIONS1`/`OPTIONS4`, skips NVIDIA Streamline/NGX, and supports Intel XeSS (`xess\`) and AMD FSR (`fsr\`).
 
 ### CPU Notes (Intel & AMD)
 
@@ -116,7 +118,7 @@ Drop the optional vendor DLLs into subfolders beside `larp.exe` — **no environ
 
 Optional first-run environment overrides (PowerShell):
 ```powershell
-$env:LARP_FPS_CAP = "60"        # 30, 40, 60, 90, 120, or 0 (uncapped)
+$env:LARP_FRAME_RATE = "60"     # 30, 40, 60, 90, or 120 (omit for uncapped)
 $env:LARP_LOG = "info"          # diagnostic logging level
 .\target\release\larp.exe run "C:\path\to\game\<title-exe>" --execute
 ```
@@ -127,7 +129,9 @@ $env:LARP_LOG = "info"          # diagnostic logging level
 | **`F10`** | Toggle in-game settings menu (**Picture**, **Controls**, **Bindings**, **DLC**, **Untested**) |
 | **`Alt+Enter`** | Toggle borderless / fullscreen |
 
-- **Settings & saves:** `%LOCALAPPDATA%\larp\data\<title-id>\settings.ini` (and `bindings.ini` beside `larp.exe` or via `LARP_BINDINGS`).
+- **Settings:** `%LOCALAPPDATA%\larp\data\<title-id>\settings.ini` (edited live through `F10`).
+- **Persistent saves:** `%LOCALAPPDATA%\larp\data\<title-id>\` (override the data root with `LARP_DATA_DIR`).
+- **Keyboard/mouse bindings:** Default KBM bindings are embedded in `larp.exe`. Lookup order is `LARP_BINDINGS`, then `bindings.ini` beside `larp.exe` (or edits saved from the `F10` **Bindings** page under `%LOCALAPPDATA%\larp\data\<title-id>\bindings.ini`).
 - **Shader & pipeline caches:** `%LOCALAPPDATA%\larp\cache\` (the first launch translates shaders and warms caches, so initial loading takes longer than subsequent launches).
 - **HDR10:** Enable Windows HDR in **Settings → System → Display → Use HDR**, then configure HDR brightness / RenoDX PsychoV in the `F10` **Picture** menu.
 

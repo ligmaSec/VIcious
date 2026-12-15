@@ -879,6 +879,25 @@ fi
 # Use an existing dxc when available; otherwise seed precompiled replacement
 # shaders, and only download DXC when neither is available.
 # (apps/larp/build.rs reads $HERE/target/shader-replace regardless of CARGO_TARGET_DIR)
+shader_sources_hash() {
+  (
+    cd "$HERE" || exit 1
+    {
+      if [ -d shaders ]; then
+        find shaders -type f \( -name '*.hlsl' -o -name '*.hlsli' -o -name '*.h' \)
+      fi
+      if [ -d crates/larp-gpu/src/hdr/renodx ]; then
+        find crates/larp-gpu/src/hdr/renodx -type f \( -name '*.hlsl' -o -name '*.hlsli' -o -name '*.h' \)
+      fi
+      if [ -f apps/larp/build.rs ]; then
+        printf 'apps/larp/build.rs\n'
+      fi
+    } | LC_ALL=C sort | while IFS= read -r rel; do
+      sha256sum "$rel"
+    done | sha256sum | awk '{print $1}'
+  )
+}
+
 if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
   SHADERS_SRC=""
   for cand in \
@@ -896,10 +915,18 @@ if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
       HLSL_DIRTY=1
     fi
   fi
+  SEED_MATCHES_SOURCES=0
+  if [ -n "$SHADERS_SRC" ] && [ "$HLSL_DIRTY" -eq 0 ] && [ -f "$SHADERS_SRC/.sources.sha256" ]; then
+    EXPECTED_SHADER_HASH="$(shader_sources_hash)"
+    SEED_SHADER_HASH="$(tr -d '[:space:]' < "$SHADERS_SRC/.sources.sha256" 2>/dev/null || true)"
+    if [ -n "$EXPECTED_SHADER_HASH" ] && [ "$SEED_SHADER_HASH" = "$EXPECTED_SHADER_HASH" ]; then
+      SEED_MATCHES_SOURCES=1
+    fi
+  fi
   if [ -n "$SHADERS_SRC" ]; then
     mkdir -p "$SHADER_OUT"
     NEWEST_HLSL=""
-    if [ "$HLSL_DIRTY" -eq 0 ] && [ -d "$HERE/shaders/replace" ]; then
+    if [ "$SEED_MATCHES_SOURCES" -eq 1 ] && [ -d "$HERE/shaders/replace" ]; then
       NEWEST_HLSL="$(find "$HERE/shaders/replace" -type f -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2- || true)"
     fi
     shopt -s nullglob
@@ -918,8 +945,9 @@ if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
         cp "$f" "$dst"
       fi
       # Fresh git checkouts give shaders/replace/*.hlsl newer mtimes than precompiled
-      # .dxil files; only refresh timestamps when shaders/replace is clean and newer.
-      if [ "$HLSL_DIRTY" -eq 0 ] && [ -n "$NEWEST_HLSL" ] &&
+      # .dxil files; only refresh timestamps when the seed's .sources.sha256 matches
+      # the current shader sources, shared includes, and build.rs flags.
+      if [ "$SEED_MATCHES_SOURCES" -eq 1 ] && [ -n "$NEWEST_HLSL" ] &&
          { [ "$NEWEST_HLSL" -nt "$dst" ] ||
            { [[ "$dst" == *.packed.dxil || "$dst" == *.packed.2m.dxil ]] && [ "$HERE/shaders/replace" -nt "$dst" ]; }; }; then
         touch "$dst"
@@ -940,7 +968,7 @@ if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
           if [ ! -f "$dst" ] || { [ "$f" -nt "$dst" ] && ! cmp -s "$f" "$dst"; }; then
             cp -p "$f" "$dst"
           fi
-          if [ "${base%.dxil}" != "$base" ] && [ "$HLSL_DIRTY" -eq 0 ] && [ -n "$NEWEST_HLSL" ] && [ "$NEWEST_HLSL" -nt "$dst" ] && cmp -s "$f" "$dst"; then
+          if [ "${base%.dxil}" != "$base" ] && [ "$SEED_MATCHES_SOURCES" -eq 1 ] && [ -n "$NEWEST_HLSL" ] && [ "$NEWEST_HLSL" -nt "$dst" ] && cmp -s "$f" "$dst"; then
             touch "$dst"
           fi
         done
@@ -1094,6 +1122,9 @@ if [ ! -f "$OUT_BIN" ]; then
 fi
 
 echo "Built: $OUT_BIN ($(du -h "$OUT_BIN" | cut -f1))"
+if [ -d "$SHADER_OUT" ] && { [ -n "${DXC:-}" ] || command -v dxc >/dev/null 2>&1; }; then
+  shader_sources_hash > "$SHADER_OUT/.sources.sha256" || true
+fi
 
 # Copies the .dll files of folder $1 into $2, unless they are already there.
 deploy_dlls() {
@@ -1121,7 +1152,7 @@ deploy_shaders() {
   tmp="$dest.new.$$"
   rm -rf -- "$tmp"
   mkdir -p "$tmp" || return 1
-  if ! cp -Rp -- "$src"/* "$tmp"/; then
+  if ! cp -Rp -- "$src"/. "$tmp"/; then
     rm -rf -- "$tmp"
     return 1
   fi

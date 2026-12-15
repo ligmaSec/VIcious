@@ -792,17 +792,29 @@ fn rr_runtime_present(search_dirs: &[String]) -> bool {
         || std::path::Path::new(DLL).is_file()
 }
 
+/// Normalizes path separators and trailing slashes for case-insensitive deduplication.
+fn normalized_dir_key(path: &str) -> String {
+    let normalized = path.replace('/', "\\");
+    let trimmed = normalized.trim_end_matches('\\');
+    if trimmed.is_empty() { normalized.to_ascii_lowercase() } else { trimmed.to_ascii_lowercase() }
+}
+
 /// Collects NGX/DLSS model search directories from explicit environment
-/// variables first, then default folders beside `larp.exe` (`dlss/`,
-/// `streamline/`, `bin/dlss/`, `bin/streamline/`) for native Windows launches.
+/// variables first, then default folders beside `larp.exe` (`dlss\`,
+/// `streamline\`, `bin\dlss\`, `bin\streamline\`) for native Windows launches,
+/// preferring populated directories (holding `nvngx_dlss.dll` or `nvngx_dlssd.dll`)
+/// ahead of empty ones.
 fn ngx_search_dirs(
     env_dlss: Option<&str>,
     env_streamline: Option<&str>,
     exe_dir: Option<&std::path::Path>,
 ) -> Vec<String> {
     let mut dirs: Vec<String> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
     let mut push_unique = |path: String| {
-        if !dirs.iter().any(|d| d.eq_ignore_ascii_case(&path)) {
+        let key = normalized_dir_key(&path);
+        if !keys.contains(&key) {
+            keys.push(key);
             dirs.push(path);
         }
     };
@@ -813,11 +825,18 @@ fn ngx_search_dirs(
         push_unique(p.to_owned());
     }
     if let Some(dir) = exe_dir {
-        for rel in ["dlss", "streamline", "bin/dlss", "bin/streamline"] {
-            let cand = dir.join(rel);
-            if cand.is_dir() {
-                push_unique(cand.to_string_lossy().into_owned());
-            }
+        let candidates = [
+            dir.join("dlss"),
+            dir.join("streamline"),
+            dir.join("bin").join("dlss"),
+            dir.join("bin").join("streamline"),
+        ];
+        let has_model = |p: &std::path::Path| p.join("nvngx_dlss.dll").is_file() || p.join("nvngx_dlssd.dll").is_file();
+        for cand in candidates.iter().filter(|p| p.is_dir() && has_model(p)) {
+            push_unique(cand.to_string_lossy().into_owned());
+        }
+        for cand in candidates.iter().filter(|p| p.is_dir() && !has_model(p)) {
+            push_unique(cand.to_string_lossy().into_owned());
         }
     }
     dirs
@@ -2161,19 +2180,24 @@ mod tests {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let root = std::env::temp_dir().join(format!("larp-dlss-dirs-{}-{nonce}", std::process::id()));
         std::fs::create_dir_all(root.join("dlss")).unwrap();
+        std::fs::create_dir_all(root.join("bin").join("dlss")).unwrap();
         std::fs::create_dir_all(root.join("bin").join("streamline")).unwrap();
+        // Populated fallback bin\dlss must rank ahead of an empty dlss\.
+        std::fs::write(root.join("bin").join("dlss").join("nvngx_dlss.dll"), b"stub").unwrap();
         let dirs = ngx_search_dirs(None, None, Some(&root));
         assert_eq!(
             dirs,
             vec![
+                root.join("bin").join("dlss").to_string_lossy().into_owned(),
                 root.join("dlss").to_string_lossy().into_owned(),
                 root.join("bin").join("streamline").to_string_lossy().into_owned(),
             ]
         );
-        let env_dlss = root.join("dlss").to_string_lossy().into_owned();
-        let deduped = ngx_search_dirs(Some(&env_dlss), Some("C:\\custom\\sl"), Some(&root));
-        assert_eq!(deduped.len(), 3);
-        assert_eq!(deduped[0], env_dlss);
+        // Separator-normalized deduplication treats '/' and '\' as identical.
+        let slash_variant = root.join("bin").join("dlss").to_string_lossy().replace('\\', "/") + "/";
+        let deduped = ngx_search_dirs(Some(&slash_variant), Some("C:\\custom\\sl"), Some(&root));
+        assert_eq!(deduped.len(), 4);
+        assert_eq!(deduped[0], slash_variant);
         assert_eq!(deduped[1], "C:\\custom\\sl");
         std::fs::remove_dir_all(&root).unwrap();
     }

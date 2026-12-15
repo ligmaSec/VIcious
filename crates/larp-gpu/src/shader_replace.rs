@@ -225,53 +225,76 @@ pub fn open() -> Result<(), String> {
 }
 
 /// A second version of compute program `hash` to compare with the first in one run
-/// (`LARP_SHADER_AB=<folder>` of `<hash>.compute.dxil` files, read once): the host pipeline is
-/// made of both, `crate::draw` binds the second in about half the frames, and the card's time
-/// (`LARP_CARD_TIMES`) is summed apart under the program's name with " [B]".
-/// Its pipeline is made only where it binds what the first binds and runs groups of the
-/// same size ([`second_fits`]).
+/// (`LARP_SHADER_AB=<folder>` of `<hash>.compute.dxil` / `<hash>.compute.2m.dxil`
+/// files, read once): the host pipeline is made of both, `crate::draw` binds the
+/// second in about half the frames, and the card's time (`LARP_CARD_TIMES`) is
+/// summed apart under the program's name with " [B]".
+/// Its pipeline is made only where it binds what the first binds, runs groups of
+/// the same size ([`second_fits`]), matches the active host heap layout, and
+/// passes DXIL capability checks.
 // ponytail: compute only; graphics stages when a comparison needs them.
 pub(crate) fn second(hash: &str) -> Option<&'static [u8]> {
-    static FILES: OnceLock<HashMap<String, Vec<u8>>> = OnceLock::new();
-    let files = FILES.get_or_init(|| {
-        let mut files = HashMap::new();
-        let Some(dir) = std::env::var_os("LARP_SHADER_AB") else { return files };
-        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(hash) = name.strip_suffix(".compute.dxil") else { continue };
-            match std::fs::read(entry.path()) {
-                Ok(mut bytes) if bytes.len() >= 20 && Container::parse(&bytes).is_ok() => {
-                    let digest = larp_shader::emit::container_digest(&bytes);
-                    bytes[4..20].copy_from_slice(&digest);
-                    files.insert(hash.to_owned(), bytes);
-                }
-                _ => tracing::warn!(file = name, "second shader versions (LARP_SHADER_AB): not a container, left out"),
-            }
-        }
-        tracing::info!(folder = ?dir, programs = files.len(), "second shader versions (LARP_SHADER_AB): bound in about half the frames");
-        files
-    });
-    let bytes = files.get(hash).map(Vec::as_slice)?;
-    if let Ok(c) = Container::parse(bytes)
-        && let Ok(caps) = parse_caps(&c)
-        && let Some(reason) = host_caps_incompatibility(caps)
-    {
+    static FILES: OnceLock<HashMap<(String, HeapLayout), (Vec<u8>, Caps)>> = OnceLock::new();
+    let files = FILES.get_or_init(|| load_second_dir(std::env::var_os("LARP_SHADER_AB").as_deref().map(Path::new)));
+    let layout = current_heap_layout();
+    let (bytes, caps) = select_second(files, hash, layout)?;
+    if let Some(reason) = host_caps_incompatibility(caps) {
         tracing::info!(hash, reason, "second shader version (LARP_SHADER_AB) skipped");
         return None;
     }
-    if !portable_heap_active(
-        larp_shader::emit::view_heap_limit(),
-        larp_shader::emit::view_title_limit(),
-        larp_shader::emit::heap_view_slot(),
-    ) {
-        tracing::info!(
-            hash,
-            reason = "host view heap differs from portable 1M heap constants",
-            "second shader version (LARP_SHADER_AB) skipped"
-        );
+    Some(bytes)
+}
+
+fn load_second_dir(dir: Option<&Path>) -> HashMap<(String, HeapLayout), (Vec<u8>, Caps)> {
+    let mut files = HashMap::new();
+    let Some(dir) = dir else { return files };
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some((hash, layout)) = name
+            .strip_suffix(".compute.2m.dxil")
+            .map(|h| (h, HeapLayout::Uncapped2M))
+            .or_else(|| name.strip_suffix(".compute.dxil").map(|h| (h, HeapLayout::Portable1M)))
+        else {
+            continue;
+        };
+        let loaded = std::fs::read(entry.path())
+            .map_err(|e| format!("unreadable ({e})"))
+            .and_then(|mut bytes| {
+                if bytes.len() < 20 {
+                    return Err("truncated container".to_owned());
+                }
+                let c = Container::parse(&bytes).map_err(|e| format!("not a container ({e})"))?;
+                let caps = parse_caps(&c)?;
+                let digest = larp_shader::emit::container_digest(&bytes);
+                bytes[4..20].copy_from_slice(&digest);
+                Ok((bytes, caps))
+            });
+        match loaded {
+            Ok(pair) => {
+                files.insert((hash.to_owned(), layout), pair);
+            }
+            Err(why) => {
+                tracing::warn!(file = name, why, "second shader versions (LARP_SHADER_AB): left out");
+            }
+        }
+    }
+    tracing::info!(
+        folder = %dir.display(),
+        programs = files.len(),
+        "second shader versions (LARP_SHADER_AB): bound in about half the frames"
+    );
+    files
+}
+
+fn select_second<'a>(
+    files: &'a HashMap<(String, HeapLayout), (Vec<u8>, Caps)>,
+    hash: &str,
+    layout: HeapLayout,
+) -> Option<(&'a [u8], Caps)> {
+    if layout == HeapLayout::Other {
         return None;
     }
-    Some(bytes)
+    files.get(&(hash.to_owned(), layout)).map(|(bytes, caps)| (bytes.as_slice(), *caps))
 }
 
 /// Supported compute shader families for `LARP_RR_BYPASS=1`
@@ -642,9 +665,20 @@ fn fingerprint_of(files: &Replacements) -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
+/// Candidate `shader-replace` folders relative to the executable's directory:
+/// `<exe_dir>/shader-replace` (deployed distribution), `<exe_dir>/../shader-replace`
+/// (native Windows Cargo build `target/<profile>/larp.exe`), and
+/// `<exe_dir>/../../shader-replace` (cross-compiled `target/<triple>/<profile>/larp.exe`).
+fn folder_candidates(exe_dir: &Path) -> Vec<PathBuf> {
+    [Some(exe_dir), exe_dir.parent(), exe_dir.parent().and_then(Path::parent)]
+        .into_iter()
+        .flatten()
+        .map(|d| d.join("shader-replace"))
+        .collect()
+}
+
 /// The replacements' folder: `LARP_SHADER_REPLACE` when set, else the
-/// first that exists of `<executable's folder>\shader-replace` and
-/// `<executable's folder>\..\..\shader-replace`.
+/// first that exists of [`folder_candidates`].
 fn folder() -> Result<PathBuf, String> {
     if let Some(dir) = std::env::var_os("LARP_SHADER_REPLACE") {
         return Ok(PathBuf::from(dir));
@@ -652,8 +686,7 @@ fn folder() -> Result<PathBuf, String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("no replacement shaders: the executable's folder is not known ({e})"))?;
     let at = exe.parent().unwrap_or(Path::new("."));
-    let looked: Vec<PathBuf> =
-        [Some(at), at.parent().and_then(Path::parent)].into_iter().flatten().map(|d| d.join("shader-replace")).collect();
+    let looked = folder_candidates(at);
     looked.iter().find(|d| d.is_dir()).cloned().ok_or_else(|| {
         let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
         format!(
@@ -668,7 +701,13 @@ fn read(dir: &Path) -> Result<Replacements, String> {
     let mut refused = 0u64;
     let entries = std::fs::read_dir(dir)
         .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file() && p.file_name().and_then(|n| n.to_str()) != Some(".sources.sha256")
+        })
+        .collect();
     paths.sort();
     let (declarations, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
@@ -1031,6 +1070,7 @@ fn load(path: &Path, stage: &str, kind: ShaderKind) -> Result<File, String> {
 }
 
 /// Extracts required wave size (`PSV0`) and shader feature flags (`SFI0`) from a DXBC container.
+/// Rejects malformed `PSV0` runtime-info headers, truncated `SFI0` parts, and invalid wave ranges.
 fn parse_caps(c: &Container) -> Result<Caps, String> {
     let psv = c.part(FourCC::PSV0).ok_or("no PSV0 part: its capabilities cannot be checked")?.data;
     let word = |at: usize| {
@@ -1039,27 +1079,29 @@ fn parse_caps(c: &Container) -> Result<Caps, String> {
             .ok_or_else(|| "a PSV0 part cut short".to_owned())
     };
     let info_size = word(0)? as usize;
-    let wave_range = if info_size >= 24 {
-        let min_wave = word(20)?;
-        let max_wave = word(24)?;
-        if min_wave == 0 && (max_wave == 0 || max_wave == u32::MAX) {
-            None
-        } else {
-            let lo = min_wave.max(1);
-            let hi = if max_wave == 0 { u32::MAX } else { max_wave };
-            Some((lo, hi))
-        }
-    } else {
+    if info_size < 24 || info_size.checked_add(4).is_none_or(|end| end > psv.len()) {
+        return Err(format!("invalid PSV0 runtime-info size {info_size}"));
+    }
+    let min_wave = word(20)?;
+    let max_wave = word(24)?;
+    let wave_range = if min_wave == 0 && (max_wave == 0 || max_wave == u32::MAX) {
         None
+    } else if min_wave > 0 && max_wave >= min_wave {
+        Some((min_wave, max_wave))
+    } else {
+        return Err(format!("invalid PSV0 wave lane range ({min_wave}..={max_wave})"));
     };
     let (wave_ops, native_16bit) = match c.part(FourCC::SFI0) {
-        Some(sfi) if sfi.data.len() >= 8 => {
+        Some(sfi) => {
+            if sfi.data.len() < 8 {
+                return Err(format!("an SFI0 part cut short ({} bytes)", sfi.data.len()));
+            }
             let flags = u64::from_le_bytes(sfi.data[..8].try_into().expect("8 bytes"));
             const SFI_WAVE_OPS: u64 = 1 << 14;
             const SFI_NATIVE_16BIT_OPS: u64 = 1 << 18;
             ((flags & SFI_WAVE_OPS) != 0, (flags & SFI_NATIVE_16BIT_OPS) != 0)
         }
-        _ => (false, false),
+        None => (false, false),
     };
     Ok(Caps { wave_range, wave_ops, native_16bit })
 }
@@ -1425,7 +1467,7 @@ pub fn set_native_16bit_ops(supported: bool) {
     NATIVE_16BIT_OPS.store(supported, Relaxed);
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum HeapLayout {
     Portable1M,
     Uncapped2M,
@@ -1864,8 +1906,8 @@ pub(crate) fn report() {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::{
-        Caps, FourCC, HeapLayout, SignatureElement, active_heap_layout, caps_incompatibility, interstage_sig_part,
-        packed_signature_bytes, parse_caps, portable_heap_active,
+        Caps, FourCC, HeapLayout, SignatureElement, active_heap_layout, caps_incompatibility, folder_candidates,
+        interstage_sig_part, load_second_dir, packed_signature_bytes, parse_caps, portable_heap_active, select_second,
     };
 
     pub(crate) fn make_dxbc(parts: &[(FourCC, &[u8])]) -> Vec<u8> {
@@ -1923,9 +1965,18 @@ pub(crate) mod tests {
         dxil
     }
 
+    fn make_psv_part(min_wave: u32, max_wave: u32) -> Vec<u8> {
+        let mut psv = vec![0u8; 32];
+        psv[0..4].copy_from_slice(&24u32.to_le_bytes()); // PSVRuntimeInfo0 size = 24
+        psv[20..24].copy_from_slice(&min_wave.to_le_bytes());
+        psv[24..28].copy_from_slice(&max_wave.to_le_bytes());
+        // resource_count = 0 at offset 4 + 24 = 28
+        psv
+    }
+
     fn graphics_dxbc(kind: u16, sig: &[u8]) -> Vec<u8> {
         let part = if kind == 0 { FourCC::ISG1 } else { FourCC::OSG1 };
-        make_dxbc(&[(FourCC::DXIL, &make_dxil_part(kind)), (FourCC::PSV0, &[0; 8]), (part, sig)])
+        make_dxbc(&[(FourCC::DXIL, &make_dxil_part(kind)), (FourCC::PSV0, &make_psv_part(0, u32::MAX)), (part, sig)])
     }
 
     #[test]
@@ -2239,6 +2290,80 @@ pub(crate) mod tests {
         assert_eq!(f16_caps, Caps { wave_range: None, wave_ops: false, native_16bit: true });
         assert_eq!(caps_incompatibility(f16_caps, false, 0, 0, true), None);
         assert!(caps_incompatibility(f16_caps, true, 32, 64, false).is_some());
+
+        // Malformed PSV0 runtime-info size (<24), truncated SFI0, and invalid/inverted wave ranges are rejected.
+        let short_psv = make_dxbc(&[(FourCC::DXIL, &cs), (FourCC::PSV0, &[0; 8])]);
+        assert!(parse_caps(&super::Container::parse(&short_psv).unwrap()).is_err());
+
+        let trunc_sfi = make_dxbc(&[
+            (FourCC::DXIL, &cs),
+            (FourCC::PSV0, &make_psv_wave(0, u32::MAX)),
+            (FourCC::SFI0, &[0; 4]),
+        ]);
+        assert!(parse_caps(&super::Container::parse(&trunc_sfi).unwrap()).is_err());
+
+        for bad_range in [(64, 32), (0, 32), (32, 0)] {
+            let bad = make_dxbc(&[(FourCC::DXIL, &cs), (FourCC::PSV0, &make_psv_wave(bad_range.0, bad_range.1))]);
+            assert!(
+                parse_caps(&super::Container::parse(&bad).unwrap()).is_err(),
+                "expected error for wave range {bad_range:?}"
+            );
+        }
+
+        // Folder discovery covers deployed, native Windows (target/<profile>), and cross-compiled layouts.
+        let native_exe_dir = std::path::Path::new("repo").join("target").join("release");
+        let native_cands = folder_candidates(&native_exe_dir);
+        assert_eq!(
+            native_cands,
+            vec![
+                native_exe_dir.join("shader-replace"),
+                std::path::Path::new("repo").join("target").join("shader-replace"),
+                std::path::Path::new("repo").join("shader-replace"),
+            ]
+        );
+        let cross_exe_dir = std::path::Path::new("repo")
+            .join("target")
+            .join("x86_64-pc-windows-msvc")
+            .join("release");
+        let cross_cands = folder_candidates(&cross_exe_dir);
+        assert_eq!(
+            cross_cands[2],
+            std::path::Path::new("repo").join("target").join("shader-replace")
+        );
+
+        // LARP_SHADER_AB (second) loads both 1M and 2M variants, rejects malformed containers,
+        // and never serves 1M bytecode on a 2M heap or vice versa.
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let ab_dir = std::env::temp_dir().join(format!("larp-ab-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&ab_dir).unwrap();
+        std::fs::write(ab_dir.join("1111111111111111.compute.dxil"), &w32_bytes).unwrap();
+        std::fs::write(ab_dir.join("1111111111111111.compute.2m.dxil"), &plain_bytes).unwrap();
+        std::fs::write(ab_dir.join("2222222222222222.compute.dxil"), &short_psv).unwrap();
+        let loaded = load_second_dir(Some(&ab_dir));
+        assert_eq!(select_second(&loaded, "1111111111111111", HeapLayout::Portable1M).unwrap().1, w32_caps);
+        assert_eq!(select_second(&loaded, "1111111111111111", HeapLayout::Uncapped2M).unwrap().1, plain_caps);
+        assert!(select_second(&loaded, "1111111111111111", HeapLayout::Other).is_none());
+        assert!(select_second(&loaded, "2222222222222222", HeapLayout::Portable1M).is_none());
+        std::fs::remove_dir_all(&ab_dir).unwrap();
+
+        // Enhanced heat-haze 2x2 quad tile mapping: verify exact bijection over 8x8 and
+        // exact +X / +Y neighbors inside every 4-lane quad even under arbitrary quad permutations.
+        let mut seen = [[false; 8]; 8];
+        for lane in 0u32..64 {
+            let q_idx = lane >> 2;
+            let x = ((q_idx & 3) << 1) | (lane & 1);
+            let y = ((q_idx >> 2) << 1) | ((lane >> 1) & 1);
+            assert!(!seen[y as usize][x as usize], "duplicate pixel ({x},{y})");
+            seen[y as usize][x as usize] = true;
+            if (lane & 3) == 0 {
+                let x1 = ((q_idx & 3) << 1) | ((lane + 1) & 1);
+                let y1 = ((q_idx >> 2) << 1) | (((lane + 1) >> 1) & 1);
+                let x2 = ((q_idx & 3) << 1) | ((lane + 2) & 1);
+                let y2 = ((q_idx >> 2) << 1) | (((lane + 2) >> 1) & 1);
+                assert_eq!((x1, y1), (x + 1, y));
+                assert_eq!((x2, y2), (x, y + 1));
+            }
+        }
     }
 
     #[test]
