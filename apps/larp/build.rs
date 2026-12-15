@@ -438,7 +438,7 @@ fn write_digest_if_changed(
     let hex = primary_container_sha256_hex(bytes)?;
     let expected = format!("{hex}\n");
     if std::fs::read_to_string(digest_path).ok().as_deref() != Some(expected.as_str()) {
-        invalidate_manifest(manifest);
+        invalidate_manifest(manifest)?;
         let part = out.join(format!("{name}.primary.sha256.part"));
         if let Err(e) = std::fs::write(&part, &expected).and_then(|()| std::fs::rename(&part, digest_path)) {
             let _ = std::fs::remove_file(&part);
@@ -448,8 +448,12 @@ fn write_digest_if_changed(
     Ok(())
 }
 
-fn invalidate_manifest(manifest: &Path) {
-    let _ = std::fs::remove_file(manifest);
+fn invalidate_manifest(manifest: &Path) -> Result<(), String> {
+    match std::fs::remove_file(manifest) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", manifest.display())),
+    }
 }
 
 fn compile_dir(
@@ -521,11 +525,17 @@ fn compile_dir(
         if kind != "hlsl" {
             let to = out.join(format!("{name}.{kind}"));
             expected_outputs.push(to.clone());
-            if modified(&to) < modified(path) {
-                invalidate_manifest(&manifest);
-                if let Err(e) = std::fs::copy(path, &to) {
-                    failed.push(format!("{}: {e}", to.display()));
+            match std::fs::read(path) {
+                Ok(src_bytes) => {
+                    if std::fs::read(&to).ok().as_deref() != Some(src_bytes.as_slice()) {
+                        if let Err(e) = invalidate_manifest(&manifest) {
+                            failed.push(e);
+                        } else if let Err(e) = std::fs::write(&to, &src_bytes) {
+                            failed.push(format!("{}: {e}", to.display()));
+                        }
+                    }
                 }
+                Err(e) => failed.push(format!("{}: {e}", path.display())),
             }
             continue;
         }
@@ -574,7 +584,10 @@ fn compile_dir(
         }
     }
     if !jobs.is_empty() {
-        invalidate_manifest(&manifest);
+        if let Err(e) = invalidate_manifest(&manifest) {
+            failed.push(e);
+            return;
+        }
         let dxc_path = compiler.get_or_insert_with(dxc).clone();
         let workers = std::thread::available_parallelism()
             .map_or(4, |n| n.get())
@@ -675,8 +688,11 @@ fn compile_dir(
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| expected_rr.iter().any(|e| e == n));
             if !keep {
-                invalidate_manifest(&manifest);
-                let _ = std::fs::remove_file(&path);
+                if let Err(e) = invalidate_manifest(&manifest) {
+                    failed.push(e);
+                } else {
+                    let _ = std::fs::remove_file(&path);
+                }
             }
         }
     } else if failed.is_empty() {
@@ -700,8 +716,9 @@ fn compile_dir(
                 .and_then(profile)
                 .is_some();
             if is_managed && !expected_outputs.contains(&path) {
-                invalidate_manifest(&manifest);
-                if let Err(e) = std::fs::remove_file(&path) {
+                if let Err(e) = invalidate_manifest(&manifest) {
+                    failed.push(e);
+                } else if let Err(e) = std::fs::remove_file(&path) {
                     failed.push(format!("{}: {e}", path.display()));
                 }
             }
@@ -750,7 +767,11 @@ fn replacements() {
         let mut unused = Vec::new();
         compile_dir(&rr_bypass, &rr_out, include, &mut compiler, &mut failed, Some(&rr_ctx), &mut unused);
     } else if rr_out.is_dir() {
-        let _ = std::fs::remove_dir_all(&rr_out);
+        if let Err(e) = invalidate_manifest(&out.join(".sources.sha256")) {
+            failed.push(e);
+        } else if let Err(e) = std::fs::remove_dir_all(&rr_out) {
+            failed.push(format!("{}: {e}", rr_out.display()));
+        }
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
 }

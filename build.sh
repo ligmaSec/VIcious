@@ -936,10 +936,10 @@ prune_shader_orphans() {
   shopt -u nullglob
 }
 
-shader_out_has_dxil() {
+shader_out_has_managed() {
   local f
   shopt -s nullglob
-  for f in "$SHADER_OUT"/*.dxil "$SHADER_OUT/rr_bypass"/*.dxil; do
+  for f in "$SHADER_OUT"/*.dxil "$SHADER_OUT"/*.views "$SHADER_OUT"/*.interface "$SHADER_OUT/rr_bypass"/*; do
     if [ -f "$f" ]; then
       shopt -u nullglob
       return 0
@@ -1167,13 +1167,13 @@ if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
 fi
 
 # Only certify $SHADER_OUT/.sources.sha256 after a DXC build when every output's
-# provenance is guaranteed: either $SHADER_OUT had no pre-existing DXIL (so
-# build.rs compiles everything fresh), a verified seed matched 1-to-1, or an
+# provenance is guaranteed: either $SHADER_OUT had no pre-existing managed outputs
+# (so build.rs writes everything fresh), a verified seed matched 1-to-1, or an
 # existing .sources.sha256 already matched $EXPECTED_SHADER_HASH.
 if [ -n "${DXC:-}" ] || command -v dxc >/dev/null 2>&1; then
   if [ "${SEED_MATCHES_SOURCES:-0}" -eq 1 ] && [ "${SEED_COMPLETE:-0}" -eq 1 ]; then
     CAN_CERTIFY_SHADERS=1
-  elif ! shader_out_has_dxil; then
+  elif ! shader_out_has_managed; then
     CAN_CERTIFY_SHADERS=1
   elif [ -f "$SHADER_OUT/.sources.sha256" ]; then
     OUT_SHADER_HASH="$(tr -d '[:space:]' < "$SHADER_OUT/.sources.sha256" 2>/dev/null || true)"
@@ -1233,7 +1233,9 @@ fi
 echo "Built: $OUT_BIN ($(du -h "$OUT_BIN" | cut -f1))"
 if [ -d "$SHADER_OUT" ] && [ "${CAN_CERTIFY_SHADERS:-0}" -eq 1 ] && [ -n "${EXPECTED_SHADER_HASH:-}" ] &&
    { [ -n "${DXC:-}" ] || command -v dxc >/dev/null 2>&1; }; then
-  printf '%s\n' "$EXPECTED_SHADER_HASH" > "$SHADER_OUT/.sources.sha256" || true
+  if [ "$(tr -d '[:space:]' < "$SHADER_OUT/.sources.sha256" 2>/dev/null || true)" != "$EXPECTED_SHADER_HASH" ]; then
+    printf '%s\n' "$EXPECTED_SHADER_HASH" > "$SHADER_OUT/.sources.sha256" || true
+  fi
 fi
 
 # Copies the .dll files of folder $1 into $2, unless they are already there.
