@@ -1208,6 +1208,7 @@ impl HostPipeline {
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
             let made = super::blobs::pipeline(
+                device,
                 &name,
                 "compute",
                 // SAFETY: the description points at live data; the cached
@@ -1248,7 +1249,7 @@ impl HostPipeline {
                 };
                 let name = super::blobs::name("compute", &root_blob, &[&code_bytes(&cs)], "");
                 // SAFETY: the description points at live data; the cached blob outlives the call.
-                super::blobs::pipeline(&name, "compute", |cached| unsafe {
+                super::blobs::pipeline(device, &name, "compute", |cached| unsafe {
                     device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
                 })
                 .inspect_err(|e| tracing::warn!(error = %e, ?shaders, "second shader version: host pipeline refused"))
@@ -1287,7 +1288,7 @@ impl HostPipeline {
                     };
                     let name = super::blobs::name("compute", &root_blob, &[&code_bytes(&cs)], "");
                     // SAFETY: the description points at live data; the cached blob outlives the call.
-                    super::blobs::pipeline(&name, "compute", |cached| unsafe {
+                    super::blobs::pipeline(device, &name, "compute", |cached| unsafe {
                         device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
                     })
                     .inspect(|_| {
@@ -1462,6 +1463,7 @@ impl HostPipeline {
                 return graphics_depth_bounds_pipeline(device, &root, desc, g.depth1(), name);
             }
             super::blobs::pipeline(
+                device,
                 name,
                 "graphics",
                 // SAFETY: the description points at live data; the cached
@@ -1480,7 +1482,11 @@ impl HostPipeline {
             return Err(BuildOutcome::PassedOver);
         }
         // SAFETY: query only. A removed device cannot retry without the GS.
-        if made.is_err() && rect_gs.is_some() && unsafe { device.GetDeviceRemovedReason() }.is_ok() {
+        if let Err(ref e) = made
+            && rect_gs.is_some()
+            && !super::blobs::device_lost(e.code())
+            && unsafe { device.GetDeviceRemovedReason() }.is_ok()
+        {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline: refused with the rectangle geometry stage, made again without it");
             log_messages();
@@ -1607,13 +1613,14 @@ fn stream_pipeline<S>(
         SizeInBytes: size_of::<S>(),
         pPipelineStateSubobjectStream: std::ptr::from_mut(stream).cast(),
     };
-    let device = device.cast::<ID3D12Device2>()?;
+    let device2 = device.cast::<ID3D12Device2>()?;
     super::blobs::pipeline(
+        device,
         name,
         kind,
         |cached| match cached {
             // SAFETY: the stream holds whole subobjects pointing at live data.
-            None => unsafe { device.CreatePipelineState(&desc) },
+            None => unsafe { device2.CreatePipelineState(&desc) },
             Some(_) => {
                 let mut with = Cached {
                     // SAFETY: subobjects of plain data and borrowed
@@ -1626,7 +1633,7 @@ fn stream_pipeline<S>(
                     pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with).cast(),
                 };
                 // SAFETY: as above; the cached blob outlives the call.
-                unsafe { device.CreatePipelineState(&desc) }
+                unsafe { device2.CreatePipelineState(&desc) }
             }
         },
     )

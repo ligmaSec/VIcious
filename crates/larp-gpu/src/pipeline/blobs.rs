@@ -46,6 +46,11 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+    DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+};
+use windows::core::{Error, HRESULT};
 
 /// The cache's folder for pipelines: the entries in `blobs/` under it, the
 /// lists of the title's creations (`super::created`) beside them.
@@ -542,10 +547,63 @@ pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 /// pipeline of the same name meanwhile is given this one.
 static QUEUED: Mutex<Option<HashMap<String, Arc<[u8]>>>> = Mutex::new(None);
 
+/// Errors that make further pipeline creation attempts on the same device futile.
+pub(super) fn device_lost(code: HRESULT) -> bool {
+    matches!(
+        code,
+        DXGI_ERROR_DEVICE_HUNG
+            | DXGI_ERROR_DEVICE_REMOVED
+            | DXGI_ERROR_DEVICE_RESET
+            | DXGI_ERROR_DRIVER_INTERNAL_ERROR
+    )
+}
+
+/// Result of classifying a pipeline creation error against device removal state.
+#[derive(Debug)]
+struct CreationError {
+    error: Error,
+    device_removed: bool,
+}
+
+/// D3D12 can return a generic error from creation after removing its device.
+/// A healthy device returns `S_OK` from `GetDeviceRemovedReason`; any failed
+/// removal query (including `DXGI_ERROR_INVALID_CALL` under vkd3d-proton)
+/// confirms device removal so retries stop.
+fn creation_failure(
+    error: Error,
+    removed_reason: impl FnOnce() -> windows::core::Result<()>,
+) -> CreationError {
+    if device_lost(error.code()) {
+        return CreationError { error, device_removed: true };
+    }
+    match removed_reason() {
+        Ok(()) => CreationError { error, device_removed: false },
+        Err(reason) => CreationError { error: reason, device_removed: true },
+    }
+}
+
+/// Attempts cached pipeline creation first; refuses to retry when the device is lost.
+fn run_cached_or_fresh<T>(
+    cached: Option<&[u8]>,
+    mut try_cached: impl FnMut(&[u8]) -> Result<T, CreationError>,
+    mut on_refused: impl FnMut(&Error),
+    mut try_fresh: impl FnMut() -> Result<T, CreationError>,
+) -> windows::core::Result<(T, bool)> {
+    if let Some(blob) = cached {
+        match try_cached(blob) {
+            Ok(pso) => return Ok((pso, true)),
+            Err(failure) if failure.device_removed => return Err(failure.error),
+            Err(failure) => on_refused(&failure.error),
+        }
+    }
+    try_fresh().map(|pso| (pso, false)).map_err(|failure| failure.error)
+}
+
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
-/// if there is one, else (or if the host refuses it) by `create(None)`,
+/// if there is one, else (or if the host refuses the blob) by `create(None)`,
 /// its blob then queued for the writer. Returned at once in every case.
 pub(crate) fn pipeline(
+    device: &ID3D12Device,
     name: &str,
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
@@ -559,62 +617,73 @@ pub(crate) fn pipeline(
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
-    let (found, replace) = match read(name) {
-        Found::Blob(blob) => {
-            let created = Instant::now();
-            let made = {
-                let _call = call("load", name);
-                create(Some(&blob))
-            };
-            match made {
-                Ok(pso) => {
-                    COUNTS.with_blob[kind].add(created.elapsed());
-                    COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
-                    LOADED.fetch_add(1, Relaxed);
-                    crate::host::trail(|| {
-                        format!(
-                            "pipeline blobs: created {} from its blob in {:.1} ms",
-                            label_now(),
-                            began.elapsed().as_secs_f64() * 1e3
-                        )
-                    });
-                    return Ok(pso);
-                }
-                Err(e) => {
-                    let first = {
-                        let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
-                        let first = refused.is_empty();
-                        *refused.entry(e.code().0).or_default() += 1;
-                        first
-                    };
-                    if first {
-                        tracing::debug!(
-                            error = %e,
-                            "pipeline blobs: the host refused a cached blob (another driver, adapter or vkd3d-proton \
-                             build, or a damaged blob), the pipeline is made without it and its entry replaced; the \
-                             counts line has them by code"
-                        );
-                    }
-                    (format!("its blob refused: {e}"), true)
-                }
-            }
-        }
+    let create = |blob: Option<&[u8]>| {
+        // SAFETY: reads the status of the device that just rejected creation.
+        create(blob).map_err(|error| creation_failure(error, || unsafe { device.GetDeviceRemovedReason() }))
+    };
+    let (blob, mut found, mut replace) = match read(name) {
+        Found::Blob(blob) => (Some(blob), String::new(), false),
         Found::Absent => {
             COUNTS.absent.fetch_add(1, Relaxed);
-            ("no blob".to_owned(), false)
+            (None, "no blob".to_owned(), false)
         }
         Found::Damaged => {
             COUNTS.damaged.fetch_add(1, Relaxed);
-            ("its blob damaged".to_owned(), true)
+            (None, "its blob damaged".to_owned(), true)
         }
     };
-    let created = Instant::now();
-    let pso = {
-        let _call = call("make", name);
-        create(None)?
-    };
-    COUNTS.without[kind].add(created.elapsed());
-    MADE.fetch_add(1, Relaxed);
+    let (pso, loaded_from_blob) = run_cached_or_fresh(
+        blob.as_deref(),
+        |bytes| {
+            let created = Instant::now();
+            let pso = {
+                let _call = call("load", name);
+                create(Some(bytes))?
+            };
+            COUNTS.with_blob[kind].add(created.elapsed());
+            COUNTS.blob_bytes[kind].fetch_add(bytes.len() as u64, Relaxed);
+            LOADED.fetch_add(1, Relaxed);
+            crate::host::trail(|| {
+                format!(
+                    "pipeline blobs: created {} from its blob in {:.1} ms",
+                    label_now(),
+                    began.elapsed().as_secs_f64() * 1e3
+                )
+            });
+            Ok(pso)
+        },
+        |e| {
+            let first = {
+                let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+                let first = refused.is_empty();
+                *refused.entry(e.code().0).or_default() += 1;
+                first
+            };
+            if first {
+                tracing::debug!(
+                    error = %e,
+                    "pipeline blobs: the host refused a cached blob (another driver, adapter or vkd3d-proton \
+                     build, or a damaged blob), the pipeline is made without it and its entry replaced; the \
+                     counts line has them by code"
+                );
+            }
+            found = format!("its blob refused: {e}");
+            replace = true;
+        },
+        || {
+            let created = Instant::now();
+            let pso = {
+                let _call = call("make", name);
+                create(None)?
+            };
+            COUNTS.without[kind].add(created.elapsed());
+            MADE.fetch_add(1, Relaxed);
+            Ok(pso)
+        },
+    )?;
+    if loaded_from_blob {
+        return Ok(pso);
+    }
     crate::host::trail(|| {
         format!(
             "pipeline blobs: made {} in {:.1} ms ({found})",
@@ -1133,5 +1202,117 @@ mod budget_tests {
         assert!(!admitted);
         assert!(waited);
         assert!(!budget.acquire(1, headroom).0);
+    }
+
+    #[test]
+    fn creation_failure_preserves_healthy_errors_and_recognizes_confirmed_removal() {
+        use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG};
+        use windows::Win32::Graphics::Dxgi::DXGI_ERROR_INVALID_CALL;
+
+        let healthy = creation_failure(E_INVALIDARG.into(), || Ok(()));
+        assert_eq!(healthy.error.code(), E_INVALIDARG);
+        assert!(!healthy.device_removed);
+
+        let hung = creation_failure(E_FAIL.into(), || Err(DXGI_ERROR_DEVICE_HUNG.into()));
+        assert_eq!(hung.error.code(), DXGI_ERROR_DEVICE_HUNG);
+        assert!(hung.device_removed);
+
+        let invalid_call = creation_failure(E_INVALIDARG.into(), || Err(DXGI_ERROR_INVALID_CALL.into()));
+        assert_eq!(invalid_call.error.code(), DXGI_ERROR_INVALID_CALL);
+        assert!(invalid_call.device_removed);
+
+        let generic = creation_failure(E_INVALIDARG.into(), || Err(E_FAIL.into()));
+        assert_eq!(generic.error.code(), E_FAIL);
+        assert!(generic.device_removed);
+
+        let removed = creation_failure(DXGI_ERROR_DEVICE_REMOVED.into(), || {
+            panic!("explicit device removal needs no follow-up query")
+        });
+        assert_eq!(removed.error.code(), DXGI_ERROR_DEVICE_REMOVED);
+        assert!(removed.device_removed);
+    }
+
+    #[test]
+    fn device_loss_does_not_retry_a_cached_pso() {
+        use windows::Win32::Foundation::E_INVALIDARG;
+        use windows::Win32::Graphics::Dxgi::DXGI_ERROR_INVALID_CALL;
+
+        for code in [
+            DXGI_ERROR_DEVICE_REMOVED,
+            DXGI_ERROR_DEVICE_RESET,
+            DXGI_ERROR_DEVICE_HUNG,
+            DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+        ] {
+            let mut cached_calls = 0usize;
+            let mut refused_calls = 0usize;
+            let mut fresh_calls = 0usize;
+            let result = run_cached_or_fresh(
+                Some(b"blob"),
+                |_| -> Result<u32, CreationError> {
+                    cached_calls += 1;
+                    Err(creation_failure(code.into(), || {
+                        panic!("explicit device removal needs no follow-up query")
+                    }))
+                },
+                |_| refused_calls += 1,
+                || {
+                    fresh_calls += 1;
+                    Ok(1)
+                },
+            );
+            assert_eq!(result.unwrap_err().code(), code);
+            assert_eq!(cached_calls, 1);
+            assert_eq!(refused_calls, 0);
+            assert_eq!(fresh_calls, 0);
+        }
+
+        // Confirmed removal via `DXGI_ERROR_INVALID_CALL` (vkd3d-proton) must also stop retries.
+        let mut cached_calls = 0usize;
+        let mut refused_calls = 0usize;
+        let mut fresh_calls = 0usize;
+        let result = run_cached_or_fresh(
+            Some(b"blob"),
+            |_| -> Result<u32, CreationError> {
+                cached_calls += 1;
+                Err(creation_failure(E_INVALIDARG.into(), || Err(DXGI_ERROR_INVALID_CALL.into())))
+            },
+            |_| refused_calls += 1,
+            || {
+                fresh_calls += 1;
+                Ok(1)
+            },
+        );
+        assert_eq!(result.unwrap_err().code(), DXGI_ERROR_INVALID_CALL);
+        assert_eq!(cached_calls, 1);
+        assert_eq!(refused_calls, 0);
+        assert_eq!(fresh_calls, 0);
+    }
+
+    #[test]
+    fn cached_oom_on_a_healthy_device_retries_without_the_blob() {
+        use windows::Win32::Foundation::E_OUTOFMEMORY;
+
+        let mut cached_calls = 0usize;
+        let mut refused_calls = 0usize;
+        let mut fresh_calls = 0usize;
+        let result = run_cached_or_fresh(
+            Some(b"blob"),
+            |_| -> Result<u32, CreationError> {
+                cached_calls += 1;
+                Err(creation_failure(E_OUTOFMEMORY.into(), || Ok(())))
+            },
+            |e| {
+                assert_eq!(e.code(), E_OUTOFMEMORY);
+                refused_calls += 1;
+            },
+            || {
+                fresh_calls += 1;
+                Ok(7)
+            },
+        );
+        assert_eq!(result.unwrap(), (7, false));
+        assert_eq!(cached_calls, 1);
+        assert_eq!(refused_calls, 1);
+        assert_eq!(fresh_calls, 1);
     }
 }
