@@ -294,6 +294,21 @@ impl Host {
         }
     }
 
+    /// Non-blocking snapshot of the async heap upload queue's fence progress
+    /// for 10 s card-wait stall diagnostics (`try_lock` so it cannot deadlock).
+    #[cfg(not(feature = "diagnostics"))]
+    pub(super) fn heap_upload_wait_snapshot(&self) -> Option<(u64, Option<(u64, [u64; 2], [u64; 2], usize)>)> {
+        let upload = self.heap_queue()?;
+        // SAFETY: plain fence completion query; never panics on device removal.
+        let done = unsafe { upload.fence.GetCompletedValue() };
+        let state = upload
+            .state
+            .try_lock()
+            .ok()
+            .map(|s| (s.sent, s.readers, s.waited, s.in_flight.len()));
+        Some((done, state))
+    }
+
     pub(crate) fn heap_upload_mode(&self) -> &'static str {
         match mode().active(self.heap_scatter.is_some()) {
             ScatterMode::Off => "copy queue",

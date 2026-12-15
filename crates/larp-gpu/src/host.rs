@@ -14482,15 +14482,39 @@ fn wait_card_bounded(
 #[cfg(not(feature = "diagnostics"))]
 fn log_release_wait_fences(what: &str, msg: &str) {
     if let Some(host) = host_if_initialized() {
-        // SAFETY: plain queries.
+        // SAFETY: plain fence queries on live host fences.
         let done = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
         let sent = host.signalled.each_ref().map(|v| v.load(Ordering::Acquire));
+        let copy_done = unsafe { host.copy_fence.GetCompletedValue() };
+        let copy_sent = host.copy_sent.load(Ordering::Acquire);
+        let tiles_done = unsafe { host.tiles_fence.GetCompletedValue() };
+        let tiles_sent = host.tiles_sent.load(Ordering::Acquire);
+        let tiles_waited = host.tiles_waited.load(Ordering::Acquire);
+        let waited = host.waited.try_lock().ok().map(|w| *w);
+        let copy_waited = host.copy_waited.try_lock().ok().map(|w| *w);
+        let relay_fetch = RELAY_FETCH.try_lock().ok().and_then(|m| {
+            m.as_ref().map(|f| {
+                // SAFETY: plain fence query while the FetchMark holds its fence alive.
+                let fetch_done = unsafe { f.fence.GetCompletedValue() };
+                (fetch_done, f.value, f.told)
+            })
+        });
+        let heap_upload = host.heap_upload_wait_snapshot();
         tracing::warn!(
             what,
             graphics_done = done[0],
             compute_done = done[1],
             graphics_signalled = sent[0],
             compute_signalled = sent[1],
+            copy_done,
+            copy_sent,
+            tiles_done,
+            tiles_sent,
+            tiles_waited,
+            ?waited,
+            ?copy_waited,
+            ?relay_fetch,
+            ?heap_upload,
             "{msg}"
         );
     }
@@ -14536,6 +14560,8 @@ fn wait_long(event: HANDLE, what: &str, runs: &[&HostList]) {
             CardWaitOutcome::LongWait => {
                 #[cfg(feature = "diagnostics")]
                 unfinished_flights();
+                #[cfg(not(feature = "diagnostics"))]
+                log_release_wait_fences(what, "card wait: still not ended; fence snapshot");
                 tracing::warn!(
                     what,
                     secs = started.elapsed().as_secs(),
@@ -14597,6 +14623,8 @@ fn wait_card(event: HANDLE, what: &'static str) {
             CardWaitOutcome::LongWait => {
                 #[cfg(feature = "diagnostics")]
                 unfinished_flights();
+                #[cfg(not(feature = "diagnostics"))]
+                log_release_wait_fences(what, "card wait: still not ended; fence snapshot");
                 tracing::warn!(
                     what,
                     secs = started.elapsed().as_secs(),
