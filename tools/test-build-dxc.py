@@ -448,6 +448,63 @@ command() {
             self.assertIn('CAN_CERTIFY=1', res_unchanged.stdout)
             self.assertEqual(int((out / '.sources.sha256').stat().st_mtime), 12345)
 
+            # Direct check of write_shader_manifest (post-Cargo path): idempotent on unchanged dir,
+            # hashes symlinked outputs & symlinked rr_bypass dirs, and propagates sha256sum failures.
+            manifest_funcs = '\n'.join(
+                re.search(rf'(?ms)^{fn}\(\) \{{.*?^\}}', script).group(0)
+                for fn in ('shader_sources_hash', 'shader_outputs_hash', 'shader_manifest_valid', 'write_shader_manifest')
+            )
+            res_post_cargo = subprocess.run(
+                ['bash', '-euo', 'pipefail', '-c', manifest_funcs + '\nwrite_shader_manifest "$SHADER_OUT" "$(shader_sources_hash)"\n'],
+                env={'HERE': folder, 'SHADER_OUT': str(out), 'PATH': os.environ['PATH']},
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res_post_cargo.returncode, 0, res_post_cargo.stderr)
+            self.assertEqual(res_post_cargo.stderr, '')
+            self.assertEqual(int((out / '.sources.sha256').stat().st_mtime), 12345)
+
+            # Symlinked outputs and symlinked rr_bypass directories must be hashed; changing the target invalidates.
+            sym_dir = root / 'sym-out'
+            sym_dir.mkdir()
+            sym_target_dir = root / 'sym-rr-target'
+            sym_target_dir.mkdir()
+            sym_dxil_target = root / 'sym-dxil-target.dxil'
+            sym_dxil_target.write_bytes(b'sym-v1')
+            (sym_target_dir / '04e36794ef6fdf63.compute.dxil').write_bytes(b'sym-rr-v1')
+            (sym_dir / '1234567890abcdef.compute.dxil').symlink_to(sym_dxil_target)
+            (sym_dir / 'rr_bypass').symlink_to(sym_target_dir)
+            res_sym = subprocess.run(
+                ['bash', '-euo', 'pipefail', '-c', manifest_funcs + '\nwrite_shader_manifest "$SYM_DIR" "src-hash"\nshader_manifest_valid "$SYM_DIR" "src-hash"\n'],
+                env={'HERE': folder, 'SYM_DIR': str(sym_dir), 'PATH': os.environ['PATH']},
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res_sym.returncode, 0, res_sym.stderr)
+            (sym_target_dir / '04e36794ef6fdf63.compute.dxil').write_bytes(b'sym-rr-v2')
+            res_sym_tamper = subprocess.run(
+                ['bash', '-euo', 'pipefail', '-c', manifest_funcs + '\nshader_manifest_valid "$SYM_DIR" "src-hash"\n'],
+                env={'HERE': folder, 'SYM_DIR': str(sym_dir), 'PATH': os.environ['PATH']},
+                text=True,
+                capture_output=True,
+            )
+            self.assertNotEqual(res_sym_tamper.returncode, 0)
+
+            # An intermediate sha256sum failure must NOT be masked by later files.
+            unreadable = sym_dir / 'aaaaaaaaaaaaaaa0.compute.dxil'
+            unreadable.write_bytes(b'locked')
+            unreadable.chmod(0o000)
+            try:
+                res_err = subprocess.run(
+                    ['bash', '-euo', 'pipefail', '-c', manifest_funcs + '\nshader_outputs_hash "$SYM_DIR"\n'],
+                    env={'HERE': folder, 'SYM_DIR': str(sym_dir), 'PATH': os.environ['PATH']},
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertNotEqual(res_err.returncode, 0, 'unreadable file must fail shader_outputs_hash')
+            finally:
+                unreadable.chmod(0o644)
+
             code_fresh = """
 dxc_usable() { return 0; }
 fetch_dxc() { return 1; }

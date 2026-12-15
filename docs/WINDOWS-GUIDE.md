@@ -126,12 +126,12 @@ $env:LARP_LOG = "info"          # diagnostic logging level
 | Key | Action |
 |---|---|
 | **`F9`** | Toggle performance overlay (FPS, frame time, VRAM) |
-| **`F10`** | Toggle in-game settings menu (**Picture**, **Controls**, **Bindings**, **DLC**, **Untested**) |
+| **`F10`** | Toggle in-game settings menu (**Picture**, **Controls**, **Keys**, **DLC**, **Untested**, **HUD**, **Restart/Quit**) |
 | **`Alt+Enter`** | Toggle borderless / fullscreen |
 
 - **Settings:** `%LOCALAPPDATA%\larp\data\<title-id>\settings.ini` (edited live through `F10`).
 - **Persistent saves:** `%LOCALAPPDATA%\larp\data\<title-id>\` (override the data root with `LARP_DATA_DIR`).
-- **Keyboard/mouse bindings:** Default KBM bindings are embedded in `larp.exe`. Lookup order is `LARP_BINDINGS` (or legacy `DARNER_MNK_BINDINGS`), then `bindings.ini` beside `larp.exe`, then `<LARP_DATA_DIR>\bindings.ini` (when `LARP_DATA_DIR` is set), else `bindings.ini` in the working directory (auto-written with built-in defaults if missing and editable live from the `F10` **Bindings** page).
+- **Keyboard/mouse bindings:** Default KBM bindings are embedded in `larp.exe`. Lookup order is `LARP_BINDINGS` (or legacy `DARNER_MNK_BINDINGS`), then `bindings.ini` beside `larp.exe`, then `<LARP_DATA_DIR>\bindings.ini` (when `LARP_DATA_DIR` is set), else `bindings.ini` in the working directory (auto-written with built-in defaults if missing and editable live from the `F10` **Keys** page).
 - **Shader & pipeline caches:** `%LOCALAPPDATA%\larp\cache\` (the first launch translates shaders and warms caches, so initial loading takes longer than subsequent launches).
 - **HDR10:** Enable Windows HDR in **Settings → System → Display → Use HDR**, then configure HDR brightness / RenoDX PsychoV in the `F10` **Picture** menu.
 

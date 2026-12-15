@@ -882,19 +882,30 @@ fi
 shader_sources_hash() {
   (
     cd "$HERE" || exit 1
-    {
-      if [ -d shaders ]; then
-        find shaders -type f \( -name '*.hlsl' -o -name '*.hlsli' -o -name '*.h' -o -name '*.views' -o -name '*.interface' \)
-      fi
-      if [ -d crates/larp-gpu/src/hdr/renodx ]; then
-        find crates/larp-gpu/src/hdr/renodx -type f \( -name '*.hlsl' -o -name '*.hlsli' -o -name '*.h' \)
-      fi
-      if [ -f apps/larp/build.rs ]; then
-        printf 'apps/larp/build.rs\n'
-      fi
-    } | LC_ALL=C sort | while IFS= read -r rel; do
-      sha256sum "$rel"
-    done | sha256sum | awk '{print $1}'
+    local list="" line=""
+    if [ -e shaders ]; then
+      [ -d shaders ] || exit 1
+      line="$(find -L shaders -type f \( -name '*.hlsl' -o -name '*.hlsli' -o -name '*.h' -o -name '*.views' -o -name '*.interface' \))" || exit 1
+      [ -z "$line" ] || list+="$line"$'\n'
+    fi
+    if [ -e crates/larp-gpu/src/hdr/renodx ]; then
+      [ -d crates/larp-gpu/src/hdr/renodx ] || exit 1
+      line="$(find -L crates/larp-gpu/src/hdr/renodx -type f \( -name '*.hlsl' -o -name '*.hlsli' -o -name '*.h' \))" || exit 1
+      [ -z "$line" ] || list+="$line"$'\n'
+    fi
+    if [ -e apps/larp/build.rs ]; then
+      [ -f apps/larp/build.rs ] || exit 1
+      list+=$'apps/larp/build.rs\n'
+    fi
+    list="$(printf '%s' "$list" | LC_ALL=C sort)" || exit 1
+    local hashes="" rel h
+    while IFS= read -r rel; do
+      [ -n "$rel" ] || continue
+      h="$(sha256sum -- "$rel")" || exit 1
+      hashes+="$h"$'\n'
+    done <<< "$list"
+    h="$(printf '%s' "$hashes" | sha256sum)" || exit 1
+    printf '%s\n' "${h%% *}"
   )
 }
 
@@ -954,14 +965,24 @@ shader_outputs_hash() {
   [ -d "$dir" ] || return 1
   (
     cd "$dir" || exit 1
-    {
-      find . -maxdepth 1 -type f \( -name '*.dxil' -o -name '*.views' -o -name '*.interface' \) -printf '%P\n'
-      if [ -d rr_bypass ]; then
-        find rr_bypass -maxdepth 1 -type f \( -name '*.dxil' -o -name '*.primary.sha256' \) -printf 'rr_bypass/%P\n'
-      fi
-    } | LC_ALL=C sort | while IFS= read -r rel; do
-      sha256sum "$rel"
-    done | sha256sum | awk '{print $1}'
+    local list="" line=""
+    line="$(find -L . -maxdepth 1 -type f \( -name '*.dxil' -o -name '*.views' -o -name '*.interface' \) -printf '%P\n')" || exit 1
+    [ -z "$line" ] || list+="$line"$'\n'
+    if [ -e rr_bypass ]; then
+      [ -d rr_bypass ] || exit 1
+      line="$(find -L rr_bypass -maxdepth 1 -type f \( -name '*.dxil' -o -name '*.primary.sha256' \) -printf 'rr_bypass/%P\n')" || exit 1
+      [ -z "$line" ] || list+="$line"$'\n'
+    fi
+    [ -n "$list" ] || exit 1
+    list="$(printf '%s' "$list" | LC_ALL=C sort)" || exit 1
+    local hashes="" rel h
+    while IFS= read -r rel; do
+      [ -n "$rel" ] || continue
+      h="$(sha256sum -- "$rel")" || exit 1
+      hashes+="$h"$'\n'
+    done <<< "$list"
+    h="$(printf '%s' "$hashes" | sha256sum)" || exit 1
+    printf '%s\n' "${h%% *}"
   )
 }
 
