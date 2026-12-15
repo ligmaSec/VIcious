@@ -862,12 +862,7 @@ pub(crate) fn views_mapped(at: usize, len: usize) {
         return;
     }
     let mut others = Vec::new();
-    for block in at / BLOCK..at.saturating_add(len).div_ceil(BLOCK) {
-        let aliases = crate::titleviews::aliases_of_block(block * BLOCK);
-        if aliases.len() < MANY_VIEWS {
-            others.extend(aliases.into_iter().map(|a| a / BLOCK));
-        }
-    }
+    crate::titleviews::aliases_of_range(at, len, MANY_VIEWS, |a| others.push(a / BLOCK));
     if others.is_empty() {
         return;
     }
