@@ -169,8 +169,8 @@ pub fn run(
     crate::hooks::settings(&hash, image.base());
     crate::hooks::heat_haze(&hash, image.base());
     crate::hooks::first_person::install(&hash, image.base());
-    crate::hooks::map_min_zoom(&hash, image.base());
     crate::mousehook::install(&hash, image.base());
+    crate::hooks::map_min_zoom(&hash, image.base());
     crate::prompthook::install(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::rain_height_range(&hash, image.base());
     crate::weather::install(&hash, image.base());

@@ -124,10 +124,39 @@ static MAP_CAM_AFTER: AtomicUsize = AtomicUsize::new(0);
 static LIVE_MAP_HANDLER: AtomicUsize = AtomicUsize::new(0);
 static LIVE_MAP_CAM: AtomicUsize = AtomicUsize::new(0);
 static MAP_UNZOOM: AtomicU32 = AtomicU32::new(DEFAULT_MAP_UNZOOM.to_bits());
-// Coherent `(camera_addr, stock_floor)` snapshot recorded when the title computes
+const MAP_STATE_OFFSET: u64 = 0x10;
+const MAP_DRAW_RENDERER_OFFSET: u64 = 0x19bd0;
+const MAP_UPDATE_RENDERER_OFFSET: u64 = 0x1a4e0;
+const MAP_EXTENT_CAP_STOCK: f32 = 8192.0;
+
+#[derive(Clone, Copy)]
+struct FloorSnapshot {
+    cam: u64,
+    map: u64,
+    stock_floor: f32,
+    interior: bool,
+    applied_unzoom: f32,
+}
+
+impl FloorSnapshot {
+    fn state_addr(self) -> u64 {
+        self.map.wrapping_add(MAP_STATE_OFFSET)
+    }
+
+    fn draw_addr(self) -> u64 {
+        self.map.wrapping_add(MAP_DRAW_RENDERER_OFFSET)
+    }
+
+    fn update_addr(self) -> u64 {
+        self.map.wrapping_add(MAP_UPDATE_RENDERER_OFFSET)
+    }
+}
+
+// Coherent active exterior pause-map snapshot recorded when the title computes
 // the floor and cleared whenever the map closes or unbinds. F10 changes only
-// `MAP_UNZOOM` and never dereferences a saved camera address.
-static FLOOR_SNAPSHOT: Mutex<Option<(u64, f32)>> = Mutex::new(None);
+// `MAP_UNZOOM`; render-thread hooks compare pointer identities against this
+// snapshot without dereferencing title memory.
+static FLOOR_SNAPSHOT: Mutex<Option<FloorSnapshot>> = Mutex::new(None);
 static LAST_MAP_UPDATE_US: AtomicU64 = AtomicU64::new(0);
 static MAP_HOOKED: AtomicBool = AtomicBool::new(false);
 static MAP_LIFECYCLE_HOOKED: AtomicBool = AtomicBool::new(false);
@@ -197,7 +226,7 @@ pub(crate) fn map_min_zoom_hooked() -> bool {
     MAP_MIN_ZOOM_HOOKED.load(Ordering::Acquire)
 }
 
-pub(crate) fn map_lifecycle_hooked() -> bool {
+pub fn map_lifecycle_hooked() -> bool {
     MAP_LIFECYCLE_HOOKED.load(Ordering::Acquire)
 }
 
@@ -224,41 +253,206 @@ fn clear_floor_snapshot() {
     *FLOOR_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
+fn selection_zoom(raw: f32, stock_floor: f32, unzoom: f32, interior: bool) -> f32 {
+    if interior
+        || !raw.is_finite()
+        || raw <= 0.0
+        || !stock_floor.is_finite()
+        || stock_floor <= 0.0
+        || !unzoom.is_finite()
+        || unzoom <= 1.0
+    {
+        return raw;
+    }
+    raw.max(stock_floor)
+}
+
+fn active_exterior_snapshot() -> Option<(FloorSnapshot, f32)> {
+    let snap = (*FLOOR_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()))?;
+    let unzoom = snap.applied_unzoom;
+    if snap.interior
+        || !snap.stock_floor.is_finite()
+        || snap.stock_floor <= 0.0
+        || !unzoom.is_finite()
+        || unzoom <= 1.0
+    {
+        return None;
+    }
+    Some((snap, unzoom.clamp(1.0, 6.0)))
+}
+
+/// Clamps draw-time layer opacity zoom to the stock floor for the active
+/// exterior pause-map shared state `S = M + 0x10`.
+pub fn map_selection_zoom_for_state(state: u64, raw: f32) -> f32 {
+    let Some((snap, unzoom)) = active_exterior_snapshot() else {
+        return raw;
+    };
+    if state != snap.state_addr() {
+        return raw;
+    }
+    selection_zoom(raw, snap.stock_floor, unzoom, snap.interior)
+}
+
+/// Clamps layer residency, sublayer visibility, and label zoom to the stock
+/// floor for the active exterior pause-map update renderer `R = M + 0x1A4E0`.
+pub fn map_selection_zoom_for_update(renderer: u64, raw: f32) -> f32 {
+    let Some((snap, unzoom)) = active_exterior_snapshot() else {
+        return raw;
+    };
+    if renderer != snap.update_addr() {
+        return raw;
+    }
+    selection_zoom(raw, snap.stock_floor, unzoom, snap.interior)
+}
+
+/// Clamps geometry-record selection zoom to the stock floor for the active
+/// exterior pause-map draw renderer `D = M + 0x19BD0`.
+pub fn map_selection_zoom_for_draw(renderer: u64, raw: f32) -> f32 {
+    let Some((snap, unzoom)) = active_exterior_snapshot() else {
+        return raw;
+    };
+    if renderer != snap.draw_addr() {
+        return raw;
+    }
+    selection_zoom(raw, snap.stock_floor, unzoom, snap.interior)
+}
+
+/// Clamps reciprocal zoom (`1 / zoom`) passed to draw-side region lookup for
+/// the active exterior pause-map draw renderer `D = M + 0x19BD0`.
+pub fn map_inv_selection_zoom_for_draw(renderer: u64, inv_raw: f32) -> f32 {
+    if !inv_raw.is_finite() || inv_raw <= 0.0 {
+        return inv_raw;
+    }
+    let raw = 1.0 / inv_raw;
+    let sel = map_selection_zoom_for_draw(renderer, raw);
+    if sel != raw && sel.is_finite() && sel > 0.0 {
+        1.0 / sel
+    } else {
+        inv_raw
+    }
+}
+
+/// Returns the region-mask half-height cap (`8192.0` stock, scaled by `unzoom`
+/// for the active exterior pause-map draw renderer `D = M + 0x19BD0`).
+pub fn map_extent_cap_for_draw(renderer: u64) -> f32 {
+    let Some((snap, unzoom)) = active_exterior_snapshot() else {
+        return MAP_EXTENT_CAP_STOCK;
+    };
+    if renderer != snap.draw_addr() {
+        return MAP_EXTENT_CAP_STOCK;
+    }
+    MAP_EXTENT_CAP_STOCK * unzoom
+}
+
+/// Scales the perspective far plane (`30000.0` stock) for the active exterior
+/// pause-map update or draw renderer so wide zoom distances are never clipped.
+pub fn map_far_plane_for_renderer(renderer: u64, far: f32) -> f32 {
+    if !far.is_finite() || far <= 0.0 {
+        return far;
+    }
+    let Some((snap, unzoom)) = active_exterior_snapshot() else {
+        return far;
+    };
+    if renderer != snap.update_addr() && renderer != snap.draw_addr() {
+        return far;
+    }
+    let scaled = far * unzoom;
+    if scaled.is_finite() { scaled } else { far }
+}
+
 /// # Safety
 /// Called on the map thread with the live camera's map field at +0x1c0
 /// and the unmodified result of the checked minimum-zoom call.
 pub unsafe fn map_min_zoom(map_field: *const u8, stock: f32) -> f32 {
-    let cam = (map_field as u64).wrapping_sub(0x1c0);
-    // SAFETY: the title checked this field before calling. A null or
-    // underflowing field address also fails the camera address check.
-    if !ptr_ok(cam) || cam & 0xf != 0 || unsafe { map_field.cast::<usize>().read() } == 0 {
+    if !MAP_LIFECYCLE_HOOKED.load(Ordering::Acquire) {
         clear_floor_snapshot();
         return stock;
     }
-    *FLOOR_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = Some((cam, stock));
+    let cam = (map_field as u64).wrapping_sub(0x1c0);
+    // SAFETY: the title checked this field before calling. A null or
+    // underflowing field address also fails the camera address check.
+    if !ptr_ok(cam) || cam & 0xf != 0 {
+        clear_floor_snapshot();
+        return stock;
+    }
+    let map = unsafe { map_field.cast::<u64>().read() };
+    if !ptr_ok(map) {
+        clear_floor_snapshot();
+        return stock;
+    }
     // SAFETY: the caller holds this camera through the subsequent floor store.
     let interior = unsafe { ((cam + 0x3cc) as *const u8).read() != 0 };
-    effective_min_zoom(stock, current_unzoom(), interior)
+    let unzoom = current_unzoom();
+    let next = FloorSnapshot {
+        cam,
+        map,
+        stock_floor: stock,
+        interior,
+        applied_unzoom: unzoom,
+    };
+    let mut guard = FLOOR_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
+    let changed = guard.is_none_or(|prev| {
+        prev.cam != next.cam
+            || prev.map != next.map
+            || prev.stock_floor.to_bits() != next.stock_floor.to_bits()
+            || prev.interior != next.interior
+            || prev.applied_unzoom.to_bits() != next.applied_unzoom.to_bits()
+    });
+    *guard = Some(next);
+    drop(guard);
+    if changed {
+        tracing::debug!(
+            "map_unzoom: cam={cam:#x} map={map:#x} stock_floor={stock} interior={interior} unzoom={unzoom}x"
+        );
+    }
+    effective_min_zoom(stock, unzoom, interior)
 }
 
 unsafe fn refresh_map_zoom(cam: u64) {
-    if cam == 0 || !MAP_LIFECYCLE_HOOKED.load(Ordering::Acquire) {
+    if !MAP_LIFECYCLE_HOOKED.load(Ordering::Acquire) {
         return;
     }
-    let Some((recorded_cam, stock)) = *FLOOR_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) else {
+    if cam == 0 {
+        clear_floor_snapshot();
         return;
+    }
+    let snap = {
+        let mut guard = FLOOR_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(snap) = *guard else {
+            return;
+        };
+        if cam != snap.cam {
+            // The bound map handler now resolves a different camera; drop the
+            // previous snapshot so a reused renderer address cannot inherit it.
+            *guard = None;
+            return;
+        }
+        if !snap.stock_floor.is_finite() || snap.stock_floor <= 0.0 {
+            return;
+        }
+        snap
     };
-    if cam != recorded_cam || !stock.is_finite() || stock <= 0.0 {
-        return;
-    }
     // SAFETY: the bound handler's current camera matches the one that
     // computed the floor. Leave the actual zoom and its interpolation alone.
     unsafe {
-        if ((cam + 0x1c0) as *const usize).read() == 0 {
+        let current_map = ((cam + 0x1c0) as *const u64).read();
+        if current_map != snap.map {
+            clear_floor_snapshot();
             return;
         }
         let interior = ((cam + 0x3cc) as *const u8).read() != 0;
-        let desired = effective_min_zoom(stock, current_unzoom(), interior);
+        let unzoom = current_unzoom();
+        if interior != snap.interior || unzoom.to_bits() != snap.applied_unzoom.to_bits() {
+            let mut guard = FLOOR_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(live) = guard.as_mut()
+                && live.cam == snap.cam
+                && live.map == snap.map
+            {
+                live.interior = interior;
+                live.applied_unzoom = unzoom;
+            }
+        }
+        let desired = effective_min_zoom(snap.stock_floor, unzoom, interior);
         let floor = (cam + 0x3a4) as *mut f32;
         if floor.read() != desired {
             floor.write(desired);
@@ -388,6 +582,8 @@ unsafe extern "C" fn map_update_entered(regs: *mut Regs) {
             if let Some(cam) = widget_from_holder(((handler + 0x30) as *const u64).read_unaligned())
             {
                 refresh_map_zoom(cam);
+            } else {
+                clear_floor_snapshot();
             }
             LIVE_MAP_HANDLER.store(handler as usize, Ordering::Release);
             LAST_MAP_UPDATE_US.store(now_us().max(1), Ordering::Release);
@@ -1731,16 +1927,28 @@ mod tests {
             assert_eq!(current_unzoom(), 2.);
             assert_eq!(map_min_zoom(map.cast(), 0.1), 0.1);
             map.write(cam as usize);
+            // Without lifecycle invalidation hooks installed, map_min_zoom keeps
+            // stock floor and never publishes a stale persistent renderer snapshot.
+            floor.write(map_min_zoom(map.cast(), 0.1));
+            assert_eq!(floor.read(), 0.1);
+            ask_map_unzoom(4.);
+            refresh_map_zoom(cam);
+            assert_eq!(floor.read(), 0.1);
+            super::MAP_LIFECYCLE_HOOKED.store(true, std::sync::atomic::Ordering::Release);
+            ask_map_unzoom(2.);
             floor.write(map_min_zoom(map.cast(), 0.1));
             assert_eq!(floor.read(), 0.05);
-            // Without both lifecycle invalidation hooks installed, live refresh
-            // stays disabled so a reused camera address can never inherit a stale floor.
+            // A different camera observed by the bound handler clears the prior snapshot.
+            refresh_map_zoom(cam + 16);
+            assert_eq!(floor.read(), 0.05);
             ask_map_unzoom(4.);
             refresh_map_zoom(cam);
             assert_eq!(floor.read(), 0.05);
-            super::MAP_LIFECYCLE_HOOKED.store(true, std::sync::atomic::Ordering::Release);
-            refresh_map_zoom(cam + 16);
+            // Re-establish on `cam`, then live-refresh works cleanly.
+            ask_map_unzoom(2.);
+            floor.write(map_min_zoom(map.cast(), 0.1));
             assert_eq!(floor.read(), 0.05);
+            ask_map_unzoom(4.);
             refresh_map_zoom(cam);
             refresh_map_zoom(cam);
             assert_eq!(floor.read(), 0.025);
@@ -1768,6 +1976,122 @@ mod tests {
             refresh_map_zoom(cam);
             assert_eq!(floor.read(), 0.2);
             assert_eq!(map_min_zoom(map.cast(), 0.1), 0.1);
+            super::MAP_LIFECYCLE_HOOKED.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn map_unzoom_selection_extent_and_far_plane_scope_strictly_to_active_exterior_map() {
+        use super::{
+            MAP_DRAW_RENDERER_OFFSET, MAP_STATE_OFFSET, MAP_UPDATE_RENDERER_OFFSET, ask_map_unzoom,
+            forget_map, map_extent_cap_for_draw, map_far_plane_for_renderer,
+            map_inv_selection_zoom_for_draw, map_min_zoom, map_selection_zoom_for_draw,
+            map_selection_zoom_for_state, map_selection_zoom_for_update, refresh_map_zoom,
+        };
+        let _guard = super::MAP_ZOOM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let mut camera = [0u128; 64];
+        let cam = camera.as_mut_ptr() as u64;
+        let map_ptr_field = (cam + 0x1c0) as *mut u64;
+        let floor = (cam + 0x3a4) as *mut f32;
+        let interior = (cam + 0x3cc) as *mut u8;
+        let map_addr: u64 = 0x0000_0001_2000_0000;
+        let state = map_addr + MAP_STATE_OFFSET;
+        let draw = map_addr + MAP_DRAW_RENDERER_OFFSET;
+        let update = map_addr + MAP_UPDATE_RENDERER_OFFSET;
+        let other = map_addr + 0x50000;
+
+        // SAFETY: aligned fields inside this test's stack buffer; `map_addr` is never dereferenced.
+        unsafe {
+            super::MAP_LIFECYCLE_HOOKED.store(true, std::sync::atomic::Ordering::Release);
+            forget_map();
+            ask_map_unzoom(4.0);
+            map_ptr_field.write(map_addr);
+            interior.write(0);
+            floor.write(map_min_zoom(map_ptr_field.cast(), 0.1));
+            assert_eq!(floor.read(), 0.025);
+
+            // Active exterior pause-map pointers clamp selection zoom up to stock_floor (0.1).
+            assert_eq!(map_selection_zoom_for_state(state, 0.025), 0.1);
+            assert_eq!(map_selection_zoom_for_update(update, 0.025), 0.1);
+            assert_eq!(map_selection_zoom_for_draw(draw, 0.025), 0.1);
+            assert!((map_inv_selection_zoom_for_draw(draw, 40.0) - 10.0).abs() < 1e-5);
+            assert_eq!(map_extent_cap_for_draw(draw), 8192.0 * 4.0);
+            assert_eq!(map_far_plane_for_renderer(update, 30000.0), 120000.0);
+            assert_eq!(map_far_plane_for_renderer(draw, 30000.0), 120000.0);
+            // Overflowing far-plane multiplication preserves the original finite value.
+            assert_eq!(map_far_plane_for_renderer(draw, f32::MAX), f32::MAX);
+
+            // Requested factor changing 4x -> 1x before refresh_map_zoom runs
+            // keeps renderer clamping coherent with the camera's active 0.025 floor.
+            ask_map_unzoom(1.0);
+            assert_eq!(map_selection_zoom_for_update(update, 0.025), 0.1);
+            assert_eq!(map_extent_cap_for_draw(draw), 8192.0 * 4.0);
+            assert_eq!(map_far_plane_for_renderer(draw, 30000.0), 120000.0);
+            ask_map_unzoom(4.0);
+
+            // Zoom >= stock_floor is left unchanged.
+            assert_eq!(map_selection_zoom_for_state(state, 0.25), 0.25);
+            assert_eq!(map_selection_zoom_for_update(update, 0.25), 0.25);
+            assert_eq!(map_selection_zoom_for_draw(draw, 0.25), 0.25);
+            assert_eq!(map_inv_selection_zoom_for_draw(draw, 4.0), 4.0);
+
+            // Unrelated renderers (e.g. minimap/radar) are never touched.
+            assert_eq!(map_selection_zoom_for_state(other, 0.025), 0.025);
+            assert_eq!(map_selection_zoom_for_update(other, 0.025), 0.025);
+            assert_eq!(map_selection_zoom_for_draw(other, 0.025), 0.025);
+            assert_eq!(map_inv_selection_zoom_for_draw(other, 40.0), 40.0);
+            assert_eq!(map_extent_cap_for_draw(other), 8192.0);
+            assert_eq!(map_far_plane_for_renderer(other, 30000.0), 30000.0);
+
+            // Switching to interior disables all overrides immediately on refresh.
+            interior.write(1);
+            refresh_map_zoom(cam);
+            assert_eq!(floor.read(), 0.1);
+            assert_eq!(map_selection_zoom_for_state(state, 0.025), 0.025);
+            assert_eq!(map_selection_zoom_for_update(update, 0.025), 0.025);
+            assert_eq!(map_selection_zoom_for_draw(draw, 0.025), 0.025);
+            assert_eq!(map_extent_cap_for_draw(draw), 8192.0);
+            assert_eq!(map_far_plane_for_renderer(draw, 30000.0), 30000.0);
+
+            // Switching back to exterior with 1x stock keeps everything untouched.
+            interior.write(0);
+            ask_map_unzoom(1.0);
+            refresh_map_zoom(cam);
+            assert_eq!(map_selection_zoom_for_update(update, 0.025), 0.025);
+            assert_eq!(map_extent_cap_for_draw(draw), 8192.0);
+            assert_eq!(map_far_plane_for_renderer(draw, 30000.0), 30000.0);
+
+            // Closing the map clears snapshot so no renderer is affected.
+            ask_map_unzoom(2.0);
+            refresh_map_zoom(cam);
+            assert_eq!(map_selection_zoom_for_update(update, 0.05), 0.1);
+            // Camera replacement clears snapshot immediately so a reused renderer
+            // address cannot inherit the prior camera's exterior override.
+            refresh_map_zoom(cam + 16);
+            assert_eq!(map_selection_zoom_for_update(update, 0.05), 0.05);
+            assert_eq!(map_extent_cap_for_draw(draw), 8192.0);
+            // Re-establish, then map pointer replacement also clears snapshot.
+            floor.write(map_min_zoom(map_ptr_field.cast(), 0.1));
+            assert_eq!(map_selection_zoom_for_update(update, 0.05), 0.1);
+            map_ptr_field.write(map_addr + 0x1000);
+            refresh_map_zoom(cam);
+            assert_eq!(map_selection_zoom_for_update(update, 0.05), 0.05);
+            // Missing camera (bound handler resolves None -> cam=0) clears snapshot
+            // immediately so a reused renderer address cannot inherit it.
+            map_ptr_field.write(map_addr);
+            floor.write(map_min_zoom(map_ptr_field.cast(), 0.1));
+            assert_eq!(map_selection_zoom_for_update(update, 0.05), 0.1);
+            refresh_map_zoom(0);
+            assert_eq!(map_selection_zoom_for_update(update, 0.05), 0.05);
+            assert_eq!(map_extent_cap_for_draw(draw), 8192.0);
+            // Re-establish, then closing via forget_map clears snapshot.
+            floor.write(map_min_zoom(map_ptr_field.cast(), 0.1));
+            forget_map();
+            assert_eq!(map_selection_zoom_for_state(state, 0.05), 0.05);
+            assert_eq!(map_selection_zoom_for_update(update, 0.05), 0.05);
+            assert_eq!(map_extent_cap_for_draw(draw), 8192.0);
+            assert_eq!(map_far_plane_for_renderer(draw, 30000.0), 30000.0);
             super::MAP_LIFECYCLE_HOOKED.store(false, std::sync::atomic::Ordering::Release);
         }
     }

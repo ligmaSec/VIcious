@@ -498,6 +498,30 @@ pub struct CopyBack {
 /// A direct call in title code: where it is and its five bytes.
 pub use crate::mips::CallSite;
 
+/// A verified instruction sequence in title code: where it is and its exact bytes.
+#[derive(Debug, Clone, Copy)]
+pub struct PatchSite {
+    pub rva: usize,
+    pub bytes: &'static [u8],
+}
+
+/// Verified retail pause-map zoom sites: the shared floor calculation plus the
+/// renderer residency, sublayer fade, draw opacity, geometry, label, region,
+/// extent-cap, and far-plane sites that keep exterior map layers intact below
+/// the title's stock zoom floor.
+#[derive(Debug, Clone, Copy)]
+pub struct MapUnzoomHooks {
+    pub min_zoom: CallSite,
+    pub layer_opacity: CallSite,
+    pub sublayer_vis: CallSite,
+    pub geom_draw: CallSite,
+    pub perspective: CallSite,
+    pub region_draw: CallSite,
+    pub residency_load: PatchSite,
+    pub label_load: PatchSite,
+    pub extent_cap_load: PatchSite,
+}
+
 /// The rain collision volume's height range, read by the height map's
 /// build after the next tick may have rewritten it
 /// (`larp_hle::rainrange`): where the layer copies it and the two reads
@@ -1456,8 +1480,8 @@ pub struct Hooks {
     pub upscaler_mode: Option<UpscalerMode>,
     pub capacities: Option<Capacities>,
     pub widescreen: Option<Widescreen>,
-    /// Computes the pause map's shared wheel and trigger zoom floor.
-    pub map_min_zoom: Option<CallSite>,
+    /// Pause-map zoom floor and renderer selection/extent/far-plane hooks.
+    pub map_unzoom: Option<MapUnzoomHooks>,
     pub range_allocator: Option<RangeAllocator>,
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
@@ -1956,9 +1980,43 @@ const HOOKS: &[Hooks] = &[Hooks {
         devcfg_ui: 0xA94_38EC,
         devcfg_ui_overlay: 0xA94_38F4,
     }),
-    map_min_zoom: Some(CallSite {
-        rva: 0x022C_9808,
-        bytes: [0xE8, 0xA3, 0x37, 0xFA, 0xFF], // call 0x0226_CFB0
+    map_unzoom: Some(MapUnzoomHooks {
+        min_zoom: CallSite {
+            rva: 0x022C_9808,
+            bytes: [0xE8, 0xA3, 0x37, 0xFA, 0xFF], // call 0x0226_CFB0
+        },
+        layer_opacity: CallSite {
+            rva: 0x02A6_2241,
+            bytes: [0xE8, 0x5A, 0xD0, 0xD7, 0xFD], // call 0x007D_F2A0
+        },
+        sublayer_vis: CallSite {
+            rva: 0x0096_56ED,
+            bytes: [0xE8, 0x4E, 0xE7, 0xC4, 0x04], // call 0x055B_3E40
+        },
+        geom_draw: CallSite {
+            rva: 0x02A6_2565,
+            bytes: [0xE8, 0x96, 0x90, 0x00, 0x00], // call 0x02A6_B600
+        },
+        perspective: CallSite {
+            rva: 0x00AC_A635,
+            bytes: [0xE8, 0x96, 0x6F, 0x70, 0x04], // call 0x051D_15D0
+        },
+        region_draw: CallSite {
+            rva: 0x010D_DC29,
+            bytes: [0xE8, 0xE2, 0x7E, 0x98, 0x01], // call 0x02A6_5B10
+        },
+        residency_load: PatchSite {
+            rva: 0x0542_1534,
+            bytes: &[0xC5, 0xFA, 0x10, 0x86, 0x3C, 0x07, 0x00, 0x00], // vmovss xmm0, [rsi+0x73C]
+        },
+        label_load: PatchSite {
+            rva: 0x01FB_E471,
+            bytes: &[0xC5, 0xFA, 0x10, 0x4F, 0x0C], // vmovss xmm1, [rdi+0x0C]
+        },
+        extent_cap_load: PatchSite {
+            rva: 0x02A6_195E,
+            bytes: &[0xC5, 0xFA, 0x10, 0x1D, 0x02, 0x37, 0x70, 0x03], // vmovss xmm3, [rip+0x3703702] (8192.0f)
+        },
     }),
     widescreen: Some(Widescreen {
         boot_mode_lookup: CallSite {
@@ -2712,13 +2770,29 @@ pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
 
 #[cfg(test)]
 #[test]
-fn map_min_zoom_calls_the_retail_floor_calculation() {
-    let site = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
-        .and_then(|h| h.map_min_zoom)
+fn map_unzoom_hooks_decode_to_verified_retail_targets() {
+    let m = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+        .and_then(|h| h.map_unzoom)
         .unwrap();
-    assert_eq!(site.bytes[0], 0xE8);
-    let rel = i32::from_le_bytes(site.bytes[1..].try_into().unwrap());
-    assert_eq!((site.rva + 5).wrapping_add_signed(rel as isize), 0x0226_CFB0);
+    let check_call = |site: CallSite, expected: usize| {
+        assert_eq!(site.bytes[0], 0xE8);
+        let rel = i32::from_le_bytes(site.bytes[1..].try_into().unwrap());
+        assert_eq!((site.rva + 5).wrapping_add_signed(rel as isize), expected);
+    };
+    check_call(m.min_zoom, 0x0226_CFB0);
+    check_call(m.layer_opacity, 0x007D_F2A0);
+    check_call(m.sublayer_vis, 0x055B_3E40);
+    check_call(m.geom_draw, 0x02A6_B600);
+    check_call(m.perspective, 0x051D_15D0);
+    check_call(m.region_draw, 0x02A6_5B10);
+    assert!(m.residency_load.bytes.len() >= 5);
+    assert!(m.label_load.bytes.len() >= 5);
+    assert_eq!(m.extent_cap_load.bytes.len(), 8);
+    let disp = i32::from_le_bytes(m.extent_cap_load.bytes[4..8].try_into().unwrap());
+    assert_eq!(
+        (m.extent_cap_load.rva + 8).wrapping_add_signed(disp as isize),
+        0x0616_5068
+    );
 }
 
 #[cfg(test)]

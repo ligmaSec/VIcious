@@ -10,6 +10,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
 static MAP_MIN_ZOOM_TARGET: AtomicUsize = AtomicUsize::new(0);
+static MAP_LAYER_OPACITY_TARGET: AtomicUsize = AtomicUsize::new(0);
+static MAP_GEOM_DRAW_TARGET: AtomicUsize = AtomicUsize::new(0);
+static MAP_PERSPECTIVE_TARGET: AtomicUsize = AtomicUsize::new(0);
 
 unsafe extern "system" fn map_min_zoom_hook(minimum: f32, map_field: *const u8) -> f32 {
     // SAFETY: the checked call passes the configured minimum in xmm0 and
@@ -22,21 +25,263 @@ unsafe extern "system" fn map_min_zoom_hook(minimum: f32, map_field: *const u8) 
     }
 }
 
-/// Redirect just the call whose result is stored at camera + 0x3a4.
+unsafe extern "system" fn map_layer_opacity_hook(
+    state: *const u8,
+    desc: *const u8,
+    zoom: f32,
+) -> f32 {
+    // SAFETY: verified call 0x02A6_2241 -> 0x007D_F2A0 (`rcx = S`, `rdx = desc`, `xmm2 = zoom`).
+    unsafe {
+        let original: unsafe extern "system" fn(*const u8, *const u8, f32) -> f32 =
+            std::mem::transmute(MAP_LAYER_OPACITY_TARGET.load(Ordering::Acquire));
+        let sel = larp_hle::modules::gameinput::menuhook::map_selection_zoom_for_state(
+            state as u64,
+            zoom,
+        );
+        original(state, desc, sel)
+    }
+}
+
+unsafe extern "system" fn map_geom_draw_hook(draw: *mut u8, params: *mut u8) {
+    // SAFETY: verified call 0x02A6_2565 -> 0x02A6_B600 (`rcx = D`, `rdx = caller-local params`
+    // with `f32` zoom at `+0x30`, never mutated by callee).
+    unsafe {
+        let original: unsafe extern "system" fn(*mut u8, *mut u8) =
+            std::mem::transmute(MAP_GEOM_DRAW_TARGET.load(Ordering::Acquire));
+        if params.is_null() {
+            original(draw, params);
+            return;
+        }
+        let zoom_slot = params.add(0x30).cast::<f32>();
+        let raw = zoom_slot.read();
+        let sel = larp_hle::modules::gameinput::menuhook::map_selection_zoom_for_draw(
+            draw as u64,
+            raw,
+        );
+        let changed = sel.to_bits() != raw.to_bits();
+        if changed {
+            zoom_slot.write(sel);
+        }
+        original(draw, params);
+        if changed {
+            zoom_slot.write(raw);
+        }
+    }
+}
+
+unsafe extern "system" fn map_perspective_hook(
+    renderer: *mut u8,
+    fov: f32,
+    aspect: f32,
+    near: f32,
+    far: f32,
+    flag: u8,
+) {
+    // SAFETY: verified call 0x00AC_A635 -> 0x051D_15D0 (`rcx = R|D`, `xmm1..3`, stack `far`, `flag`).
+    unsafe {
+        let original: unsafe extern "system" fn(*mut u8, f32, f32, f32, f32, u8) =
+            std::mem::transmute(MAP_PERSPECTIVE_TARGET.load(Ordering::Acquire));
+        let far = larp_hle::modules::gameinput::menuhook::map_far_plane_for_renderer(
+            renderer as u64,
+            far,
+        );
+        original(renderer, fov, aspect, near, far, flag);
+    }
+}
+
+unsafe extern "C" fn map_sublayer_vis_xmm(regs: *mut larp_loader::callhook::XmmRegs) {
+    // SAFETY: verified call 0x0096_56ED -> 0x055B_3E40 (`r12 = R`, `xmm2 = zoom`).
+    let r = unsafe { &mut *regs };
+    let raw = r.xmm_f32(2);
+    let sel = larp_hle::modules::gameinput::menuhook::map_selection_zoom_for_update(r.r12, raw);
+    if sel.to_bits() != raw.to_bits() {
+        r.set_xmm_f32(2, sel);
+    }
+}
+
+unsafe extern "C" fn map_region_draw_xmm(regs: *mut larp_loader::callhook::XmmRegs) {
+    // SAFETY: verified call 0x010D_DC29 -> 0x02A6_5B10 (`rsi = D`, `xmm1 = 1 / zoom`).
+    let r = unsafe { &mut *regs };
+    let raw = r.xmm_f32(1);
+    let inv = larp_hle::modules::gameinput::menuhook::map_inv_selection_zoom_for_draw(r.rsi, raw);
+    if inv.to_bits() != raw.to_bits() {
+        r.set_xmm_f32(1, inv);
+    }
+}
+
+unsafe extern "C" fn map_residency_load_xmm(regs: *mut larp_loader::callhook::XmmRegs) {
+    // SAFETY: verified load 0x0542_1534 (`rsi = R`, `xmm0 = [rsi + 0x73C]`).
+    let r = unsafe { &mut *regs };
+    let raw = r.xmm_f32(0);
+    let sel = larp_hle::modules::gameinput::menuhook::map_selection_zoom_for_update(r.rsi, raw);
+    if sel.to_bits() != raw.to_bits() {
+        r.set_xmm_f32(0, sel);
+    }
+}
+
+unsafe extern "C" fn map_label_load_xmm(regs: *mut larp_loader::callhook::XmmRegs) {
+    // SAFETY: verified load 0x01FB_E471 (`rsi = R`, `xmm1 = [rdi + 0x0C]`).
+    let r = unsafe { &mut *regs };
+    let raw = r.xmm_f32(1);
+    let sel = larp_hle::modules::gameinput::menuhook::map_selection_zoom_for_update(r.rsi, raw);
+    if sel.to_bits() != raw.to_bits() {
+        r.set_xmm_f32(1, sel);
+    }
+}
+
+unsafe extern "C" fn map_extent_cap_load_xmm(regs: *mut larp_loader::callhook::XmmRegs) {
+    // SAFETY: verified load 0x02A6_195E (`rcx = D`, `xmm3 = 8192.0f` cap).
+    let r = unsafe { &mut *regs };
+    let cap = larp_hle::modules::gameinput::menuhook::map_extent_cap_for_draw(r.rcx);
+    r.set_xmm_f32(3, cap);
+}
+
+fn decode_call_target(base: usize, site: larp_game::hooks::CallSite) -> Option<usize> {
+    if site.bytes[0] != 0xE8 {
+        return None;
+    }
+    let [_, a, b, c, d] = site.bytes;
+    Some((base + site.rva + 5).wrapping_add_signed(i32::from_le_bytes([a, b, c, d]) as isize))
+}
+
+/// Installs the pause-map zoom-out floor hook together with the exterior
+/// renderer selection, extent-cap, and far-plane hooks as one atomic unit.
+/// All nine instruction signatures are verified before patching a single byte,
+/// and the floor hook is installed last so a partial allocation failure leaves
+/// all renderer hooks inert.
 pub fn map_min_zoom(blake3_hex: &str, base: usize) {
-    let Some(site) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.map_min_zoom) else {
-        tracing::warn!("hook: no pause map zoom-out site for this build");
+    let Some(m) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.map_unzoom) else {
+        tracing::warn!("hook: no pause map zoom-out sites for this build");
         return;
     };
-    let [_, a, b, c, d] = site.bytes;
-    let target = (base + site.rva + 5).wrapping_add_signed(i32::from_le_bytes([a, b, c, d]) as isize);
-    MAP_MIN_ZOOM_TARGET.store(target, Ordering::Release);
-    // SAFETY: before title threads start, call_site verifies the opcode
-    // and the same displacement used to resolve the original above.
-    let hook = map_min_zoom_hook as *const () as usize;
-    match unsafe { larp_loader::call_site(base + site.rva, &site.bytes, hook) } {
-        Ok(()) => larp_hle::modules::gameinput::menuhook::set_map_min_zoom_hooked(true),
-        Err(e) => tracing::warn!("hook: pause map zoom-out at title+{:#x} skipped ({e})", site.rva),
+    if !larp_hle::modules::gameinput::menuhook::map_lifecycle_hooked() {
+        tracing::warn!(
+            "hook: pause map zoom-out skipped (map lifecycle invalidation hooks unavailable)"
+        );
+        return;
+    }
+    let checks: [(&str, usize, &[u8]); 9] = [
+        ("min_zoom", m.min_zoom.rva, &m.min_zoom.bytes),
+        ("layer_opacity", m.layer_opacity.rva, &m.layer_opacity.bytes),
+        ("sublayer_vis", m.sublayer_vis.rva, &m.sublayer_vis.bytes),
+        ("geom_draw", m.geom_draw.rva, &m.geom_draw.bytes),
+        ("perspective", m.perspective.rva, &m.perspective.bytes),
+        ("region_draw", m.region_draw.rva, &m.region_draw.bytes),
+        ("residency_load", m.residency_load.rva, m.residency_load.bytes),
+        ("label_load", m.label_load.rva, m.label_load.bytes),
+        ("extent_cap_load", m.extent_cap_load.rva, m.extent_cap_load.bytes),
+    ];
+    for (name, rva, expected) in checks {
+        // SAFETY: title image is mapped at `base` and no title threads run yet.
+        let found = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, expected.len()) };
+        if found != expected {
+            tracing::warn!(
+                "hook: pause map zoom-out aborted before patching ({name} at title+{rva:#x} bytes mismatch)"
+            );
+            return;
+        }
+    }
+    if m.extent_cap_load.bytes.len() == 8 {
+        let disp = i32::from_le_bytes(m.extent_cap_load.bytes[4..8].try_into().unwrap());
+        let cap_addr = (base + m.extent_cap_load.rva + 8).wrapping_add_signed(disp as isize);
+        // SAFETY: verified RIP-relative float constant in the mapped title image.
+        let cap_bits = unsafe { (cap_addr as *const u32).read_unaligned() };
+        if cap_bits != 8192.0f32.to_bits() {
+            tracing::warn!(
+                "hook: pause map zoom-out aborted before patching (extent cap bits {cap_bits:#x} != 8192.0f)"
+            );
+            return;
+        }
+    }
+    let (Some(min_target), Some(opacity_target), Some(sublayer_target), Some(geom_target), Some(persp_target), Some(region_target)) = (
+        decode_call_target(base, m.min_zoom),
+        decode_call_target(base, m.layer_opacity),
+        decode_call_target(base, m.sublayer_vis),
+        decode_call_target(base, m.geom_draw),
+        decode_call_target(base, m.perspective),
+        decode_call_target(base, m.region_draw),
+    ) else {
+        tracing::warn!("hook: pause map zoom-out aborted (invalid call-site opcode)");
+        return;
+    };
+
+    MAP_MIN_ZOOM_TARGET.store(min_target, Ordering::Release);
+    MAP_LAYER_OPACITY_TARGET.store(opacity_target, Ordering::Release);
+    MAP_GEOM_DRAW_TARGET.store(geom_target, Ordering::Release);
+    MAP_PERSPECTIVE_TARGET.store(persp_target, Ordering::Release);
+
+    // SAFETY: all nine sites were byte-verified above before title threads start.
+    // Passive renderer hooks go in first; `min_zoom` goes in last so any error
+    // leaves `FLOOR_SNAPSHOT` empty and every renderer hook a pure passthrough.
+    let installed = (|| -> Result<(), String> {
+        unsafe {
+            larp_loader::call_site(
+                base + m.layer_opacity.rva,
+                &m.layer_opacity.bytes,
+                map_layer_opacity_hook as *const () as usize,
+            )
+            .map_err(|e| format!("layer_opacity: {e}"))?;
+            larp_loader::callhook::redirect_call_xmm(
+                base + m.sublayer_vis.rva,
+                sublayer_target,
+                map_sublayer_vis_xmm,
+            )
+            .map_err(|e| format!("sublayer_vis: {e}"))?;
+            larp_loader::call_site(
+                base + m.geom_draw.rva,
+                &m.geom_draw.bytes,
+                map_geom_draw_hook as *const () as usize,
+            )
+            .map_err(|e| format!("geom_draw: {e}"))?;
+            larp_loader::call_site(
+                base + m.perspective.rva,
+                &m.perspective.bytes,
+                map_perspective_hook as *const () as usize,
+            )
+            .map_err(|e| format!("perspective: {e}"))?;
+            larp_loader::callhook::redirect_call_xmm(
+                base + m.region_draw.rva,
+                region_target,
+                map_region_draw_xmm,
+            )
+            .map_err(|e| format!("region_draw: {e}"))?;
+            larp_loader::callhook::hook_xmm_site(
+                base + m.residency_load.rva,
+                m.residency_load.bytes,
+                true,
+                map_residency_load_xmm,
+            )
+            .map_err(|e| format!("residency_load: {e}"))?;
+            larp_loader::callhook::hook_xmm_site(
+                base + m.label_load.rva,
+                m.label_load.bytes,
+                true,
+                map_label_load_xmm,
+            )
+            .map_err(|e| format!("label_load: {e}"))?;
+            larp_loader::callhook::hook_xmm_site(
+                base + m.extent_cap_load.rva,
+                m.extent_cap_load.bytes,
+                false,
+                map_extent_cap_load_xmm,
+            )
+            .map_err(|e| format!("extent_cap_load: {e}"))?;
+            larp_loader::call_site(
+                base + m.min_zoom.rva,
+                &m.min_zoom.bytes,
+                map_min_zoom_hook as *const () as usize,
+            )
+            .map_err(|e| format!("min_zoom: {e}"))?;
+        }
+        Ok(())
+    })();
+
+    match installed {
+        Ok(()) => {
+            larp_hle::modules::gameinput::menuhook::set_map_min_zoom_hooked(true);
+            tracing::info!("hook: pause map zoom-out installed (9 sites)");
+        }
+        Err(e) => tracing::warn!("hook: pause map zoom-out skipped ({e})"),
     }
 }
 
