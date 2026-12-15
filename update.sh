@@ -29,7 +29,7 @@ Options of --pack-logs:
   --out DIR          where to write the report (default: DIR/logs)
 
 Examples:
-  ./update.sh --yes                       update and build main
+  ./update.sh --yes                       update and build the checked-out branch
   ./update.sh --switch main               switch back to the released version
   ./update.sh --pack-logs --sessions 2    pack the last two play sessions"
 

@@ -882,18 +882,22 @@ fi
 shader_sources_hash() {
   (
     cd "$HERE" || exit 1
-    local list="" line=""
-    if [ -e shaders ]; then
+    local list="" line="" broken=""
+    if [ -e shaders ] || [ -L shaders ]; then
       [ -d shaders ] || exit 1
+      broken="$(find -L shaders -type l \( -name '*.hlsl' -o -name '*.hlsli' -o -name '*.h' -o -name '*.views' -o -name '*.interface' \))" || exit 1
+      [ -z "$broken" ] || exit 1
       line="$(find -L shaders -type f \( -name '*.hlsl' -o -name '*.hlsli' -o -name '*.h' -o -name '*.views' -o -name '*.interface' \))" || exit 1
       [ -z "$line" ] || list+="$line"$'\n'
     fi
-    if [ -e crates/larp-gpu/src/hdr/renodx ]; then
+    if [ -e crates/larp-gpu/src/hdr/renodx ] || [ -L crates/larp-gpu/src/hdr/renodx ]; then
       [ -d crates/larp-gpu/src/hdr/renodx ] || exit 1
+      broken="$(find -L crates/larp-gpu/src/hdr/renodx -type l \( -name '*.hlsl' -o -name '*.hlsli' -o -name '*.h' \))" || exit 1
+      [ -z "$broken" ] || exit 1
       line="$(find -L crates/larp-gpu/src/hdr/renodx -type f \( -name '*.hlsl' -o -name '*.hlsli' -o -name '*.h' \))" || exit 1
       [ -z "$line" ] || list+="$line"$'\n'
     fi
-    if [ -e apps/larp/build.rs ]; then
+    if [ -e apps/larp/build.rs ] || [ -L apps/larp/build.rs ]; then
       [ -f apps/larp/build.rs ] || exit 1
       list+=$'apps/larp/build.rs\n'
     fi
@@ -912,7 +916,7 @@ shader_sources_hash() {
 prune_shader_orphans() {
   local dst base src_ok
   shopt -s nullglob
-  if [ -d "$SHADER_OUT" ]; then
+  if [ -d "$SHADER_OUT" ] && [ ! -L "$SHADER_OUT" ]; then
     for dst in "$SHADER_OUT"/*.dxil "$SHADER_OUT"/*.views "$SHADER_OUT"/*.interface; do
       [ -f "$dst" ] || continue
       base="$(basename "$dst")"
@@ -929,20 +933,24 @@ prune_shader_orphans() {
       fi
     done
   fi
-  if [ -d "$HERE/shaders/replace/rr_bypass" ] && [ -d "$SHADER_OUT/rr_bypass" ]; then
-    for dst in "$SHADER_OUT/rr_bypass"/*; do
-      [ -f "$dst" ] || continue
-      base="$(basename "$dst")"
-      if [ "${base%.dxil}" != "$base" ]; then
-        [ -f "$HERE/shaders/replace/rr_bypass/${base%.dxil}.hlsl" ] || rm -f -- "$dst"
-      elif [ "${base%.primary.sha256}" != "$base" ]; then
-        [ -f "$HERE/shaders/replace/rr_bypass/${base%.primary.sha256}.hlsl" ] || rm -f -- "$dst"
-      else
+  if [ -d "$SHADER_OUT" ] && [ ! -L "$SHADER_OUT" ] && [ -d "$SHADER_OUT/rr_bypass" ] && [ ! -L "$SHADER_OUT/rr_bypass" ]; then
+    if [ -d "$HERE/shaders/replace/rr_bypass" ]; then
+      for dst in "$SHADER_OUT/rr_bypass"/*.dxil "$SHADER_OUT/rr_bypass"/*.primary.sha256; do
+        [ -f "$dst" ] || continue
+        base="$(basename "$dst")"
+        if [ "${base%.dxil}" != "$base" ]; then
+          [ -f "$HERE/shaders/replace/rr_bypass/${base%.dxil}.hlsl" ] || rm -f -- "$dst"
+        elif [ "${base%.primary.sha256}" != "$base" ]; then
+          [ -f "$HERE/shaders/replace/rr_bypass/${base%.primary.sha256}.hlsl" ] || rm -f -- "$dst"
+        fi
+      done
+    else
+      for dst in "$SHADER_OUT/rr_bypass"/*.dxil "$SHADER_OUT/rr_bypass"/*.primary.sha256; do
+        [ -f "$dst" ] || continue
         rm -f -- "$dst"
-      fi
-    done
-  elif [ ! -d "$HERE/shaders/replace/rr_bypass" ] && [ -d "$SHADER_OUT/rr_bypass" ]; then
-    rm -rf -- "$SHADER_OUT/rr_bypass"
+      done
+      rmdir "$SHADER_OUT/rr_bypass" 2>/dev/null || true
+    fi
   fi
   shopt -u nullglob
 }
@@ -950,8 +958,8 @@ prune_shader_orphans() {
 shader_out_has_managed() {
   local f
   shopt -s nullglob
-  for f in "$SHADER_OUT"/*.dxil "$SHADER_OUT"/*.views "$SHADER_OUT"/*.interface "$SHADER_OUT/rr_bypass"/*; do
-    if [ -f "$f" ]; then
+  for f in "$SHADER_OUT"/*.dxil "$SHADER_OUT"/*.views "$SHADER_OUT"/*.interface "$SHADER_OUT/rr_bypass"/*.dxil "$SHADER_OUT/rr_bypass"/*.primary.sha256; do
+    if [ -f "$f" ] || [ -L "$f" ]; then
       shopt -u nullglob
       return 0
     fi
@@ -965,11 +973,15 @@ shader_outputs_hash() {
   [ -d "$dir" ] || return 1
   (
     cd "$dir" || exit 1
-    local list="" line=""
+    local list="" line="" broken=""
+    broken="$(find -L . -maxdepth 1 -type l \( -name '*.dxil' -o -name '*.views' -o -name '*.interface' \))" || exit 1
+    [ -z "$broken" ] || exit 1
     line="$(find -L . -maxdepth 1 -type f \( -name '*.dxil' -o -name '*.views' -o -name '*.interface' \) -printf '%P\n')" || exit 1
     [ -z "$line" ] || list+="$line"$'\n'
-    if [ -e rr_bypass ]; then
+    if [ -e rr_bypass ] || [ -L rr_bypass ]; then
       [ -d rr_bypass ] || exit 1
+      broken="$(find -L rr_bypass -maxdepth 1 -type l \( -name '*.dxil' -o -name '*.primary.sha256' \))" || exit 1
+      [ -z "$broken" ] || exit 1
       line="$(find -L rr_bypass -maxdepth 1 -type f \( -name '*.dxil' -o -name '*.primary.sha256' \) -printf 'rr_bypass/%P\n')" || exit 1
       [ -z "$line" ] || list+="$line"$'\n'
     fi
@@ -1048,8 +1060,8 @@ if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
     while IFS= read -r -d '' f; do
       if [ -z "$NEWEST_SRC" ] || [ "$f" -nt "$NEWEST_SRC" ]; then NEWEST_SRC="$f"; fi
     done < <(
-      [ -d "$HERE/shaders" ] && find "$HERE/shaders" -type f -print0
-      [ -d "$HERE/crates/larp-gpu/src/hdr/renodx" ] && find "$HERE/crates/larp-gpu/src/hdr/renodx" -type f -print0
+      [ -d "$HERE/shaders" ] && find -L "$HERE/shaders" -type f -print0
+      [ -d "$HERE/crates/larp-gpu/src/hdr/renodx" ] && find -L "$HERE/crates/larp-gpu/src/hdr/renodx" -type f -print0
       [ -f "$HERE/apps/larp/build.rs" ] && printf '%s\0' "$HERE/apps/larp/build.rs"
     )
     shopt -s nullglob
@@ -1116,7 +1128,7 @@ if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
       fi
     done
     if [ -d "$SHADER_OUT/rr_bypass" ]; then
-      for dst in "$SHADER_OUT/rr_bypass"/*; do
+      for dst in "$SHADER_OUT/rr_bypass"/*.dxil "$SHADER_OUT/rr_bypass"/*.primary.sha256; do
         [ -f "$dst" ] || continue
         if [ ! -f "$SHADERS_SRC/rr_bypass/$(basename "$dst")" ]; then
           SEED_COMPLETE=0
@@ -1160,8 +1172,8 @@ stale_replacement() {
   while IFS= read -r -d '' f; do
     if [ -z "$include" ] || [ "$f" -nt "$include" ]; then include="$f"; fi
   done < <(
-    find "$HERE/shaders" -type f \( -name '*.hlsli' -o -name '*.h' \) -print0
-    find "$HERE/crates/larp-gpu/src/hdr/renodx" -type f \( -name '*.hlsli' -o -name '*.h' -o -name '*.hlsl' \) -print0
+    find -L "$HERE/shaders" -type f \( -name '*.hlsli' -o -name '*.h' \) -print0
+    find -L "$HERE/crates/larp-gpu/src/hdr/renodx" -type f \( -name '*.hlsli' -o -name '*.h' -o -name '*.hlsl' \) -print0
     [ -f "$HERE/apps/larp/build.rs" ] && printf '%s\0' "$HERE/apps/larp/build.rs"
   )
   for sub in "" "rr_bypass/"; do

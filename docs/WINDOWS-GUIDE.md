@@ -125,9 +125,9 @@ $env:LARP_LOG = "info"          # diagnostic logging level
 
 | Key | Action |
 |---|---|
-| **`F9`** | Toggle performance overlay (FPS, frame time, VRAM) |
+| **`F9`** | Cycle configured performance HUD views (and off) |
 | **`F10`** | Toggle in-game settings menu (**Picture**, **Controls**, **Keys**, **DLC**, **Untested**, **HUD**, **Restart/Quit**) |
-| **`Alt+Enter`** | Toggle borderless / fullscreen |
+| **`Alt+Enter`** | Toggle borderless monitor coverage / previous window state |
 
 - **Settings:** `%LOCALAPPDATA%\larp\data\<title-id>\settings.ini` (edited live through `F10`).
 - **Persistent saves:** `%LOCALAPPDATA%\larp\data\<title-id>\` (override the data root with `LARP_DATA_DIR`).

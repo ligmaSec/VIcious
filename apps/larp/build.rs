@@ -678,24 +678,32 @@ fn compile_dir(
                 println!("cargo:rerun-if-changed={}", digest_path.display());
             }
         }
-        for entry in std::fs::read_dir(out).into_iter().flatten().flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let keep = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| expected_rr.iter().any(|e| e == n));
-            if !keep {
-                if let Err(e) = invalidate_manifest(&manifest) {
-                    failed.push(e);
-                } else {
-                    let _ = std::fs::remove_file(&path);
+        let out_not_symlink = out.symlink_metadata().is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+        let parent_not_symlink = ctx.primary_out.symlink_metadata().is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+        if out_not_symlink && parent_not_symlink {
+            for entry in std::fs::read_dir(out).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let name = path.file_name().and_then(|n| n.to_str());
+                let is_managed = name.is_some_and(|n| {
+                    n.strip_suffix(".dxil")
+                        .or_else(|| n.strip_suffix(".primary.sha256"))
+                        .and_then(profile)
+                        .is_some()
+                });
+                let keep = name.is_some_and(|n| expected_rr.iter().any(|e| e == n));
+                if is_managed && !keep {
+                    if let Err(e) = invalidate_manifest(&manifest) {
+                        failed.push(e);
+                    } else if let Err(e) = std::fs::remove_file(&path) {
+                        failed.push(format!("{}: {e}", path.display()));
+                    }
                 }
             }
         }
-    } else if failed.is_empty() {
+    } else if failed.is_empty() && out.symlink_metadata().is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
         // A removed source, sidecar, or opt-in must not leave a selectable output behind.
         for entry in std::fs::read_dir(out).into_iter().flatten().flatten() {
             let path = entry.path();
@@ -766,12 +774,29 @@ fn replacements() {
         };
         let mut unused = Vec::new();
         compile_dir(&rr_bypass, &rr_out, include, &mut compiler, &mut failed, Some(&rr_ctx), &mut unused);
-    } else if rr_out.is_dir() {
-        if let Err(e) = invalidate_manifest(&out.join(".sources.sha256")) {
-            failed.push(e);
-        } else if let Err(e) = std::fs::remove_dir_all(&rr_out) {
-            failed.push(format!("{}: {e}", rr_out.display()));
+    } else if out.symlink_metadata().is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+        && rr_out.symlink_metadata().is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+    {
+        for entry in std::fs::read_dir(&rr_out).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let is_managed = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".dxil").or_else(|| n.strip_suffix(".primary.sha256")))
+                .and_then(profile)
+                .is_some();
+            if is_managed {
+                if let Err(e) = invalidate_manifest(&out.join(".sources.sha256")) {
+                    failed.push(e);
+                } else if let Err(e) = std::fs::remove_file(&path) {
+                    failed.push(format!("{}: {e}", path.display()));
+                }
+            }
         }
+        let _ = std::fs::remove_dir(&rr_out);
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
 }

@@ -490,20 +490,53 @@ command() {
             )
             self.assertNotEqual(res_sym_tamper.returncode, 0)
 
-            # An intermediate sha256sum failure must NOT be masked by later files.
-            unreadable = sym_dir / 'aaaaaaaaaaaaaaa0.compute.dxil'
-            unreadable.write_bytes(b'locked')
-            unreadable.chmod(0o000)
-            try:
-                res_err = subprocess.run(
-                    ['bash', '-euo', 'pipefail', '-c', manifest_funcs + '\nshader_outputs_hash "$SYM_DIR"\n'],
-                    env={'HERE': folder, 'SYM_DIR': str(sym_dir), 'PATH': os.environ['PATH']},
-                    text=True,
-                    capture_output=True,
-                )
-                self.assertNotEqual(res_err.returncode, 0, 'unreadable file must fail shader_outputs_hash')
-            finally:
-                unreadable.chmod(0o644)
+            # Dangling managed symlinks (both file and rr_bypass dir) must fail shader_outputs_hash.
+            dangling = sym_dir / 'deadbeefdeadbeef.compute.dxil'
+            dangling.symlink_to(root / 'does-not-exist.dxil')
+            res_dangling = subprocess.run(
+                ['bash', '-euo', 'pipefail', '-c', manifest_funcs + '\nif shader_outputs_hash "$SYM_DIR" >/dev/null; then exit 0; else exit 1; fi\n'],
+                env={'HERE': folder, 'SYM_DIR': str(sym_dir), 'PATH': os.environ['PATH']},
+                text=True,
+                capture_output=True,
+            )
+            self.assertNotEqual(res_dangling.returncode, 0, 'dangling managed symlink must fail hashing')
+            dangling.unlink()
+
+            dangling_rr_dir = root / 'sym-dangling-rr'
+            dangling_rr_dir.mkdir()
+            (dangling_rr_dir / '1234567890abcdef.compute.dxil').write_bytes(b'ok')
+            (dangling_rr_dir / 'rr_bypass').symlink_to(root / 'missing-rr-target')
+            res_dangling_rr = subprocess.run(
+                ['bash', '-euo', 'pipefail', '-c', manifest_funcs + '\nif shader_outputs_hash "$SYM_DIR" >/dev/null; then exit 0; else exit 1; fi\n'],
+                env={'HERE': folder, 'SYM_DIR': str(dangling_rr_dir), 'PATH': os.environ['PATH']},
+                text=True,
+                capture_output=True,
+            )
+            self.assertNotEqual(res_dangling_rr.returncode, 0, 'dangling rr_bypass symlink must fail hashing')
+
+            # An intermediate sha256sum failure must NOT be masked by later files, even inside an `if` condition.
+            fault_inject = manifest_funcs + """
+sha256sum() {
+  for a in "$@"; do
+    case "$a" in
+      *1234567890abcdef.compute.dxil) return 1 ;;
+    esac
+  done
+  command sha256sum "$@"
+}
+if shader_outputs_hash "$SYM_DIR" >/dev/null; then
+  exit 0
+else
+  exit 1
+fi
+"""
+            res_err = subprocess.run(
+                ['bash', '-euo', 'pipefail', '-c', fault_inject],
+                env={'HERE': folder, 'SYM_DIR': str(sym_dir), 'PATH': os.environ['PATH']},
+                text=True,
+                capture_output=True,
+            )
+            self.assertNotEqual(res_err.returncode, 0, 'intermediate sha256sum failure inside if must fail')
 
             code_fresh = """
 dxc_usable() { return 0; }
