@@ -1586,6 +1586,14 @@ pub(crate) fn removal_note() -> String {
     blobs::removal_note()
 }
 
+/// Copies the host driver pipeline compilation call currently executing on the
+/// calling thread into `out` as UTF-8, returning the byte count written
+/// (`blobs::crash_note`). Destructor-free, lock-free, and zero-allocation for
+/// crash handlers.
+pub fn crash_note(out: &mut [u8]) -> usize {
+    blobs::crash_note(out)
+}
+
 /// `dump` prints every thread's stack (`larp_loader::dump_stacks`); the
 /// stall observer calls it at the first report of each of the first
 /// `LARP_STALL_STACKS` stalls (one by default).

@@ -246,9 +246,58 @@ pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
 /// pipeline, and since when (`crate::host::now_us`).
 static CALLS: Mutex<Vec<(u32, &'static str, String, u64)>> = Mutex::new(Vec::new());
 
+/// Fixed-size, destructor-free (`Copy`) per-thread snapshot of the active host
+/// pipeline creation call. Storing plain `Cell` bytes with no `Drop` guarantees
+/// `const` TLS with zero destructor registration, zero locks, and zero heap
+/// allocation when read inside a Windows exception handler.
+const CRASH_NOTE_CAP: usize = 256;
+
+#[derive(Clone, Copy)]
+struct CrashNoteBuf {
+    len: usize,
+    buf: [u8; CRASH_NOTE_CAP],
+}
+
+const _: () = assert!(!std::mem::needs_drop::<CrashNoteBuf>());
+
+impl CrashNoteBuf {
+    const EMPTY: Self = Self {
+        len: 0,
+        buf: [0; CRASH_NOTE_CAP],
+    };
+
+    fn from_str(text: &str) -> Self {
+        let bytes = text.as_bytes();
+        let mut len = bytes.len().min(CRASH_NOTE_CAP);
+        while len > 0 && !text.is_char_boundary(len) {
+            len -= 1;
+        }
+        let mut buf = [0u8; CRASH_NOTE_CAP];
+        buf[..len].copy_from_slice(&bytes[..len]);
+        Self { len, buf }
+    }
+
+    fn copy_into(&self, dst: &mut [u8]) -> usize {
+        let mut n = self.len.min(dst.len());
+        if let Ok(text) = std::str::from_utf8(&self.buf[..self.len]) {
+            while n > 0 && !text.is_char_boundary(n) {
+                n -= 1;
+            }
+        }
+        dst[..n].copy_from_slice(&self.buf[..n]);
+        n
+    }
+}
+
 thread_local! {
     /// The pipeline this thread is making (its shaders), for [`CALLS`].
     static LABEL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// The host driver pipeline creation call currently executing on this
+    /// thread (`"active pipeline: make compute <name> <label>"`), cleared when
+    /// [`Call`] drops. Destructor-free (`const` + `Cell<Copy>`) so reading it
+    /// from a Windows exception handler never registers a TLS destructor,
+    /// acquires a lock, or allocates on the heap.
+    static ACTIVE_CALL: std::cell::Cell<CrashNoteBuf> = const { std::cell::Cell::new(CrashNoteBuf::EMPTY) };
 }
 
 /// Names the pipeline this thread makes next: its shaders.
@@ -261,10 +310,24 @@ fn label_now() -> String {
     LABEL.with(|l| l.borrow().clone())
 }
 
-/// A creation of this thread, listed in [`CALLS`] until dropped.
-struct Call(u32, u64, #[allow(dead_code)] larp_tracy::Zone);
+/// Copies the host driver pipeline call currently executing on the calling
+/// thread into `out` as UTF-8, returning the byte count written (0 if idle).
+/// Destructor-free, lock-free, and zero-allocation for crash handlers
+/// (`larp_loader::set_crash_note`).
+pub(super) fn crash_note(out: &mut [u8]) -> usize {
+    ACTIVE_CALL.try_with(|c| c.get().copy_into(out)).unwrap_or(0)
+}
 
-fn call(what: &'static str, name: &str) -> Call {
+/// A creation of this thread, listed in [`CALLS`] and [`ACTIVE_CALL`] until dropped.
+struct Call {
+    thread: u32,
+    since: u64,
+    prev_active: CrashNoteBuf,
+    #[allow(dead_code)]
+    zone: larp_tracy::Zone,
+}
+
+fn call(what: &'static str, kind: &str, name: &str) -> Call {
     let (thread, since) = (crate::host::thread_id(), crate::host::now_us());
     let label = LABEL.with(|l| l.borrow().clone());
     let zone = larp_tracy::Zone::at(match what {
@@ -272,19 +335,27 @@ fn call(what: &'static str, name: &str) -> Call {
         _ => larp_tracy::location!("pipeline: create"),
     });
     zone.text(format_args!("{label}"));
+    let snapshot = CrashNoteBuf::from_str(&format!("active pipeline: {what} {kind} {name} {label}"));
+    let prev_active = ACTIVE_CALL.with(|c| c.replace(snapshot));
     CALLS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push((thread, what, format!("{name} {label}"), since));
-    Call(thread, since, zone)
+    Call {
+        thread,
+        since,
+        prev_active,
+        zone,
+    }
 }
 
 impl Drop for Call {
     fn drop(&mut self) {
+        let _ = ACTIVE_CALL.try_with(|c| c.set(self.prev_active));
         CALLS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|c| (c.0, c.3) != (self.0, self.1));
+            .retain(|c| (c.0, c.3) != (self.thread, self.since));
     }
 }
 
@@ -615,6 +686,7 @@ pub(crate) fn pipeline(
         PASSED_OVER.fetch_add(1, Relaxed);
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
+    let kind_name = kind;
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
     let create = |blob: Option<&[u8]>| {
@@ -637,7 +709,7 @@ pub(crate) fn pipeline(
         |bytes| {
             let created = Instant::now();
             let pso = {
-                let _call = call("load", name);
+                let _call = call("load", kind_name, name);
                 create(Some(bytes))?
             };
             COUNTS.with_blob[kind].add(created.elapsed());
@@ -673,7 +745,7 @@ pub(crate) fn pipeline(
         || {
             let created = Instant::now();
             let pso = {
-                let _call = call("make", name);
+                let _call = call("make", kind_name, name);
                 create(None)?
             };
             COUNTS.without[kind].add(created.elapsed());
@@ -1314,5 +1386,55 @@ mod budget_tests {
         assert_eq!(cached_calls, 1);
         assert_eq!(refused_calls, 1);
         assert_eq!(fresh_calls, 1);
+    }
+
+    #[test]
+    fn active_call_crash_note_tracks_scope_and_clears_on_drop_or_unwind() {
+        let read_note = || {
+            let mut buf = [0u8; CRASH_NOTE_CAP];
+            let n = crash_note(&mut buf);
+            (n > 0).then(|| std::str::from_utf8(&buf[..n]).unwrap().to_owned())
+        };
+        assert_eq!(read_note(), None);
+        label("[compute fd46520032208bed (replaced)]".to_owned());
+        {
+            let _guard = call("make", "compute", "0123456789abcdef");
+            assert_eq!(
+                read_note().as_deref(),
+                Some("active pipeline: make compute 0123456789abcdef [compute fd46520032208bed (replaced)]")
+            );
+            {
+                let _nested = call("load", "graphics", "fedcba9876543210");
+                assert_eq!(
+                    read_note().as_deref(),
+                    Some("active pipeline: load graphics fedcba9876543210 [compute fd46520032208bed (replaced)]")
+                );
+            }
+            assert_eq!(
+                read_note().as_deref(),
+                Some("active pipeline: make compute 0123456789abcdef [compute fd46520032208bed (replaced)]")
+            );
+            // Small destination buffers truncate cleanly on UTF-8 boundaries.
+            let mut small = [0u8; 15];
+            let n = crash_note(&mut small);
+            assert_eq!(std::str::from_utf8(&small[..n]).unwrap(), "active pipeline");
+        }
+        assert_eq!(read_note(), None);
+
+        let unwound = std::panic::catch_unwind(|| {
+            let _guard = call("make", "compute", "deadbeef");
+            assert!(read_note().is_some());
+            panic!("simulated driver crash unwind");
+        });
+        assert!(unwound.is_err());
+        assert_eq!(read_note(), None);
+
+        // Multi-byte UTF-8 truncation preserves valid UTF-8.
+        let wide = format!("{}é", "a".repeat(CRASH_NOTE_CAP - 1));
+        let snap = CrashNoteBuf::from_str(&wide);
+        let mut out = [0u8; CRASH_NOTE_CAP];
+        let n = snap.copy_into(&mut out);
+        assert_eq!(n, CRASH_NOTE_CAP - 1);
+        assert!(std::str::from_utf8(&out[..n]).is_ok());
     }
 }

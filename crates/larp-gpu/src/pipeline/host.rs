@@ -1196,6 +1196,7 @@ impl HostPipeline {
                 },
             )
         };
+        super::blobs::label(describe_bound_stages(&bound));
         if is_compute {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -1248,6 +1249,7 @@ impl HostPipeline {
                     ..Default::default()
                 };
                 let name = super::blobs::name("compute", &root_blob, &[&code_bytes(&cs)], "");
+                super::blobs::label(format!("[compute {} (ab-second)]", stage.shader.hash));
                 // SAFETY: the description points at live data; the cached blob outlives the call.
                 super::blobs::pipeline(device, &name, "compute", |cached| unsafe {
                     device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
@@ -1287,6 +1289,7 @@ impl HostPipeline {
                         ..Default::default()
                     };
                     let name = super::blobs::name("compute", &root_blob, &[&code_bytes(&cs)], "");
+                    super::blobs::label(format!("[compute {} (rr-bypass)]", stage.shader.hash));
                     // SAFETY: the description points at live data; the cached blob outlives the call.
                     super::blobs::pipeline(device, &name, "compute", |cached| unsafe {
                         device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
@@ -1566,6 +1569,43 @@ impl HostPipeline {
             },
         })
     }
+}
+
+/// Formats the selected stages with their bytecode origin (`replaced`,
+/// `translated`, or `retry`) and variant flags for pipeline diagnostics and
+/// crash reports.
+fn describe_bound_stages(stages: &[Stage]) -> String {
+    use std::fmt::Write;
+    let mut out = String::from("[");
+    for (i, stage) in stages.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let origin = match stage.source {
+            StageSource::Retry => "retry",
+            StageSource::MeshOnlyExcluded => "translated",
+            StageSource::Selected => {
+                if stage.translated().replaced {
+                    "replaced"
+                } else {
+                    "translated"
+                }
+            }
+        };
+        let _ = write!(out, "{} {} ({origin}", stage.shader.stage, stage.shader.hash);
+        if stage.constant {
+            out.push_str(",cb");
+        }
+        if stage.quad {
+            out.push_str(",quad");
+        }
+        if stage.pruned.is_some() {
+            out.push_str(",pruned");
+        }
+        out.push(')');
+    }
+    out.push(']');
+    out
 }
 
 /// The host's cached pipeline in `cached` (none: an empty one), as a

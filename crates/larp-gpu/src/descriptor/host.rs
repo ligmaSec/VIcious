@@ -746,18 +746,56 @@ pub(crate) fn sampler_list(samplers: &[D3D12_STATIC_SAMPLER_DESC]) -> Option<u32
 }
 
 /// Whether static samplers are read through the lists: only under
-/// vkd3d-proton's descriptor heap, where they would be embedded samplers that
-/// the NVIDIA driver's cache never serves across runs. With
-/// `no_descriptor_heap` (the launcher's default on AMD and other cards) they
-/// are immutable samplers, which cache fine and are cheaper to read, so they
-/// stay static samplers there.
+/// vkd3d-proton's descriptor heap (Wine/Proton without `no_descriptor_heap`),
+/// where they would be embedded samplers that the NVIDIA driver's cache never
+/// serves across runs. On native Windows and with `no_descriptor_heap` (the
+/// Linux launcher's default on AMD and other cards) they are native static /
+/// immutable samplers, which cache fine and are cheaper to read, so they stay
+/// static samplers there.
+///
+/// Matches `vkd3d-proton`'s `vkd3d_parse_debug_options` token splitting
+/// (case-sensitive tokens separated by `,` or `;`).
+fn resolve_sampler_lists_wanted(on_wine: bool, vkd3d_config: &str) -> bool {
+    on_wine && !vkd3d_config.split([',', ';']).any(|o| o == "no_descriptor_heap")
+}
+
+/// Whether `draw.rs` binds the fallback sampler heap (`lists_heap()`) when the
+/// title supplies no sampler heap: always on native Windows (required by D3D12
+/// when root signatures set `SAMPLER_HEAP_DIRECTLY_INDEXED`) and under
+/// vkd3d-proton's descriptor-heap mode, but off under vkd3d-proton
+/// `no_descriptor_heap` (where binding it preceded an RDNA 3 page fault).
+fn resolve_fallback_sampler_heap_wanted(on_wine: bool, vkd3d_config: &str) -> bool {
+    !on_wine || resolve_sampler_lists_wanted(on_wine, vkd3d_config)
+}
+
 pub(crate) fn sampler_lists_wanted() -> bool {
     static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *WANTED.get_or_init(|| {
+        let on_wine = crate::host::on_wine();
         let config = std::env::var("VKD3D_CONFIG").unwrap_or_default();
-        let wanted = !config.split([',', ';', ' ']).any(|o| o.trim() == "no_descriptor_heap");
-        tracing::info!(wanted, "static samplers: read through sampler lists in the heap (vkd3d-proton's descriptor heap)");
+        let wanted = resolve_sampler_lists_wanted(on_wine, &config);
+        tracing::info!(
+            wanted,
+            on_wine,
+            "{}",
+            if wanted {
+                "static samplers: read through sampler lists in the heap (vkd3d-proton's descriptor heap)"
+            } else if on_wine {
+                "static samplers: native static samplers (vkd3d-proton no_descriptor_heap)"
+            } else {
+                "static samplers: native static samplers (native Windows)"
+            }
+        );
         wanted
+    })
+}
+
+pub(crate) fn fallback_sampler_heap_wanted() -> bool {
+    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WANTED.get_or_init(|| {
+        let on_wine = crate::host::on_wine();
+        let config = std::env::var("VKD3D_CONFIG").unwrap_or_default();
+        resolve_fallback_sampler_heap_wanted(on_wine, &config)
     })
 }
 
@@ -4674,5 +4712,29 @@ mod free_run_tests {
         assert_eq!(free_run(&ring("...."), 0, 5), None);
         assert_eq!(free_run(&ring("...."), 0, 0), None);
         assert_eq!(free_run(&ring("...."), 9, 4), Some(0));
+    }
+
+    #[test]
+    fn sampler_lists_require_wine_and_descriptor_heap() {
+        use super::{resolve_fallback_sampler_heap_wanted, resolve_sampler_lists_wanted};
+        // Native Windows: static samplers stay native, fallback sampler heap stays bound.
+        assert!(!resolve_sampler_lists_wanted(false, ""));
+        assert!(!resolve_sampler_lists_wanted(false, "no_upload_hvv"));
+        assert!(!resolve_sampler_lists_wanted(false, "no_descriptor_heap"));
+        assert!(resolve_fallback_sampler_heap_wanted(false, ""));
+        assert!(resolve_fallback_sampler_heap_wanted(false, "no_descriptor_heap"));
+
+        // Wine / vkd3d-proton: follows comma/semicolon-delimited `no_descriptor_heap`.
+        assert!(resolve_sampler_lists_wanted(true, ""));
+        assert!(resolve_sampler_lists_wanted(true, "no_upload_hvv"));
+        assert!(resolve_fallback_sampler_heap_wanted(true, ""));
+        assert!(!resolve_sampler_lists_wanted(true, "no_descriptor_heap"));
+        assert!(!resolve_fallback_sampler_heap_wanted(true, "no_descriptor_heap"));
+        assert!(!resolve_sampler_lists_wanted(true, "force_static_cbv,no_descriptor_heap"));
+        assert!(!resolve_sampler_lists_wanted(true, "force_static_cbv;no_descriptor_heap"));
+        assert!(!resolve_fallback_sampler_heap_wanted(true, "force_static_cbv,no_descriptor_heap"));
+        // Embedded whitespace is not stripped by vkd3d-proton's option parser.
+        assert!(resolve_sampler_lists_wanted(true, "force_static_cbv, no_descriptor_heap"));
+        assert!(resolve_sampler_lists_wanted(true, "NO_DESCRIPTOR_HEAP"));
     }
 }

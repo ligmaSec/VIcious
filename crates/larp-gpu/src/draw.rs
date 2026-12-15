@@ -368,6 +368,29 @@ fn should_bind_heaps_early(host_heaps: Option<[usize; 2]>, heaps: [usize; 2], wa
     (heaps != [0; 2] || host_heaps.is_some()) && should_bind_heaps(host_heaps, heaps, wanted)
 }
 
+/// Decides how `bind_heaps_inner` handles a missing title sampler heap when
+/// `fallback_sampler` is required.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FallbackSamplerAction {
+    /// No fallback sampler heap needed (disabled, or title already bound one).
+    NotNeeded,
+    /// Append the fallback sampler heap (`lists_heap()`).
+    Append,
+    /// Required fallback sampler heap could not be created; abort the bind
+    /// before calling `SetDescriptorHeaps` or updating `host_heaps`.
+    Fail,
+}
+
+fn fallback_sampler_action(fallback_sampler: bool, has_sampler_heap: bool, lists_available: bool) -> FallbackSamplerAction {
+    if !fallback_sampler || has_sampler_heap {
+        FallbackSamplerAction::NotNeeded
+    } else if lists_available {
+        FallbackSamplerAction::Append
+    } else {
+        FallbackSamplerAction::Fail
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn heaps_early_flag_and_bind_predicates() {
@@ -401,6 +424,12 @@ fn heaps_early_flag_and_bind_predicates() {
     assert!(should_bind_heaps_early(Some([0x100, 0]), [0, 0], true));
     assert!(!should_bind_heaps_early(Some([0, 0]), [0, 0], false));
     assert!(!should_bind_heaps_early(Some([0, 0]), [0, 0], true));
+
+    // Fallback sampler heap failure must fail closed rather than caching a partial bind.
+    assert_eq!(fallback_sampler_action(false, false, false), FallbackSamplerAction::NotNeeded);
+    assert_eq!(fallback_sampler_action(true, true, false), FallbackSamplerAction::NotNeeded);
+    assert_eq!(fallback_sampler_action(true, false, true), FallbackSamplerAction::Append);
+    assert_eq!(fallback_sampler_action(true, false, false), FallbackSamplerAction::Fail);
 }
 
 #[cfg(test)]
@@ -3074,24 +3103,27 @@ impl State {
     }
 
     /// Sets the title's descriptor heaps (`self.heaps`) on `list` when they
-    /// differ from `self.host_heaps`, preserving `sampler_lists_wanted()` /
-    /// `lists_heap()` semantics. Root signatures are cleared whenever
+    /// differ from `self.host_heaps`, preserving `fallback_sampler_heap_wanted()`
+    /// / `lists_heap()` semantics. Root signatures are cleared whenever
     /// `SetDescriptorHeaps` runs because root signatures with directly indexed
     /// heaps must follow it.
     /// Returns false if a requested view heap could not be created.
     pub(crate) fn bind_heaps(&mut self, list: &HostList) -> bool {
-        // Without the static sampler lists (no_descriptor_heap) the heaps are
-        // set as before them: the title's only, and none after a reset until it
-        // binds some. Nothing reads our lists heap there, and binding it was
-        // followed by an RDNA 3 page fault (SQC data, 0x30000) 20-30 min in.
-        let wanted = crate::descriptor::host::sampler_lists_wanted();
-        if !should_bind_heaps(self.host_heaps, self.heaps, wanted) {
+        // Under vkd3d-proton `no_descriptor_heap` the heaps are set as before
+        // sampler lists: the title's only, and none after a reset until it
+        // binds some (binding our lists heap there was followed by an RDNA 3
+        // page fault, SQC data 0x30000, 20-30 min in). Native Windows and
+        // vkd3d-proton descriptor-heap mode bind `lists_heap()` when the title
+        // supplies no sampler heap so `SAMPLER_HEAP_DIRECTLY_INDEXED` root
+        // signatures always have a bound sampler heap.
+        let fallback_sampler = crate::descriptor::host::fallback_sampler_heap_wanted();
+        if !should_bind_heaps(self.host_heaps, self.heaps, fallback_sampler) {
             return true;
         }
-        self.bind_heaps_inner(list, wanted, true)
+        self.bind_heaps_inner(list, fallback_sampler, true)
     }
 
-    fn bind_heaps_inner(&mut self, list: &HostList, wanted: bool, allow_init: bool) -> bool {
+    fn bind_heaps_inner(&mut self, list: &HostList, fallback_sampler: bool, allow_init: bool) -> bool {
         let mut hosts = Vec::with_capacity(2);
         for &h in self.heaps.iter().filter(|&&h| h != 0) {
             let heap = crate::descriptor::heap(h as This);
@@ -3105,13 +3137,24 @@ impl State {
                 return false;
             }
         }
-        // Static samplers are read from the bound sampler heap's lists
-        // (`Stage::sampler_table`): ours where the title binds none.
-        if wanted
-            && !hosts.iter().any(|h| h.samplers())
-            && let Some(lists) = crate::descriptor::host::lists_heap()
-        {
-            hosts.push(lists);
+        // Bind our fallback sampler heap where the title binds none (for static
+        // sampler lists under vkd3d-proton and `SAMPLER_HEAP_DIRECTLY_INDEXED`
+        // root signatures on native Windows).
+        let has_sampler_heap = hosts.iter().any(|h| h.samplers());
+        let lists = (fallback_sampler && !has_sampler_heap).then(crate::descriptor::host::lists_heap).flatten();
+        match fallback_sampler_action(fallback_sampler, has_sampler_heap, lists.is_some()) {
+            FallbackSamplerAction::NotNeeded => {}
+            FallbackSamplerAction::Append => {
+                if let Some(lists) = lists {
+                    hosts.push(lists);
+                }
+            }
+            FallbackSamplerAction::Fail => {
+                // Never cache a partial bind or bind a root signature whose
+                // `SAMPLER_HEAP_DIRECTLY_INDEXED` flag lacks a sampler heap.
+                once!("sampler heap: fallback host sampler heap could not be created");
+                return false;
+            }
         }
         let heaps: Vec<Option<ID3D12DescriptorHeap>> = hosts.iter().map(|h| Some(h.heap.clone())).collect();
         // Keep bound heaps alive for the list without counting state-only
@@ -3132,8 +3175,8 @@ impl State {
     /// host heap, early binding skips without touching `self.host_heaps`,
     /// leaving allocation and binding to draw/dispatch time (`State::bind`).
     pub(crate) fn bind_heaps_early(&mut self, list: &HostList) {
-        let wanted = crate::descriptor::host::sampler_lists_wanted();
-        if !should_bind_heaps_early(self.host_heaps, self.heaps, wanted) {
+        let fallback_sampler = crate::descriptor::host::fallback_sampler_heap_wanted();
+        if !should_bind_heaps_early(self.host_heaps, self.heaps, fallback_sampler) {
             return;
         }
         if self
@@ -3144,7 +3187,7 @@ impl State {
         {
             return;
         }
-        self.bind_heaps_inner(list, wanted, false);
+        self.bind_heaps_inner(list, fallback_sampler, false);
     }
 
     /// Handles `ID3D12GraphicsCommandList::SetDescriptorHeaps`: updates

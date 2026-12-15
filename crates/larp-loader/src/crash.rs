@@ -33,6 +33,31 @@ pub(crate) const MAX_FRAMES: usize = 40;
 /// The file crash reports are appended to, besides being printed.
 static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
+/// Optional lock-free, zero-allocation per-thread context note writer appended
+/// to exception and panic reports (for example, the active host pipeline
+/// compilation in `larp-gpu`). Writes UTF-8 bytes into `out` and returns the
+/// number of bytes written (0 if idle).
+static CRASH_NOTE: std::sync::OnceLock<fn(&mut [u8]) -> usize> = std::sync::OnceLock::new();
+
+thread_local! {
+    /// Destructor-free re-entrancy guard for [`report`] so a recursive fault
+    /// while reporting never invokes [`CRASH_NOTE`] again.
+    static IN_REPORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Registers a per-thread note writer consulted when reporting a crash or
+/// panic on the faulting thread. Must be lock-free, destructor-free,
+/// zero-allocation, and never panic.
+pub fn set_crash_note(note: fn(&mut [u8]) -> usize) {
+    let _ = CRASH_NOTE.set(note);
+}
+
+fn read_crash_note(buf: &mut [u8; 256]) -> Option<&str> {
+    let f = CRASH_NOTE.get()?;
+    let n = f(buf).min(buf.len());
+    (n > 0).then(|| std::str::from_utf8(&buf[..n]).ok()).flatten()
+}
+
 /// Also appends every unhandled-exception report and panic to `file`, so a
 /// crash can be read after the console is gone.
 pub fn log_crashes_to(file: std::path::PathBuf) {
@@ -40,8 +65,10 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
         let print = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             print(info);
+            let mut note_buf = [0u8; 256];
+            let note = read_crash_note(&mut note_buf).map_or_else(String::new, |n| format!("  {n}\n"));
             append_to_log(&format!(
-                "larp: panic on thread {:?}: {info}\n{}",
+                "larp: panic on thread {:?}: {info}\n{note}{}",
                 std::thread::current().name().unwrap_or("?"),
                 title_output()
             ));
@@ -469,11 +496,31 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         text.push_str(&l);
         text.push('\n');
     };
+    struct ReportGuard(bool);
+    impl Drop for ReportGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                let _ = IN_REPORT.try_with(|in_report| in_report.set(false));
+            }
+        }
+    }
+    let entered = IN_REPORT
+        .try_with(|in_report| !in_report.replace(true))
+        .unwrap_or(false);
+    let _guard = ReportGuard(entered);
+
     line(format!(
         "larp: {what} {:#010x} at {}{detail}",
         code as u32,
         locate(at)
     ));
+    let mut note_buf = [0u8; 256];
+    if entered
+        && code != EXCEPTION_STACK_OVERFLOW
+        && let Some(note) = read_crash_note(&mut note_buf)
+    {
+        line(format!("  {note}"));
+    }
     line(format!(
         "  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rsp {:#x} rbp {:#x}",
         context.Rax,
