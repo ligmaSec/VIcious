@@ -2440,7 +2440,7 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
             // do not change (`Unsent`). Read with the lock let go: the
             // mapping is upload memory, slow to read, and every other
             // handle's lookup would wait for it.
-            let bytes = unsafe { tight(base, &plan.parts, plan.rows, plan.row_bytes) };
+            let bytes = unsafe { tight(base, &plan.parts, plan.rows, plan.row_bytes, true) };
             drop(buffer);
             add(IMAGES_UPLOAD, 1);
             return Some(plan.image(bytes));
@@ -2458,7 +2458,7 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     };
     add(IMAGES_CARD, 1);
     // SAFETY: the read-back buffer's bytes hold each footprint.
-    let bytes = unsafe { tight(bytes.as_ptr(), &plan.parts, plan.rows, plan.row_bytes) };
+    let bytes = unsafe { tight(bytes.as_ptr(), &plan.parts, plan.rows, plan.row_bytes, false) };
     Some(plan.image(bytes))
 }
 
@@ -2601,17 +2601,100 @@ fn upload_footprints(
 ///
 /// # Safety
 /// `base` holds every footprint.
-unsafe fn tight(base: *const u8, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)], rows: u32, row_bytes: u32) -> Vec<u8> {
+/// Copies `len` bytes from write-combined (`D3D12_HEAP_TYPE_UPLOAD`) memory at
+/// `src` into `dst`, using AVX2 non-temporal streaming loads
+/// (`_mm256_stream_load_si256`) across 32-byte aligned chunks so x86-64 CPUs
+/// pull full cache lines instead of stalling on uncached scalar reads
+/// (`larpcity/larp#6555`, GPL-3.0-or-later).
+///
+/// # Safety
+/// `src` must be valid for reads of `len` bytes, `dst` must be valid for
+/// writes of `len` bytes, and the two ranges must not overlap.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn copy_wc_row_avx2(mut src: *const u8, mut dst: *mut u8, mut len: usize) {
+    use std::arch::x86_64::{__m256i, _mm256_storeu_si256, _mm256_stream_load_si256};
+
+    let head = ((src as usize).wrapping_neg() & 31).min(len);
+    if head != 0 {
+        // SAFETY: `head <= len`, both ranges valid and non-overlapping per caller.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src, dst, head);
+            src = src.add(head);
+            dst = dst.add(head);
+        }
+        len -= head;
+    }
+    while len >= 32 {
+        // SAFETY: `src` is 32-byte aligned after `head` and at least 32 bytes remain.
+        unsafe {
+            let v = _mm256_stream_load_si256(src.cast::<__m256i>());
+            _mm256_storeu_si256(dst.cast::<__m256i>(), v);
+            src = src.add(32);
+            dst = dst.add(32);
+        }
+        len -= 32;
+    }
+    if len != 0 {
+        // SAFETY: remaining tail `< 32` bytes lies within the original `len`.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+    }
+}
+
+/// Copies `len` bytes from `src` to `dst`, using AVX2 streaming loads when
+/// `streaming` is true (reading write-combined upload memory) and AVX2 is
+/// available on the host CPU.
+///
+/// # Safety
+/// Same as [`std::ptr::copy_nonoverlapping`].
+unsafe fn copy_row(src: *const u8, dst: *mut u8, len: usize, streaming: bool) {
+    #[cfg(target_arch = "x86_64")]
+    if streaming && len >= 32 && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 detected above; caller guarantees valid non-overlapping ranges.
+        unsafe { copy_wc_row_avx2(src, dst, len) };
+        return;
+    }
+    let _ = streaming;
+    // SAFETY: caller guarantees valid non-overlapping ranges.
+    unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+}
+
+/// The rows of each footprint of `parts` in `base`, laid tightly one after
+/// another (`rows` rows of `row_bytes` bytes per depth slice). Set `streaming`
+/// when reading write-combined upload memory so AVX2 CPUs use `VMOVNTDQA`.
+///
+/// # Safety
+/// `base` must be valid for every footprint byte named by `parts` for `rows`
+/// rows of `row_bytes` bytes per depth slice.
+unsafe fn tight(
+    base: *const u8,
+    parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+    rows: u32,
+    row_bytes: u32,
+    streaming: bool,
+) -> Vec<u8> {
     let (rows, row_bytes) = (rows as usize, row_bytes as usize);
-    let mut out = Vec::with_capacity(parts.iter().map(|(_, f)| f.Footprint.Depth as usize * rows * row_bytes).sum());
+    let total: usize = parts.iter().map(|(_, f)| f.Footprint.Depth as usize * rows * row_bytes).sum();
+    let mut out: Vec<u8> = Vec::with_capacity(total);
+    let mut written = 0usize;
     for (_, f) in parts {
         let pitch = f.Footprint.RowPitch as usize;
         for row in 0..f.Footprint.Depth as usize * rows {
-            // SAFETY: the caller's.
-            let from = unsafe { std::slice::from_raw_parts(base.add(f.Offset as usize + row * pitch), row_bytes) };
-            out.extend_from_slice(from);
+            if row_bytes != 0 {
+                // SAFETY: caller guarantees every footprint row is readable, and
+                // `written + row_bytes <= total == out.capacity()` with disjoint
+                // heap buffer `out`.
+                unsafe {
+                    let src = base.add(f.Offset as usize + row * pitch);
+                    let dst = out.as_mut_ptr().add(written);
+                    copy_row(src, dst, row_bytes, streaming);
+                }
+                written += row_bytes;
+            }
         }
     }
+    // SAFETY: exact `written` bytes were initialized above (`written == total`).
+    unsafe { out.set_len(written) };
     out
 }
 
@@ -2631,9 +2714,33 @@ mod upload_image_tests {
 
         let mapped = [21, 22, 0, 23, 24, 0, 0, 0, 11, 12, 0, 0, 13, 14];
         // SAFETY: both remapped footprints are within `mapped`.
-        let image = unsafe { tight(mapped.as_ptr(), &level, 2, 2) };
+        let image = unsafe { tight(mapped.as_ptr(), &level, 2, 2, true) };
         assert_eq!(image, [11, 12, 13, 14, 21, 22, 23, 24]);
         assert_eq!(upload_footprints(&mut level, &copies[..1]), Err(2));
+    }
+
+    #[test]
+    fn tight_streaming_matches_scalar_across_alignments_and_lengths() {
+        let mut buf = vec![0u8; 4096];
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = ((i * 73 + 19) & 0xFF) as u8;
+        }
+        for offset in [0u64, 1, 7, 15, 16, 31, 32, 33, 63] {
+            for row_bytes in [0u32, 1, 15, 31, 32, 33, 63, 64, 65, 127, 128, 137] {
+                let pitch = (row_bytes + 17).max(row_bytes);
+                let parts = [(
+                    0u32,
+                    D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: offset,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { RowPitch: pitch, Depth: 2, ..Default::default() },
+                    },
+                )];
+                // SAFETY: `offset + 2 * 3 * pitch <= 63 + 6 * 154 < 4096`.
+                let streaming = unsafe { tight(buf.as_ptr(), &parts, 3, row_bytes, true) };
+                let scalar = unsafe { tight(buf.as_ptr(), &parts, 3, row_bytes, false) };
+                assert_eq!(streaming, scalar, "mismatch for offset={offset} row_bytes={row_bytes}");
+            }
+        }
     }
 }
 
