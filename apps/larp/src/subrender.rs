@@ -815,11 +815,12 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 }
 
 /// Automatic recording-thread target when `LARP_SUBRENDER_WORKERS` is unset:
-/// `most` (up to 8), capped to the primary CCD's physical core count (at least
-/// [`BUILT`]) when thread placement binds title threads to a smaller CCD
-/// (e.g., 6-core 7900X3D / 9900X3D V-Cache CCD).
-fn auto_workers(most: usize, primary_cores: Option<usize>) -> usize {
-    match primary_cores {
+/// `most` (up to 8), capped to the active physical core budget (at least
+/// [`BUILT`]) — the primary CCD's physical core count when thread placement
+/// binds a subset domain, else the process's available physical cores so
+/// smaller 4- and 6-core Intel/AMD CPUs are not oversubscribed.
+fn auto_workers(most: usize, domain_cores: Option<usize>) -> usize {
+    match domain_cores {
         Some(cores) => most.min(cores.max(BUILT)),
         None => most,
     }
@@ -827,21 +828,25 @@ fn auto_workers(most: usize, primary_cores: Option<usize>) -> usize {
 
 /// The recording threads to run, if more than the build's: what
 /// `LARP_SUBRENDER_WORKERS` asks for, else [`auto_workers`].
-fn asked(most: usize, primary_cores: Option<usize>) -> Option<usize> {
+fn asked(most: usize, primary_cores: Option<usize>, available_cores: Option<usize>) -> Option<usize> {
     let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
-        let auto = auto_workers(most, primary_cores);
+        let (domain_cores, scope) = match primary_cores {
+            Some(cores) => (Some(cores), "primary CCD"),
+            None => (available_cores, "available CPU"),
+        };
+        let auto = auto_workers(most, domain_cores);
         if auto < most
-            && let Some(cores) = primary_cores
+            && let Some(cores) = domain_cores
         {
             if auto == BUILT {
                 tracing::info!(
-                    "recording threads: keeping the title's {BUILT} threads (primary CCD has {cores} physical cores; \
+                    "recording threads: keeping the title's {BUILT} threads ({scope} has {cores} physical cores; \
                      set LARP_SUBRENDER_WORKERS to override)"
                 );
             } else {
                 tracing::info!(
                     "recording threads: capping automatic count to {auto} (matching {cores} physical cores on the \
-                     primary CCD; set LARP_SUBRENDER_WORKERS to override)"
+                     {scope}; set LARP_SUBRENDER_WORKERS to override)"
                 );
             }
         }
@@ -869,7 +874,13 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
     let most = (BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8);
-    let Some(threads) = asked(most, larp_hle::modules::placement::primary_core_count()) else { return };
+    let Some(threads) = asked(
+        most,
+        larp_hle::modules::placement::primary_core_count(),
+        larp_hle::modules::placement::available_physical_cores(),
+    ) else {
+        return;
+    };
     let added = &s.added[..threads - BUILT];
     let Some(tls) = larp_loader::title_tls_index() else {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");
@@ -1193,7 +1204,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_workers_caps_to_smaller_primary_ccd() {
+    fn auto_workers_caps_to_smaller_primary_ccd_or_available_cores() {
         assert_eq!(auto_workers(8, None), 8);
         assert_eq!(auto_workers(8, Some(8)), 8);
         assert_eq!(auto_workers(8, Some(6)), 6);

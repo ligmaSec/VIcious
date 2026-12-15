@@ -792,6 +792,37 @@ fn rr_runtime_present(search_dirs: &[String]) -> bool {
         || std::path::Path::new(DLL).is_file()
 }
 
+/// Collects NGX/DLSS model search directories from explicit environment
+/// variables first, then default folders beside `larp.exe` (`dlss/`,
+/// `streamline/`, `bin/dlss/`, `bin/streamline/`) for native Windows launches.
+fn ngx_search_dirs(
+    env_dlss: Option<&str>,
+    env_streamline: Option<&str>,
+    exe_dir: Option<&std::path::Path>,
+) -> Vec<String> {
+    let mut dirs: Vec<String> = Vec::new();
+    let mut push_unique = |path: String| {
+        if !dirs.iter().any(|d| d.eq_ignore_ascii_case(&path)) {
+            dirs.push(path);
+        }
+    };
+    if let Some(p) = env_dlss.map(str::trim).filter(|p| !p.is_empty()) {
+        push_unique(p.to_owned());
+    }
+    if let Some(p) = env_streamline.map(str::trim).filter(|p| !p.is_empty()) {
+        push_unique(p.to_owned());
+    }
+    if let Some(dir) = exe_dir {
+        for rel in ["dlss", "streamline", "bin/dlss", "bin/streamline"] {
+            let cand = dir.join(rel);
+            if cand.is_dir() {
+                push_unique(cand.to_string_lossy().into_owned());
+            }
+        }
+    }
+    dirs
+}
+
 /// Makes NGX ready on the host device, before the title runs: loads the
 /// core, initialises it with a project identifier, asks whether DLSS is
 /// there and checks the parameter maps' layout. Ok: the line to print;
@@ -799,6 +830,9 @@ fn rr_runtime_present(search_dirs: &[String]) -> bool {
 pub fn prepare() -> Result<String, String> {
     let _zone = larp_tracy::zone!("upscaler: prepare");
     let host = crate::host::host().ok_or("no host D3D12 device")?;
+    if !crate::vendor::nvidia_features() {
+        return Err("host GPU is not NVIDIA".to_owned());
+    }
     let (module, core) = load_core()?;
     let init = export(module, c"NVSDK_NGX_D3D12_Init_ProjectID")?;
     let get_capability = export(module, c"NVSDK_NGX_D3D12_GetCapabilityParameters")?;
@@ -827,18 +861,13 @@ pub fn prepare() -> Result<String, String> {
             std::mem::transmute::<usize, ReleaseFeature>(release),
         )
     };
-    // The model's folder (plus any Streamline folder), searched after the program's own.
-    let model = std::env::var("LARP_DLSS_PATH").ok().filter(|p| !p.trim().is_empty());
-    let mut search_dirs: Vec<String> = Vec::new();
-    if let Some(ref p) = model {
-        search_dirs.push(p.clone());
-    }
-    if let Ok(extra) = std::env::var("LARP_STREAMLINE_DIR") {
-        let t = extra.trim();
-        if !t.is_empty() && !search_dirs.iter().any(|d| d.eq_ignore_ascii_case(t)) {
-            search_dirs.push(t.to_owned());
-        }
-    }
+    // The model's folder (plus any Streamline folder and default relative folders
+    // beside `larp.exe`), searched after the program's own.
+    let env_dlss = std::env::var("LARP_DLSS_PATH").ok();
+    let env_sl = std::env::var("LARP_STREAMLINE_DIR").ok();
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+    let search_dirs = ngx_search_dirs(env_dlss.as_deref(), env_sl.as_deref(), exe_dir.as_deref());
+    let model = search_dirs.first().cloned();
     // Kept for the run: NGX may look in these folders after init returns.
     let paths: &'static [*const u16] = Box::leak(
         search_dirs
@@ -2125,5 +2154,27 @@ mod tests {
 
         assert_eq!(format_ngx_result(Some(0xBAD0_0001u32 as i32), false), "0xbad00001");
         assert_eq!(format_ngx_result(None, true), "none");
+    }
+
+    #[test]
+    fn ngx_search_dirs_includes_env_and_relative_windows_folders() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("larp-dlss-dirs-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(root.join("dlss")).unwrap();
+        std::fs::create_dir_all(root.join("bin").join("streamline")).unwrap();
+        let dirs = ngx_search_dirs(None, None, Some(&root));
+        assert_eq!(
+            dirs,
+            vec![
+                root.join("dlss").to_string_lossy().into_owned(),
+                root.join("bin").join("streamline").to_string_lossy().into_owned(),
+            ]
+        );
+        let env_dlss = root.join("dlss").to_string_lossy().into_owned();
+        let deduped = ngx_search_dirs(Some(&env_dlss), Some("C:\\custom\\sl"), Some(&root));
+        assert_eq!(deduped.len(), 3);
+        assert_eq!(deduped[0], env_dlss);
+        assert_eq!(deduped[1], "C:\\custom\\sl");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

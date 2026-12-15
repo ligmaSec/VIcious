@@ -367,12 +367,22 @@ pub(crate) fn init(device: &ID3D12Device) {
     }
 }
 
-/// The folder of Streamline's files.
+/// The folder of Streamline's files: `LARP_STREAMLINE_DIR`, else `streamline\`
+/// or `bin\streamline\` beside the program.
 fn folder() -> Option<std::path::PathBuf> {
     if let Some(dir) = std::env::var_os("LARP_STREAMLINE_DIR").filter(|d| !d.is_empty()) {
         return Some(dir.into());
     }
-    Some(std::env::current_exe().ok()?.parent()?.join("streamline"))
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let beside = exe_dir.join("streamline");
+    if beside.is_dir() {
+        return Some(beside);
+    }
+    let in_bin = exe_dir.join("bin").join("streamline");
+    if in_bin.is_dir() {
+        return Some(in_bin);
+    }
+    Some(beside)
 }
 
 fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
@@ -617,8 +627,18 @@ fn load(device: &ID3D12Device) -> Result<Api, String> {
         )
     };
     // Kept for the run: Streamline may read the preferences' strings later.
-    // Its own folder first, then DLSS's (the module's comment).
-    let dlss = std::env::var_os("LARP_DLSS_PATH").filter(|p| !p.is_empty());
+    // Its own folder first, then DLSS's (explicit `LARP_DLSS_PATH`, else
+    // `dlss\` or `bin\dlss\` beside `larp.exe`).
+    let dlss = std::env::var_os("LARP_DLSS_PATH")
+        .filter(|p| !p.is_empty())
+        .or_else(|| {
+            let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+            ["dlss", "bin/dlss"]
+                .into_iter()
+                .map(|rel| exe_dir.join(rel))
+                .find(|p| p.is_dir())
+                .map(std::path::PathBuf::into_os_string)
+        });
     let paths: &'static [*const u16] = Box::leak(
         std::iter::once(dir.as_os_str())
             .chain(dlss.as_deref())

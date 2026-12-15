@@ -544,13 +544,34 @@ pub fn prepare() -> Result<String, String> {
     ANSWER.get_or_init(load).clone()
 }
 
+/// Resolves the folder containing `amd_fidelityfx_loader_dx12.dll`: explicit
+/// `LARP_FSR_PATH`, else `fsr/`, `bin/fsr/`, or the executable's own folder
+/// beside `larp.exe` (matching native Windows layouts).
+fn resolve_fsr_folder(
+    env_fsr: Option<&str>,
+    exe_dir: Option<&std::path::Path>,
+) -> Result<String, String> {
+    if let Some(folder) = env_fsr.map(str::trim).filter(|p| !p.is_empty()) {
+        return Ok(folder.to_owned());
+    }
+    if let Some(dir) = exe_dir {
+        for cand in [dir.join("fsr"), dir.join("bin").join("fsr"), dir.to_path_buf()] {
+            if cand.join("amd_fidelityfx_loader_dx12.dll").is_file() {
+                return Ok(cand.to_string_lossy().into_owned());
+            }
+        }
+    }
+    Err(
+        "LARP_FSR_PATH unset and no amd_fidelityfx_loader_dx12.dll in fsr\\ beside larp.exe"
+            .to_owned(),
+    )
+}
+
 fn load() -> Result<String, String> {
     use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     crate::host::host().ok_or("no host D3D12 device")?;
-    let folder = std::env::var("LARP_FSR_PATH")
-        .ok()
-        .filter(|p| !p.trim().is_empty())
-        .ok_or("LARP_FSR_PATH unset (the folder of amd_fidelityfx_loader_dx12.dll)")?;
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+    let folder = resolve_fsr_folder(std::env::var("LARP_FSR_PATH").ok().as_deref(), exe_dir.as_deref())?;
     let path = format!(r"{}\amd_fidelityfx_loader_dx12.dll", folder.trim_end_matches(['\\', '/']));
     let w = wide(&path);
     // SAFETY: a terminated path. The altered search finds the effect
@@ -691,5 +712,20 @@ mod tests {
         }
         // Nothing offered at all.
         assert!(pinned(Some("4"), &[]).unwrap_err().contains("none"));
+    }
+
+    #[test]
+    fn fsr_folder_falls_back_to_relative_windows_dirs() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("larp-fsr-dir-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(root.join("fsr")).unwrap();
+        assert!(resolve_fsr_folder(None, Some(&root)).is_err());
+        std::fs::write(root.join("fsr").join("amd_fidelityfx_loader_dx12.dll"), b"stub").unwrap();
+        assert_eq!(
+            resolve_fsr_folder(None, Some(&root)).unwrap(),
+            root.join("fsr").to_string_lossy().into_owned()
+        );
+        assert_eq!(resolve_fsr_folder(Some("C:\\custom\\fsr"), Some(&root)).unwrap(), "C:\\custom\\fsr");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

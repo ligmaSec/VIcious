@@ -207,6 +207,15 @@ static REFUSED: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static MAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static UNMAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 
+/// Whether `LARP_RT_WHOLE` requests whole (non-reserved) allocations.
+/// Explicit falsy values (`0`, `false`, `no`, `off`, or empty) keep sparse enabled.
+fn rt_whole_enabled(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let v = v.trim();
+        !v.is_empty() && !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off")
+    })
+}
+
 /// The device's tiled resources tier (0 where it is not known).
 fn tier(device: &ID3D12Device) -> i32 {
     let known = TIER.load(Ordering::Relaxed);
@@ -223,7 +232,7 @@ fn tier(device: &ID3D12Device) -> i32 {
     // capture: a replay builds the structures again in buffers it maps itself, and one of a
     // capture with reserved buffers stopped the card in a structure build (NVIDIA Nsight
     // Graphics 2026.4 under Proton; whether the mappings are why is not shown).
-    if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && std::env::var_os("LARP_RT_WHOLE").is_some() {
+    if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && rt_whole_enabled(std::env::var("LARP_RT_WHOLE").ok().as_deref()) {
         tracing::info!(
             tier,
             "LARP_RT_WHOLE: ray tracing's structure memory and positions' pool are made whole although the host \
@@ -591,5 +600,21 @@ pub(crate) fn counts(class: Class) -> Counts {
         refused: get(&REFUSED),
         maps: MAPS[i].swap(0, Ordering::Relaxed),
         unmaps: UNMAPS[i].swap(0, Ordering::Relaxed),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rt_whole_enabled;
+
+    #[test]
+    fn rt_whole_parses_truthy_and_falsy_values() {
+        assert!(!rt_whole_enabled(None));
+        for falsy in ["", "  ", "0", " 0 ", "false", "FALSE", "no", "off", "Off"] {
+            assert!(!rt_whole_enabled(Some(falsy)), "expected falsy for {falsy:?}");
+        }
+        for truthy in ["1", " 1 ", "true", "TRUE", "yes", "on"] {
+            assert!(rt_whole_enabled(Some(truthy)), "expected truthy for {truthy:?}");
+        }
     }
 }

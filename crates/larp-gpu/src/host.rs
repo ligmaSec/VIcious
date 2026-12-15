@@ -2929,14 +2929,24 @@ fn create() -> windows::core::Result<Host> {
         let mut device: Option<ID3D12Device> = None;
         D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
+            .ok();
+        let adapter_desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
+        if let Some(desc) = &adapter_desc {
+            crate::vendor::set_host(desc.VendorId);
+        }
         // Before any swap chain is made. Not in a run that starts with XeSS
-        // frame generation, whose swap chain is its own (`crate::xefg`).
+        // frame generation, whose swap chain is its own (`crate::xefg`), and
+        // skipped on non-NVIDIA GPUs so Radeon/Intel runs never load Streamline.
         if crate::dlssfg::xess_asked() {
             crate::streamline::left_out(
                 "XeSS frame generation was the frame generator at the start: its swap chain is its own; restart \
                  with another frame generator for DLSS frame generation"
                     .to_owned(),
             );
+        } else if !crate::vendor::nvidia_features() {
+            crate::streamline::left_out("host GPU is not NVIDIA".to_owned());
         } else {
             crate::streamline::init(&device);
         }
@@ -3026,13 +3036,6 @@ fn create() -> windows::core::Result<Host> {
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-        let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
-            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
-            .ok();
-        let adapter_desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
-        if let Some(desc) = &adapter_desc {
-            crate::vendor::set_host(desc.VendorId);
-        }
         let is_amd = adapter_desc.is_some_and(|d| d.VendorId == 0x1002);
         larp_shader::emit::set_host_amd(is_amd);
         larp_shader::emit::set_host_nvidia(adapter_desc.is_some_and(|d| d.VendorId == 0x10DE));

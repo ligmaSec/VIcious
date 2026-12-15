@@ -176,6 +176,16 @@ fn classed_cores() -> Result<Vec<(u8, u64)>, NoCores> {
     Ok(found)
 }
 
+/// Minimum physical fastest-class cores required in the primary domain before
+/// isolating title and frame threads to a subset of the process's processors.
+/// Prevents starving the title's 5+ recording threads on small hybrid P-core
+/// slices (e.g., 2P+8E laptops) or restricted-affinity X3D masks.
+const MIN_PRIMARY_CORES: usize = 4;
+
+/// Minimum logical processors required in the secondary offload domain so heavy
+/// background compilation/decompression workers are never crammed onto one thread.
+const MIN_OFFLOAD_THREADS: u32 = 2;
+
 /// Minimum physical cores required in a single L3 cache domain before isolating
 /// a symmetric multi-CCD CPU (identical L3 sizes across CCDs) to one domain.
 /// Avoids starving the title's 5+ recording threads on tiny 4-core CCDs while
@@ -284,7 +294,15 @@ fn plan_topology(cores: &[(u8, u64)], l3_caches: &[(u64, u64)], allowed: u64) ->
         return None;
     }
     let primary_cores = fast_cores.iter().filter(|&&c| c & primary != 0).count();
+    if primary_cores < MIN_PRIMARY_CORES || offload.count_ones() < MIN_OFFLOAD_THREADS {
+        return None;
+    }
     Some(TopologyPlan { primary, primary_cores, offload, allowed })
+}
+
+/// Counts distinct physical cores intersecting the process affinity mask `allowed`.
+fn physical_cores_in(cores: &[(u8, u64)], allowed: u64) -> usize {
+    cores.iter().filter(|c| c.1 & allowed != 0).count()
 }
 
 /// Host L3 cache descriptors `(size_bytes, processor_mask)` in group 0.
@@ -345,6 +363,24 @@ pub fn start() {
 /// actively binds title threads to a subset domain; `None` when unbound.
 pub fn primary_core_count() -> Option<usize> {
     topology_plan().map(|plan| plan.primary_cores)
+}
+
+/// Total physical core count intersecting the process affinity mask, whether or
+/// not thread placement binds a subset domain. Used to cap automatic recording
+/// thread counts on smaller single-CCD Intel/AMD CPUs (e.g. 4- or 6-core CPUs).
+pub fn available_physical_cores() -> Option<usize> {
+    static COUNT: OnceLock<Option<usize>> = OnceLock::new();
+    *COUNT.get_or_init(|| {
+        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+        let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+        let (mut allowed, mut system) = (0usize, 0usize);
+        if get(process, &mut allowed, &mut system) == 0 {
+            return None;
+        }
+        let cores = classed_cores().ok()?;
+        let count = physical_cores_in(&cores, allowed as u64);
+        (count > 0).then_some(count)
+    })
 }
 
 /// The active processor split in [`Mode::Fast`], or `None` when nothing is bound.
@@ -663,7 +699,7 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::{TopologyPlan, plan_topology};
+    use super::{TopologyPlan, physical_cores_in, plan_topology};
 
     fn smt_cores(count: usize, start_bit: usize, class: u8) -> Vec<(u8, u64)> {
         (0..count).map(|i| (class, 0b11u64 << (start_bit + i * 2))).collect()
@@ -820,5 +856,38 @@ mod tests {
         dual.extend(smt_cores(8, 16, 0));
         let dual_l3 = [(96 << 20, 0x0000_FFFF), (32 << 20, 0xFFFF_0000)];
         assert_eq!(plan_topology(&dual, &dual_l3, 0x0000_FFFF), None);
+    }
+
+    #[test]
+    fn small_primary_or_tiny_offload_domains_stay_unbound_across_all_modes() {
+        // Intel 2P+8E laptop CPU must not pin all title threads onto 2 P-cores.
+        let mut laptop_2p8e = smt_cores(2, 0, 1);
+        laptop_2p8e.extend((4..12).map(|b| (0u8, 1u64 << b)));
+        let laptop_l3 = [(12 << 20, 0x0FFF)];
+        assert_eq!(plan_topology(&laptop_2p8e, &laptop_l3, 0x0FFF), None);
+        assert_eq!(physical_cores_in(&laptop_2p8e, 0x0FFF), 10);
+
+        // Intel 4P+8E hybrid CPU has enough primary P-cores (4) and E-core offload threads (8).
+        let mut hybrid_4p8e = smt_cores(4, 0, 1);
+        hybrid_4p8e.extend((8..16).map(|b| (0u8, 1u64 << b)));
+        let hybrid_4p_l3 = [(24 << 20, 0xFFFF)];
+        let plan_4p = plan_topology(&hybrid_4p8e, &hybrid_4p_l3, 0xFFFF).expect("4P+8E split");
+        assert_eq!(plan_4p.primary_cores, 4);
+        assert_eq!(plan_4p.primary, 0x00FF);
+        assert_eq!(plan_4p.offload, 0xFF00);
+
+        // Asymmetric X3D restricted to only 2 V-Cache cores + 8 freq cores must stay unbound.
+        let mut dual = smt_cores(8, 0, 0);
+        dual.extend(smt_cores(8, 16, 0));
+        let dual_l3 = [(96 << 20, 0x0000_FFFF), (32 << 20, 0xFFFF_0000)];
+        assert_eq!(plan_topology(&dual, &dual_l3, 0xFFFF_000F), None);
+
+        // Asymmetric X3D restricted to 8 V-Cache cores + only 1 offload logical thread must stay unbound.
+        assert_eq!(plan_topology(&dual, &dual_l3, 0x0001_FFFF), None);
+
+        // Single-CCD 6-core SMT CPU reports 6 physical cores for unbound worker capping.
+        let single_6 = smt_cores(6, 0, 0);
+        assert_eq!(physical_cores_in(&single_6, 0x0FFF), 6);
+        assert_eq!(physical_cores_in(&single_6, 0x00FF), 4);
     }
 }
