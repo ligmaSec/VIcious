@@ -46,13 +46,14 @@ float4 row(ByteAddressBuffer buf, uint base, uint off)
 
 uint2 pixel_coord(uint3 gid, uint gi, ByteAddressBuffer K, uint kBase, bool enhanced)
 {
-    // Enhanced mode derives 2x2 pixel quads directly from SV_GroupIndex (`gi`).
-    // Under SM 6.6 1D quad guarantees (`[numthreads(64, 1, 1)]`), every four
-    // consecutive group indices `4k..4k+3` form one 4-lane wave quad in order
-    // (`q..q+3`), so all 64 pixels of the 8x8 tile are covered 1-to-1 and
-    // quad-local derivatives (`q+1 = +X`, `q+2 = +Y`) stay exact even if a GPU
-    // assigns quads non-contiguously across Wave32 waves.
-    // Legacy mode keeps the title's row-major 8x8 tile layout.
+    // Derive 8x8 tile coordinates directly from SV_GroupIndex (`gi`) in both
+    // modes. Under SM 6.6 1D quad guarantees (`[numthreads(64, 1, 1)]`), every
+    // four consecutive group indices `4k..4k+3` form one 4-lane wave quad in
+    // order (`q..q+3`), so all 64 pixels are covered 1-to-1 regardless of how
+    // quads are assigned across Wave32 waves.
+    // Legacy mode uses row-major 8x8; enhanced mode maps each 4-lane quad to
+    // an explicit 2x2 pixel quad so quad-local derivatives (`q+1 = +X`,
+    // `q+2 = +Y`) stay exact.
     uint2 local;
     if (enhanced)
     {
@@ -61,8 +62,7 @@ uint2 pixel_coord(uint3 gid, uint gi, ByteAddressBuffer K, uint kBase, bool enha
     }
     else
     {
-        uint lane = (WaveReadLaneFirst(gi) & ~31u) + WaveGetLaneIndex();
-        local = uint2(lane & 7u, (lane >> 3u) & 7u);
+        local = uint2(gi & 7u, (gi >> 3u) & 7u);
     }
 #if HEAT_HAZE_INDIRECT
     uint g = gid.x + ud[1].z;

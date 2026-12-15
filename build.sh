@@ -898,6 +898,44 @@ shader_sources_hash() {
   )
 }
 
+prune_shader_orphans() {
+  local dst base src_ok
+  shopt -s nullglob
+  if [ -d "$SHADER_OUT" ]; then
+    for dst in "$SHADER_OUT"/*.dxil "$SHADER_OUT"/*.views "$SHADER_OUT"/*.interface; do
+      [ -f "$dst" ] || continue
+      base="$(basename "$dst")"
+      case "$base" in
+        *.packed.2m.dxil) src_ok="$HERE/shaders/replace/${base%.packed.2m.dxil}.hlsl" ;;
+        *.packed.dxil)    src_ok="$HERE/shaders/replace/${base%.packed.dxil}.hlsl" ;;
+        *.2m.dxil)        src_ok="$HERE/shaders/replace/${base%.2m.dxil}.hlsl" ;;
+        *.dxil)           src_ok="$HERE/shaders/replace/${base%.dxil}.hlsl" ;;
+        *.views|*.interface) src_ok="$HERE/shaders/replace/$base" ;;
+        *)                src_ok="" ;;
+      esac
+      if [ -n "$src_ok" ] && [ ! -f "$src_ok" ]; then
+        rm -f -- "$dst"
+      fi
+    done
+  fi
+  if [ -d "$HERE/shaders/replace/rr_bypass" ] && [ -d "$SHADER_OUT/rr_bypass" ]; then
+    for dst in "$SHADER_OUT/rr_bypass"/*; do
+      [ -f "$dst" ] || continue
+      base="$(basename "$dst")"
+      if [ "${base%.dxil}" != "$base" ]; then
+        [ -f "$HERE/shaders/replace/rr_bypass/${base%.dxil}.hlsl" ] || rm -f -- "$dst"
+      elif [ "${base%.primary.sha256}" != "$base" ]; then
+        [ -f "$HERE/shaders/replace/rr_bypass/${base%.primary.sha256}.hlsl" ] || rm -f -- "$dst"
+      else
+        rm -f -- "$dst"
+      fi
+    done
+  elif [ ! -d "$HERE/shaders/replace/rr_bypass" ] && [ -d "$SHADER_OUT/rr_bypass" ]; then
+    rm -rf -- "$SHADER_OUT/rr_bypass"
+  fi
+  shopt -u nullglob
+}
+
 if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
   SHADERS_SRC=""
   for cand in \
@@ -916,8 +954,9 @@ if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
     fi
   fi
   SEED_MATCHES_SOURCES=0
+  SEED_COMPLETE=0
+  EXPECTED_SHADER_HASH="$(shader_sources_hash)"
   if [ -n "$SHADERS_SRC" ] && [ "$HLSL_DIRTY" -eq 0 ] && [ -f "$SHADERS_SRC/.sources.sha256" ]; then
-    EXPECTED_SHADER_HASH="$(shader_sources_hash)"
     SEED_SHADER_HASH="$(tr -d '[:space:]' < "$SHADERS_SRC/.sources.sha256" 2>/dev/null || true)"
     if [ -n "$EXPECTED_SHADER_HASH" ] && [ "$SEED_SHADER_HASH" = "$EXPECTED_SHADER_HASH" ]; then
       SEED_MATCHES_SOURCES=1
@@ -925,6 +964,8 @@ if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
   fi
   if [ "$SEED_MATCHES_SOURCES" -eq 1 ]; then
     mkdir -p "$SHADER_OUT"
+    rm -f -- "$SHADER_OUT/.sources.sha256"
+    SEED_COMPLETE=1
     NEWEST_SRC=""
     while IFS= read -r -d '' f; do
       if [ -z "$NEWEST_SRC" ] || [ "$f" -nt "$NEWEST_SRC" ]; then NEWEST_SRC="$f"; fi
@@ -944,7 +985,10 @@ if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
           cp -p "$f" "$dst"
         fi
         # A differing local variant must pass preflight on its own timestamp.
-        cmp -s "$f" "$dst" || continue
+        if ! cmp -s "$f" "$dst"; then
+          SEED_COMPLETE=0
+          continue
+        fi
       elif [ ! -f "$dst" ] || ! cmp -s "$f" "$dst"; then
         cp "$f" "$dst"
       fi
@@ -972,14 +1016,44 @@ if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
           if [ ! -f "$dst" ] || { [ "$f" -nt "$dst" ] && ! cmp -s "$f" "$dst"; }; then
             cp -p "$f" "$dst"
           fi
-          if [ "${base%.dxil}" != "$base" ] && [ -n "$NEWEST_SRC" ] && [ "$NEWEST_SRC" -nt "$dst" ] && cmp -s "$f" "$dst"; then
+          if ! cmp -s "$f" "$dst"; then
+            SEED_COMPLETE=0
+            continue
+          fi
+          if [ "${base%.dxil}" != "$base" ] && [ -n "$NEWEST_SRC" ] && [ "$NEWEST_SRC" -nt "$dst" ]; then
             touch "$dst"
           fi
         done
       fi
     fi
     shopt -u nullglob
+    prune_shader_orphans
+    shopt -s nullglob
+    # Any remaining managed file in $SHADER_OUT absent from $SHADERS_SRC means
+    # the output directory does not match the verified seed 1-to-1.
+    for dst in "$SHADER_OUT"/*.dxil "$SHADER_OUT"/*.views "$SHADER_OUT"/*.interface; do
+      [ -f "$dst" ] || continue
+      if [ ! -f "$SHADERS_SRC/$(basename "$dst")" ]; then
+        SEED_COMPLETE=0
+      fi
+    done
+    if [ -d "$SHADER_OUT/rr_bypass" ]; then
+      for dst in "$SHADER_OUT/rr_bypass"/*; do
+        [ -f "$dst" ] || continue
+        if [ ! -f "$SHADERS_SRC/rr_bypass/$(basename "$dst")" ]; then
+          SEED_COMPLETE=0
+        fi
+      done
+    fi
+    shopt -u nullglob
   else
+    prune_shader_orphans
+    if [ -f "$SHADER_OUT/.sources.sha256" ]; then
+      OUT_SHADER_HASH="$(tr -d '[:space:]' < "$SHADER_OUT/.sources.sha256" 2>/dev/null || true)"
+      if [ -z "$EXPECTED_SHADER_HASH" ] || [ "$OUT_SHADER_HASH" != "$EXPECTED_SHADER_HASH" ]; then
+        rm -f -- "$SHADER_OUT/.sources.sha256"
+      fi
+    fi
     if [ -n "$SHADERS_SRC" ]; then
       if [ "$HLSL_DIRTY" -eq 1 ]; then
         echo "warning: shader sources or apps/larp/build.rs have local edits and dxc is unavailable; ignoring precompiled shaders in $SHADERS_SRC" >&2
@@ -998,23 +1072,6 @@ if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
       echo "Set DXC=/path/to/dxc, SHADER_REPLACE_DIR=/path/to/shader-replace, or allow automatic fetch with DXC_FETCH=1." >&2
       exit 1
     fi
-  fi
-  if [ -d "$HERE/shaders/replace/rr_bypass" ] && [ -d "$SHADER_OUT/rr_bypass" ]; then
-    shopt -s nullglob
-    for dst in "$SHADER_OUT/rr_bypass"/*; do
-      [ -f "$dst" ] || continue
-      base="$(basename "$dst")"
-      if [ "${base%.dxil}" != "$base" ]; then
-        [ -f "$HERE/shaders/replace/rr_bypass/${base%.dxil}.hlsl" ] || rm -f -- "$dst"
-      elif [ "${base%.primary.sha256}" != "$base" ]; then
-        [ -f "$HERE/shaders/replace/rr_bypass/${base%.primary.sha256}.hlsl" ] || rm -f -- "$dst"
-      else
-        rm -f -- "$dst"
-      fi
-    done
-    shopt -u nullglob
-  elif [ ! -d "$HERE/shaders/replace/rr_bypass" ] && [ -d "$SHADER_OUT/rr_bypass" ]; then
-    rm -rf -- "$SHADER_OUT/rr_bypass"
   fi
 fi
 
@@ -1086,6 +1143,9 @@ if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
     if stale="$(stale_replacement)"; then
       echo "error: $stale needs recompilation but there is no working dxc ($reason). Set DXC=/path/to/dxc or enable DXC_FETCH=1." >&2
       exit 1
+    fi
+    if [ "${SEED_MATCHES_SOURCES:-0}" -eq 1 ] && [ "${SEED_COMPLETE:-0}" -eq 1 ] && [ -n "${EXPECTED_SHADER_HASH:-}" ]; then
+      printf '%s\n' "$EXPECTED_SHADER_HASH" > "$SHADER_OUT/.sources.sha256"
     fi
     echo "warning: no working dxc ($reason). Replacement shaders are current. Building without HDR output." >&2
   fi

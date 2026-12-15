@@ -2367,38 +2367,53 @@ pub(crate) mod tests {
         }
         std::fs::remove_dir_all(&ab_dir).unwrap();
 
-        // Enhanced heat-haze 2x2 quad tile mapping (derived from SV_GroupIndex `gi`):
-        // verify exact bijection over 8x8 and exact +X / +Y quad-local neighbors under both
-        // contiguous waves and non-contiguous alternating-quad wave assignments.
+        // Heat-haze tile mapping (derived from SV_GroupIndex `gi` in both modes):
+        // verify exact bijection over 8x8 and quad-local layout under both contiguous waves
+        // and non-contiguous alternating-quad wave assignments.
         let quad_orders: [[u32; 16]; 2] = [
             [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
             [0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15],
         ];
-        let coord_from_gi = |gi: u32| {
+        let enhanced_from_gi = |gi: u32| {
             let q_idx = gi >> 2;
             (((q_idx & 3) << 1) | (gi & 1), ((q_idx >> 2) << 1) | ((gi >> 1) & 1))
         };
+        let legacy_from_gi = |gi: u32| (gi & 7, (gi >> 3) & 7);
         for order in quad_orders {
-            let mut seen = [[false; 8]; 8];
+            let mut seen_enh = [[false; 8]; 8];
+            let mut seen_leg = [[false; 8]; 8];
             for wave in 0..2 {
-                let mut wave_pixels = [(0u32, 0u32); 32];
+                let mut wave_enh = [(0u32, 0u32); 32];
+                let mut wave_leg = [(0u32, 0u32); 32];
                 for q_slot in 0..8 {
                     let q_id = order[wave * 8 + q_slot];
                     for k in 0..4u32 {
                         let gi = q_id * 4 + k;
-                        let (x, y) = coord_from_gi(gi);
-                        assert!(!seen[y as usize][x as usize], "duplicate pixel ({x},{y})");
-                        seen[y as usize][x as usize] = true;
-                        wave_pixels[q_slot * 4 + k as usize] = (x, y);
+                        let (ex, ey) = enhanced_from_gi(gi);
+                        assert!(!seen_enh[ey as usize][ex as usize], "duplicate enhanced pixel ({ex},{ey})");
+                        seen_enh[ey as usize][ex as usize] = true;
+                        wave_enh[q_slot * 4 + k as usize] = (ex, ey);
+
+                        let (lx, ly) = legacy_from_gi(gi);
+                        assert!(!seen_leg[ly as usize][lx as usize], "duplicate legacy pixel ({lx},{ly})");
+                        seen_leg[ly as usize][lx as usize] = true;
+                        wave_leg[q_slot * 4 + k as usize] = (lx, ly);
                     }
                 }
                 for q in (0..32).step_by(4) {
-                    let (x, y) = wave_pixels[q];
-                    assert_eq!(wave_pixels[q + 1], (x + 1, y));
-                    assert_eq!(wave_pixels[q + 2], (x, y + 1));
-                    assert_eq!(wave_pixels[q + 3], (x + 1, y + 1));
+                    let (ex, ey) = wave_enh[q];
+                    assert_eq!(wave_enh[q + 1], (ex + 1, ey));
+                    assert_eq!(wave_enh[q + 2], (ex, ey + 1));
+                    assert_eq!(wave_enh[q + 3], (ex + 1, ey + 1));
+
+                    let (lx, ly) = wave_leg[q];
+                    assert_eq!(wave_leg[q + 1], (lx + 1, ly));
+                    assert_eq!(wave_leg[q + 2], (lx + 2, ly));
+                    assert_eq!(wave_leg[q + 3], (lx + 3, ly));
                 }
             }
+            assert!(seen_enh.iter().flatten().all(|&p| p));
+            assert!(seen_leg.iter().flatten().all(|&p| p));
         }
     }
 

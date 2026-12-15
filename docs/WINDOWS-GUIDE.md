@@ -3,7 +3,7 @@
 Step-by-step guide to building and running **VIcious** natively on **Windows 10 / 11 (x64)** across **Intel/AMD CPUs** and **NVIDIA / AMD Radeon / Intel Arc GPUs**. For the complete list of CLI flags, `F10` settings, and `LARP_*` environment variables, see [docs/OPTIONS.md](OPTIONS.md).
 
 > [!IMPORTANT]
-> **This repository contains no game files, copyrighted binaries, or third-party vendor DLLs.** You must supply your own copy of the title and download the redistributable Direct3D 12 Agility SDK (and any optional upscaler DLLs) yourself.
+> **This repository contains no proprietary game files or closed-source vendor SDK DLLs.** You must supply your own copy of the title and download the redistributable Direct3D 12 Agility SDK (and any optional upscaler DLLs) yourself.
 
 ---
 
@@ -131,7 +131,7 @@ $env:LARP_LOG = "info"          # diagnostic logging level
 
 - **Settings:** `%LOCALAPPDATA%\larp\data\<title-id>\settings.ini` (edited live through `F10`).
 - **Persistent saves:** `%LOCALAPPDATA%\larp\data\<title-id>\` (override the data root with `LARP_DATA_DIR`).
-- **Keyboard/mouse bindings:** Default KBM bindings are embedded in `larp.exe`. Lookup order is `LARP_BINDINGS`, then `bindings.ini` beside `larp.exe`, then `<LARP_DATA_DIR>\bindings.ini` (when `LARP_DATA_DIR` is set), else `bindings.ini` in the working directory (auto-written with built-in defaults if missing and editable live from the `F10` **Bindings** page).
+- **Keyboard/mouse bindings:** Default KBM bindings are embedded in `larp.exe`. Lookup order is `LARP_BINDINGS` (or legacy `DARNER_MNK_BINDINGS`), then `bindings.ini` beside `larp.exe`, then `<LARP_DATA_DIR>\bindings.ini` (when `LARP_DATA_DIR` is set), else `bindings.ini` in the working directory (auto-written with built-in defaults if missing and editable live from the `F10` **Bindings** page).
 - **Shader & pipeline caches:** `%LOCALAPPDATA%\larp\cache\` (the first launch translates shaders and warms caches, so initial loading takes longer than subsequent launches).
 - **HDR10:** Enable Windows HDR in **Settings → System → Display → Use HDR**, then configure HDR brightness / RenoDX PsychoV in the `F10` **Picture** menu.
 

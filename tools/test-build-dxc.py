@@ -276,12 +276,20 @@ command() {
                     check=True,
                 ).stdout.strip()
                 (seed / '.sources.sha256').write_text(h + '\n')
+                return h
 
-            # Once .sources.sha256 matches the checkout's sources/sidecars/includes/build.rs, reseeding passes
-            # and skips orphan rr_bypass seeds while copying valid primary digest sidecars.
-            write_matching_seed_hash()
+            # Once .sources.sha256 matches the checkout's sources/sidecars/includes/build.rs, reseeding passes,
+            # publishes the matching .sources.sha256 in $SHADER_OUT, prunes deleted top-level outputs, and
+            # skips orphan rr_bypass seeds while copying valid primary digest sidecars.
+            write(out / 'deadbeefdeadbeef.compute.dxil', 100, b'deleted-primary')
+            write(out / 'deadbeefdeadbeef.compute.views', 100, b'0 1 2\n')
+            (out / '.sources.sha256').write_text('f' * 64 + '\n')
+            h_initial = write_matching_seed_hash()
             res = run_seed_and_preflight()
             self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual((out / '.sources.sha256').read_text().strip(), h_initial)
+            self.assertFalse((out / 'deadbeefdeadbeef.compute.dxil').exists())
+            self.assertFalse((out / 'deadbeefdeadbeef.compute.views').exists())
             self.assertEqual((out / '1234567890abcdef.compute.dxil').read_bytes(), b'seed-top')
             self.assertEqual((out / '1234567890abcdef.compute.2m.dxil').read_bytes(), b'seed-top-2m')
             self.assertEqual((out / 'rr_bypass/04e36794ef6fdf63.compute.dxil').read_bytes(), b'seed-rr-old')
@@ -295,7 +303,8 @@ command() {
             self.assertFalse((out / 'rr_bypass/deadbeefdeadbeef.compute.dxil').exists())
             self.assertFalse((out / 'rr_bypass/deadbeefdeadbeef.compute.primary.sha256').exists())
 
-            # A committed include edit invalidates the previous .sources.sha256 so stale seeds fail preflight.
+            # A committed include edit invalidates the previous .sources.sha256 (clearing the stale marker in out)
+            # so stale seeds fail preflight, and reseeding updates out/.sources.sha256 to the new hash.
             shared_inc = root / 'shaders/shared.hlsli'
             write(shared_inc, 550, b'// new committed include\n')
             subprocess.run(['git', '-C', folder, 'add', 'shaders/shared.hlsli'], check=True)
@@ -304,10 +313,13 @@ command() {
             (out / '1234567890abcdef.compute.2m.dxil').unlink()
             res = run_seed_and_preflight()
             self.assertNotEqual(res.returncode, 0, res.stderr)
+            self.assertFalse((out / '.sources.sha256').exists())
             self.assertFalse((out / '1234567890abcdef.compute.2m.dxil').exists())
-            write_matching_seed_hash()
+            h_inc = write_matching_seed_hash()
+            self.assertNotEqual(h_inc, h_initial)
             res = run_seed_and_preflight()
             self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual((out / '.sources.sha256').read_text().strip(), h_inc)
 
             # A committed .views or .interface sidecar edit also invalidates .sources.sha256.
             views_sidecar = sources / '1234567890abcdef.compute.views'

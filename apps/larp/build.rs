@@ -458,7 +458,7 @@ fn compile_dir(
     files.sort();
     std::fs::create_dir_all(out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut expected_rr: Vec<String> = Vec::new();
-    let mut expected_variants = Vec::new();
+    let mut expected_outputs = Vec::new();
     let mut digest_names: Vec<String> = Vec::new();
     struct Job {
         src: PathBuf,
@@ -508,6 +508,7 @@ fn compile_dir(
         }
         if kind != "hlsl" {
             let to = out.join(format!("{name}.{kind}"));
+            expected_outputs.push(to.clone());
             if modified(&to) < modified(path)
                 && let Err(e) = std::fs::copy(path, &to)
             {
@@ -544,8 +545,8 @@ fn compile_dir(
                     (true, true) => "packed.2m.dxil",
                 };
                 let to = out.join(format!("{name}.{suffix}"));
-                if packed || heap_2m {
-                    expected_variants.push(to.clone());
+                if !compute_only {
+                    expected_outputs.push(to.clone());
                 }
                 // Removing an explicit sibling can switch back to an older
                 // #ifdef source. Directory entries change even if that file didn't.
@@ -664,21 +665,27 @@ fn compile_dir(
             }
         }
     } else if failed.is_empty() {
-        // A removed source or opt-in must not leave a selectable variant behind.
+        // A removed source, sidecar, or opt-in must not leave a selectable output behind.
         for entry in std::fs::read_dir(out).into_iter().flatten().flatten() {
             let path = entry.path();
-            let is_variant = path
+            if !path.is_file() {
+                continue;
+            }
+            let is_managed = path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .and_then(|n| {
                     n.strip_suffix(".packed.2m.dxil")
                         .or_else(|| n.strip_suffix(".packed.dxil"))
                         .or_else(|| n.strip_suffix(".2m.dxil"))
+                        .or_else(|| n.strip_suffix(".dxil"))
+                        .or_else(|| n.strip_suffix(".views"))
+                        .or_else(|| n.strip_suffix(".interface"))
                 })
                 .and_then(profile)
                 .is_some();
-            if is_variant
-                && !expected_variants.contains(&path)
+            if is_managed
+                && !expected_outputs.contains(&path)
                 && let Err(e) = std::fs::remove_file(&path)
             {
                 failed.push(format!("{}: {e}", path.display()));
@@ -956,6 +963,22 @@ printf '%s' "$args" > "$2"
         assert!(!packed_2m.exists());
         assert!(!out.join("1234567890abcdef.mesh.packed.dxil").exists());
         assert!(!out.join("1234567890abcdef.mesh.packed.2m.dxil").exists());
+        // Removing a primary HLSL source or sidecar (.views / .interface) must prune its outputs too.
+        let views_src = sources.join("1234567890abcdef.compute.views");
+        let iface_src = sources.join("1234567890abcdef.compute.interface");
+        std::fs::write(&views_src, "0 1 2\n").unwrap();
+        std::fs::write(&iface_src, "user 0 0\n").unwrap();
+        assert!(build(&dxc).is_empty());
+        assert!(out.join("1234567890abcdef.compute.views").is_file());
+        assert!(out.join("1234567890abcdef.compute.interface").is_file());
+        std::fs::remove_file(&views_src).unwrap();
+        std::fs::remove_file(&iface_src).unwrap();
+        std::fs::remove_file(sources.join("1234567890abcdef.vertex.hlsl")).unwrap();
+        assert!(build(&dxc).is_empty());
+        assert!(!out.join("1234567890abcdef.compute.views").exists());
+        assert!(!out.join("1234567890abcdef.compute.interface").exists());
+        assert!(!out.join("1234567890abcdef.vertex.dxil").exists());
+        assert!(!out.join("1234567890abcdef.vertex.2m.dxil").exists());
         std::fs::write(sources.join("1234567890abcdef.compute.packed.hlsl"), "").unwrap();
         std::fs::write(sources.join("abcdef1234567890.vertex.packed.hlsl"), "").unwrap();
         assert_eq!(build(&dxc).len(), 2);
