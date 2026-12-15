@@ -50,17 +50,11 @@ Examples:
 # with # are comments. A line without a name and a |, or with another status, is left out with
 # a warning naming its line. Keep the two BRANCH_LIST lines as they are.
 : <<'BRANCH_LIST'
-main | stable | | The released version. Play this unless a maintainer asked you to test a branch.
-experimental | active | | Community patches under test, rebuilt on the current main: shader translator speed-ups from patch a65436c (16-bit attribute pairs packed where the card has barycentrics, native 16-bit float rounding on NVIDIA), a faster ray-tracing heap check, and a vignette option on the F10 Picture page. The previous experimental (the split-up patch 8818936 and patch 64c2562) is now in main. AMD and Intel reports wanted.
-experimental-plus | active | | experimental plus the ray-tracing replacement shader speed-ups from patch 7f53028, without its two probe-gather shaders, which were about 5 ms a frame slower on an RX 9070 XT. Try it only if experimental runs well for you.
-fix/chapter3-gpu-faults | active | | [AMD] GPU faults in a Chapter 3 mission. Pixel shaders read descriptor heap indices from the first live lane on every AMD card, not only RDNA 2, and the translator recognises more waterfall loops.
-fix/xid109-rt | active | 4248f7b | [NVIDIA] The Xid 109 hang at a mission stage under Wine. Ray-tracing structures that take updates are kept whole, and one barrier separates the position copies from the builds.
-nvidia-test | retired | 7ff20a8 | [NVIDIA] Merged into main: its exact wave32 forms of the shadow and reflection passes are on main.
-fix/nvidia-cache-v4 | retired | | [NVIDIA] Merged into main (025212c): NVIDIA's shader cache is kept in the format that indexes past 4 GiB.
+main | stable | | The released version of VIcious. Play this unless a maintainer asked you to test a branch.
 BRANCH_LIST
-# The test branch that the menu switches to in one step from main. Anywhere else, that row of the
-# menu goes back to main.
-quick_branch=experimental
+# Optional test branch that the menu switches to in one step from main (empty when none is active).
+# Anywhere else, that row of the menu goes back to main.
+quick_branch=""
 # --------------------------------- End of branch list ---------------------------------
 
 # -------------------------------------- Look --------------------------------------
@@ -400,10 +394,10 @@ main() {
   cd -- "$self_dir"
   trap cleanup EXIT
 
-  local rid="${LARP_UPDATE_RID:-z2tadPKSM3uTodtWFW6Fxwco7aksS}"
-  local nid="${LARP_UPDATE_NID:-z6Mktgk3MTN39VLnQLE9cNy8kUji8gfwe364xPKrG63n8xRD}"
-  local url="${LARP_UPDATE_URL:-https://iris.radicle.network/$rid.git}"
-  # What messages call the mirror: its host.
+  local rid="${LARP_UPDATE_RID:-}"
+  local nid="${LARP_UPDATE_NID:-}"
+  local url="${LARP_UPDATE_URL:-https://github.com/ligmaSec/VIcious.git}"
+  # What messages call the upstream remote: its host.
   local mirror="$url"
   case "$url" in
     *://*)
@@ -412,6 +406,8 @@ main() {
       [ -n "$mirror" ] || mirror="$url"
       ;;
   esac
+  local source_label="$url"
+  [ -z "$rid" ] || source_label="Radicle or $url"
 
   local check=0 build=1 rebuild=0 list=0 switching=0 want="" pack=0 sessions="" pack_dir="" pack_out=""
   while [ $# -gt 0 ]; do
@@ -477,7 +473,7 @@ main() {
   if [ "$list" = 1 ] || [ "$switching" = 1 ] || [ "$branch" != main ]; then
     if ! fetch_published main; then
       if [ "$list" = 1 ] || [ "$switching" = 1 ]; then
-        err "could not read the branch list: main could not be fetched from Radicle or $url"
+        err "could not read the branch list: main could not be fetched from $source_label"
         return 1
       fi
       warn "could not read the branch list (main could not be fetched); updating $branch anyway"
@@ -540,7 +536,7 @@ main() {
         return 1
       fi
       if ! fetch_published "$name"; then
-        err "could not fetch $name from Radicle or $url"
+        err "could not fetch $name from $source_label"
         return 1
       fi
       from="$(git rev-parse HEAD)"
@@ -565,7 +561,7 @@ main() {
     if [ "$retired" = 1 ]; then
       err "$target is no longer published. Switch back with: ./update.sh --switch main"
     else
-      err "could not check for updates: $target could not be fetched from Radicle or $url"
+      err "could not check for updates: $target could not be fetched from $source_label"
     fi
     return 1
   fi
@@ -701,57 +697,63 @@ next_step() {
 # Returns 1 when the branch could be fetched from nowhere.
 fetch_published() {
   local name="$1" ref="refs/heads/$1" new="" from="" stored="" mirror_ref=""
-  if have_radicle; then
-    if [ "$synced" = 0 ]; then
-      synced=1
-      busy "Checking Radicle seeds"
-      # rad sync exits 0 even when no seed answered, and it has no overall deadline,
-      # so bound it and count the seeds it says it fetched from.
-      local out why
-      out="$(limit 45 rad sync --fetch --replicas 3 "rad:$rid" 2>&1)" || true
-      busy_end
-      seeds="$(LC_ALL=C grep -c '^🌱 Fetched from ' <<< "$out")" || true
-      if [ "$seeds" = 0 ]; then
-        # The reason is the last line rad printed, without its cross and "Error:".
-        why="$(grep -v '^[[:space:]]*$' <<< "$out" | tail -n 1 | sed 's/^[^[:alnum:]]*//; s/^Error: //')" || why=""
-        info "No Radicle seed answered${why:+: $why}"
+  if [ -n "$rid" ]; then
+    if have_radicle; then
+      if [ "$synced" = 0 ]; then
+        synced=1
+        busy "Checking Radicle seeds"
+        # rad sync exits 0 even when no seed answered, and it has no overall deadline,
+        # so bound it and count the seeds it says it fetched from.
+        local out why
+        out="$(limit 45 rad sync --fetch --replicas 3 "rad:$rid" 2>&1)" || true
+        busy_end
+        seeds="$(LC_ALL=C grep -c '^🌱 Fetched from ' <<< "$out")" || true
+        if [ "$seeds" = 0 ]; then
+          # The reason is the last line rad printed, without its cross and "Error:".
+          why="$(grep -v '^[[:space:]]*$' <<< "$out" | tail -n 1 | sed 's/^[^[:alnum:]]*//; s/^Error: //')" || why=""
+          info "No Radicle seed answered${why:+: $why}"
+        fi
       fi
-    fi
-    # Local Radicle storage is signed, but only as new as the seeds it last fetched from.
-    if git fetch -q --no-tags "rad://$rid" "$ref" 2>/dev/null; then
-      stored="$(git rev-parse FETCH_HEAD)"
-      mirror_ref="$ref"
-    elif git fetch -q --no-tags "rad://$rid/$nid" "$ref" 2>/dev/null; then
-      stored="$(git rev-parse FETCH_HEAD)"
-      mirror_ref="refs/namespaces/$nid/$ref"
-    fi
-    if [ "$seeds" -gt 0 ] && [ -n "$stored" ]; then
-      from="Radicle, $seeds seed(s)"
-      new="$stored"
-    elif [ "$seeds" -gt 0 ]; then
-      info "Radicle has no $name."
-    fi
-  elif [ "$synced" = 0 ]; then
-    synced=1
-    if command -v rad >/dev/null; then
-      info "Radicle is not used: $(command -v rad) does not answer as the Radicle CLI."
-    else
-      info "Radicle (rad) is not installed."
+      # Local Radicle storage is signed, but only as new as the seeds it last fetched from.
+      if git fetch -q --no-tags "rad://$rid" "$ref" 2>/dev/null; then
+        stored="$(git rev-parse FETCH_HEAD)"
+        mirror_ref="$ref"
+      elif [ -n "$nid" ] && git fetch -q --no-tags "rad://$rid/$nid" "$ref" 2>/dev/null; then
+        stored="$(git rev-parse FETCH_HEAD)"
+        mirror_ref="refs/namespaces/$nid/$ref"
+      fi
+      if [ "$seeds" -gt 0 ] && [ -n "$stored" ]; then
+        from="Radicle, $seeds seed(s)"
+        new="$stored"
+      elif [ "$seeds" -gt 0 ]; then
+        info "Radicle has no $name."
+      fi
+    elif [ "$synced" = 0 ]; then
+      synced=1
+      if command -v rad >/dev/null; then
+        info "Radicle is not used: $(command -v rad) does not answer as the Radicle CLI."
+      else
+        info "Radicle (rad) is not installed."
+      fi
     fi
   fi
   if [ -z "$from" ]; then
-    # Unlike Radicle refs, nothing checks the mirror's signatures.
-    busy "Checking $mirror for $name instead (not signature-checked)"
+    if [ -n "$rid" ]; then
+      # Unlike Radicle refs, nothing checks the mirror's signatures.
+      busy "Checking $mirror for $name instead (not signature-checked)"
+    else
+      busy "Checking $mirror for $name"
+    fi
     local rc=0 tip
     limit 120 git fetch -q --no-tags "$url" "$ref" 2>/dev/null || rc=$?
     # 124 and 137 mean the time limit ran out.
-    if [ "$rc" != 0 ] && [ "$rc" != 124 ] && [ "$rc" != 137 ]; then
+    if [ -n "$nid" ] && [ "$rc" != 0 ] && [ "$rc" != 124 ] && [ "$rc" != 137 ]; then
       rc=0
       limit 120 git fetch -q --no-tags "$url" "refs/namespaces/$nid/$ref" 2>/dev/null || rc=$?
     fi
     busy_end
-    # The spinner line is gone by now; what was used instead of Radicle stays on the screen.
-    if [ "$ui_live" = 1 ] && [ "$rc" = 0 ] && [ "$mirror_told" = 0 ]; then
+    # The spinner line is gone by now; when falling back from Radicle, note what was used instead.
+    if [ -n "$rid" ] && [ "$ui_live" = 1 ] && [ "$rc" = 0 ] && [ "$mirror_told" = 0 ]; then
       mirror_told=1
       info "Checked $mirror instead (not signature-checked)"
     fi
@@ -1712,11 +1714,11 @@ header() {
     fi
     where="   $where ${dim}${sym_sep}${off} $state"
   fi
-  printf '%s%s\n\n' "${bold}mythical - larp updater${off}" "$where" >&2
+  printf '%s%s\n\n' "${bold}VIcious updater${off}" "$where" >&2
 }
 
-# Shows the menu and sets picked to the row chosen, or to -1 for leaving, and menu_swap to the
-# branch that the second row switches to.
+# Shows the menu and sets picked_action to the chosen action key, or "quit" for leaving, and
+# menu_swap to the branch that the quick-switch row switches to.
 menu() {
   local i branch swap_note="Switch to the released version and build it"
   branch="$(git symbolic-ref --quiet --short HEAD 2>/dev/null)" || branch=""
@@ -1725,15 +1727,22 @@ menu() {
     menu_swap="$quick_branch"
     swap_note="Switch to the newest test patches and build them"
   fi
-  pick_label=("Update and build" "Switch to $menu_swap" "Branches" "Check for updates" "Pack logs" "Update only" "Rebuild" "Quit")
-  pick_plain=("Get the newest version and build it"
-              "$swap_note"
-              "See what each branch has and switch to one"
-              "Only look; nothing is changed"
-              "Logs of the last play session, for a bug report"
-              "Get the newest version without building it"
-              "Update, and build even if larp.exe is current"
-              "")
+  pick_label=("Update and build")
+  pick_plain=("Get the newest version and build it")
+  menu_actions=("update")
+  if [ -n "$menu_swap" ]; then
+    pick_label+=("Switch to $menu_swap")
+    pick_plain+=("$swap_note")
+    menu_actions+=("swap")
+  fi
+  pick_label+=("Branches" "Check for updates" "Pack logs" "Update only" "Rebuild" "Quit")
+  pick_plain+=("See what each branch has and switch to one"
+               "Only look; nothing is changed"
+               "Logs of the last play session, for a bug report"
+               "Get the newest version without building it"
+               "Update, and build even if larp.exe is current"
+               "")
+  menu_actions+=("branches" "check" "pack" "no-build" "rebuild" "quit")
   pick_note=() pick_desc=() pick_title="" pick_foot=""
   for i in "${!pick_plain[@]}"; do
     pick_note[i]="${dim}${pick_plain[i]}${off}"
@@ -1742,9 +1751,14 @@ menu() {
     # A number that is not in the list is asked for again.
     until pick_numbered quits; do :; done
   fi
-  [ "$picked" != $((${#pick_label[@]} - 1)) ] || picked=-1
-  # The list is gone from the screen; this heading says what was chosen.
-  [ "$picked" -lt 0 ] || printf '%s\n' "${bold}${cyan}${sym_head}${off}${bold}${pick_label[picked]}${off}" >&2
+  if [ "$picked" -lt 0 ] || [ "${menu_actions[picked]}" = quit ]; then
+    picked=-1
+    picked_action="quit"
+  else
+    picked_action="${menu_actions[picked]}"
+    # The list is gone from the screen; this heading says what was chosen.
+    printf '%s\n' "${bold}${cyan}${sym_head}${off}${bold}${pick_label[picked]}${off}" >&2
+  fi
 }
 
 # Throws away the keys pressed so far, and those of the next $1 seconds: they are not an answer
@@ -1802,7 +1816,7 @@ start() {
     return
   fi
 
-  local picked status menu_swap
+  local picked picked_action status menu_swap menu_actions=()
   menu_mode=1
   trap cleanup EXIT
   cd -- "$self_dir" || exit 1
@@ -1813,14 +1827,14 @@ start() {
     menu
     # Each runs in a subshell, where main's set -e stays in force, and on its own line: after || or
     # in an if, set -e would be off.
-    case "$picked" in
-      0) (main) ;;
-      1) (main --switch "$menu_swap") ;;
-      2) (main --switch) ;;
-      3) (main --check) ;;
-      4) (main --pack-logs) ;;
-      5) (main --no-build) ;;
-      6) (main --rebuild) ;;
+    case "$picked_action" in
+      update) (main) ;;
+      swap) (main --switch "$menu_swap") ;;
+      branches) (main --switch) ;;
+      check) (main --check) ;;
+      pack) (main --pack-logs) ;;
+      no-build) (main --no-build) ;;
+      rebuild) (main --rebuild) ;;
       *) exit 0 ;;
     esac
     status=$?
@@ -1828,7 +1842,7 @@ start() {
     # Leaving the branch list goes straight back to the menu. Anything else stays on the screen
     # until a key is pressed, which also keeps open the window of a terminal that a file manager
     # opened: it closes when the script ends.
-    if [ "$picked" != 2 ] || [ "$status" != "$menu_again" ]; then
+    if [ "$picked_action" != branches ] || [ "$status" != "$menu_again" ]; then
       back_to_menu || break
     fi
   done

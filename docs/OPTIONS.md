@@ -1,6 +1,6 @@
 # Flags, Switches & Options Reference
 
-Comprehensive reference for every CLI flag, build switch, Linux launcher variable, `options.ini` key, `F10` / `settings.ini` option, and `LARP_*` runtime/diagnostic environment variable in **mythical - larp**.
+Comprehensive reference for every CLI flag, build switch, Linux launcher variable, `options.ini` key, `F10` / `settings.ini` option, and `LARP_*` runtime/diagnostic environment variable in **VIcious**.
 
 > **Precedence under `launch-linux.sh` / `start.sh`:** CLI flags (`--game-dir`, `--fsr4-fg`, etc.) > inherited environment > `options.ini` > defaults.
 >
@@ -75,7 +75,7 @@ Warming reads `reflection_stability` from the title's `settings.ini`. The filter
 
 ### `update.sh`
 
-`./update.sh` fetches the checked-out branch from Radicle (falling back to git over HTTPS from a seed when `rad` cannot reach it), fast-forwards it, checks that the updated files match the new commit, and runs `build.sh` when `larp.exe` is not a build of that commit (deploying into `bin/` when `bin/larp.exe` exists). It never rebases, resets or stashes: a diverged branch, or a local or ignored file in the way of the update, stops it with nothing changed. Without arguments it shows a menu (arrow keys and Enter) that comes back after each action: its second row switches between `main` and the `experimental` test branch in one step, and **Branches** lists every branch with what it holds and switches to the one chosen. Started from a file manager, it opens a terminal for that menu.
+`./update.sh` fetches the checked-out branch from `https://github.com/ligmaSec/VIcious.git` over HTTPS (or from Radicle when `LARP_UPDATE_RID` is explicitly set), fast-forwards it, checks that the updated files match the new commit, and runs `build.sh` when `larp.exe` is not a build of that commit (deploying into `bin/` when `bin/larp.exe` exists). It never rebases, resets or stashes: a diverged branch, or a local or ignored file in the way of the update, stops it with nothing changed. Without arguments it shows a menu (arrow keys and Enter) that comes back after each action, and **Branches** lists published branches and switches to the one chosen. Started from a file manager, it opens a terminal for that menu.
 
 | Flag / Variable | Purpose |
 |---|---|
@@ -84,7 +84,7 @@ Warming reads `reflection_stability` from the title's `settings.ini`. The filter
 | `--no-build` | Update the source only. |
 | `--rebuild` | Build even when `larp.exe` already matches. |
 | `NO_COLOR` | Set to any non-empty value for output without colour. On a terminal the output is coloured, long text is wrapped to the window and lists are chosen from with the arrow keys; output that goes to a pipe or a file, or to a `TERM=dumb` terminal, is plain text with numbered lists. |
-| `LARP_UPDATE_RID` / `LARP_UPDATE_NID` / `LARP_UPDATE_URL` | Radicle repository id, delegate whose copy of a test branch is used, and the git fallback URL (default `https://iris.radicle.network/<RID>.git`). |
+| `LARP_UPDATE_URL` / `LARP_UPDATE_RID` / `LARP_UPDATE_NID` | Git upstream URL (default `https://github.com/ligmaSec/VIcious.git`), plus optional opt-in Radicle repository id and delegate id (unset by default). |
 
 ---
 
@@ -242,7 +242,7 @@ Game, Render and Submit show each sampled thread's CPU time per rendered frame. 
 | `LARP_PERF_OVERLAY_SCALE` | `1` | Scale multiplier or percentage, such as `1.25` or `125%`. |
 | `LARP_PERF_LOWS` (ini: `LARP_PERF_LOWS`) | `1` | Set `0` to hide the `F9` panel's 1% low, 0.1% low and longest rows. |
 | `LARP_HDR_UI_WHITE` (env: `HDR_UI_WHITE`) | paper white | Brightness of SDR UI planes and layer overlays in nits (`80`–`1000`, HDR10 only; no `F10` row). |
-| `LARP_DLSS_PATH` (env/ini: `DLSS_PATH` / `dlss_path`) | `bin/dlss` | Folder containing `nvngx_dlss.dll`. |
+| `LARP_DLSS_PATH` (env/ini: `DLSS_PATH` / `dlss_path`) | `bin/dlss` (Linux) / `dlss\` beside `larp.exe` (Windows) | Folder containing `nvngx_dlss.dll` (and optional `nvngx_dlssd.dll`). |
 | `LARP_DLSS_PRESET` | `M` | DLSS render preset letter or number. |
 | `LARP_DLSS_JITTER` | default | Set `negate` to invert DLSS jitter sign. |
 | `LARP_DLSS_LOG` | `0` | Set `1` to enable verbose NVIDIA NGX/DLSS logging. |
@@ -257,8 +257,8 @@ Game, Render and Submit show each sampled thread's CPU time per rendered frame. 
 | `LARP_RR_PROBE_DIR` | temp dir | Output directory outside the repository for `LARP_RR_PROBE` reports. |
 | `LARP_DLSS_KEEP_SR` | `1` | Keep the DLSS Super Resolution feature resident while Ray Reconstruction is active so cutscenes/fades fall back without re-creation stalls (`0`/`off` frees SR). |
 | `LARP_RR_PREWARM_SR` | `1` | With `LARP_DLSS_KEEP_SR` on, pre-warm DLSS-SR if the first dispatch uses Ray Reconstruction and the VRAM budget is at least 10 GiB with 2 GiB free. |
-| `LARP_STREAMLINE_DIR` (env/ini: `STREAMLINE_DIR` / `streamline_dir`) | `bin/streamline` | Folder containing NVIDIA Streamline DLLs (`sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll`, `nvngx_dlssd.dll`, `nvngx_dlssg.dll`). |
-| `LARP_FSR_PATH` (env/ini: `FSR_PATH` / `fsr_path`) | `bin/fsr` | Folder containing 64-bit FidelityFX DX12 DLLs (`amd_fidelityfx_loader_dx12.dll`, `..._upscaler_dx12.dll`, `..._framegeneration_dx12.dll`). |
+| `LARP_STREAMLINE_DIR` (env/ini: `STREAMLINE_DIR` / `streamline_dir`) | `bin/streamline` (Linux) / `streamline\` beside `larp.exe` (Windows) | Folder containing NVIDIA Streamline DLLs (`sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll`, `nvngx_dlssd.dll`, `nvngx_dlssg.dll`). |
+| `LARP_FSR_PATH` (env/ini: `FSR_PATH` / `fsr_path`) | `bin/fsr` (Linux) / `fsr\` beside `larp.exe` (Windows) | Folder containing 64-bit FidelityFX DX12 DLLs (`amd_fidelityfx_loader_dx12.dll`, `..._upscaler_dx12.dll`, `..._framegeneration_dx12.dll`). |
 | `LARP_ANR_PATH` (env/ini: `ANR_PATH` / `anr_path`) | `bin/anr/dlssg` (else `anr\dlssg` beside `larp.exe`) | Folder of Apex Neural Rendering's frame generation provider: the `dlssg` folder of the official `anr-fg-V.B20-addon.zip`, copied unchanged (`nvngx_dlssg.dll` with its `nr_fg.ini` and model folders). Never downloaded or bundled; see the Linux guide. Used only with `frame_generator = anr`. |
 | `LARP_FSR_VERSION` | newest | The FSR upscaler the title's context is made on, of those AMD's runtime offers on the card: a version in whole numbers (`3.1`, `3.1.6`, `4`, `2`: the first listed of it), or a provider's id as `id:<hex>` (two upscalers are named `4.1.2` on an FSR 4 card). The log's `FidelityFX loader ...; upscaler versions ...` line lists what is offered, each with its id, and the `FSR: the title's upscaler context made` line says what runs. One that is not offered, not understood or refused by the runtime leaves the newest, with one line in the log. No `F10` row. |
 | `LARP_FSR_FG_VERSION` | newest | The FSR frame generation a context is made on, of those AMD's runtime offers on the card: `3.1` (FSR 3.1's frame interpolation) or `4` (FSR 4's), any version in whole numbers, or a provider's id as `id:<hex>`, as for `LARP_FSR_VERSION`. The log's `FidelityFX loader ...; frame generation versions ...` line lists what is offered, and the `FSR frame generation: context made` line says what runs. One that is not offered or not understood leaves the newest, with one line in the log; one the runtime refuses is tried again at each making, before the versions it falls back to. Read once, at the start. No `F10` row. |
@@ -284,7 +284,7 @@ Game, Render and Submit show each sampled thread's CPU time per rendered frame. 
 | `LARP_RT_POSITIONS_MB` | default | Ray-tracing vertex positions pool size in MiB (`1`–`4095`; raising this pairs with `bvh_quality = ultra+`). |
 | `LARP_COLD_SKIP` | on | Skips per-page checks for unchanged 2 MiB chunks during write-watch host-copy refreshes using per-chunk journal write marks (`0`/`false`/`off`/`no` disables, `alt` alternates every 20 s for A/B testing). |
 | `LARP_RT_EMPTY_TOP` | `1` | Set `0` to build the stand-in top level (traced where the title's structure is not built yet) with no instances, as before. By default it holds one instance no ray reaches: a top level of no instances hung an RDNA 2 card. |
-| `LARP_RT_WHOLE` | `0` | Set `1` to allocate whole (non-sparse) RT buffers (useful for captures/replays). |
+| `LARP_RT_WHOLE` | `0` | Set `1` (`true`/`yes`/`on`) to allocate whole (non-sparse) RT buffers (useful for captures/replays); `0`/`false`/`no`/`off` keep sparse enabled. |
 | `LARP_RT_KEEP_WHOLE` | on (NVIDIA under Wine) | Set `0` to compact ray-tracing structures that take updates, as on other hosts (NVIDIA Xid 109 workaround off). |
 | `LARP_RT_COPY_BARRIER` | on (NVIDIA under Wine) | Set `0` to drop the barrier between the positions copies and the structure builds (NVIDIA Xid 109 workaround off). |
 | `LARP_ALIAS_SHARE` | auto | Force `1` or `0` for host alias-pool resource sharing regardless of card VRAM. |

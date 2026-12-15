@@ -1,6 +1,6 @@
 # Linux Setup & Feature Guide
 
-Detailed Linux/Proton guide for **mythical - larp** covering controllers, HDR10, AMD RADV, NVIDIA, native `d3dcompiler_47.dll`, Steam Game Mode, and build management. For the complete switch reference, see [docs/OPTIONS.md](OPTIONS.md).
+Detailed Linux/Proton guide for **VIcious** covering controllers, HDR10, AMD RADV, NVIDIA, native `d3dcompiler_47.dll`, Steam Game Mode, and build management. For the complete switch reference, see [docs/OPTIONS.md](OPTIONS.md). For native Windows 10/11, see [docs/WINDOWS-GUIDE.md](WINDOWS-GUIDE.md).
 
 ---
 
@@ -100,7 +100,7 @@ meson setup --cross-file build-win64.txt --buildtype release --strip \
   -Denable_extended_emulation=true \
   --prefix "$PWD/inst" --bindir x64 --libdir x64 build-x64
 ninja -C build-x64 install
-cp inst/x64/d3d12.dll inst/x64/d3d12core.dll /path/to/mythical-larp/vkd3d-proton/
+cp inst/x64/d3d12.dll inst/x64/d3d12core.dll /path/to/VIcious/vkd3d-proton/
 ```
 
 </details>

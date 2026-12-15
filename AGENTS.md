@@ -1,6 +1,6 @@
-# mythical - larp — Agent Guide
+# VIcious — Agent Guide
 
-**mythical - larp** is a fork of cnf's `larp` (based on VIctory) focused on Linux/Proton, AMD RADV & NVIDIA support, HDR10/widescreen display, and PlayStation/KBM input, while keeping clean sync compatibility with upstream `larp` where practical.
+**VIcious** (`https://github.com/ligmaSec/VIcious`) is a fork of `mythical - larp` and cnf's `larp` (based on VIctory) focused on Linux/Proton and native Windows 10/11 support, Intel & AMD CPUs, NVIDIA / AMD RADV & Radeon / Intel Arc GPUs, HDR10/widescreen display, and PlayStation/KBM input, while keeping clean sync compatibility with upstream `larp` where practical.
 
 Follow this file as the single source of truth for agents working in this repository (`CLAUDE.md` and `GEMINI.md` import it). Contribution and PR policy for outside contributors lives in [CONTRIBUTING.md](CONTRIBUTING.md).
 
@@ -10,8 +10,8 @@ Follow this file as the single source of truth for agents working in this reposi
 
 - **Small, obvious systems.** Understand the real constraint first, then write the smallest fix that makes the correct behavior unsurprising. Do not add abstraction or machinery just because it looks impressive.
 - **One problem per patch.** Keep each change tightly scoped. Unrelated cleanup, refactors, and formatting belong in their own patch. Never run `cargo fmt` over untouched files.
-- **Keep upstream sync easy.** Isolate fork-specific hooks, launcher scripts, and Linux workarounds cleanly so rebasing or porting updates from upstream `larp` stays low-friction. The project brand is **mythical - larp**, while internal Rust crate names (`larp-*`), the binary (`larp.exe`), and `LARP_*` environment variables intentionally stay `larp` so upstream sync remains clean — do not rename them.
-- **No unsupervised automation.** This project does not accept unattended bot floods or autonomous drive-by patches. Never push branches, open Radicle patches/PRs, comment on trackers, or post externally unless explicitly instructed by a human maintainer (check `git remote -v` to see the active forge/remote).
+- **Keep upstream sync easy.** Isolate fork-specific hooks, launcher scripts, and Linux/Windows workarounds cleanly so rebasing or porting updates from upstream `larp` stays low-friction. The project brand is **VIcious**, while internal Rust crate names (`larp-*`), the binary (`larp.exe`), and `LARP_*` environment variables intentionally stay `larp` so upstream sync remains clean — do not rename them.
+- **No unsupervised automation.** This project does not accept unattended bot floods or autonomous drive-by patches. Never push branches, open PRs, comment on trackers, or post externally unless explicitly instructed by a human maintainer (check `git remote -v` to see the active forge/remote).
 
 ---
 
@@ -51,10 +51,10 @@ Follow this file as the single source of truth for agents working in this reposi
 | [`shaders/replace/`](shaders/replace/) | Hand-written HLSL replacement shaders and `.views`/`.interface` manifests (read [`shaders/replace/README.md`](shaders/replace/README.md) before touching any file here). |
 | [`start.sh`](start.sh), [`launch-linux.sh`](launch-linux.sh), [`launcher-options.sh`](launcher-options.sh), [`gamemode-session.sh`](gamemode-session.sh), [`gamescope-session.sh`](gamescope-session.sh), [`radv-rdna2.sh`](radv-rdna2.sh), [`radv-build.sh`](radv-build.sh) | Linux Proton launcher, `options.ini` parser, GameMode/gamescope session helpers, and RDNA 2 Mesa 26.3+ RADV detection/builder. |
 | [`build.sh`](build.sh) | Linux → `x86_64-pc-windows-msvc` cross-compiler and license-gated SDK/DLL fetcher. |
-| [`update.sh`](update.sh) | Fast-forward-only updater (Radicle, falling back to git over HTTPS) that builds when `larp.exe` is not a build of the newest commit. |
+| [`update.sh`](update.sh) | Fast-forward-only updater (`https://github.com/ligmaSec/VIcious.git` over HTTPS) that builds when `larp.exe` is not a build of the newest commit. |
 | [`patches/`](patches/), [`vkd3d-proton/`](vkd3d-proton/), [`vkd3d-proton-strix-halo/`](vkd3d-proton-strix-halo/) | AMD RADV / Strix Halo `vkd3d-proton` & `dxil-spirv` patches and prebuilt DLLs. |
 | [`tools/`](tools/) | Python unit tests for scripts (`test-*.py`) and C hardware probes (`tools/probe/`). |
-| [`docs/`](docs/) | [`OPTIONS.md`](docs/OPTIONS.md) (all flags/switches), [`LINUX-GUIDE.md`](docs/LINUX-GUIDE.md), [`LAUNCHER-OPTIONS.md`](docs/LAUNCHER-OPTIONS.md), [`LINUX-UMA-MLFG.md`](docs/LINUX-UMA-MLFG.md). |
+| [`docs/`](docs/) | [`OPTIONS.md`](docs/OPTIONS.md) (all flags/switches), [`WINDOWS-GUIDE.md`](docs/WINDOWS-GUIDE.md), [`LINUX-GUIDE.md`](docs/LINUX-GUIDE.md), [`LAUNCHER-OPTIONS.md`](docs/LAUNCHER-OPTIONS.md), [`LINUX-UMA-MLFG.md`](docs/LINUX-UMA-MLFG.md). |
 
 ---
 

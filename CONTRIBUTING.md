@@ -1,8 +1,8 @@
-# Contributing to mythical - larp
+# Contributing to VIcious
 
-`mythical - larp` is maintained by a small group building Linux/Proton, GPU, display, and input improvements on top of **cnf's `larp`** while staying compatible with upstream `larp` updates where practical.
+**VIcious** (`https://github.com/ligmaSec/VIcious`) builds Linux/Proton and native Windows, Intel/AMD CPU, NVIDIA/Radeon/Intel GPU, display, and input improvements on top of `mythical - larp` and **cnf's `larp`** while staying compatible with upstream `larp` updates where practical.
 
-This repository tracks work as **Radicle patches** (or PRs on any mirror/forge the maintainer publishes to — check `git remote -v`). Review capacity is our scarcest resource; please read these rules before opening an issue, patch, or PR.
+This repository tracks work as **GitHub issues and pull requests** at `https://github.com/ligmaSec/VIcious` (check `git remote -v`). Review capacity is our scarcest resource; please read these rules before opening an issue or PR.
 
 ---
 
