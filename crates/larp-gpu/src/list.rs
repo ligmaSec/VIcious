@@ -2406,17 +2406,19 @@ extern "system" fn execute_indirect(
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
-    let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
-    let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+    let buffer_start = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64);
+    let address = buffer_start.and_then(|start| start.checked_add(offset));
+    let counter = crate::resource::buffer_bytes(count)
+        .and_then(|(p, _)| (p as u64).checked_add(count_offset));
     let mut ran = false;
-    if let ([[kind, ..]], Some(address)) = (args, address)
+    if let ([[kind, ..]], Some(buffer_start), Some(address)) = (args, buffer_start, address)
         && (count.is_null() || counter.is_some())
     {
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state(this, |list, s| {
-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+            ran = s.execute_indirect(list, (kind, stride, max), address, buffer_start, counter);
             if kind != DISPATCH {
                 s.queried(list, ran);
             }

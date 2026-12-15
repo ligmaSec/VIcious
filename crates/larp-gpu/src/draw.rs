@@ -25,6 +25,8 @@ use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
+mod water;
+
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
 enum Root {
@@ -7534,6 +7536,7 @@ impl State {
         list: &HostList,
         (kind, stride, max): (u32, u32, u32),
         arguments: u64,
+        buffer_start: u64,
         count: Option<u64>,
     ) -> bool {
         // Skip before the argument clamp can mutate the indirect buffer.
@@ -7616,7 +7619,6 @@ impl State {
             why("no host signature");
             return false;
         };
-        let offset = args.offset(arguments);
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
         // in parts if its program's record can pass that
@@ -7626,12 +7628,27 @@ impl State {
         } else {
             None
         };
-        let exempt = based
-            .and(p.stages.first())
-            .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
-        let parts = based
-            .filter(|_| exempt.is_none())
-            .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        let split_signature = based.and_then(|_| host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        // Full-resolution water reflection resolve (`draw/water.rs`): redirect
+        // from the half-size `+64` record to the full-size `+0` record before
+        // refresh/offset/clamp. Fail closed if the grid requires splitting and
+        // split dispatch is unavailable.
+        let water = if kind == DISPATCH && max == 1 && count.is_none() {
+            self.water_arguments(p, arguments, len, buffer_start, args.span())
+                .filter(|r| !r.needs_split || split_signature.is_some())
+        } else {
+            None
+        };
+        let arguments = water.as_ref().map_or(arguments, |r| r.address);
+        let offset = args.offset(arguments);
+        let exempt = if water.as_ref().is_some_and(|r| r.needs_split) {
+            None
+        } else {
+            based
+                .and(p.stages.first())
+                .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()))
+        };
+        let parts = based.filter(|_| exempt.is_none()).zip(split_signature);
         let (bounded, at) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {

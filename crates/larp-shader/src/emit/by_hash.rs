@@ -937,6 +937,25 @@ mod tiled_shadow_tests {
             assert!(stripped_gone_of(h), "{h:#018x}");
         }
     }
+
+    #[test]
+    fn water_resolve_code_rules_are_well_formed() {
+        const WATER_LEN: usize = 78528;
+        const WATER_FNV: u64 = 0x50dd_1599_dd20_8467;
+        let rules: Vec<_> = super::CODE
+            .iter()
+            .filter(|r| r.len == WATER_LEN && r.fnv == WATER_FNV)
+            .collect();
+        assert_eq!(rules.len(), 5);
+        let mut prev_to = 0usize;
+        for r in rules {
+            assert!(r.every_host);
+            assert!(r.from % 4 == 0 && r.to % 4 == 0);
+            assert!(r.from >= prev_to && r.from < r.to && r.to <= WATER_LEN);
+            assert!(r.words.len() * 4 <= r.to - r.from);
+            prev_to = r.to;
+        }
+    }
 }
 
 #[cfg(test)]
