@@ -264,19 +264,18 @@ command() {
             os.utime(seed / '1234567890abcdef.compute.2m.dxil', (100, 100))
 
             def write_matching_seed_hash():
-                hash_cmd = (
-                    re.search(r'(?ms)^shader_sources_hash\(\) \{.*?^\}', script).group(0)
-                    + '\nshader_sources_hash\n'
+                funcs = '\n'.join(
+                    re.search(rf'(?ms)^{fn}\(\) \{{.*?^\}}', script).group(0)
+                    for fn in ('shader_sources_hash', 'shader_outputs_hash', 'write_shader_manifest')
                 )
-                h = subprocess.run(
+                hash_cmd = funcs + '\nh="$(shader_sources_hash)"\nwrite_shader_manifest "$SEED_DIR" "$h"\nprintf "%s\\n" "$h"\n'
+                return subprocess.run(
                     ['bash', '-euo', 'pipefail', '-c', hash_cmd],
-                    env={'HERE': folder, 'PATH': os.environ['PATH']},
+                    env={'HERE': folder, 'SEED_DIR': str(seed), 'PATH': os.environ['PATH']},
                     text=True,
                     capture_output=True,
                     check=True,
                 ).stdout.strip()
-                (seed / '.sources.sha256').write_text(h + '\n')
-                return h
 
             # Once .sources.sha256 matches the checkout's sources/sidecars/includes/build.rs, reseeding passes,
             # publishes the matching .sources.sha256 in $SHADER_OUT, prunes deleted top-level outputs, and
@@ -287,7 +286,8 @@ command() {
             h_initial = write_matching_seed_hash()
             res = run_seed_and_preflight()
             self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertEqual((out / '.sources.sha256').read_text().strip(), h_initial)
+            self.assertEqual((out / '.sources.sha256').read_text().splitlines()[0], h_initial)
+            self.assertEqual(len((out / '.sources.sha256').read_text().splitlines()), 2)
             self.assertFalse((out / 'deadbeefdeadbeef.compute.dxil').exists())
             self.assertFalse((out / 'deadbeefdeadbeef.compute.views').exists())
             self.assertEqual((out / '1234567890abcdef.compute.dxil').read_bytes(), b'seed-top')
@@ -319,7 +319,7 @@ command() {
             self.assertNotEqual(h_inc, h_initial)
             res = run_seed_and_preflight()
             self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertEqual((out / '.sources.sha256').read_text().strip(), h_inc)
+            self.assertEqual((out / '.sources.sha256').read_text().splitlines()[0], h_inc)
 
             # A committed .views or .interface sidecar edit also invalidates .sources.sha256.
             views_sidecar = sources / '1234567890abcdef.compute.views'
@@ -437,7 +437,56 @@ command() {
             self.assertEqual(res_base.returncode, 0, res_base.stderr)
             self.assertIn('CAN_CERTIFY=1', res_base.stdout)
 
-            write(out / '1234567890abcdef.compute.dxil', 900, b'local-differing')
+            # Establish a certified $SHADER_OUT manifest, confirm repeated runs keep it untouched (no churn),
+            # and confirm substituting a modified DXIL invalidates certification (CAN_CERTIFY=0) and removes it.
+            write(out / '1234567890abcdef.compute.views', 100, b'0 1 2\n')
+            res_cert = run_seed_and_preflight()
+            self.assertEqual(res_cert.returncode, 0, res_cert.stderr)
+            os.utime(out / '.sources.sha256', (12345, 12345))
+            res_unchanged = run_with_late_dxc()
+            self.assertEqual(res_unchanged.returncode, 0, res_unchanged.stderr)
+            self.assertIn('CAN_CERTIFY=1', res_unchanged.stdout)
+            self.assertEqual(int((out / '.sources.sha256').stat().st_mtime), 12345)
+
+            code_fresh = """
+dxc_usable() { return 0; }
+fetch_dxc() { return 1; }
+""" + block + '\nprintf "CAN_CERTIFY=%s\\n" "$CAN_CERTIFY_SHADERS"\n'
+            # Valid certified $SHADER_OUT with DXC -> CAN_CERTIFY=1; tampered DXIL -> CAN_CERTIFY=0 + manifest removed.
+            res_valid_dxc = subprocess.run(
+                ['bash', '-euo', 'pipefail', '-c', code_fresh],
+                env={
+                    'HERE': folder,
+                    'SHADER_OUT': str(out),
+                    'DXC': str(fake_dxc),
+                    'DXC_FETCH': '0',
+                    'DXC_DIR': str(fake_dxc_dir),
+                    'PATH': os.environ['PATH'],
+                },
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res_valid_dxc.returncode, 0, res_valid_dxc.stderr)
+            self.assertIn('CAN_CERTIFY=1', res_valid_dxc.stdout)
+
+            write(out / '1234567890abcdef.compute.dxil', 900, b'local-tampered')
+            res_tampered = subprocess.run(
+                ['bash', '-euo', 'pipefail', '-c', code_fresh],
+                env={
+                    'HERE': folder,
+                    'SHADER_OUT': str(out),
+                    'DXC': str(fake_dxc),
+                    'DXC_FETCH': '0',
+                    'DXC_DIR': str(fake_dxc_dir),
+                    'PATH': os.environ['PATH'],
+                },
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res_tampered.returncode, 0, res_tampered.stderr)
+            self.assertIn('CAN_CERTIFY=0', res_tampered.stdout)
+            self.assertFalse((out / '.sources.sha256').exists())
+
             (out / '.sources.sha256').write_text('f' * 64 + '\n')
             res = run_with_late_dxc()
             self.assertEqual(res.returncode, 0, res.stderr)
@@ -448,10 +497,6 @@ command() {
             # while a stray pre-existing .views sidecar without matching manifest -> CAN_CERTIFY=0.
             for p in list(out.glob('*.dxil')) + list(out.glob('*.views')) + list(out.glob('*.interface')) + list((out / 'rr_bypass').glob('*')):
                 p.unlink()
-            code_fresh = """
-dxc_usable() { return 0; }
-fetch_dxc() { return 1; }
-""" + block + '\nprintf "CAN_CERTIFY=%s\\n" "$CAN_CERTIFY_SHADERS"\n'
             write(out / '1234567890abcdef.compute.views', 900, b'unverified-sidecar\n')
             res_sidecar = subprocess.run(
                 ['bash', '-euo', 'pipefail', '-c', code_fresh],

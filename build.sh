@@ -949,6 +949,52 @@ shader_out_has_managed() {
   return 1
 }
 
+shader_outputs_hash() {
+  local dir="$1"
+  [ -d "$dir" ] || return 1
+  (
+    cd "$dir" || exit 1
+    {
+      find . -maxdepth 1 -type f \( -name '*.dxil' -o -name '*.views' -o -name '*.interface' \) -printf '%P\n'
+      if [ -d rr_bypass ]; then
+        find rr_bypass -maxdepth 1 -type f \( -name '*.dxil' -o -name '*.primary.sha256' \) -printf 'rr_bypass/%P\n'
+      fi
+    } | LC_ALL=C sort | while IFS= read -r rel; do
+      sha256sum "$rel"
+    done | sha256sum | awk '{print $1}'
+  )
+}
+
+shader_manifest_valid() {
+  local dir="$1" expected_src="$2" manifest="$1/.sources.sha256"
+  local got_src="" got_out="" expected_out=""
+  [ -n "$expected_src" ] && [ -f "$manifest" ] || return 1
+  {
+    IFS= read -r got_src || true
+    IFS= read -r got_out || true
+  } < "$manifest"
+  [ "$got_src" = "$expected_src" ] && [ -n "$got_out" ] || return 1
+  expected_out="$(shader_outputs_hash "$dir")" || return 1
+  [ "$got_out" = "$expected_out" ]
+}
+
+write_shader_manifest() {
+  local dir="$1" expected_src="$2" manifest="$1/.sources.sha256"
+  local expected_out="" cur_src="" cur_out=""
+  [ -n "$expected_src" ] && [ -d "$dir" ] || return 1
+  expected_out="$(shader_outputs_hash "$dir")" || return 1
+  if [ -f "$manifest" ]; then
+    {
+      IFS= read -r cur_src || true
+      IFS= read -r cur_out || true
+    } < "$manifest"
+    if [ "$cur_src" = "$expected_src" ] && [ "$cur_out" = "$expected_out" ]; then
+      return 0
+    fi
+  fi
+  printf '%s\n%s\n' "$expected_src" "$expected_out" > "$manifest"
+}
+
 EXPECTED_SHADER_HASH="$(shader_sources_hash)"
 SEED_MATCHES_SOURCES=0
 SEED_COMPLETE=0
@@ -971,15 +1017,11 @@ if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
       HLSL_DIRTY=1
     fi
   fi
-  if [ -n "$SHADERS_SRC" ] && [ "$HLSL_DIRTY" -eq 0 ] && [ -f "$SHADERS_SRC/.sources.sha256" ]; then
-    SEED_SHADER_HASH="$(tr -d '[:space:]' < "$SHADERS_SRC/.sources.sha256" 2>/dev/null || true)"
-    if [ -n "$EXPECTED_SHADER_HASH" ] && [ "$SEED_SHADER_HASH" = "$EXPECTED_SHADER_HASH" ]; then
-      SEED_MATCHES_SOURCES=1
-    fi
+  if [ -n "$SHADERS_SRC" ] && [ "$HLSL_DIRTY" -eq 0 ] && shader_manifest_valid "$SHADERS_SRC" "$EXPECTED_SHADER_HASH"; then
+    SEED_MATCHES_SOURCES=1
   fi
   if [ "$SEED_MATCHES_SOURCES" -eq 1 ]; then
     mkdir -p "$SHADER_OUT"
-    rm -f -- "$SHADER_OUT/.sources.sha256"
     SEED_COMPLETE=1
     NEWEST_SRC=""
     while IFS= read -r -d '' f; do
@@ -1061,13 +1103,13 @@ if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
       done
     fi
     shopt -u nullglob
+    if [ "$SEED_COMPLETE" -eq 0 ] || { [ -f "$SHADER_OUT/.sources.sha256" ] && ! shader_manifest_valid "$SHADER_OUT" "$EXPECTED_SHADER_HASH"; }; then
+      rm -f -- "$SHADER_OUT/.sources.sha256"
+    fi
   else
     prune_shader_orphans
-    if [ -f "$SHADER_OUT/.sources.sha256" ]; then
-      OUT_SHADER_HASH="$(tr -d '[:space:]' < "$SHADER_OUT/.sources.sha256" 2>/dev/null || true)"
-      if [ -z "$EXPECTED_SHADER_HASH" ] || [ "$OUT_SHADER_HASH" != "$EXPECTED_SHADER_HASH" ]; then
-        rm -f -- "$SHADER_OUT/.sources.sha256"
-      fi
+    if [ -f "$SHADER_OUT/.sources.sha256" ] && ! shader_manifest_valid "$SHADER_OUT" "$EXPECTED_SHADER_HASH"; then
+      rm -f -- "$SHADER_OUT/.sources.sha256"
     fi
     if [ -n "$SHADERS_SRC" ]; then
       if [ "$HLSL_DIRTY" -eq 1 ]; then
@@ -1160,7 +1202,7 @@ if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
       exit 1
     fi
     if [ "${SEED_MATCHES_SOURCES:-0}" -eq 1 ] && [ "${SEED_COMPLETE:-0}" -eq 1 ] && [ -n "${EXPECTED_SHADER_HASH:-}" ]; then
-      printf '%s\n' "$EXPECTED_SHADER_HASH" > "$SHADER_OUT/.sources.sha256"
+      write_shader_manifest "$SHADER_OUT" "$EXPECTED_SHADER_HASH"
     fi
     echo "warning: no working dxc ($reason). Replacement shaders are current. Building without HDR output." >&2
   fi
@@ -1169,19 +1211,17 @@ fi
 # Only certify $SHADER_OUT/.sources.sha256 after a DXC build when every output's
 # provenance is guaranteed: either $SHADER_OUT had no pre-existing managed outputs
 # (so build.rs writes everything fresh), a verified seed matched 1-to-1, or an
-# existing .sources.sha256 already matched $EXPECTED_SHADER_HASH.
+# existing .sources.sha256 already matched both $EXPECTED_SHADER_HASH and every
+# managed output file currently in $SHADER_OUT.
 if [ -n "${DXC:-}" ] || command -v dxc >/dev/null 2>&1; then
   if [ "${SEED_MATCHES_SOURCES:-0}" -eq 1 ] && [ "${SEED_COMPLETE:-0}" -eq 1 ]; then
     CAN_CERTIFY_SHADERS=1
   elif ! shader_out_has_managed; then
     CAN_CERTIFY_SHADERS=1
+  elif shader_manifest_valid "$SHADER_OUT" "$EXPECTED_SHADER_HASH"; then
+    CAN_CERTIFY_SHADERS=1
   elif [ -f "$SHADER_OUT/.sources.sha256" ]; then
-    OUT_SHADER_HASH="$(tr -d '[:space:]' < "$SHADER_OUT/.sources.sha256" 2>/dev/null || true)"
-    if [ -n "${EXPECTED_SHADER_HASH:-}" ] && [ "$OUT_SHADER_HASH" = "$EXPECTED_SHADER_HASH" ]; then
-      CAN_CERTIFY_SHADERS=1
-    else
-      rm -f -- "$SHADER_OUT/.sources.sha256"
-    fi
+    rm -f -- "$SHADER_OUT/.sources.sha256"
   fi
 fi
 
@@ -1233,9 +1273,7 @@ fi
 echo "Built: $OUT_BIN ($(du -h "$OUT_BIN" | cut -f1))"
 if [ -d "$SHADER_OUT" ] && [ "${CAN_CERTIFY_SHADERS:-0}" -eq 1 ] && [ -n "${EXPECTED_SHADER_HASH:-}" ] &&
    { [ -n "${DXC:-}" ] || command -v dxc >/dev/null 2>&1; }; then
-  if [ "$(tr -d '[:space:]' < "$SHADER_OUT/.sources.sha256" 2>/dev/null || true)" != "$EXPECTED_SHADER_HASH" ]; then
-    printf '%s\n' "$EXPECTED_SHADER_HASH" > "$SHADER_OUT/.sources.sha256" || true
-  fi
+  write_shader_manifest "$SHADER_OUT" "$EXPECTED_SHADER_HASH" || true
 fi
 
 # Copies the .dll files of folder $1 into $2, unless they are already there.
