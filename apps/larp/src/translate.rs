@@ -185,10 +185,18 @@ pub fn run(
     // `LARP_NATIVE_F16` as for an NVIDIA host with native 16-bit operations (on unless `0`).
     larp_shader::emit::set_host_native16(true);
     larp_shader::emit::set_host_nvidia(true);
-    // Offline translation assumes the portable 1M view heap and Wave32 + native fp16 support
+    // Offline translation defaults to the portable 1M view heap unless `LARP_VIEW_LIMIT`
+    // was supplied via `main.rs` (`translate_as_host`), and assumes Wave32 + native fp16
     // so `shader_replace::apply` validates the repository's replacement shaders.
-    larp_shader::emit::set_view_heap_limit(999_999);
-    larp_shader::emit::set_view_title_limit(606_782);
+    if larp_shader::emit::view_heap_limit() == 0
+        && std::env::var("LARP_VIEW_LIMIT")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .is_none()
+    {
+        larp_shader::emit::set_view_heap_limit(999_999);
+        larp_shader::emit::set_view_title_limit(606_782);
+    }
     shader_replace::set_wave_support(true, 32, 32);
     shader_replace::set_native_16bit_ops(true);
     let dll = validate.then(Validator::default_path).flatten();

@@ -263,7 +263,7 @@ fn load_second_dir(dir: Option<&Path>) -> HashMap<(String, HeapLayout), (Vec<u8>
                 if bytes.len() < 20 {
                     return Err("truncated container".to_owned());
                 }
-                let c = Container::parse(&bytes).map_err(|e| format!("not a container ({e})"))?;
+                let c = validate_compute_container(&bytes)?;
                 let caps = parse_caps(&c)?;
                 let digest = larp_shader::emit::container_digest(&bytes);
                 bytes[4..20].copy_from_slice(&digest);
@@ -378,7 +378,7 @@ impl RrBypassKind {
     }
 }
 
-fn validate_rr_bypass_container(bytes: &[u8]) -> Result<Container<'_>, String> {
+fn validate_compute_container(bytes: &[u8]) -> Result<Container<'_>, String> {
     let c = Container::parse(bytes).map_err(|e| format!("a container that does not parse ({e})"))?;
     if c.size != bytes.len() {
         return Err(format!("{} bytes, its container {}", bytes.len(), c.size));
@@ -552,7 +552,7 @@ pub(crate) fn rr_bypass(hash: &str) -> Option<&'static RrBypass> {
                 continue;
             };
             match std::fs::read(entry.path()) {
-                Ok(mut bytes) if bytes.len() >= 20 => match validate_rr_bypass_container(&bytes) {
+                Ok(mut bytes) if bytes.len() >= 20 => match validate_compute_container(&bytes) {
                     Ok(_) => {
                         let primary_sha256 = if kind == RrBypassKind::LocalPoisson {
                             let digest_path = dir.join(format!("{hash}.compute.primary.sha256"));
@@ -1069,6 +1069,10 @@ fn load(path: &Path, stage: &str, kind: ShaderKind) -> Result<File, String> {
     Ok(File { path: path.to_owned(), bytes, digest_set, bindings, packed_sig, caps })
 }
 
+const fn valid_wave_lanes(lanes: u32) -> bool {
+    lanes >= 4 && lanes <= 128 && lanes.is_power_of_two()
+}
+
 /// Extracts required wave size (`PSV0`) and shader feature flags (`SFI0`) from a DXBC container.
 /// Rejects malformed `PSV0` runtime-info headers, truncated `SFI0` parts, and invalid wave ranges.
 fn parse_caps(c: &Container) -> Result<Caps, String> {
@@ -1086,7 +1090,9 @@ fn parse_caps(c: &Container) -> Result<Caps, String> {
     let max_wave = word(24)?;
     let wave_range = if min_wave == 0 && (max_wave == 0 || max_wave == u32::MAX) {
         None
-    } else if min_wave > 0 && max_wave >= min_wave {
+    } else if valid_wave_lanes(min_wave)
+        && (max_wave == u32::MAX || (valid_wave_lanes(max_wave) && max_wave >= min_wave))
+    {
         Some((min_wave, max_wave))
     } else {
         return Err(format!("invalid PSV0 wave lane range ({min_wave}..={max_wave})"));
@@ -1303,7 +1309,7 @@ pub(crate) fn rr_bypass_fits(
         t[0].checked_mul(t[1])?.checked_mul(t[2]).filter(|&n| n > 0)
     };
     let c_first = Container::parse(first).map_err(|e| format!("the first version: a container that does not parse ({e})"))?;
-    let c_second = validate_rr_bypass_container(&bypass.bytes)?;
+    let c_second = validate_compute_container(&bypass.bytes)?;
     let t_first = threads_of(&c_first).map_err(|e| format!("the first version: {e}"))?;
     let t_second = threads_of(&c_second)?;
     let (Some(n_first), Some(n_second)) = (group_size(t_first), group_size(t_second)) else {
@@ -2302,7 +2308,7 @@ pub(crate) mod tests {
         ]);
         assert!(parse_caps(&super::Container::parse(&trunc_sfi).unwrap()).is_err());
 
-        for bad_range in [(64, 32), (0, 32), (32, 0)] {
+        for bad_range in [(64, 32), (0, 32), (32, 0), (48, 48), (32, 48), (1, 1), (2, 2), (256, 256)] {
             let bad = make_dxbc(&[(FourCC::DXIL, &cs), (FourCC::PSV0, &make_psv_wave(bad_range.0, bad_range.1))]);
             assert!(
                 parse_caps(&super::Container::parse(&bad).unwrap()).is_err(),
@@ -2331,37 +2337,67 @@ pub(crate) mod tests {
             std::path::Path::new("repo").join("target").join("shader-replace")
         );
 
-        // LARP_SHADER_AB (second) loads both 1M and 2M variants, rejects malformed containers,
-        // and never serves 1M bytecode on a 2M heap or vice versa.
+        // LARP_SHADER_AB (second) loads both 1M and 2M variants, rejects malformed/wrong-stage/RTS0
+        // containers, and never serves 1M bytecode on a 2M heap or vice versa.
+        let no_dxil = make_dxbc(&[(FourCC::PSV0, &make_psv_wave(32, 32))]);
+        let pixel_stage = make_dxbc(&[(FourCC::DXIL, &make_dxil_part(0)), (FourCC::PSV0, &make_psv_wave(32, 32))]);
+        let with_rts0 = make_dxbc(&[
+            (FourCC::DXIL, &cs),
+            (FourCC::PSV0, &make_psv_wave(32, 32)),
+            (FourCC::RTS0, &[0u8; 24]),
+        ]);
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let ab_dir = std::env::temp_dir().join(format!("larp-ab-{}-{nonce}", std::process::id()));
         std::fs::create_dir(&ab_dir).unwrap();
         std::fs::write(ab_dir.join("1111111111111111.compute.dxil"), &w32_bytes).unwrap();
         std::fs::write(ab_dir.join("1111111111111111.compute.2m.dxil"), &plain_bytes).unwrap();
         std::fs::write(ab_dir.join("2222222222222222.compute.dxil"), &short_psv).unwrap();
+        std::fs::write(ab_dir.join("3333333333333333.compute.dxil"), &no_dxil).unwrap();
+        std::fs::write(ab_dir.join("4444444444444444.compute.dxil"), &pixel_stage).unwrap();
+        std::fs::write(ab_dir.join("5555555555555555.compute.dxil"), &with_rts0).unwrap();
         let loaded = load_second_dir(Some(&ab_dir));
         assert_eq!(select_second(&loaded, "1111111111111111", HeapLayout::Portable1M).unwrap().1, w32_caps);
         assert_eq!(select_second(&loaded, "1111111111111111", HeapLayout::Uncapped2M).unwrap().1, plain_caps);
         assert!(select_second(&loaded, "1111111111111111", HeapLayout::Other).is_none());
-        assert!(select_second(&loaded, "2222222222222222", HeapLayout::Portable1M).is_none());
+        for bad_hash in ["2222222222222222", "3333333333333333", "4444444444444444", "5555555555555555"] {
+            assert!(
+                select_second(&loaded, bad_hash, HeapLayout::Portable1M).is_none(),
+                "expected invalid A/B shader {bad_hash} to be rejected"
+            );
+        }
         std::fs::remove_dir_all(&ab_dir).unwrap();
 
-        // Enhanced heat-haze 2x2 quad tile mapping: verify exact bijection over 8x8 and
-        // exact +X / +Y neighbors inside every 4-lane quad even under arbitrary quad permutations.
-        let mut seen = [[false; 8]; 8];
-        for lane in 0u32..64 {
-            let q_idx = lane >> 2;
-            let x = ((q_idx & 3) << 1) | (lane & 1);
-            let y = ((q_idx >> 2) << 1) | ((lane >> 1) & 1);
-            assert!(!seen[y as usize][x as usize], "duplicate pixel ({x},{y})");
-            seen[y as usize][x as usize] = true;
-            if (lane & 3) == 0 {
-                let x1 = ((q_idx & 3) << 1) | ((lane + 1) & 1);
-                let y1 = ((q_idx >> 2) << 1) | (((lane + 1) >> 1) & 1);
-                let x2 = ((q_idx & 3) << 1) | ((lane + 2) & 1);
-                let y2 = ((q_idx >> 2) << 1) | (((lane + 2) >> 1) & 1);
-                assert_eq!((x1, y1), (x + 1, y));
-                assert_eq!((x2, y2), (x, y + 1));
+        // Enhanced heat-haze 2x2 quad tile mapping (derived from SV_GroupIndex `gi`):
+        // verify exact bijection over 8x8 and exact +X / +Y quad-local neighbors under both
+        // contiguous waves and non-contiguous alternating-quad wave assignments.
+        let quad_orders: [[u32; 16]; 2] = [
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+            [0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15],
+        ];
+        let coord_from_gi = |gi: u32| {
+            let q_idx = gi >> 2;
+            (((q_idx & 3) << 1) | (gi & 1), ((q_idx >> 2) << 1) | ((gi >> 1) & 1))
+        };
+        for order in quad_orders {
+            let mut seen = [[false; 8]; 8];
+            for wave in 0..2 {
+                let mut wave_pixels = [(0u32, 0u32); 32];
+                for q_slot in 0..8 {
+                    let q_id = order[wave * 8 + q_slot];
+                    for k in 0..4u32 {
+                        let gi = q_id * 4 + k;
+                        let (x, y) = coord_from_gi(gi);
+                        assert!(!seen[y as usize][x as usize], "duplicate pixel ({x},{y})");
+                        seen[y as usize][x as usize] = true;
+                        wave_pixels[q_slot * 4 + k as usize] = (x, y);
+                    }
+                }
+                for q in (0..32).step_by(4) {
+                    let (x, y) = wave_pixels[q];
+                    assert_eq!(wave_pixels[q + 1], (x + 1, y));
+                    assert_eq!(wave_pixels[q + 2], (x, y + 1));
+                    assert_eq!(wave_pixels[q + 3], (x + 1, y + 1));
+                }
             }
         }
     }

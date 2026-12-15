@@ -75,6 +75,13 @@ command() { return 1; }
             write(replacement, 800)
             write(replacement_2m, 800)
             check(False)
+            build_rs = root / 'apps/larp/build.rs'
+            build_rs.parent.mkdir(parents=True, exist_ok=True)
+            write(build_rs, 850)
+            check(True)
+            write(replacement, 860)
+            write(replacement_2m, 860)
+            check(False)
 
             # Nested rr_bypass compute replacements must also be present and current.
             rr_src_dir = sources / 'rr_bypass'
@@ -187,25 +194,26 @@ command() {
                 }
                 return subprocess.run(['bash', '-euo', 'pipefail', '-c', code], env=env, text=True, capture_output=True)
 
-            # 1. Dirty nested HLSL + older seed + missing destination must preserve old seed mtime and fail preflight.
-            # Poisson primary digest sidecar is seeded with preserved provenance while orphan seeds are skipped.
+            # 1. Dirty nested HLSL + unverified seed (even with newer mtime) must ignore the seed and fail preflight.
             write(rr_hlsl, 300, b'rr-v2-dirty')
+            os.utime(seed / '1234567890abcdef.compute.dxil', (9999, 9999))
+            os.utime(seed / '1234567890abcdef.compute.2m.dxil', (9999, 9999))
+            os.utime(seed_rr / '04e36794ef6fdf63.compute.dxil', (9999, 9999))
+            os.utime(seed_rr / 'b1eb5db361c10621.compute.dxil', (9999, 9999))
             res = run_seed_and_preflight()
             self.assertNotEqual(res.returncode, 0, res.stderr)
-            self.assertIn('1234567890abcdef.compute.hlsl', res.stderr)
-            self.assertEqual(int((out / '1234567890abcdef.compute.dxil').stat().st_mtime), 100)
-            self.assertEqual(int((out / '1234567890abcdef.compute.2m.dxil').stat().st_mtime), 100)
-            self.assertEqual(int((out / 'rr_bypass/04e36794ef6fdf63.compute.dxil').stat().st_mtime), 100)
-            self.assertEqual(
-                (out / 'rr_bypass/b1eb5db361c10621.compute.primary.sha256').read_bytes(),
-                b'a' * 64 + b'\n',
-            )
-            self.assertEqual(int((out / 'rr_bypass/b1eb5db361c10621.compute.primary.sha256').stat().st_mtime), 100)
+            self.assertFalse((out / '1234567890abcdef.compute.dxil').exists())
+            self.assertFalse((out / '1234567890abcdef.compute.2m.dxil').exists())
+            self.assertFalse((out / 'rr_bypass/04e36794ef6fdf63.compute.dxil').exists())
             self.assertFalse((out / 'rr_bypass/deadbeefdeadbeef.compute.dxil').exists())
-            self.assertFalse((out / 'rr_bypass/deadbeefdeadbeef.compute.primary.sha256').exists())
+            os.utime(seed / '1234567890abcdef.compute.dxil', (100, 100))
+            os.utime(seed / '1234567890abcdef.compute.2m.dxil', (100, 100))
+            os.utime(seed_rr / '04e36794ef6fdf63.compute.dxil', (100, 100))
+            os.utime(seed_rr / 'b1eb5db361c10621.compute.dxil', (100, 100))
 
-            # 2. A newer locally compiled nested DXIL and sidecar must not be overwritten by an older seed,
+            # 2. A newer locally compiled nested DXIL and sidecar must not be overwritten by an unverified seed,
             # while orphan local sidecars/DXILs are pruned.
+            (out / 'rr_bypass').mkdir(parents=True, exist_ok=True)
             write(out / '1234567890abcdef.compute.dxil', 400, b'local-top')
             write(out / '1234567890abcdef.compute.2m.dxil', 400, b'local-top-2m')
             write(out / 'rr_bypass/04e36794ef6fdf63.compute.dxil', 400, b'local-rr-new')
@@ -234,21 +242,26 @@ command() {
             self.assertEqual((out / 'rr_bypass/04e36794ef6fdf63.compute.dxil').read_bytes(), b'local-rr-new')
             self.assertEqual(int((out / 'rr_bypass/04e36794ef6fdf63.compute.dxil').stat().st_mtime), 400)
 
-            # 4. Clean checkout WITHOUT matching .sources.sha256 must NOT bless an older seed.
+            # 4. Clean checkout WITHOUT matching .sources.sha256 must ignore the seed even when seed mtimes are newer.
             (out / '1234567890abcdef.compute.dxil').unlink()
             (out / '1234567890abcdef.compute.2m.dxil').unlink()
             (out / 'rr_bypass/04e36794ef6fdf63.compute.dxil').unlink()
             (out / 'rr_bypass/b1eb5db361c10621.compute.dxil').unlink()
+            (out / 'rr_bypass/b1eb5db361c10621.compute.primary.sha256').unlink()
+            os.utime(seed / '1234567890abcdef.compute.dxil', (9999, 9999))
+            os.utime(seed / '1234567890abcdef.compute.2m.dxil', (9999, 9999))
             res = run_seed_and_preflight()
             self.assertNotEqual(res.returncode, 0, res.stderr)
-            self.assertEqual(int((out / '1234567890abcdef.compute.dxil').stat().st_mtime), 100)
-            self.assertEqual(int((out / '1234567890abcdef.compute.2m.dxil').stat().st_mtime), 100)
+            self.assertFalse((out / '1234567890abcdef.compute.dxil').exists())
+            self.assertFalse((out / '1234567890abcdef.compute.2m.dxil').exists())
 
-            # A mismatched .sources.sha256 (e.g. after a committed include change) must also reject the stale seed.
+            # A mismatched .sources.sha256 (even with newer seed mtimes) must also be rejected without copying.
             (seed / '.sources.sha256').write_text('0' * 64 + '\n')
             res = run_seed_and_preflight()
             self.assertNotEqual(res.returncode, 0, res.stderr)
-            self.assertEqual(int((out / '1234567890abcdef.compute.2m.dxil').stat().st_mtime), 100)
+            self.assertFalse((out / '1234567890abcdef.compute.2m.dxil').exists())
+            os.utime(seed / '1234567890abcdef.compute.dxil', (100, 100))
+            os.utime(seed / '1234567890abcdef.compute.2m.dxil', (100, 100))
 
             def write_matching_seed_hash():
                 hash_cmd = (
@@ -264,7 +277,8 @@ command() {
                 ).stdout.strip()
                 (seed / '.sources.sha256').write_text(h + '\n')
 
-            # Once .sources.sha256 matches the checkout's sources/includes/build.rs, clean-checkout reseeding passes.
+            # Once .sources.sha256 matches the checkout's sources/sidecars/includes/build.rs, reseeding passes
+            # and skips orphan rr_bypass seeds while copying valid primary digest sidecars.
             write_matching_seed_hash()
             res = run_seed_and_preflight()
             self.assertEqual(res.returncode, 0, res.stderr)
@@ -274,6 +288,12 @@ command() {
             self.assertGreaterEqual((out / 'rr_bypass/04e36794ef6fdf63.compute.dxil').stat().st_mtime, 500)
             self.assertEqual((out / 'rr_bypass/b1eb5db361c10621.compute.dxil').read_bytes(), b'seed-poisson-old')
             self.assertGreaterEqual((out / 'rr_bypass/b1eb5db361c10621.compute.dxil').stat().st_mtime, 500)
+            self.assertEqual(
+                (out / 'rr_bypass/b1eb5db361c10621.compute.primary.sha256').read_bytes(),
+                b'a' * 64 + b'\n',
+            )
+            self.assertFalse((out / 'rr_bypass/deadbeefdeadbeef.compute.dxil').exists())
+            self.assertFalse((out / 'rr_bypass/deadbeefdeadbeef.compute.primary.sha256').exists())
 
             # A committed include edit invalidates the previous .sources.sha256 so stale seeds fail preflight.
             shared_inc = root / 'shaders/shared.hlsli'
@@ -284,13 +304,45 @@ command() {
             (out / '1234567890abcdef.compute.2m.dxil').unlink()
             res = run_seed_and_preflight()
             self.assertNotEqual(res.returncode, 0, res.stderr)
-            self.assertEqual(int((out / '1234567890abcdef.compute.2m.dxil').stat().st_mtime), 100)
+            self.assertFalse((out / '1234567890abcdef.compute.2m.dxil').exists())
             write_matching_seed_hash()
             res = run_seed_and_preflight()
             self.assertEqual(res.returncode, 0, res.stderr)
 
-            # Dirty packed source, current primary and missing variant. Copying
-            # the stale seed must not make it appear freshly compiled.
+            # A committed .views or .interface sidecar edit also invalidates .sources.sha256.
+            views_sidecar = sources / '1234567890abcdef.compute.views'
+            write(views_sidecar, 560, b'0 1 2\n')
+            subprocess.run(['git', '-C', folder, 'add', 'shaders/replace'], check=True)
+            subprocess.run(['git', '-C', folder, 'commit', '-q', '-m', 'views'], check=True)
+            (out / '1234567890abcdef.compute.dxil').unlink()
+            (out / '1234567890abcdef.compute.2m.dxil').unlink()
+            res = run_seed_and_preflight()
+            self.assertNotEqual(res.returncode, 0, res.stderr)
+            self.assertFalse((out / '1234567890abcdef.compute.dxil').exists())
+            write_matching_seed_hash()
+            res = run_seed_and_preflight()
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+            # Editing apps/larp/build.rs invalidates both .sources.sha256 and cached local DXILs.
+            build_rs = root / 'apps/larp/build.rs'
+            build_rs.parent.mkdir(parents=True, exist_ok=True)
+            write(build_rs, 570, b'// flags v1\n')
+            subprocess.run(['git', '-C', folder, 'add', 'apps/larp/build.rs'], check=True)
+            subprocess.run(['git', '-C', folder, 'commit', '-q', '-m', 'build-rs'], check=True)
+            for p in (
+                out / '1234567890abcdef.compute.dxil',
+                out / '1234567890abcdef.compute.2m.dxil',
+                out / 'rr_bypass/04e36794ef6fdf63.compute.dxil',
+                out / 'rr_bypass/b1eb5db361c10621.compute.dxil',
+            ):
+                os.utime(p, (565, 565))
+            res = run_seed_and_preflight()
+            self.assertNotEqual(res.returncode, 0, res.stderr)
+            write_matching_seed_hash()
+            res = run_seed_and_preflight()
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+            # Dirty packed source, current primary and missing variant. Unverified seed is ignored.
             pixel = sources / '1234567890abcdef.pixel.hlsl'
             packed = out / '1234567890abcdef.pixel.packed.dxil'
             packed_2m = out / '1234567890abcdef.pixel.packed.2m.dxil'
@@ -298,13 +350,15 @@ command() {
             os.utime(sources, (600, 600))
             write(out / '1234567890abcdef.pixel.dxil', 800)
             write(out / '1234567890abcdef.pixel.2m.dxil', 800)
-            write(seed / packed.name, 100, b'seed-packed')
-            write(seed / packed_2m.name, 100, b'seed-packed-2m')
+            write(seed / packed.name, 9999, b'seed-packed')
+            write(seed / packed_2m.name, 9999, b'seed-packed-2m')
             res = run_seed_and_preflight()
             self.assertNotEqual(res.returncode, 0, res.stderr)
             self.assertIn(f'{pixel.name} (packed)', res.stderr)
-            self.assertEqual(packed.stat().st_mtime, 100)
-            self.assertEqual(packed_2m.stat().st_mtime, 100)
+            self.assertFalse(packed.exists())
+            self.assertFalse(packed_2m.exists())
+            os.utime(seed / packed.name, (100, 100))
+            os.utime(seed / packed_2m.name, (100, 100))
 
             write(packed, 700, b'local-packed')
             write(packed_2m, 700, b'local-packed-2m')

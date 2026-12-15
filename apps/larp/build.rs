@@ -704,6 +704,12 @@ fn replacements() {
     let renodx = repo.join("crates/larp-gpu/src/hdr/renodx");
     println!("cargo:rerun-if-changed={}", renodx.display());
     newest_include(&renodx, &mut include, true);
+    // Compiler flags and heap macros live in build.rs; editing it invalidates cached DXIL.
+    let build_rs = manifest_dir().join("build.rs");
+    println!("cargo:rerun-if-changed={}", build_rs.display());
+    if let Some(t) = modified(&build_rs) {
+        include = include.max(Some(t));
+    }
     let mut compiler: Option<PathBuf> = None;
     let mut failed: Vec<String> = Vec::new();
     let mut compiled_primaries: Vec<String> = Vec::new();

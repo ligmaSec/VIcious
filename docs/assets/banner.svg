@@ -55,7 +55,7 @@
 
   <!-- Title & subtitle -->
   <text x="176" y="84" fill="#ffffff" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="40" font-weight="700" letter-spacing="-0.6">VI<tspan fill="#ef4444" font-weight="500">cious</tspan></text>
-  <text x="176" y="114" fill="#a1a1aa" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="15.5" font-weight="400">Xbox Series compatibility layer for Linux (Proton/Wine) &amp; native Windows · Intel/AMD · NVIDIA/Radeon/Arc</text>
+  <text x="176" y="114" fill="#a1a1aa" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="14.5" font-weight="400">Xbox Series compatibility layer · Linux (Proton/Wine) &amp; Windows · Intel/AMD/NVIDIA</text>
 
   <!-- Pure-black OLED capability pills -->
   <g transform="translate(176, 132)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600">

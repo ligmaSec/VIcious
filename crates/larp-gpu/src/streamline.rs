@@ -408,6 +408,26 @@ fn resolve_dlss_plugin_dir(
         .map(|p| p.as_os_str().to_owned())
 }
 
+fn normalize_windows_dir_key(path: &std::ffi::OsStr) -> String {
+    let normalized = path.to_string_lossy().replace('/', "\\");
+    let trimmed = normalized.trim_end_matches('\\');
+    if trimmed.is_empty() || (trimmed.len() == 2 && trimmed.as_bytes()[1] == b':') {
+        normalized.to_ascii_lowercase()
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
+fn plugin_search_paths(dir: &std::path::Path, dlss: Option<&std::ffi::OsStr>) -> Vec<std::ffi::OsString> {
+    let mut paths = vec![dir.as_os_str().to_os_string()];
+    if let Some(dlss) = dlss
+        && normalize_windows_dir_key(dlss) != normalize_windows_dir_key(dir.as_os_str())
+    {
+        paths.push(dlss.to_os_string());
+    }
+    paths
+}
+
 fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     s.encode_wide().chain(Some(0)).collect()
@@ -651,13 +671,13 @@ fn load(device: &ID3D12Device) -> Result<Api, String> {
     };
     // Kept for the run: Streamline may read the preferences' strings later.
     // Its own folder first, then DLSS's (explicit `LARP_DLSS_PATH`, else
-    // `dlss\` or `bin\dlss\` beside `larp.exe`).
+    // `dlss\` or `bin\dlss\` beside `larp.exe`), deduplicated when identical.
     let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
     let dlss = resolve_dlss_plugin_dir(std::env::var_os("LARP_DLSS_PATH").as_deref(), exe_dir.as_deref());
     let paths: &'static [*const u16] = Box::leak(
-        std::iter::once(dir.as_os_str())
-            .chain(dlss.as_deref())
-            .map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr())
+        plugin_search_paths(&dir, dlss.as_deref())
+            .into_iter()
+            .map(|p| Box::leak(wide(&p).into_boxed_slice()).as_ptr())
             .collect::<Vec<_>>()
             .into_boxed_slice(),
     );
@@ -1221,6 +1241,23 @@ mod tests {
             Some(std::path::PathBuf::from("C:\\custom\\sl"))
         );
         assert_eq!(resolve_dlss_plugin_dir(None, Some(&root)), Some(populated_dlss.into_os_string()));
+        assert_eq!(
+            plugin_search_paths(
+                std::path::Path::new("C:\\game\\streamline"),
+                Some(std::ffi::OsStr::new("c:/game/streamline/")),
+            ),
+            vec![std::ffi::OsString::from("C:\\game\\streamline")]
+        );
+        assert_eq!(
+            plugin_search_paths(
+                std::path::Path::new("C:\\game\\streamline"),
+                Some(std::ffi::OsStr::new("C:\\game\\dlss")),
+            ),
+            vec![
+                std::ffi::OsString::from("C:\\game\\streamline"),
+                std::ffi::OsString::from("C:\\game\\dlss"),
+            ]
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -118,7 +118,7 @@ At startup `larp.exe` probes whether the host D3D12 adapter accepts an uncapped 
 
 Optional first-run environment overrides (PowerShell):
 ```powershell
-$env:LARP_FRAME_RATE = "60"     # 30, 40, 60, 90, or 120 (omit for uncapped)
+$env:LARP_FRAME_RATE = "60"     # 30, 40, 60, 90, or 120 (omit to use settings.ini / title default)
 $env:LARP_LOG = "info"          # diagnostic logging level
 .\target\release\larp.exe run "C:\path\to\game\<title-exe>" --execute
 ```
@@ -131,7 +131,7 @@ $env:LARP_LOG = "info"          # diagnostic logging level
 
 - **Settings:** `%LOCALAPPDATA%\larp\data\<title-id>\settings.ini` (edited live through `F10`).
 - **Persistent saves:** `%LOCALAPPDATA%\larp\data\<title-id>\` (override the data root with `LARP_DATA_DIR`).
-- **Keyboard/mouse bindings:** Default KBM bindings are embedded in `larp.exe`. Lookup order is `LARP_BINDINGS`, then `bindings.ini` beside `larp.exe` (or edits saved from the `F10` **Bindings** page under `%LOCALAPPDATA%\larp\data\<title-id>\bindings.ini`).
+- **Keyboard/mouse bindings:** Default KBM bindings are embedded in `larp.exe`. Lookup order is `LARP_BINDINGS`, then `bindings.ini` beside `larp.exe`, then `<LARP_DATA_DIR>\bindings.ini` (when `LARP_DATA_DIR` is set), else `bindings.ini` in the working directory (auto-written with built-in defaults if missing and editable live from the `F10` **Bindings** page).
 - **Shader & pipeline caches:** `%LOCALAPPDATA%\larp\cache\` (the first launch translates shaders and warms caches, so initial loading takes longer than subsequent launches).
 - **HDR10:** Enable Windows HDR in **Settings → System → Display → Use HDR**, then configure HDR brightness / RenoDX PsychoV in the `F10` **Picture** menu.
 

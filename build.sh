@@ -884,7 +884,7 @@ shader_sources_hash() {
     cd "$HERE" || exit 1
     {
       if [ -d shaders ]; then
-        find shaders -type f \( -name '*.hlsl' -o -name '*.hlsli' -o -name '*.h' \)
+        find shaders -type f \( -name '*.hlsl' -o -name '*.hlsli' -o -name '*.h' -o -name '*.views' -o -name '*.interface' \)
       fi
       if [ -d crates/larp-gpu/src/hdr/renodx ]; then
         find crates/larp-gpu/src/hdr/renodx -type f \( -name '*.hlsl' -o -name '*.hlsli' -o -name '*.h' \)
@@ -911,7 +911,7 @@ if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
   done
   HLSL_DIRTY=0
   if command -v git >/dev/null 2>&1 && git -C "$HERE" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    if [ -n "$(git -C "$HERE" status --porcelain -- shaders/replace 2>/dev/null || true)" ]; then
+    if [ -n "$(git -C "$HERE" status --porcelain -- shaders crates/larp-gpu/src/hdr/renodx apps/larp/build.rs 2>/dev/null || true)" ]; then
       HLSL_DIRTY=1
     fi
   fi
@@ -923,19 +923,23 @@ if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
       SEED_MATCHES_SOURCES=1
     fi
   fi
-  if [ -n "$SHADERS_SRC" ]; then
+  if [ "$SEED_MATCHES_SOURCES" -eq 1 ]; then
     mkdir -p "$SHADER_OUT"
-    NEWEST_HLSL=""
-    if [ "$SEED_MATCHES_SOURCES" -eq 1 ] && [ -d "$HERE/shaders/replace" ]; then
-      NEWEST_HLSL="$(find "$HERE/shaders/replace" -type f -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2- || true)"
-    fi
+    NEWEST_SRC=""
+    while IFS= read -r -d '' f; do
+      if [ -z "$NEWEST_SRC" ] || [ "$f" -nt "$NEWEST_SRC" ]; then NEWEST_SRC="$f"; fi
+    done < <(
+      [ -d "$HERE/shaders" ] && find "$HERE/shaders" -type f -print0
+      [ -d "$HERE/crates/larp-gpu/src/hdr/renodx" ] && find "$HERE/crates/larp-gpu/src/hdr/renodx" -type f -print0
+      [ -f "$HERE/apps/larp/build.rs" ] && printf '%s\0' "$HERE/apps/larp/build.rs"
+    )
     shopt -s nullglob
     for f in "$SHADERS_SRC"/*; do
       [ -f "$f" ] || continue
       dst="$SHADER_OUT/$(basename "$f")"
       if [[ "$dst" == *.dxil ]]; then
-        # Preserve the seed's age and any newer local build so preflight
-        # cannot bless a stale seed or clobber a locally compiled DXIL.
+        # Preserve the seed's age and any newer local build so a differing
+        # locally compiled DXIL is never clobbered or falsely refreshed.
         if [ ! -f "$dst" ] || { [ "$f" -nt "$dst" ] && ! cmp -s "$f" "$dst"; }; then
           cp -p "$f" "$dst"
         fi
@@ -944,11 +948,11 @@ if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
       elif [ ! -f "$dst" ] || ! cmp -s "$f" "$dst"; then
         cp "$f" "$dst"
       fi
-      # Fresh git checkouts give shaders/replace/*.hlsl newer mtimes than precompiled
-      # .dxil files; only refresh timestamps when the seed's .sources.sha256 matches
-      # the current shader sources, shared includes, and build.rs flags.
-      if [ "$SEED_MATCHES_SOURCES" -eq 1 ] && [ -n "$NEWEST_HLSL" ] &&
-         { [ "$NEWEST_HLSL" -nt "$dst" ] ||
+      # Fresh git checkouts give shader sources/build.rs newer mtimes than
+      # precompiled .dxil files; refresh timestamps now that .sources.sha256
+      # matches the current sources, sidecars, shared includes, and build.rs.
+      if [ -n "$NEWEST_SRC" ] &&
+         { [ "$NEWEST_SRC" -nt "$dst" ] ||
            { [[ "$dst" == *.packed.dxil || "$dst" == *.packed.2m.dxil ]] && [ "$HERE/shaders/replace" -nt "$dst" ]; }; }; then
         touch "$dst"
       fi
@@ -968,44 +972,54 @@ if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
           if [ ! -f "$dst" ] || { [ "$f" -nt "$dst" ] && ! cmp -s "$f" "$dst"; }; then
             cp -p "$f" "$dst"
           fi
-          if [ "${base%.dxil}" != "$base" ] && [ "$SEED_MATCHES_SOURCES" -eq 1 ] && [ -n "$NEWEST_HLSL" ] && [ "$NEWEST_HLSL" -nt "$dst" ] && cmp -s "$f" "$dst"; then
+          if [ "${base%.dxil}" != "$base" ] && [ -n "$NEWEST_SRC" ] && [ "$NEWEST_SRC" -nt "$dst" ] && cmp -s "$f" "$dst"; then
             touch "$dst"
           fi
         done
       fi
-      for dst in "$SHADER_OUT/rr_bypass"/*; do
-        [ -f "$dst" ] || continue
-        base="$(basename "$dst")"
-        if [ "${base%.dxil}" != "$base" ]; then
-          [ -f "$HERE/shaders/replace/rr_bypass/${base%.dxil}.hlsl" ] || rm -f -- "$dst"
-        elif [ "${base%.primary.sha256}" != "$base" ]; then
-          [ -f "$HERE/shaders/replace/rr_bypass/${base%.primary.sha256}.hlsl" ] || rm -f -- "$dst"
-        else
-          rm -f -- "$dst"
-        fi
-      done
-    elif [ -d "$SHADER_OUT/rr_bypass" ]; then
-      rm -rf -- "$SHADER_OUT/rr_bypass"
     fi
     shopt -u nullglob
-    if [ "$HLSL_DIRTY" -eq 1 ]; then
-      echo "warning: shaders/replace has local edits and dxc is unavailable; install dxc to recompile modified shaders" >&2
-    fi
-  elif [ -d "$SHADER_OUT" ] && ls "$SHADER_OUT"/*.dxil >/dev/null 2>&1; then
-    : # Existing compiled shaders are already present.
-  elif fetch_dxc; then
-    DXC="$DXC_DIR/bin/dxc"
-    export DXC
-    echo "Using DXC: $DXC" >&2
   else
-    echo "error: dxc is not installed, could not be downloaded, and no precompiled shader-replace directory was found." >&2
-    echo "Set DXC=/path/to/dxc, SHADER_REPLACE_DIR=/path/to/shader-replace, or allow automatic fetch with DXC_FETCH=1." >&2
-    exit 1
+    if [ -n "$SHADERS_SRC" ]; then
+      if [ "$HLSL_DIRTY" -eq 1 ]; then
+        echo "warning: shader sources or apps/larp/build.rs have local edits and dxc is unavailable; ignoring precompiled shaders in $SHADERS_SRC" >&2
+      else
+        echo "warning: precompiled shaders in $SHADERS_SRC lack a matching .sources.sha256; ignoring unverified seed" >&2
+      fi
+    fi
+    if [ -d "$SHADER_OUT" ] && ls "$SHADER_OUT"/*.dxil >/dev/null 2>&1; then
+      : # Existing locally compiled shaders are already present; stale_replacement will verify freshness.
+    elif fetch_dxc; then
+      DXC="$DXC_DIR/bin/dxc"
+      export DXC
+      echo "Using DXC: $DXC" >&2
+    else
+      echo "error: dxc is not installed, could not be downloaded, and no matching precompiled shader-replace directory was found." >&2
+      echo "Set DXC=/path/to/dxc, SHADER_REPLACE_DIR=/path/to/shader-replace, or allow automatic fetch with DXC_FETCH=1." >&2
+      exit 1
+    fi
+  fi
+  if [ -d "$HERE/shaders/replace/rr_bypass" ] && [ -d "$SHADER_OUT/rr_bypass" ]; then
+    shopt -s nullglob
+    for dst in "$SHADER_OUT/rr_bypass"/*; do
+      [ -f "$dst" ] || continue
+      base="$(basename "$dst")"
+      if [ "${base%.dxil}" != "$base" ]; then
+        [ -f "$HERE/shaders/replace/rr_bypass/${base%.dxil}.hlsl" ] || rm -f -- "$dst"
+      elif [ "${base%.primary.sha256}" != "$base" ]; then
+        [ -f "$HERE/shaders/replace/rr_bypass/${base%.primary.sha256}.hlsl" ] || rm -f -- "$dst"
+      else
+        rm -f -- "$dst"
+      fi
+    done
+    shopt -u nullglob
+  elif [ ! -d "$HERE/shaders/replace/rr_bypass" ] && [ -d "$SHADER_OUT/rr_bypass" ]; then
+    rm -rf -- "$SHADER_OUT/rr_bypass"
   fi
 fi
 
 # Match apps/larp/build.rs. Each replacement needs its own DXIL, and
-# shared includes (including RenoDX) can invalidate every replacement.
+# shared includes (including RenoDX) or apps/larp/build.rs can invalidate every replacement.
 stale_replacement() {
   local src out include="" f sub rel
   while IFS= read -r -d '' f; do
@@ -1013,6 +1027,7 @@ stale_replacement() {
   done < <(
     find "$HERE/shaders" -type f \( -name '*.hlsli' -o -name '*.h' \) -print0
     find "$HERE/crates/larp-gpu/src/hdr/renodx" -type f \( -name '*.hlsli' -o -name '*.h' -o -name '*.hlsl' \) -print0
+    [ -f "$HERE/apps/larp/build.rs" ] && printf '%s\0' "$HERE/apps/larp/build.rs"
   )
   for sub in "" "rr_bypass/"; do
     for src in "$HERE/shaders/replace/${sub}"*.hlsl; do
