@@ -13,6 +13,7 @@ static MAP_MIN_ZOOM_TARGET: AtomicUsize = AtomicUsize::new(0);
 static MAP_LAYER_OPACITY_TARGET: AtomicUsize = AtomicUsize::new(0);
 static MAP_GEOM_DRAW_TARGET: AtomicUsize = AtomicUsize::new(0);
 static MAP_PERSPECTIVE_TARGET: AtomicUsize = AtomicUsize::new(0);
+static MAP_BLIP_PIP_MIX_TARGET: AtomicUsize = AtomicUsize::new(0);
 
 unsafe extern "system" fn map_min_zoom_hook(minimum: f32, map_field: *const u8) -> f32 {
     // SAFETY: the checked call passes the configured minimum in xmm0 and
@@ -136,6 +137,44 @@ unsafe extern "C" fn map_extent_cap_load_xmm(regs: *mut larp_loader::callhook::X
     r.set_xmm_f32(3, cap);
 }
 
+unsafe extern "system" fn map_blip_pip_mix_hook(
+    blip: *mut u8,
+    cache: *mut u8,
+    args: *mut u8,
+    pip_wrapper: *mut u8,
+    force_refresh: u8,
+) {
+    // SAFETY: verified call 0x02A5_DE9E -> 0x02A5_E4B0 (`rcx = B`, `rdx = cache`,
+    // `r8 = A`, `r9 = pip sprite wrapper`, stack arg5 = pip-just-created flag).
+    unsafe {
+        let original: larp_hle::modules::gameinput::menuhook::BlipPipMixFn =
+            std::mem::transmute(MAP_BLIP_PIP_MIX_TARGET.load(Ordering::Acquire));
+        larp_hle::modules::gameinput::menuhook::map_blip_pip_mix(
+            original,
+            blip,
+            cache,
+            args,
+            pip_wrapper,
+            force_refresh,
+        );
+    }
+}
+
+unsafe extern "C" fn map_blip_scale_xmm(regs: *mut larp_loader::callhook::XmmRegs) {
+    // SAFETY: verified mul 0x02A5_DED2 (`rsi = B`, `rdi = cache`, `rbx = A`, `r12 = C`,
+    // `xmm2 = base_scale * A.scale`).
+    let r = unsafe { &mut *regs };
+    let raw = r.xmm_f32(2);
+    let scaled = unsafe {
+        larp_hle::modules::gameinput::menuhook::map_blip_scale_for_update(
+            r.rsi, r.rdi, r.rbx, r.r12, raw,
+        )
+    };
+    if scaled.to_bits() != raw.to_bits() {
+        r.set_xmm_f32_low(2, scaled);
+    }
+}
+
 fn decode_call_target(base: usize, site: larp_game::hooks::CallSite) -> Option<usize> {
     if site.bytes[0] != 0xE8 {
         return None;
@@ -145,10 +184,10 @@ fn decode_call_target(base: usize, site: larp_game::hooks::CallSite) -> Option<u
 }
 
 /// Installs the pause-map zoom-out floor hook together with the exterior
-/// renderer selection, extent-cap, and far-plane hooks as one atomic unit.
-/// All nine instruction signatures are verified before patching a single byte,
-/// and the floor hook is installed last so a partial allocation failure leaves
-/// all renderer hooks inert.
+/// renderer selection, extent-cap, far-plane, and POI minimization hooks as one
+/// atomic unit. All eleven instruction signatures are verified before patching
+/// a single byte, and the floor hook is installed last so a partial allocation
+/// failure leaves all renderer and marker hooks inert.
 pub fn map_min_zoom(blake3_hex: &str, base: usize) {
     let Some(m) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.map_unzoom) else {
         tracing::warn!("hook: no pause map zoom-out sites for this build");
@@ -160,16 +199,18 @@ pub fn map_min_zoom(blake3_hex: &str, base: usize) {
         );
         return;
     }
-    let checks: [(&str, usize, &[u8]); 9] = [
+    let checks: [(&str, usize, &[u8]); 11] = [
         ("min_zoom", m.min_zoom.rva, &m.min_zoom.bytes),
         ("layer_opacity", m.layer_opacity.rva, &m.layer_opacity.bytes),
         ("sublayer_vis", m.sublayer_vis.rva, &m.sublayer_vis.bytes),
         ("geom_draw", m.geom_draw.rva, &m.geom_draw.bytes),
         ("perspective", m.perspective.rva, &m.perspective.bytes),
         ("region_draw", m.region_draw.rva, &m.region_draw.bytes),
+        ("blip_pip_mix", m.blip_pip_mix.rva, &m.blip_pip_mix.bytes),
         ("residency_load", m.residency_load.rva, m.residency_load.bytes),
         ("label_load", m.label_load.rva, m.label_load.bytes),
         ("extent_cap_load", m.extent_cap_load.rva, m.extent_cap_load.bytes),
+        ("blip_scale_mul", m.blip_scale_mul.rva, m.blip_scale_mul.bytes),
     ];
     for (name, rva, expected) in checks {
         // SAFETY: title image is mapped at `base` and no title threads run yet.
@@ -193,13 +234,22 @@ pub fn map_min_zoom(blake3_hex: &str, base: usize) {
             return;
         }
     }
-    let (Some(min_target), Some(opacity_target), Some(sublayer_target), Some(geom_target), Some(persp_target), Some(region_target)) = (
+    let (
+        Some(min_target),
+        Some(opacity_target),
+        Some(sublayer_target),
+        Some(geom_target),
+        Some(persp_target),
+        Some(region_target),
+        Some(blip_pip_target),
+    ) = (
         decode_call_target(base, m.min_zoom),
         decode_call_target(base, m.layer_opacity),
         decode_call_target(base, m.sublayer_vis),
         decode_call_target(base, m.geom_draw),
         decode_call_target(base, m.perspective),
         decode_call_target(base, m.region_draw),
+        decode_call_target(base, m.blip_pip_mix),
     ) else {
         tracing::warn!("hook: pause map zoom-out aborted (invalid call-site opcode)");
         return;
@@ -209,10 +259,11 @@ pub fn map_min_zoom(blake3_hex: &str, base: usize) {
     MAP_LAYER_OPACITY_TARGET.store(opacity_target, Ordering::Release);
     MAP_GEOM_DRAW_TARGET.store(geom_target, Ordering::Release);
     MAP_PERSPECTIVE_TARGET.store(persp_target, Ordering::Release);
+    MAP_BLIP_PIP_MIX_TARGET.store(blip_pip_target, Ordering::Release);
 
-    // SAFETY: all nine sites were byte-verified above before title threads start.
-    // Passive renderer hooks go in first; `min_zoom` goes in last so any error
-    // leaves `FLOOR_SNAPSHOT` empty and every renderer hook a pure passthrough.
+    // SAFETY: all eleven sites were byte-verified above before title threads start.
+    // Passive renderer and marker hooks go in first; `min_zoom` goes in last so any
+    // error leaves `FLOOR_SNAPSHOT` empty and every hook a pure passthrough.
     let installed = (|| -> Result<(), String> {
         unsafe {
             larp_loader::call_site(
@@ -245,6 +296,12 @@ pub fn map_min_zoom(blake3_hex: &str, base: usize) {
                 map_region_draw_xmm,
             )
             .map_err(|e| format!("region_draw: {e}"))?;
+            larp_loader::call_site(
+                base + m.blip_pip_mix.rva,
+                &m.blip_pip_mix.bytes,
+                map_blip_pip_mix_hook as *const () as usize,
+            )
+            .map_err(|e| format!("blip_pip_mix: {e}"))?;
             larp_loader::callhook::hook_xmm_site(
                 base + m.residency_load.rva,
                 m.residency_load.bytes,
@@ -266,6 +323,13 @@ pub fn map_min_zoom(blake3_hex: &str, base: usize) {
                 map_extent_cap_load_xmm,
             )
             .map_err(|e| format!("extent_cap_load: {e}"))?;
+            larp_loader::callhook::hook_xmm_site(
+                base + m.blip_scale_mul.rva,
+                m.blip_scale_mul.bytes,
+                true,
+                map_blip_scale_xmm,
+            )
+            .map_err(|e| format!("blip_scale_mul: {e}"))?;
             larp_loader::call_site(
                 base + m.min_zoom.rva,
                 &m.min_zoom.bytes,
@@ -279,7 +343,7 @@ pub fn map_min_zoom(blake3_hex: &str, base: usize) {
     match installed {
         Ok(()) => {
             larp_hle::modules::gameinput::menuhook::set_map_min_zoom_hooked(true);
-            tracing::info!("hook: pause map zoom-out installed (9 sites)");
+            tracing::info!("hook: pause map zoom-out installed (11 sites)");
         }
         Err(e) => tracing::warn!("hook: pause map zoom-out skipped ({e})"),
     }

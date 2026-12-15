@@ -42,6 +42,7 @@ pub struct XmmRegs {
     pub rdi: u64,
     pub r12: u64,
     pub r14: u64,
+    pub rbx: u64,
 }
 
 impl XmmRegs {
@@ -56,6 +57,12 @@ impl XmmRegs {
 
     pub fn set_xmm_f32(&mut self, reg: usize, value: f32) {
         self.ymm[reg] = [0; 32];
+        self.ymm[reg][..4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    /// Updates only the low 32-bit scalar lane (`bits 31:0`), preserving
+    /// bits `255:32` produced by an already-executed instruction (such as `vmulss`).
+    pub fn set_xmm_f32_low(&mut self, reg: usize, value: f32) {
         self.ymm[reg][..4].copy_from_slice(&value.to_le_bytes());
     }
 }
@@ -116,7 +123,7 @@ fn xmm_thunk(cb: usize, prefix_replaced: &[u8], resume: usize) -> Vec<u8> {
         0x55,                                     // push rbp
         0x48, 0x89, 0xE5,                         // mov rbp, rsp
         0x48, 0x83, 0xE4, 0xE0,                   // and rsp, -32
-        0x48, 0x81, 0xEC, 0x60, 0x02, 0x00, 0x00, // sub rsp, 0x260 (0x20 shadow + 0x230 XmmRegs + 0x10 pad)
+        0x48, 0x81, 0xEC, 0x60, 0x02, 0x00, 0x00, // sub rsp, 0x260 (0x20 shadow + 0x238 XmmRegs + 0x08 pad)
     ]);
     // Save full 256-bit ymm0..=ymm15 at [rsp + 0x20 + 0x20 * y].
     for y in 0..16u8 {
@@ -137,6 +144,7 @@ fn xmm_thunk(cb: usize, prefix_replaced: &[u8], resume: usize) -> Vec<u8> {
         0x48, 0x89, 0xBC, 0x24, 0x38, 0x02, 0x00, 0x00, // mov [rsp + 0x238], rdi
         0x4C, 0x89, 0xA4, 0x24, 0x40, 0x02, 0x00, 0x00, // mov [rsp + 0x240], r12
         0x4C, 0x89, 0xB4, 0x24, 0x48, 0x02, 0x00, 0x00, // mov [rsp + 0x248], r14
+        0x48, 0x89, 0x9C, 0x24, 0x50, 0x02, 0x00, 0x00, // mov [rsp + 0x250], rbx
         0x48, 0x8D, 0x4C, 0x24, 0x20,                   // lea rcx, [rsp + 0x20]
         0xC5, 0xF8, 0x77,                               // vzeroupper
         0x48, 0xB8,                                     // mov rax, cb
@@ -343,7 +351,7 @@ mod tests {
 
     #[test]
     fn xmm_regs_layout_matches_thunk_offsets() {
-        assert_eq!(std::mem::size_of::<XmmRegs>(), 0x230);
+        assert_eq!(std::mem::size_of::<XmmRegs>(), 0x238);
         assert_eq!(std::mem::offset_of!(XmmRegs, ymm), 0x000);
         assert_eq!(std::mem::offset_of!(XmmRegs, rcx), 0x200);
         assert_eq!(std::mem::offset_of!(XmmRegs, rdx), 0x208);
@@ -351,6 +359,21 @@ mod tests {
         assert_eq!(std::mem::offset_of!(XmmRegs, rdi), 0x218);
         assert_eq!(std::mem::offset_of!(XmmRegs, r12), 0x220);
         assert_eq!(std::mem::offset_of!(XmmRegs, r14), 0x228);
+        assert_eq!(std::mem::offset_of!(XmmRegs, rbx), 0x230);
+
+        let mut regs = XmmRegs {
+            ymm: [[0x5Au8; 32]; 16],
+            rcx: 0,
+            rdx: 0,
+            rsi: 0,
+            rdi: 0,
+            r12: 0,
+            r14: 0,
+            rbx: 0,
+        };
+        regs.set_xmm_f32_low(2, 0.75);
+        assert_eq!(regs.xmm_f32(2), 0.75);
+        assert_eq!(&regs.ymm[2][4..], &[0x5Au8; 28]);
     }
 
     #[test]
@@ -358,6 +381,7 @@ mod tests {
         use std::sync::atomic::{AtomicU64, Ordering};
 
         static SEEN_RSI: AtomicU64 = AtomicU64::new(0);
+        static SEEN_RBX: AtomicU64 = AtomicU64::new(0);
         static SEEN_RCX: AtomicU64 = AtomicU64::new(0);
         static SEEN_R12: AtomicU64 = AtomicU64::new(0);
 
@@ -365,6 +389,7 @@ mod tests {
             // SAFETY: thunk passes a valid stack-allocated XmmRegs.
             let r = unsafe { &mut *regs };
             SEEN_RSI.store(r.rsi, Ordering::Relaxed);
+            SEEN_RBX.store(r.rbx, Ordering::Relaxed);
             r.set_xmm_f32(0, r.xmm_f32(0) * 4.0);
         }
 
@@ -390,13 +415,16 @@ mod tests {
         let base = page as usize;
 
         // Function A (inline load with run_replaced=true):
-        //   push rsi; mov rsi, rcx; movss xmm0, [rsi]; pop rsi; ret
-        //   site at +4: F3 0F 10 06 (4 bytes) -> pad with 1 NOP to 5 bytes: F3 0F 10 06 90
-        let fn_a: [u8; 11] = [
+        //   push rsi; push rbx; mov rsi, rcx; mov rbx, rdx; movss xmm0, [rsi]; nop; pop rbx; pop rsi; ret
+        //   site at +8: F3 0F 10 06 (4 bytes) -> pad with 1 NOP to 5 bytes: F3 0F 10 06 90
+        let fn_a: [u8; 16] = [
             0x56,                   // push rsi
+            0x53,                   // push rbx
             0x48, 0x89, 0xCE,       // mov rsi, rcx
+            0x48, 0x89, 0xD3,       // mov rbx, rdx
             0xF3, 0x0F, 0x10, 0x06, // movss xmm0, [rsi]
             0x90,                   // nop
+            0x5B,                   // pop rbx
             0x5E,                   // pop rsi
             0xC3,                   // ret
         ];
@@ -445,7 +473,7 @@ mod tests {
             let mut old = 0;
             assert_ne!(VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old), 0);
 
-            hook_xmm_site(base + 4, &fn_a[4..9], true, bump_xmm0).unwrap();
+            hook_xmm_site(base + 8, &fn_a[8..13], true, bump_xmm0).unwrap();
             hook_xmm_site(base + 0x80 + 17, &fn_b[17..25], false, load_const_xmm3).unwrap();
             redirect_call_xmm(
                 call_site_addr,
@@ -455,9 +483,10 @@ mod tests {
             .unwrap();
 
             let val: f32 = 0.05;
-            let f_a: unsafe extern "system" fn(*const f32) -> f32 = std::mem::transmute(base);
-            assert_eq!(f_a(&val), 0.2);
+            let f_a: unsafe extern "system" fn(*const f32, u64) -> f32 = std::mem::transmute(base);
+            assert_eq!(f_a(&val, 0xCAFE_BABE_1234_5678), 0.2);
             assert_eq!(SEEN_RSI.load(Ordering::Relaxed), (&val as *const f32) as u64);
+            assert_eq!(SEEN_RBX.load(Ordering::Relaxed), 0xCAFE_BABE_1234_5678);
 
             let pattern: [u8; 32] = std::array::from_fn(|i| 0xA0u8.wrapping_add(i as u8));
             let mut out_ymm7 = [0u8; 32];

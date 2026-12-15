@@ -505,10 +505,11 @@ pub struct PatchSite {
     pub bytes: &'static [u8],
 }
 
-/// Verified retail pause-map zoom sites: the shared floor calculation plus the
+/// Verified retail pause-map zoom sites: the shared floor calculation, the
 /// renderer residency, sublayer fade, draw opacity, geometry, label, region,
 /// extent-cap, and far-plane sites that keep exterior map layers intact below
-/// the title's stock zoom floor.
+/// the title's stock zoom floor, plus the per-marker pip mixer and scale sites
+/// that minimize ordinary POIs when zoomed out past stock.
 #[derive(Debug, Clone, Copy)]
 pub struct MapUnzoomHooks {
     pub min_zoom: CallSite,
@@ -517,9 +518,11 @@ pub struct MapUnzoomHooks {
     pub geom_draw: CallSite,
     pub perspective: CallSite,
     pub region_draw: CallSite,
+    pub blip_pip_mix: CallSite,
     pub residency_load: PatchSite,
     pub label_load: PatchSite,
     pub extent_cap_load: PatchSite,
+    pub blip_scale_mul: PatchSite,
 }
 
 /// The rain collision volume's height range, read by the height map's
@@ -2005,6 +2008,10 @@ const HOOKS: &[Hooks] = &[Hooks {
             rva: 0x010D_DC29,
             bytes: [0xE8, 0xE2, 0x7E, 0x98, 0x01], // call 0x02A6_5B10
         },
+        blip_pip_mix: CallSite {
+            rva: 0x02A5_DE9E,
+            bytes: [0xE8, 0x0D, 0x06, 0x00, 0x00], // call 0x02A5_E4B0
+        },
         residency_load: PatchSite {
             rva: 0x0542_1534,
             bytes: &[0xC5, 0xFA, 0x10, 0x86, 0x3C, 0x07, 0x00, 0x00], // vmovss xmm0, [rsi+0x73C]
@@ -2016,6 +2023,10 @@ const HOOKS: &[Hooks] = &[Hooks {
         extent_cap_load: PatchSite {
             rva: 0x02A6_195E,
             bytes: &[0xC5, 0xFA, 0x10, 0x1D, 0x02, 0x37, 0x70, 0x03], // vmovss xmm3, [rip+0x3703702] (8192.0f)
+        },
+        blip_scale_mul: PatchSite {
+            rva: 0x02A5_DED2,
+            bytes: &[0xC5, 0xFA, 0x59, 0x53, 0x20], // vmulss xmm2, xmm0, [rbx+0x20]
         },
     }),
     widescreen: Some(Widescreen {
@@ -2785,8 +2796,10 @@ fn map_unzoom_hooks_decode_to_verified_retail_targets() {
     check_call(m.geom_draw, 0x02A6_B600);
     check_call(m.perspective, 0x051D_15D0);
     check_call(m.region_draw, 0x02A6_5B10);
+    check_call(m.blip_pip_mix, 0x02A5_E4B0);
     assert!(m.residency_load.bytes.len() >= 5);
     assert!(m.label_load.bytes.len() >= 5);
+    assert_eq!(m.blip_scale_mul.bytes.len(), 5);
     assert_eq!(m.extent_cap_load.bytes.len(), 8);
     let disp = i32::from_le_bytes(m.extent_cap_load.bytes[4..8].try_into().unwrap());
     assert_eq!(
