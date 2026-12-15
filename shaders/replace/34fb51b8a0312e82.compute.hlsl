@@ -1,3 +1,4 @@
+#include "heap_constants.hlsli"
 // 34fb51b8a0312e82, compute: Temporal GI reprojection & accumulation (diffuse, specular, translucent, half-res RGB565).
 // Every-frame temporal GI reprojection and accumulation pass.
 //
@@ -31,8 +32,8 @@ ByteAddressBuffer t_shifts : register(t253, space1);
 SamplerState s0 : register(s0, space0);
 SamplerState s1 : register(s1, space0);
 
-static const uint HEAP_VIEW_SLOT = 606783u;
-static const uint NULL_VIEW_SLOT = 999999u;
+static const uint HEAP_VIEW_SLOT = LARP_HEAP_VIEW_SLOT;
+static const uint NULL_VIEW_SLOT = LARP_HEAP_LIMIT;
 static const uint SHIFT_MAX_SLOT = 2097151u;
 static const uint RAW_MAX_OFFSET = 2147483584u;
 

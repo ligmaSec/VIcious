@@ -1,3 +1,4 @@
+#include "heap_constants.hlsli"
 // 191ecaed66eea3b1, compute: CS_ShadowRenderTiledCascades_9945271c_Wrapped. One group per tile of 16 x 16
 // pixels in the title's tile list: the tile's word (table 0 +0x780, a typed buffer, at the index table 1
 // +0x20 gives for the list plus the group) holds its x and y in tiles and 16 bits of flags. For each pixel
@@ -40,9 +41,9 @@ SamplerState samp_2 : register(s2, space0);               // 0x92, 0x00c00000, 0
 SamplerComparisonState samp_3 : register(s3, space0);     // 0x3092, 0x00c00000, 0x18500000, 0 (the compares)
 SamplerState samp_4 : register(s4, space0);               // 0x1b6, 0x00c00000, 0x14000000, 0
 
-static const uint NULL_SLOT = 999999u;        // the heap's null slot
-static const uint TITLE_SLOTS_END = 606782u;  // the null slot that ends the title's slots
-static const uint HEAP_VIEW_SLOT = 606783u;   // the raw view of the title's graphics heap
+static const uint NULL_SLOT = LARP_HEAP_LIMIT;        // the heap's null slot
+static const uint TITLE_SLOTS_END = LARP_TITLE_LIMIT;  // the null slot that ends the title's slots
+static const uint HEAP_VIEW_SLOT = LARP_HEAP_VIEW_SLOT;   // the raw view of the title's graphics heap
 static const uint MAX_BYTE = 2147483584u;     // the translation's bound on a raw byte offset
 static const uint MAX_INDEX = 134217727u;     // and on a typed element index
 

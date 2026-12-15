@@ -1,3 +1,4 @@
+#include "heap_constants.hlsli"
 // f8425d3c03df62a0.compute: compute_graph_ops CS_MatMulAlignedOperation, hand-written with native fp16
 // Ported (GPL-3.0-or-later) from VictoryArch (VA-2.0.0-P); compiled with -enable-16bit-types in apps/larp/build.rs.
 // rwbench (calcr/rwbench, manifest progs/f8425d3c03df62a0.toml) 2026-12-09, RTX 4090: exact vs 2p on main 256^3, ragged
@@ -36,7 +37,7 @@ groupshared uint2 sB[1024];   // B tile: [k 0..63][column/4 0..15]
 
 uint heapIndex(uint tableBase, uint entry)
 {
-    return min(_21.Load<uint>(min((((tableBase + entry * 32u) >> 5u) << 2u), 2147483584u)), 999999u);
+    return min(_21.Load<uint>(min((((tableBase + entry * 32u) >> 5u) << 2u), 2147483584u)), LARP_HEAP_LIMIT);
 }
 
 half4 h4(uint4 v) { return asfloat16(uint16_t4(v)); }
@@ -62,7 +63,7 @@ void main(uint3 gid : SV_GroupID, uint3 lid : SV_GroupThreadID)
     uint rv = _21.Load<uint>(min((((tb + 96u) >> 5u) << 2u), 2147483584u));
     bool nul = (rv >> 31u) != 0u;
     uint ro = nul ? (rv << 4u) : 0u;
-    uint rh = min(nul ? 606783u : rv, 999999u);
+    uint rh = min(nul ? LARP_HEAP_VIEW_SLOT : rv, LARP_HEAP_LIMIT);
     ByteAddressBuffer rec = ResourceDescriptorHeap[rh];
     uint4 dims = rec.Load4(((ro + 16u) >> 2u) * 4);
     uint M = dims.x, K = dims.y, N = dims.z;

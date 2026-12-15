@@ -1,3 +1,4 @@
+#include "heap_constants.hlsli"
 // e4a9f58e3acfcf7b, compute: CS_ProjDecalResolve_Scalarized. One group per tile of 8 x 8 pixels in the list
 // of tiles the classification left (table 1 +0xa0, a word a tile, at the group's index): for each pixel the
 // triangle the visibility texture (table 1 +0x60) names is rebuilt from its object's index and vertex buffers,
@@ -166,9 +167,9 @@ ByteAddressBuffer view_shifts : register(t253, space1);
 // The console's immediate sampler (s[0:3] = 0x92, 0x00c00000, 0x14500000, 0 at every sample).
 SamplerState decal_sampler : register(s0, space0);
 
-static const uint NULL_SLOT = 999999u;        // the heap's null slot
-static const uint TITLE_SLOTS_END = 606782u;  // the null slot that ends the title's slots
-static const uint HEAP_VIEW_SLOT = 606783u;   // the raw view of the title's graphics heap
+static const uint NULL_SLOT = LARP_HEAP_LIMIT;        // the heap's null slot
+static const uint TITLE_SLOTS_END = LARP_TITLE_LIMIT;  // the null slot that ends the title's slots
+static const uint HEAP_VIEW_SLOT = LARP_HEAP_VIEW_SLOT;   // the raw view of the title's graphics heap
 static const uint MAX_BYTE = 2147483584u;     // the translation's bound on a raw byte offset
 
 // The view slot of the descriptor at byte `b` of a table (`table` its user-data dword). The list's offset

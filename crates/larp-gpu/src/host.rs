@@ -2955,8 +2955,10 @@ fn create() -> windows::core::Result<Host> {
         let have_options1 = device
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
             .is_ok();
-        crate::shader_replace::set_wave32_support(
-            have_options1 && o1.WaveOps.as_bool() && (o1.WaveLaneCountMin..=o1.WaveLaneCountMax).contains(&32),
+        crate::shader_replace::set_wave_support(
+            have_options1 && o1.WaveOps.as_bool(),
+            if have_options1 { o1.WaveLaneCountMin } else { 0 },
+            if have_options1 { o1.WaveLaneCountMax } else { 0 },
         );
         if have_options1 {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");

@@ -1,3 +1,4 @@
+#include "heap_constants.hlsli"
 // ecbdc68c0c21db6f, compute: the BoundsCheck variant of CS_ClassifyTilesOptimised_v2 (d3c330847c597f3c), the
 // classifier of 16x16 screen tiles against the water volumes' records that feeds the underwater mask
 // (pass_water_underwater_mask_build_b_q 0x14291D3A0). Its console code is d3c330847c597f3c's but for the far
@@ -102,8 +103,8 @@ cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
 ByteAddressBuffer table_lists : register(t252, space1);
 ByteAddressBuffer view_shifts : register(t253, space1);
 
-static const uint NULL_SLOT = 999999u;
-static const uint HEAP_VIEW_SLOT = 606783u;
+static const uint NULL_SLOT = LARP_HEAP_LIMIT;
+static const uint HEAP_VIEW_SLOT = LARP_HEAP_VIEW_SLOT;
 static const uint MAX_BYTE = 2147483584u;
 static const uint MAX_ELEMENT = 134217727u;
 static const uint RECORD_BYTES = 44u;

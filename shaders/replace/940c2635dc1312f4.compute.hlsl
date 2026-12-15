@@ -1,3 +1,4 @@
+#include "heap_constants.hlsli"
 // 940c2635dc1312f4, compute: Screen-Space Radiance Probe GI sampling — SSS/translucent tile pass
 // (tile list 1: reservoir resampling, L2 SH irradiance with bent-normal cone clamping,
 //  material/SSS translucency decode + back-lit RGB9E5 probe radiance, distant sky fallback,
@@ -37,9 +38,9 @@ ByteAddressBuffer t_shifts : register(t253, space1);
 SamplerState s0 : register(s0, space0);
 SamplerState s1 : register(s1, space0);
 
-static const uint VIEW_TITLE_LIMIT = 606782u;
-static const uint HEAP_VIEW_SLOT   = 606783u;
-static const uint NULL_VIEW_SLOT   = 999999u;
+static const uint VIEW_TITLE_LIMIT = LARP_TITLE_LIMIT;
+static const uint HEAP_VIEW_SLOT   = LARP_HEAP_VIEW_SLOT;
+static const uint NULL_VIEW_SLOT   = LARP_HEAP_LIMIT;
 static const uint SHIFT_MAX_SLOT   = 2097151u;
 static const uint RAW_MAX_OFFSET   = 2147483584u;
 static const uint BUF_MAX_INDEX    = 134217727u;

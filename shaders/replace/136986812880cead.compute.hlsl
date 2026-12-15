@@ -1,3 +1,4 @@
+#include "heap_constants.hlsli"
 // 136986812880cead, compute: CS_GatherDensityAreaForReadBack. A group is 4 x 4 x 4 cells of a grid; cell (x,
 // y, z) = 4 * group + (lane & 3, (lane >> 2) & 3, lane >> 4) lies at org + stp * (x, y, z) (table 0 +0xca0 at
 // 0x10 and 0x20; 0x40-0xa8). Per cell (0xb4-0x350): the ray from the eye (-C, C table 1 +0x60 at 0xc0) to the
@@ -112,8 +113,8 @@ SamplerState samp1 : register(s1, space0);   // table 0 +0x300's (0x70c: 0, 0xc0
 SamplerState samp2 : register(s2, space0);   // table 0 +0x320's (0xbc8: 0x1b6, 0xc00000, 0x18500000, 0)
 SamplerState samp3 : register(s3, space0);   // table 0 +0x400's (0xc4c: 0, 0xc00000, 0x14500000, 0)
 
-static const uint NULL_SLOT = 999999u;
-static const uint HEAP_VIEW_SLOT = 606783u;
+static const uint NULL_SLOT = LARP_HEAP_LIMIT;
+static const uint HEAP_VIEW_SLOT = LARP_HEAP_VIEW_SLOT;
 static const uint MAX_BYTE = 2147483584u;
 
 uint table_entry(uint table, uint b) { return table_lists.Load(((table + b) >> 5u) << 2u); }

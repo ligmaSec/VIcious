@@ -1,3 +1,4 @@
+#include "heap_constants.hlsli"
 // d72397c79be4bd1a, compute: CS_CombineFacingCountWithNearPlaneContribution_neither_BoundsCheck, the underwater
 // mask's combine for the 16x16 tiles of the list it is given, with a test of each pixel against the facing
 // count texture's size (pass_water_underwater_mask_build_b_q 0x14291D3A0). One group a tile, one thread a
@@ -81,8 +82,8 @@ cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
 ByteAddressBuffer table_lists : register(t252, space1);
 ByteAddressBuffer view_shifts : register(t253, space1);
 
-static const uint NULL_SLOT = 999999u;
-static const uint HEAP_VIEW_SLOT = 606783u;
+static const uint NULL_SLOT = LARP_HEAP_LIMIT;
+static const uint HEAP_VIEW_SLOT = LARP_HEAP_VIEW_SLOT;
 static const uint MAX_BYTE = 2147483584u;
 static const uint MAX_ELEMENT = 134217727u;
 

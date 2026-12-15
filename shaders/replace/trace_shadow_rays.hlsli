@@ -1,3 +1,4 @@
+#include "heap_constants.hlsli"
 // trace_shadow_rays.hlsli: the trace of the light shadow passes' CS_TraceShadowRays programs, shared by
 // the replacements of _Full (07c93bfb77fecebb), _Eighth (96ccb14ef981fd85), _Quarter (0e64f14fae060d04),
 // _Half (002e93a6cc2aa355) and FullAdaptive (dbdbf36298727135). Each program runs it twice per trace, on two
@@ -37,11 +38,11 @@ struct BindlessCBV_1_1_1
 // the heap view (the raw view of the title's graphics heap as the card reads it in place, at the view heap
 // slot after the null slot that ends the title's slots) at the offset in its low 28 bits times 16; otherwise
 // the dword is the slot of a raw view that begins at them. Row `row` of them (16 bytes).
-static const uint HEAP_VIEW_SLOT = 606783u;
+static const uint HEAP_VIEW_SLOT = LARP_HEAP_VIEW_SLOT;
 float4 table_cbv(uint e, uint row)
 {
     bool placed = (e >> 31u) != 0u;
-    ByteAddressBuffer b = ResourceDescriptorHeap[min(placed ? HEAP_VIEW_SLOT : e, 999999u)];
+    ByteAddressBuffer b = ResourceDescriptorHeap[min(placed ? HEAP_VIEW_SLOT : e, LARP_HEAP_LIMIT)];
     return asfloat(b.Load4((placed ? (e << 4u) : 0u) + (row << 4u)));
 }
 // The bytes (0, 4, 8 or 12) by which the raw view at each host view heap slot begins before the
@@ -57,7 +58,7 @@ uint shifted(uint slot, uint off) { return shifted_by(view_shift(slot), off); }
 // or null view read as a structure is undefined, and on AMD RDNA 2 the walk took its bytes as a node
 // address and page-faulted or hung the GPU at the world's first frames.
 static const uint SHIFT_STRUCTURE = 0x80u;
-bool shows_structure(uint slot) { return slot < 606782u && view_shifts.Load<uint>(slot * 4) == SHIFT_STRUCTURE; }
+bool shows_structure(uint slot) { return slot < LARP_TITLE_LIMIT && view_shifts.Load<uint>(slot * 4) == SHIFT_STRUCTURE; }
 ByteAddressBuffer heap_srv_raw(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 RWByteAddressBuffer heap_uav_raw(uint i) { RWByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 Texture2D<float4> heap_tex2d(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
@@ -160,7 +161,7 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
     uint _11798 = c.primitive; // triangle +52 / +56 by the pointer's kind (0x3538): CandidatePrimitiveIndex
     precise float _11805 = 1.0f - c.i;
     precise float _11829 = _11805 - c.j;
-    uint _11832 = min(min(((records_buf.Load<uint>(shifted_by(records_shift, (min((_11682 + 12u), 2147483584u) >> 2u) * 4)) << 5u) >> 5u), 606782u), 999999u);
+    uint _11832 = min(min(((records_buf.Load<uint>(shifted_by(records_shift, (min((_11682 + 12u), 2147483584u) >> 2u) * 4)) << 5u) >> 5u), LARP_TITLE_LIMIT), LARP_HEAP_LIMIT);
     ByteAddressBuffer idx_buf = heap_srv_raw(NonUniformResourceIndex(_11832));
     uint idx_shift = view_shift(_11832);
     uint _11835 = min(0u, 2147483584u) >> 2u;
@@ -179,7 +180,7 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
     uint _11923 = idx_buf.Load<uint>(shifted_by(idx_shift, (min((2147483644u & _11914), 2147483584u) >> 2u) * 4));
     uint _11932 = (1u == (1u & (_11914 >> 1u))) ? (_11923 >> 16u) : (65535u & _11923);
     bool _11933 = 1u == (1u & (records_buf.Load<uint>(shifted_by(records_shift, (min((_11682 + 4u), 2147483584u) >> 2u) * 4)) >> 6u));
-    uint _11938 = min(min(((records_buf.Load<uint>(shifted_by(records_shift, (min((_11682 + 16u), 2147483584u) >> 2u) * 4)) << 5u) >> 5u), 606782u), 999999u);
+    uint _11938 = min(min(((records_buf.Load<uint>(shifted_by(records_shift, (min((_11682 + 16u), 2147483584u) >> 2u) * 4)) << 5u) >> 5u), LARP_TITLE_LIMIT), LARP_HEAP_LIMIT);
     ByteAddressBuffer vtx_buf = heap_srv_raw(NonUniformResourceIndex(_11938));
     uint vtx_shift = view_shift(_11938);
     uint _11944 = vtx_buf.Load<uint>(shifted_by(vtx_shift, 12u));
@@ -267,7 +268,7 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
     precise float _12180 = _12179 + _12157;
     // The texture's size and levels (console 0x2D60-0x2E80, a waterfall loop over the lanes'
     // descriptors): the lane's own texture, indexed per lane.
-    Texture2D<float4> alpha_tex = heap_tex2d(NonUniformResourceIndex(min(min((_12178 >> 5u), 606782u), 999999u)));
+    Texture2D<float4> alpha_tex = heap_tex2d(NonUniformResourceIndex(min(min((_12178 >> 5u), LARP_TITLE_LIMIT), LARP_HEAP_LIMIT)));
     uint _12242;
     uint2 _12192 = spvTextureSize(alpha_tex, 0u, _12242);
     uint _12195 = _12192.x - 1u;
@@ -376,7 +377,7 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
     precise float _12585 = _12584 + _12581;
     precise float _12586 = _12402.z + _12583;
     precise float _12587 = _12386.z + _12585;
-    uint pal_tex_slot = min(min(((pal_buf.Load<uint>(shifted_by(pal_shift, (min(((1936u + _12364) + _12371), 2147483584u) >> 2u) * 4)) << 5u) >> 5u), 606782u), 999999u);
+    uint pal_tex_slot = min(min(((pal_buf.Load<uint>(shifted_by(pal_shift, (min(((1936u + _12364) + _12371), 2147483584u) >> 2u) * 4)) << 5u) >> 5u), LARP_TITLE_LIMIT), LARP_HEAP_LIMIT);
     return (0.125f <= heap_tex2d(NonUniformResourceIndex(pal_tex_slot)).SampleLevel(s0, float2(_12586, _12587), _12286).w) ? 4294967295u : 0u;
 }
 

@@ -61,8 +61,9 @@ variants fall back to the title's exact native LUT lookup.
 
 The heat haze composites `731a39171b568298` (indirect) and `2c2075d881142585`
 (direct) take the live mode in `ud[0].x` (`heat_haze::USER_HEAT_HAZE`, 0 on,
-1 off, 2 enhanced). Both require Wave32 and the portable 1M view heap.
-If the translation uses dword 0, the host keeps the translation.
+1 off, 2 enhanced). Both require Wave32 and support both the portable 1M and
+uncapped 2M view-heap variants (`.dxil` / `.2m.dxil`). If the translation uses
+dword 0, the host keeps the translation.
 
 ### User data: `b0, space0`
 
@@ -102,9 +103,15 @@ A dword not in the list is not filled. Constant numbers: `larp_shader::emit::USE
   lie, and they are read as raw bytes (`table_cbv(e, row)` in the files here, `e` the dword unclamped, `row`
   the 16-byte row): with the top bit set, in the heap view (a raw view of the title's graphics heap in place,
   at the heap slot after the null slot that ends the title's slots, `larp_shader::emit::heap_view_slot`;
-  606,783 in a heap of 1,000,000 views) at the byte offset `e << 4`; otherwise at byte 0 of the raw view at
-  heap slot `e`. A constant view the program picks from the heap by an index it computes is a constant buffer
-  view at that slot, as before.
+  `LARP_HEAP_VIEW_SLOT` from `heap_constants.hlsli`: `606,783` in a 1M heap, `1,703,935` in a 2M heap) at the
+  byte offset `e << 4`; otherwise at byte 0 of the raw view at heap slot `e`. A constant view the program picks
+  from the heap by an index it computes is a constant buffer view at that slot, as before.
+- **View-heap constants (`heap_constants.hlsli`).** Include `heap_constants.hlsli` and use `LARP_HEAP_LIMIT`,
+  `LARP_TITLE_LIMIT`, and `LARP_HEAP_VIEW_SLOT` instead of hardcoding `999999u`, `606782u`, and `606783u`.
+  `apps/larp/build.rs` compiles both the 1M portable variant (`.dxil` / `.packed.dxil`, NVIDIA and tier 1/2
+  hosts) and the 2M uncapped variant (`.2m.dxil` / `.packed.2m.dxil`, AMD Radeon), and `shader_replace` selects
+  the matching variant at runtime and checks `PSV0`/`SFI0` wave-size and native-16-bit requirements against the
+  host device automatically.
 - **A sampler table** keeps the title's descriptor order: the descriptor at byte `o` of the table is at
   index `o / 16`, so `ud[...]` divided by 16, plus the descriptor's place in the table.
 - **An index the program computes** into the view heap (a descriptor index read from memory, root type

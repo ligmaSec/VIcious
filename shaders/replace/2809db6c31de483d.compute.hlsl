@@ -1,3 +1,4 @@
+#include "heap_constants.hlsli"
 // Optimized replacement for 2809db6c31de483d.compute (CS_GenerateRayBinOffsets),
 // ported from freaky-larp (`31b1f12`, GPL-3.0-or-later; originated in ReVIctory `30da7f9b80`):
 // 1. Coalesces up to 8 per-element WaveActiveSum + global InterlockedAdd + WavePrefixSum
@@ -11,8 +12,8 @@
 //    chunk range independently via gtid.x thread indexing + ud[1].z (Other(260)) group offset.
 //    Gated by `Needs::Wave32` (portable 1M heap + Wave32 support) in `shader_replace.rs`.
 
-static const uint HEAP_VIEW_SLOT = 606783u;
-static const uint NULL_SLOT      = 999999u;
+static const uint HEAP_VIEW_SLOT = LARP_HEAP_VIEW_SLOT;
+static const uint NULL_SLOT      = LARP_HEAP_LIMIT;
 static const uint MAX_BYTE       = 2147483584u;
 static const uint MAX_BIAS_IDX   = 2097151u;
 static const uint MAX_ELEMENT        = 134217727u;

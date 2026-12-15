@@ -5,11 +5,12 @@
 //! The replacement shaders (`shaders/replace/`, its `README.md`) are loaded
 //! by the layer from `target/shader-replace/`, compiled. They are compiled
 //! here so that no build of the program leaves them out or behind their
-//! sources: each `<16 hex>.<stage>.hlsl` into `<16 hex>.<stage>.dxil` when
-//! that is missing or older than the source or than any include (`*.hlsli`,
+//! sources: each `<16 hex>.<stage>.hlsl` into `<16 hex>.<stage>.dxil` (portable
+//! 1M view heap) and `<16 hex>.<stage>.2m.dxil` (uncapped 2M view heap, AMD
+//! Radeon) when missing or older than the source or than any include (`*.hlsli`,
 //! `*.h` under `shaders/`); and a `.views` or `.interface` file beside a
 //! source is copied beside the output. Graphics sources opting into
-//! LARP_PACKED_HALVES also produce a .packed.dxil beside it.
+//! LARP_PACKED_HALVES also produce `.packed.dxil` and `.packed.2m.dxil` beside it.
 //! A file that fails, or is misnamed,
 //! fails the build.
 //!
@@ -165,7 +166,7 @@ fn dxc() -> PathBuf {
     "dxc".into()
 }
 
-fn dxc_command(dxc: &Path, from: &Path, to: &Path, profile: &str, packed: bool) -> Command {
+fn dxc_command(dxc: &Path, from: &Path, to: &Path, profile: &str, packed: bool, heap_2m: bool) -> Command {
     let mut command = Command::new(dxc);
     // RenoDX declares half/uint16 helpers for SM 6.2+ (float32 path only),
     // and f8425d3c03df62a0 uses native fp16 math.
@@ -178,6 +179,16 @@ fn dxc_command(dxc: &Path, from: &Path, to: &Path, profile: &str, packed: bool) 
     if packed {
         command.args(["-D", "LARP_PACKED_HALVES=1"]);
     }
+    if heap_2m {
+        command.args([
+            "-D",
+            "LARP_HEAP_LIMIT=2097151u",
+            "-D",
+            "LARP_TITLE_LIMIT=1703934u",
+            "-D",
+            "LARP_HEAP_VIEW_SLOT=1703935u",
+        ]);
+    }
     command
         .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
         .arg(from)
@@ -188,12 +199,13 @@ fn dxc_command(dxc: &Path, from: &Path, to: &Path, profile: &str, packed: bool) 
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, packed: bool) -> Result<(), String> {
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, packed: bool, heap_2m: bool) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
-    let run = dxc_command(dxc, from, &part, profile, packed)
+    let run = dxc_command(dxc, from, &part, profile, packed, heap_2m)
         .output()
         .map_err(|e| format!("dxc ({}) did not start: {e}; name the compiler in DXC", dxc.display()))?;
     if !run.status.success() {
+        let _ = std::fs::remove_file(&part);
         return Err(format!("{}:\n{}", from.display(), String::from_utf8_lossy(&run.stderr)));
     }
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
@@ -210,7 +222,7 @@ fn compile_for_digest(
     profile: &str,
     allow_missing_dxc: bool,
 ) -> Result<Option<Vec<u8>>, String> {
-    let run = match dxc_command(dxc, from, tmp, profile, false).output() {
+    let run = match dxc_command(dxc, from, tmp, profile, false, false).output() {
         Ok(run) => run,
         Err(e) if allow_missing_dxc && e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("dxc ({}) did not start: {e}; name the compiler in DXC", dxc.display())),
@@ -446,8 +458,17 @@ fn compile_dir(
     files.sort();
     std::fs::create_dir_all(out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut expected_rr: Vec<String> = Vec::new();
-    let mut expected_packed = Vec::new();
+    let mut expected_variants = Vec::new();
     let mut digest_names: Vec<String> = Vec::new();
+    struct Job {
+        src: PathBuf,
+        to: PathBuf,
+        profile: &'static str,
+        packed: bool,
+        heap_2m: bool,
+        rr_primary_name: Option<String>,
+    }
+    let mut jobs: Vec<Job> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -510,26 +531,67 @@ fn compile_dir(
                 }
             }
         };
+        // Primary shaders produce both 1M portable (`.dxil`) and 2M uncapped
+        // (`.2m.dxil`, AMD Radeon) variants; `rr_bypass` is NVIDIA 1M-only.
+        let heap_variants: &[bool] = if compute_only { &[false] } else { &[false, true] };
         for (src, packed) in [(Some(path), false), (packed_source.as_ref(), true)] {
             let Some(src) = src else { continue };
-            let to = if packed {
-                let to = out.join(format!("{name}.packed.dxil"));
-                expected_packed.push(to.clone());
-                to
-            } else {
-                out.join(format!("{name}.dxil"))
-            };
-            // Removing an explicit sibling can switch back to an older
-            // #ifdef source. Directory entries change even if that file didn't.
-            let newest = if packed { include.max(modified(sources)) } else { include };
-            if modified(&to).is_some_and(|made| Some(made) >= modified(src) && Some(made) >= newest) {
-                continue;
-            }
-            match compile(compiler.get_or_insert_with(dxc), src, &to, profile, packed) {
-                Ok(()) if !compute_only && RR_PRIMARY_DIGEST_NAMES.contains(&name) => {
-                    compiled_primaries.push(name.to_owned());
+            for &heap_2m in heap_variants {
+                let suffix = match (packed, heap_2m) {
+                    (false, false) => "dxil",
+                    (false, true) => "2m.dxil",
+                    (true, false) => "packed.dxil",
+                    (true, true) => "packed.2m.dxil",
+                };
+                let to = out.join(format!("{name}.{suffix}"));
+                if packed || heap_2m {
+                    expected_variants.push(to.clone());
                 }
-                Ok(()) => {}
+                // Removing an explicit sibling can switch back to an older
+                // #ifdef source. Directory entries change even if that file didn't.
+                let newest = if packed { include.max(modified(sources)) } else { include };
+                if modified(&to).is_some_and(|made| Some(made) >= modified(src) && Some(made) >= newest) {
+                    continue;
+                }
+                let rr_primary_name = (!compute_only && !packed && !heap_2m && RR_PRIMARY_DIGEST_NAMES.contains(&name))
+                    .then(|| name.to_owned());
+                jobs.push(Job { src: src.clone(), to, profile, packed, heap_2m, rr_primary_name });
+            }
+        }
+    }
+    if !jobs.is_empty() {
+        let dxc_path = compiler.get_or_insert_with(dxc).clone();
+        let workers = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .clamp(1, 16)
+            .min(jobs.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let mut results: Vec<(usize, Result<Option<String>, String>)> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                handles.push(s.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(job) = jobs.get(i) else { break };
+                        let res = compile(&dxc_path, &job.src, &job.to, job.profile, job.packed, job.heap_2m)
+                            .map(|()| job.rr_primary_name.clone());
+                        local.push((i, res));
+                    }
+                    local
+                }));
+            }
+            let mut all = Vec::with_capacity(jobs.len());
+            for h in handles {
+                all.extend(h.join().expect("shader compile worker panicked"));
+            }
+            all
+        });
+        results.sort_unstable_by_key(|(i, _)| *i);
+        for (_, res) in results {
+            match res {
+                Ok(Some(name)) => compiled_primaries.push(name),
+                Ok(None) => {}
                 Err(e) => failed.push(e),
             }
         }
@@ -602,12 +664,21 @@ fn compile_dir(
             }
         }
     } else if failed.is_empty() {
-        // A removed source or opt-in must not leave a selectable packed variant.
+        // A removed source or opt-in must not leave a selectable variant behind.
         for entry in std::fs::read_dir(out).into_iter().flatten().flatten() {
             let path = entry.path();
-            if path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".packed.dxil"))
-                .and_then(profile).is_some()
-                && !expected_packed.contains(&path)
+            let is_variant = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| {
+                    n.strip_suffix(".packed.2m.dxil")
+                        .or_else(|| n.strip_suffix(".packed.dxil"))
+                        .or_else(|| n.strip_suffix(".2m.dxil"))
+                })
+                .and_then(profile)
+                .is_some();
+            if is_variant
+                && !expected_variants.contains(&path)
                 && let Err(e) = std::fs::remove_file(&path)
             {
                 failed.push(format!("{}: {e}", path.display()));
@@ -834,39 +905,51 @@ printf '%s' "$args" > "$2"
         std::fs::write(sources.join("1234567890abcdef.vertex.hlsl"), "// plain").unwrap();
         std::fs::write(sources.join("1234567890abcdef.compute.hlsl"), "// LARP_PACKED_HALVES").unwrap();
         assert_eq!(build(&dxc), Vec::<String>::new());
-        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 8);
+        // 4 primary .dxil + 4 primary .2m.dxil + 2 packed .dxil + 2 packed .2m.dxil + .views + .interface = 14
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 14);
         for (stage, profile, source) in [("pixel", "ps_6_6", &pixel), ("mesh", "ms_6_6", &sibling)] {
             let base = out.join(format!("1234567890abcdef.{stage}.dxil"));
             let plain = std::fs::read_to_string(&base).unwrap();
+            let plain_2m = std::fs::read_to_string(base.with_extension("2m.dxil")).unwrap();
             let packed = std::fs::read_to_string(base.with_extension("packed.dxil")).unwrap();
+            let packed_2m = std::fs::read_to_string(base.with_extension("packed.2m.dxil")).unwrap();
             let flags = format!("-nologo -T {profile} -E main -HV 2021 -O3 -Qstrip_reflect");
+            let defs_2m = "-D LARP_HEAP_LIMIT=2097151u -D LARP_TITLE_LIMIT=1703934u -D LARP_HEAP_VIEW_SLOT=1703935u";
             assert!(plain.starts_with(&flags) && !plain.contains("-D"));
+            assert!(plain_2m.starts_with(&format!("{defs_2m} {flags}")));
             assert!(packed.starts_with(&format!("-D LARP_PACKED_HALVES=1 {flags} {}", source.display())));
+            assert!(packed_2m.starts_with(&format!("-D LARP_PACKED_HALVES=1 {defs_2m} {flags} {}", source.display())));
         }
         let missing = root.join("no-dxc");
         assert!(build(&missing).is_empty());
         let packed = out.join("1234567890abcdef.pixel.packed.dxil");
+        let packed_2m = out.join("1234567890abcdef.pixel.packed.2m.dxil");
         std::fs::remove_file(&packed).unwrap();
         assert_eq!(build(&missing).len(), 1);
         assert!(build(&dxc).is_empty());
         std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(sources.join("packed_halves.hlsli"), "// changed").unwrap();
-        assert_eq!(build(&missing).len(), 6);
+        // 4 primary 1M + 4 primary 2M + 2 packed 1M + 2 packed 2M = 12 out-of-date outputs.
+        assert_eq!(build(&missing).len(), 12);
         assert!(build(&dxc).is_empty());
         std::thread::sleep(std::time::Duration::from_millis(20));
         let override_src = pixel.with_extension("packed.hlsl");
         std::fs::write(&override_src, "// override").unwrap();
         assert!(build(&dxc).is_empty());
         assert!(std::fs::read_to_string(&packed).unwrap().contains(".packed.hlsl"));
+        assert!(std::fs::read_to_string(&packed_2m).unwrap().contains(".packed.hlsl"));
         std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::remove_file(override_src).unwrap();
         assert!(build(&dxc).is_empty());
         assert!(!std::fs::read_to_string(&packed).unwrap().contains(".packed.hlsl"));
+        assert!(!std::fs::read_to_string(&packed_2m).unwrap().contains(".packed.hlsl"));
         std::fs::write(&pixel, "// plain").unwrap();
         std::fs::remove_file(&sibling).unwrap();
         assert!(build(&dxc).is_empty());
         assert!(!packed.exists());
+        assert!(!packed_2m.exists());
         assert!(!out.join("1234567890abcdef.mesh.packed.dxil").exists());
+        assert!(!out.join("1234567890abcdef.mesh.packed.2m.dxil").exists());
         std::fs::write(sources.join("1234567890abcdef.compute.packed.hlsl"), "").unwrap();
         std::fs::write(sources.join("abcdef1234567890.vertex.packed.hlsl"), "").unwrap();
         assert_eq!(build(&dxc).len(), 2);

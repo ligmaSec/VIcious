@@ -1,3 +1,4 @@
+#include "heap_constants.hlsli"
 // Gaussian vignette passes. Resolve the whole table before the ellipse test:
 // lane zero may be inactive on either side of the split.
 cbuffer UserData : register(b0, space0)
@@ -15,8 +16,8 @@ struct PSInput
     linear float2 uv : TEXCOORD0;
 };
 
-static const uint HEAP_VIEW_SLOT = 606783u;
-static const uint NULL_VIEW_SLOT = 999999u;
+static const uint HEAP_VIEW_SLOT = LARP_HEAP_VIEW_SLOT;
+static const uint NULL_VIEW_SLOT = LARP_HEAP_LIMIT;
 static const uint RAW_MAX_OFFSET = 2147483584u;
 static const float E = asfloat(0x38d1b717u);
 

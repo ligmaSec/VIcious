@@ -1,3 +1,4 @@
+#include "heap_constants.hlsli"
 // a10179ab7eda0dc3, compute: CS_TransmissionVolumetrics_VolumePortalsOnly, the in-scatter and transmittance
 // of the water's volumes over the half-size image, and the froxel slices they feed. Each group of 8 x 8 threads
 // is one console wave of 64 over an 8 x 8 block of pixels (lane = y * 8 + x).
@@ -135,9 +136,9 @@ SamplerState samp_d : register(s3, space0);              // 0x1b6, 0x00c00000, 0
 SamplerComparisonState samp_f : register(s4, space0);    // 0x3092, 0x00c00000, 0x18500000, 0
 SamplerState samp_c : register(s5, space0);              // 0x92, 0x00c00000, 0x18500000, 0
 
-static const uint NULL_SLOT = 999999u;
-static const uint HEAP_VIEW_SLOT = 606783u;
-static const uint TITLE_LIMIT = 606782u;
+static const uint NULL_SLOT = LARP_HEAP_LIMIT;
+static const uint HEAP_VIEW_SLOT = LARP_HEAP_VIEW_SLOT;
+static const uint TITLE_LIMIT = LARP_TITLE_LIMIT;
 static const uint MAX_BYTE = 2147483584u;
 static const uint MAX_ELEMENT = 134217727u;
 

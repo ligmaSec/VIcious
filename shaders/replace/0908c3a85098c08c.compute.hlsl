@@ -1,3 +1,4 @@
+#include "heap_constants.hlsli"
 // 0908c3a85098c08c, compute: CS_CloudDensityField (volumetric cloud 3D density field builder).
 // Runs in 28/33 sampled world windows (0.113 ms avg / 0.150 ms max).
 //
@@ -26,8 +27,8 @@ SamplerState s1 : register(s1, space0);
 
 ByteAddressBuffer t_tables : register(t252, space1);
 
-static const uint HEAP_VIEW_SLOT = 606783u;
-static const uint NULL_VIEW_SLOT = 999999u;
+static const uint HEAP_VIEW_SLOT = LARP_HEAP_VIEW_SLOT;
+static const uint NULL_VIEW_SLOT = LARP_HEAP_LIMIT;
 
 uint table_word(uint table_base, uint byte_off)
 {

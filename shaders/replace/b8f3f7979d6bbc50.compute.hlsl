@@ -1,3 +1,4 @@
+#include "heap_constants.hlsli"
 // b8f3f7979d6bbc50, compute: CS_WriteRasterClassificationResults_71bbdf9d_Wrapped. Sorts the screen's 16 x 16
 // tiles into the lists of their classes: one thread a tile, 1024 a group (16 console waves of 64).
 //
@@ -108,8 +109,8 @@ cbuffer UserData : register(b0, space0) { uint4 ud[2]; };   // ud[1].x table 0 (
 ByteAddressBuffer table_lists : register(t252, space1);
 ByteAddressBuffer view_shifts : register(t253, space1);
 
-static const uint NULL_SLOT = 999999u;
-static const uint HEAP_VIEW_SLOT = 606783u;
+static const uint NULL_SLOT = LARP_HEAP_LIMIT;
+static const uint HEAP_VIEW_SLOT = LARP_HEAP_VIEW_SLOT;
 static const uint MAX_BYTE = 2147483584u;
 static const uint MAX_ELEMENT = 134217727u;
 

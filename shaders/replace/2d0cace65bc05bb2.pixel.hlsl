@@ -1,3 +1,4 @@
+#include "heap_constants.hlsli"
 // 2d0cace65bc05bb2, pixel: PS_HairStrandVBuffer (hair visibility-buffer rasterizer).
 // Runs in 20/33 sampled world windows (0.124 ms avg / 0.394 ms max).
 //
@@ -21,8 +22,8 @@ cbuffer UserData : register(b0, space0)
 ByteAddressBuffer t_tables : register(t252, space1);
 ByteAddressBuffer t_shifts : register(t253, space1);
 
-static const uint HEAP_VIEW_SLOT = 606783u;
-static const uint NULL_VIEW_SLOT = 999999u;
+static const uint HEAP_VIEW_SLOT = LARP_HEAP_VIEW_SLOT;
+static const uint NULL_VIEW_SLOT = LARP_HEAP_LIMIT;
 static const uint SHIFT_MAX_SLOT = 2097151u;
 static const uint RAW_MAX_OFFSET = 2147483584u;
 

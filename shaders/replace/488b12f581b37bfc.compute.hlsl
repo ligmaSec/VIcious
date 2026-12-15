@@ -1,3 +1,4 @@
+#include "heap_constants.hlsli"
 // Optimized replacement for 488b12f581b37bfc.compute (branchless 3x3 depth dilation, hoisted disocclusion),
 // ported from freaky-larp (`31b1f12`, GPL-3.0-or-later; originated in ReVIctory `0f875f3e8b`):
 // 1. Replaces 2x 100-element 64-bit integer magic divisions in the 10x10 LDS tile loads
@@ -11,8 +12,8 @@
 // Wave-size-independent [numthreads(8, 8, 1)] using GroupMemoryBarrierWithGroupSync.
 // Gated by `Needs::Heap` (portable 1M heap constants) in `shader_replace.rs`.
 
-static const uint HEAP_VIEW_SLOT = 606783u;
-static const uint NULL_SLOT      = 999999u;
+static const uint HEAP_VIEW_SLOT = LARP_HEAP_VIEW_SLOT;
+static const uint NULL_SLOT      = LARP_HEAP_LIMIT;
 static const uint MAX_BYTE       = 2147483584u;
 static const uint MAX_BIAS_IDX   = 2097151u;
 

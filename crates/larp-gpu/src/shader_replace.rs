@@ -43,7 +43,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
 use larp_shader::emit::{
@@ -133,6 +133,18 @@ impl std::fmt::Display for Binding {
     }
 }
 
+/// Host device capabilities required by a compiled DXIL container, parsed
+/// directly from its `PSV0` and `SFI0` parts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Caps {
+    /// Required wave-lane count range `(min, max)` from `PSV0` (`[WaveSize(N)]` -> `(N, N)`).
+    wave_range: Option<(u32, u32)>,
+    /// `SFI0` bit 14 (`SHADER_FEATURE_WAVE_OPS`).
+    wave_ops: bool,
+    /// `SFI0` bit 18 (`SHADER_FEATURE_NATIVE_16BIT_OPS`).
+    native_16bit: bool,
+}
+
 /// A usable file of the folder.
 struct File {
     path: PathBuf,
@@ -144,12 +156,21 @@ struct File {
     bindings: Vec<Binding>,
     /// Packed linkage, including all user inputs for a packed pixel shader.
     packed_sig: PackedSignature,
+    /// Required host device capabilities parsed from `PSV0` and `SFI0`.
+    caps: Caps,
 }
 
-/// Both variants share the same sidecars, but each has its own bindings and signature.
+/// All heap/packing variants share the same sidecars, while each variant keeps
+/// its own bindings, signature, and DXIL capability requirements.
 struct Replacement {
+    /// Portable 1M view-heap variant (`<hash>.<stage>.dxil`).
     unpacked: File,
+    /// Portable 1M packed-halves variant (`<hash>.<stage>.packed.dxil`).
     packed: Option<File>,
+    /// Uncapped 2M view-heap variant (`<hash>.<stage>.2m.dxil`, AMD Radeon).
+    unpacked_2m: Option<File>,
+    /// Uncapped 2M packed-halves variant (`<hash>.<stage>.packed.2m.dxil`).
+    packed_2m: Option<File>,
     /// The structure views its `.views` file declares (none without one).
     views: Vec<View>,
     /// Its `.views` file has a `heap` line: it picks structures from the view heap.
@@ -231,8 +252,23 @@ pub(crate) fn second(hash: &str) -> Option<&'static [u8]> {
         files
     });
     let bytes = files.get(hash).map(Vec::as_slice)?;
-    if let Some(reason) = host_incompatibility(hash, "compute") {
+    if let Ok(c) = Container::parse(bytes)
+        && let Ok(caps) = parse_caps(&c)
+        && let Some(reason) = host_caps_incompatibility(caps)
+    {
         tracing::info!(hash, reason, "second shader version (LARP_SHADER_AB) skipped");
+        return None;
+    }
+    if !portable_heap_active(
+        larp_shader::emit::view_heap_limit(),
+        larp_shader::emit::view_title_limit(),
+        larp_shader::emit::heap_view_slot(),
+    ) {
+        tracing::info!(
+            hash,
+            reason = "host view heap differs from portable 1M heap constants",
+            "second shader version (LARP_SHADER_AB) skipped"
+        );
         return None;
     }
     Some(bytes)
@@ -566,6 +602,16 @@ fn fingerprint_of(files: &Replacements) -> [u8; 32] {
             hash.update(&(packed.bytes.len() as u64).to_le_bytes());
             hash.update(&packed.bytes);
         }
+        if let Some(unpacked_2m) = &file.unpacked_2m {
+            hash.update(b".2m");
+            hash.update(&(unpacked_2m.bytes.len() as u64).to_le_bytes());
+            hash.update(&unpacked_2m.bytes);
+        }
+        if let Some(packed_2m) = &file.packed_2m {
+            hash.update(b".packed.2m");
+            hash.update(&(packed_2m.bytes.len() as u64).to_le_bytes());
+            hash.update(&packed_2m.bytes);
+        }
         // What its `.views` and `.interface` files declare is part of
         // the host shader too, and so of the pipeline's root signature.
         hash.update(&(file.views.len() as u64).to_le_bytes());
@@ -628,29 +674,57 @@ fn read(dir: &Path) -> Result<Replacements, String> {
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
-    // Sorted paths put each .dxil before its optional .packed.dxil.
-    for path in paths {
+    // Process primary `.dxil` containers before any `.2m.dxil`, `.packed.dxil`,
+    // or `.packed.2m.dxil` siblings (`.` + `2` sorts before `.` + `d` in ASCII).
+    let is_variant_name = |name: &str| {
+        name.ends_with(".packed.2m.dxil") || name.ends_with(".packed.dxil") || name.ends_with(".2m.dxil")
+    };
+    let (variants, primaries): (Vec<PathBuf>, Vec<PathBuf>) = paths
+        .into_iter()
+        .partition(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(is_variant_name));
+    for path in primaries {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        let packed = name.ends_with(".packed.dxil");
-        let suffix = if packed { ".packed.dxil" } else { ".dxil" };
-        let loaded = key(name, suffix)
-            .ok_or_else(|| "expected <16 lower-case hex digits>.<stage>[.packed].dxil".to_owned())
+        let loaded = key(name, ".dxil")
+            .ok_or_else(|| "expected <16 lower-case hex digits>.<stage>[.packed][.2m].dxil".to_owned())
             .and_then(|(hash, stage, kind)| {
-                let key = (hash, stage);
-                if packed {
-                    if kind == ShaderKind::Compute {
-                        return Err("only graphics stages have packed variants".to_owned());
-                    }
-                    let entry = files.get_mut(&key).ok_or("no usable primary .dxil beside the packed variant")?;
-                    entry.packed = Some(load(&path, stage, kind)?);
-                } else {
-                    files.insert(key, Replacement {
-                        unpacked: load(&path, stage, kind)?,
-                        packed: None,
-                        views: Vec::new(),
-                        heap: false,
-                        interface: None,
-                    });
+                files.insert((hash, stage), Replacement {
+                    unpacked: load(&path, stage, kind)?,
+                    packed: None,
+                    unpacked_2m: None,
+                    packed_2m: None,
+                    views: Vec::new(),
+                    heap: false,
+                    interface: None,
+                });
+                Ok(())
+            });
+        if let Err(why) = loaded {
+            refused += 1;
+            tracing::warn!(file = %path.display(), "shader replacement refused: {why}; the translation is used");
+        }
+    }
+    for path in variants {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let (suffix, packed, heap_2m) = if name.ends_with(".packed.2m.dxil") {
+            (".packed.2m.dxil", true, true)
+        } else if name.ends_with(".packed.dxil") {
+            (".packed.dxil", true, false)
+        } else {
+            (".2m.dxil", false, true)
+        };
+        let loaded = key(name, suffix)
+            .ok_or_else(|| "expected <16 lower-case hex digits>.<stage>[.packed][.2m].dxil".to_owned())
+            .and_then(|(hash, stage, kind)| {
+                if packed && kind == ShaderKind::Compute {
+                    return Err("only graphics stages have packed variants".to_owned());
+                }
+                let entry = files.get_mut(&(hash, stage)).ok_or("no usable primary .dxil beside the variant")?;
+                let file = load(&path, stage, kind)?;
+                match (packed, heap_2m) {
+                    (true, false) => entry.packed = Some(file),
+                    (false, true) => entry.unpacked_2m = Some(file),
+                    (true, true) => entry.packed_2m = Some(file),
+                    (false, false) => unreachable!(),
                 }
                 Ok(())
             });
@@ -715,6 +789,7 @@ fn read(dir: &Path) -> Result<Replacements, String> {
         folder = %dir.display(),
         usable = files.len(),
         packed = files.values().filter(|f| f.packed.is_some()).count(),
+        heap_2m = files.values().filter(|f| f.unpacked_2m.is_some()).count(),
         with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
         refused,
@@ -942,6 +1017,7 @@ fn load(path: &Path, stage: &str, kind: ShaderKind) -> Result<File, String> {
         return Err("it has a root signature of its own (RTS0); the host's is made from the translation".to_owned());
     }
     let bindings = bindings(&c)?;
+    let caps = parse_caps(&c)?;
     let packed_sig = match interstage_sig_part(stage) {
         Some(part_id) => packed_signature(&c, part_id)?,
         None => Vec::new(),
@@ -951,7 +1027,41 @@ fn load(path: &Path, stage: &str, kind: ShaderKind) -> Result<File, String> {
     if digest_set {
         bytes[4..20].copy_from_slice(&digest);
     }
-    Ok(File { path: path.to_owned(), bytes, digest_set, bindings, packed_sig })
+    Ok(File { path: path.to_owned(), bytes, digest_set, bindings, packed_sig, caps })
+}
+
+/// Extracts required wave size (`PSV0`) and shader feature flags (`SFI0`) from a DXBC container.
+fn parse_caps(c: &Container) -> Result<Caps, String> {
+    let psv = c.part(FourCC::PSV0).ok_or("no PSV0 part: its capabilities cannot be checked")?.data;
+    let word = |at: usize| {
+        psv.get(at..at + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
+            .ok_or_else(|| "a PSV0 part cut short".to_owned())
+    };
+    let info_size = word(0)? as usize;
+    let wave_range = if info_size >= 24 {
+        let min_wave = word(20)?;
+        let max_wave = word(24)?;
+        if min_wave == 0 && (max_wave == 0 || max_wave == u32::MAX) {
+            None
+        } else {
+            let lo = min_wave.max(1);
+            let hi = if max_wave == 0 { u32::MAX } else { max_wave };
+            Some((lo, hi))
+        }
+    } else {
+        None
+    };
+    let (wave_ops, native_16bit) = match c.part(FourCC::SFI0) {
+        Some(sfi) if sfi.data.len() >= 8 => {
+            let flags = u64::from_le_bytes(sfi.data[..8].try_into().expect("8 bytes"));
+            const SFI_WAVE_OPS: u64 = 1 << 14;
+            const SFI_NATIVE_16BIT_OPS: u64 = 1 << 18;
+            ((flags & SFI_WAVE_OPS) != 0, (flags & SFI_NATIVE_16BIT_OPS) != 0)
+        }
+        _ => (false, false),
+    };
+    Ok(Caps { wave_range, wave_ops, native_16bit })
 }
 
 /// The resources a container binds by register (`PSV0`: the runtime
@@ -1292,12 +1402,17 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
-// The translator can select a wave width. A file with [WaveSize(32)] needs
-// actual device support regardless of that selection. Unknown is unsafe.
-static WAVE32: AtomicBool = AtomicBool::new(false);
+// Actual device wave capabilities from `D3D12_OPTIONS1`. Defaults to unsupported
+// when unknown so wave-dependent replacements stay off until confirmed.
+static WAVE_OPS: AtomicBool = AtomicBool::new(false);
+static WAVE_MIN: AtomicU32 = AtomicU32::new(0);
+static WAVE_MAX: AtomicU32 = AtomicU32::new(0);
 
-pub(crate) fn set_wave32_support(supported: bool) {
-    WAVE32.store(supported, Relaxed);
+/// Records the host D3D12 device's wave operations support and lane-count range.
+pub fn set_wave_support(wave_ops: bool, min_lanes: u32, max_lanes: u32) {
+    WAVE_OPS.store(wave_ops, Relaxed);
+    WAVE_MIN.store(min_lanes, Relaxed);
+    WAVE_MAX.store(max_lanes, Relaxed);
 }
 
 /// Whether the host D3D12 device reported `D3D12_OPTIONS4.Native16BitShaderOpsSupported`.
@@ -1306,54 +1421,68 @@ pub(crate) fn set_wave32_support(supported: bool) {
 static NATIVE_16BIT_OPS: AtomicBool = AtomicBool::new(false);
 
 /// Records whether the host D3D12 device supports native 16-bit shader ops.
-pub(crate) fn set_native_16bit_ops(supported: bool) {
+pub fn set_native_16bit_ops(supported: bool) {
     NATIVE_16BIT_OPS.store(supported, Relaxed);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeapLayout {
+    Portable1M,
+    Uncapped2M,
+    Other,
+}
+
+fn active_heap_layout(view_heap_limit: u32, view_title_limit: u32, heap_view_slot: u32) -> HeapLayout {
+    match (view_heap_limit, view_title_limit, heap_view_slot) {
+        (999_999, 606_782, 606_783) => HeapLayout::Portable1M,
+        (2_097_151, 1_703_934, 1_703_935) => HeapLayout::Uncapped2M,
+        _ => HeapLayout::Other,
+    }
+}
+
 fn portable_heap_active(view_heap_limit: u32, view_title_limit: u32, heap_view_slot: u32) -> bool {
-    view_heap_limit == 999_999 && view_title_limit == 606_782 && heap_view_slot == 606_783
+    active_heap_layout(view_heap_limit, view_title_limit, heap_view_slot) == HeapLayout::Portable1M
 }
 
-fn host_incompatibility(hash: &str, stage: &str) -> Option<&'static str> {
+fn current_heap_layout() -> HeapLayout {
     use larp_shader::emit::{heap_view_slot, view_heap_limit, view_title_limit};
-    let portable = portable_heap_active(view_heap_limit(), view_title_limit(), heap_view_slot());
-    incompatible_reason(hash, stage, portable, WAVE32.load(Relaxed), NATIVE_16BIT_OPS.load(Relaxed))
+    active_heap_layout(view_heap_limit(), view_title_limit(), heap_view_slot())
 }
 
-/// These files bake in the portable heap slots. Some also require a fixed wave size or native fp16.
-fn incompatible_reason(
-    hash: &str,
-    stage: &str,
-    portable_heap: bool,
-    wave32: bool,
-    native16: bool,
+fn caps_incompatibility(
+    caps: Caps,
+    host_wave_ops: bool,
+    host_wave_min: u32,
+    host_wave_max: u32,
+    host_native16: bool,
 ) -> Option<&'static str> {
-    enum Needs {
-        Heap,
-        Wave32,
-        Native16,
+    if caps.native_16bit && !host_native16 {
+        return Some("host device does not support native 16-bit shader operations");
     }
-    let needs = match (hash, stage) {
-        ("b1317a69b11072be", "compute") => Needs::Heap,
-        ("488b12f581b37bfc" | "fd46520032208bed", "compute") => Needs::Heap,
-        ("f8425d3c03df62a0", "compute") => Needs::Native16,
-        ("2d0cace65bc05bb2", "pixel") => Needs::Heap,
-        ("456f02b52910aabc", "pixel") => Needs::Heap,
-        ("43b4c00d725ac9c7" | "3157921b1e07da2a" | "8c5d1f200e7040d9", "pixel") => Needs::Heap,
-        ("eae3498e6553afa8" | "2809db6c31de483d", "compute") => Needs::Wave32,
-        ("2dc364df5d3278b8" | "940c2635dc1312f4" | "34fb51b8a0312e82", "compute") => Needs::Wave32,
-        ("0908c3a85098c08c" | "a25ed0e3d4d521ba", "compute") => Needs::Wave32,
-        ("731a39171b568298" | "2c2075d881142585", "compute") => Needs::Wave32,
-        _ => return None,
-    };
-    if !portable_heap {
-        return Some("host view heap differs from portable 1M heap constants");
+    if caps.wave_ops && !host_wave_ops {
+        return Some("host device does not support wave operations");
     }
-    match needs {
-        Needs::Native16 if !native16 => Some("host device does not support native 16-bit shader operations"),
-        Needs::Wave32 if !wave32 => Some("host device does not support Wave32"),
-        _ => None,
+    if let Some((req_min, req_max)) = caps.wave_range {
+        let supported = host_wave_ops
+            && host_wave_min > 0
+            && host_wave_max >= host_wave_min
+            && req_min <= host_wave_max
+            && host_wave_min <= req_max;
+        if !supported {
+            return Some("host device does not support shader's required wave size");
+        }
     }
+    None
+}
+
+fn host_caps_incompatibility(caps: Caps) -> Option<&'static str> {
+    caps_incompatibility(
+        caps,
+        WAVE_OPS.load(Relaxed),
+        WAVE_MIN.load(Relaxed),
+        WAVE_MAX.load(Relaxed),
+        NATIVE_16BIT_OPS.load(Relaxed),
+    )
 }
 
 pub struct Selected<'a> {
@@ -1369,8 +1498,20 @@ impl Selected<'_> {
 }
 
 impl Replacement {
-    fn select(&self, stage: &str, dxil: &[u8], packed_enabled: bool) -> Result<Selected<'_>, String> {
-        let primary = Selected { file: &self.unpacked, mesh_only: false };
+    fn select(&self, stage: &str, dxil: &[u8], packed_enabled: bool, layout: HeapLayout) -> Result<Selected<'_>, String> {
+        let (unpacked, packed_variant) = match layout {
+            HeapLayout::Portable1M => (&self.unpacked, self.packed.as_ref()),
+            HeapLayout::Uncapped2M => (
+                self.unpacked_2m
+                    .as_ref()
+                    .ok_or_else(|| "no 2M view-heap (.2m.dxil) variant for uncapped 2M host heap".to_owned())?,
+                self.packed_2m.as_ref(),
+            ),
+            HeapLayout::Other => {
+                return Err("host view heap differs from portable 1M and uncapped 2M layouts".to_owned());
+            }
+        };
+        let primary = Selected { file: unpacked, mesh_only: false };
         let Some(part) = interstage_sig_part(stage) else { return Ok(primary) };
         let translated = if dxil.is_empty() {
             Vec::new() // No translation (.interface). There is no packed ABI to match.
@@ -1378,12 +1519,16 @@ impl Replacement {
             packed_signature_bytes(dxil, part)?
         };
         let file = if translated.is_empty() {
-            &self.unpacked
+            unpacked
         } else {
             if !packed_enabled {
                 return Err(format!("{part} has LARP_PACKED rows with LARP_PACKED_HALVES disabled"));
             }
-            self.packed.as_ref().ok_or_else(|| format!("{part} needs a .packed.dxil variant"))?
+            packed_variant.ok_or_else(|| match layout {
+                HeapLayout::Portable1M => format!("{part} needs a .packed.dxil variant"),
+                HeapLayout::Uncapped2M => format!("{part} needs a .packed.2m.dxil variant"),
+                HeapLayout::Other => unreachable!(),
+            })?
         };
         if translated == file.packed_sig {
             return Ok(Selected { file, mesh_only: false });
@@ -1424,19 +1569,26 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<Selected<
         );
         return None;
     }
-    if let Some(reason) = host_incompatibility(hash, stage) {
+    let Selected { file, mesh_only } =
+        match entry.select(stage, &host.dxil, larp_shader::emit::packed_halves(), current_heap_layout()) {
+            Ok(selected) => selected,
+            Err(why) => {
+                REFUSED.fetch_add(1, Relaxed);
+                tracing::warn!(hash, stage, "shader replacement refused: {why}; the translation is used");
+                return None;
+            }
+        };
+    if let Some(reason) = host_caps_incompatibility(file.caps) {
         REFUSED.fetch_add(1, Relaxed);
-        tracing::info!(hash, stage, reason, "shader replacement skipped, the translation is used");
+        tracing::info!(
+            hash,
+            stage,
+            file = %file.path.display(),
+            reason,
+            "shader replacement skipped, the translation is used"
+        );
         return None;
     }
-    let Selected { file, mesh_only } = match entry.select(stage, &host.dxil, larp_shader::emit::packed_halves()) {
-        Ok(selected) => selected,
-        Err(why) => {
-            REFUSED.fetch_add(1, Relaxed);
-            tracing::warn!(hash, stage, "shader replacement refused: {why}; the translation is used");
-            return None;
-        }
-    };
     let mut with = match with_views(host, &entry.views) {
         Ok(with) => with,
         Err(why) => {
@@ -1712,8 +1864,8 @@ pub(crate) fn report() {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::{
-        FourCC, SignatureElement, incompatible_reason, interstage_sig_part, packed_signature_bytes,
-        portable_heap_active,
+        Caps, FourCC, HeapLayout, SignatureElement, active_heap_layout, caps_incompatibility, interstage_sig_part,
+        packed_signature_bytes, parse_caps, portable_heap_active,
     };
 
     pub(crate) fn make_dxbc(parts: &[(FourCC, &[u8])]) -> Vec<u8> {
@@ -1788,7 +1940,9 @@ pub(crate) mod tests {
         for (stage, kind) in [("pixel", 0), ("vertex", 1), ("mesh", 13)] {
             let path = dir.join(format!("{hash}.{stage}.dxil"));
             fs::write(&path, graphics_dxbc(kind, &plain)).unwrap();
+            fs::write(path.with_extension("2m.dxil"), graphics_dxbc(kind, &plain)).unwrap();
             fs::write(path.with_extension("packed.dxil"), graphics_dxbc(kind, &packed)).unwrap();
+            fs::write(path.with_extension("packed.2m.dxil"), graphics_dxbc(kind, &packed)).unwrap();
             fs::write(path.with_extension("views"), "0 1 24\nheap").unwrap();
             fs::write(path.with_extension("interface"), "strides").unwrap();
         }
@@ -1797,19 +1951,44 @@ pub(crate) mod tests {
         for ((_, stage), entry) in &files {
             assert!(entry.heap && entry.views.len() == 1 && entry.interface.as_ref().unwrap().strides);
             let variant = entry.packed.as_ref().unwrap();
+            let variant_2m = entry.unpacked_2m.as_ref().unwrap();
+            let packed_2m = entry.packed_2m.as_ref().unwrap();
             assert_eq!(variant.packed_sig.len(), 1);
+            assert_eq!(packed_2m.packed_sig.len(), 1);
             assert!(entry.unpacked.packed_sig.is_empty());
+            assert!(variant_2m.packed_sig.is_empty());
             for enabled in [false, true] {
-                let plain = entry.select(stage, &entry.unpacked.bytes, enabled).unwrap();
+                let plain = entry.select(stage, &entry.unpacked.bytes, enabled, HeapLayout::Portable1M).unwrap();
                 assert_eq!(plain.file.path, entry.unpacked.path);
+                let plain_2m = entry.select(stage, &entry.unpacked.bytes, enabled, HeapLayout::Uncapped2M).unwrap();
+                assert_eq!(plain_2m.file.path, variant_2m.path);
             }
-            assert_eq!(entry.select(stage, &[], true).unwrap().file.path, entry.unpacked.path);
-            let selected = entry.select(stage, &variant.bytes, true).unwrap();
+            assert_eq!(
+                entry.select(stage, &[], true, HeapLayout::Portable1M).unwrap().file.path,
+                entry.unpacked.path
+            );
+            assert_eq!(
+                entry.select(stage, &[], true, HeapLayout::Uncapped2M).unwrap().file.path,
+                variant_2m.path
+            );
+            assert!(entry.select(stage, &[], true, HeapLayout::Other).is_err());
+            let selected = entry.select(stage, &variant.bytes, true, HeapLayout::Portable1M).unwrap();
             assert_eq!(selected.file.path, variant.path);
             assert!(!selected.mesh_only);
-            assert!(entry.select(stage, &variant.bytes, false).is_err());
+            let selected_2m = entry.select(stage, &variant.bytes, true, HeapLayout::Uncapped2M).unwrap();
+            assert_eq!(selected_2m.file.path, packed_2m.path);
+            assert!(!selected_2m.mesh_only);
+            assert!(entry.select(stage, &variant.bytes, false, HeapLayout::Portable1M).is_err());
+            assert!(entry.select(stage, &variant.bytes, false, HeapLayout::Uncapped2M).is_err());
         }
         let before = super::fingerprint_of(&files);
+        let path_2m = dir.join(format!("{hash}.pixel.2m.dxil"));
+        fs::remove_file(&path_2m).unwrap();
+        let without_2m = super::read(&dir).unwrap();
+        assert_ne!(before, super::fingerprint_of(&without_2m));
+        let key = (hash.to_owned(), "pixel");
+        assert!(without_2m[&key].select("pixel", &graphics_dxbc(0, &plain), false, HeapLayout::Uncapped2M).is_err());
+        assert!(without_2m[&key].select("pixel", &graphics_dxbc(0, &plain), false, HeapLayout::Portable1M).is_ok());
         let path = dir.join(format!("{hash}.pixel.packed.dxil"));
         let changed = make_sig_part(&[("larp_packed", 3, 0, 1, 3, 15)]);
         fs::write(&path, graphics_dxbc(0, &changed)).unwrap();
@@ -1818,8 +1997,7 @@ pub(crate) mod tests {
         fs::remove_file(&path).unwrap();
         let without = super::read(&dir).unwrap();
         assert_ne!(after, super::fingerprint_of(&without));
-        let key = (hash.to_owned(), "pixel");
-        assert!(without[&key].select("pixel", &graphics_dxbc(0, &packed), true).is_err());
+        assert!(without[&key].select("pixel", &graphics_dxbc(0, &packed), true, HeapLayout::Portable1M).is_err());
         // A wrong-stage packed file cannot displace the valid primary.
         fs::write(&path, graphics_dxbc(1, &packed)).unwrap();
         assert_eq!(super::fingerprint_of(&super::read(&dir).unwrap()), super::fingerprint_of(&without));
@@ -1837,6 +2015,7 @@ pub(crate) mod tests {
             bytes,
             digest_set: false,
             bindings: Vec::new(),
+            caps: Caps::default(),
         }
     }
 
@@ -1844,6 +2023,8 @@ pub(crate) mod tests {
         super::Replacement {
             unpacked: signature_file(&make_sig_part(&[])),
             packed: Some(signature_file(sig)),
+            unpacked_2m: None,
+            packed_2m: None,
             views: Vec::new(),
             heap: false,
             interface: None,
@@ -1858,15 +2039,15 @@ pub(crate) mod tests {
         ]));
         let variant = |name, register| make_sig_part(&[(name, 0, 0, 3, register, 3), packed]);
         let same = replacement(&variant("texcoord", 1));
-        assert!(!same.select("pixel", &ps, true).unwrap().mesh_only);
+        assert!(!same.select("pixel", &ps, true, HeapLayout::Portable1M).unwrap().mesh_only);
         let moved = variant("TEXCOORD", 2);
-        assert!(replacement(&moved).select("pixel", &ps, true).unwrap().mesh_only);
-        assert!(replacement(&variant("COLOR", 1)).select("pixel", &ps, true).is_err());
-        assert!(replacement(&make_sig_part(&[packed])).select("pixel", &ps, true).is_err());
+        assert!(replacement(&moved).select("pixel", &ps, true, HeapLayout::Portable1M).unwrap().mesh_only);
+        assert!(replacement(&variant("COLOR", 1)).select("pixel", &ps, true, HeapLayout::Portable1M).is_err());
+        assert!(replacement(&make_sig_part(&[packed])).select("pixel", &ps, true, HeapLayout::Portable1M).is_err());
         for off in [0, 8, 12, 16, 24, 28] {
             let mut changed = moved.clone();
             changed[8 + off] ^= 1;
-            assert!(replacement(&changed).select("pixel", &ps, true).is_err(), "row offset {off}");
+            assert!(replacement(&changed).select("pixel", &ps, true, HeapLayout::Portable1M).is_err(), "row offset {off}");
         }
     }
 
@@ -1888,7 +2069,10 @@ pub(crate) mod tests {
                     bytes,
                     digest_set: false,
                     bindings: Vec::new(),
+                    caps: Caps::default(),
                 }),
+                unpacked_2m: None,
+                packed_2m: None,
                 views: Vec::new(),
                 heap: false,
                 interface: None,
@@ -1896,15 +2080,15 @@ pub(crate) mod tests {
         };
         let variant = |name, register| make_sig_part(&[(name, 0, 0, 3, register, 3), packed]);
         let same = osg_replacement(&variant("texcoord", 1));
-        assert!(!same.select("vertex", &vs, true).unwrap().mesh_only);
+        assert!(!same.select("vertex", &vs, true, HeapLayout::Portable1M).unwrap().mesh_only);
         // Moving TEXCOORD0 from register 1 to 2 while keeping LARP_PACKED3 at 3 must fail vertex
         // selection (vertex links by register) while still passing mesh selection (mesh links by semantic).
         let moved = variant("TEXCOORD", 2);
-        assert!(osg_replacement(&moved).select("vertex", &vs, true).is_err());
-        assert!(!osg_replacement(&moved).select("mesh", &ms, true).unwrap().mesh_only);
-        assert!(osg_replacement(&variant("COLOR", 1)).select("vertex", &vs, true).is_err());
-        assert!(osg_replacement(&variant("COLOR", 1)).select("mesh", &ms, true).is_err());
-        assert!(osg_replacement(&make_sig_part(&[packed])).select("vertex", &vs, true).is_err());
+        assert!(osg_replacement(&moved).select("vertex", &vs, true, HeapLayout::Portable1M).is_err());
+        assert!(!osg_replacement(&moved).select("mesh", &ms, true, HeapLayout::Portable1M).unwrap().mesh_only);
+        assert!(osg_replacement(&variant("COLOR", 1)).select("vertex", &vs, true, HeapLayout::Portable1M).is_err());
+        assert!(osg_replacement(&variant("COLOR", 1)).select("mesh", &ms, true, HeapLayout::Portable1M).is_err());
+        assert!(osg_replacement(&make_sig_part(&[packed])).select("vertex", &vs, true, HeapLayout::Portable1M).is_err());
     }
 
     #[test]
@@ -1916,20 +2100,20 @@ pub(crate) mod tests {
         let vs = graphics_dxbc(1, &sig);
         let moved = make_sig_part(&[("LARP_PACKED", 3, 0, 1, 0, 15)]);
         entry.packed = Some(signature_file(&moved));
-        assert!(entry.select("pixel", &ps, true).unwrap().mesh_only);
-        assert!(entry.select("mesh", &ms, true).is_ok());
-        assert!(entry.select("vertex", &vs, true).is_err());
+        assert!(entry.select("pixel", &ps, true, HeapLayout::Portable1M).unwrap().mesh_only);
+        assert!(entry.select("mesh", &ms, true, HeapLayout::Portable1M).is_ok());
+        assert!(entry.select("vertex", &vs, true, HeapLayout::Portable1M).is_err());
         // Stream, semantic index, system value, component type, mask, minimum precision.
         for off in [0, 8, 12, 16, 24, 28] {
             let mut changed = moved.clone();
             changed[8 + off] ^= 1;
             entry.packed = Some(signature_file(&changed));
-            assert!(entry.select("pixel", &ps, true).is_err(), "row offset {off}");
-            assert!(entry.select("mesh", &ms, true).is_err(), "row offset {off}");
+            assert!(entry.select("pixel", &ps, true, HeapLayout::Portable1M).is_err(), "row offset {off}");
+            assert!(entry.select("mesh", &ms, true, HeapLayout::Portable1M).is_err(), "row offset {off}");
         }
         entry.packed = Some(signature_file(&make_sig_part(&[])));
-        assert!(entry.select("pixel", &ps, true).is_err());
-        assert!(entry.select("pixel", b"malformed", true).is_err());
+        assert!(entry.select("pixel", &ps, true, HeapLayout::Portable1M).is_err());
+        assert!(entry.select("pixel", b"malformed", true, HeapLayout::Portable1M).is_err());
         let overlap = make_sig_part(&[("TEXCOORD", 0, 0, 3, 0, 3), ("LARP_PACKED", 3, 0, 1, 0, 15)]);
         let invalid = make_sig_part(&[("LARP_PACKED", 3, 0, 1, u32::MAX, 15)]);
         for bad in [overlap, invalid] {
@@ -2002,113 +2186,59 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn radix_and_raster_count_replacements_gate_on_portable_heap_and_wave32() {
-        for hash in ["b1317a69b11072be", "eae3498e6553afa8"] {
-            assert_eq!(incompatible_reason(hash, "compute", true, true, false), None);
-            assert!(incompatible_reason(hash, "compute", false, true, false).is_some());
-            assert_eq!(incompatible_reason(hash, "pixel", false, false, false), None);
-        }
-        // Radix sort is wave-size-independent. Raster bin counts require Wave32.
-        assert_eq!(incompatible_reason("b1317a69b11072be", "compute", true, false, false), None);
-        assert!(incompatible_reason("eae3498e6553afa8", "compute", true, false, false).is_some());
-        assert_eq!(incompatible_reason("002e93a6cc2aa355", "compute", false, false, false), None);
+    fn heap_layout_and_dxil_caps_gate_replacements_automatically() {
+        assert_eq!(active_heap_layout(999_999, 606_782, 606_783), HeapLayout::Portable1M);
+        assert_eq!(active_heap_layout(2_097_151, 1_703_934, 1_703_935), HeapLayout::Uncapped2M);
+        assert_eq!(active_heap_layout(0, 0, 1), HeapLayout::Other);
+        assert_eq!(active_heap_layout(2_097_151, 606_782, 1_703_935), HeapLayout::Other);
+        assert_eq!(active_heap_layout(999_999, 1_703_934, 606_783), HeapLayout::Other);
+        assert_eq!(active_heap_layout(999_999, 606_782, 1_703_935), HeapLayout::Other);
         assert!(portable_heap_active(999_999, 606_782, 606_783));
-        assert!(!portable_heap_active(2_097_151, 606_782, 1_703_935));
-    }
-
-    #[test]
-    fn volumetric_compute_replacements_gate_on_portable_heap_and_wave32() {
-        for hash in ["0908c3a85098c08c", "a25ed0e3d4d521ba"] {
-            assert_eq!(incompatible_reason(hash, "compute", true, true, false), None);
-            assert!(incompatible_reason(hash, "compute", true, false, false).is_some());
-            assert!(incompatible_reason(hash, "compute", false, true, false).is_some());
-            assert_eq!(incompatible_reason(hash, "pixel", false, false, false), None);
-        }
-    }
-
-    #[test]
-    fn heat_haze_replacements_gate_on_portable_heap_and_wave32() {
-        for hash in ["731a39171b568298", "2c2075d881142585"] {
-            assert_eq!(incompatible_reason(hash, "compute", true, true, false), None);
-            assert!(incompatible_reason(hash, "compute", true, false, false).is_some());
-            assert!(incompatible_reason(hash, "compute", false, true, false).is_some());
-            assert_eq!(incompatible_reason(hash, "pixel", false, false, false), None);
-        }
-    }
-
-    #[test]
-    fn gi_probe_replacements_gate_on_portable_heap_and_wave32() {
-        for hash in ["2dc364df5d3278b8", "940c2635dc1312f4", "34fb51b8a0312e82"] {
-            assert_eq!(incompatible_reason(hash, "compute", true, true, false), None);
-            assert!(incompatible_reason(hash, "compute", true, false, false).is_some());
-            assert!(incompatible_reason(hash, "compute", false, true, false).is_some());
-            assert_eq!(incompatible_reason(hash, "pixel", false, false, false), None);
-        }
-    }
-
-    #[test]
-    fn vignette_blur_pixel_replacements_gate_on_portable_heap() {
-        for hash in ["43b4c00d725ac9c7", "3157921b1e07da2a", "8c5d1f200e7040d9"] {
-            assert_eq!(incompatible_reason(hash, "pixel", true, false, false), None);
-            assert!(incompatible_reason(hash, "pixel", false, true, true).is_some());
-            assert_eq!(incompatible_reason(hash, "compute", false, false, false), None);
-        }
-    }
-
-    #[test]
-    fn dof_composite_pixel_replacement_gates_on_portable_heap() {
-        assert_eq!(incompatible_reason("456f02b52910aabc", "pixel", true, false, false), None);
-        assert!(incompatible_reason("456f02b52910aabc", "pixel", false, true, false).is_some());
-        assert_eq!(incompatible_reason("456f02b52910aabc", "compute", false, false, false), None);
-        assert_eq!(incompatible_reason("002e93a6cc2aa355", "pixel", false, false, false), None);
-
-        assert!(portable_heap_active(999_999, 606_782, 606_783));
-        assert!(!portable_heap_active(2_097_151, 606_782, 606_783));
-        assert!(!portable_heap_active(999_999, 606_782, 1_703_935));
-        assert!(!portable_heap_active(2_097_151, 606_782, 1_703_935));
-    }
-
-    #[test]
-    fn hair_vbuffer_pixel_replacement_gates_on_portable_heap() {
-        assert_eq!(incompatible_reason("2d0cace65bc05bb2", "pixel", true, false, false), None);
-        assert!(incompatible_reason("2d0cace65bc05bb2", "pixel", false, true, false).is_some());
-        assert_eq!(incompatible_reason("2d0cace65bc05bb2", "compute", false, false, false), None);
-        assert_eq!(incompatible_reason("002e93a6cc2aa355", "pixel", false, false, false), None);
-
-        assert!(portable_heap_active(999_999, 606_782, 606_783));
-        // Independent single-constant mismatches must all fail.
-        assert!(!portable_heap_active(2_097_151, 606_782, 606_783));
-        assert!(!portable_heap_active(999_999, 1_703_934, 606_783));
-        assert!(!portable_heap_active(999_999, 606_782, 1_703_935));
         assert!(!portable_heap_active(2_097_151, 1_703_934, 1_703_935));
-    }
 
-    #[test]
-    fn matmul_fp16_replacement_gates_on_portable_heap_and_native_16bit_ops() {
-        let hash = "f8425d3c03df62a0";
-        assert_eq!(incompatible_reason(hash, "compute", true, false, true), None);
-        assert!(incompatible_reason(hash, "compute", true, true, false).is_some());
-        assert!(incompatible_reason(hash, "compute", false, true, true).is_some());
-        assert!(incompatible_reason(hash, "compute", false, true, false).is_some());
-        assert_eq!(incompatible_reason(hash, "pixel", false, false, false), None);
-        assert_eq!(incompatible_reason("002e93a6cc2aa355", "compute", false, false, false), None);
-        assert!(!portable_heap_active(0, 0, 1));
-    }
+        let make_psv_wave = |min_wave: u32, max_wave: u32| {
+            let mut psv = vec![0u8; 56];
+            psv[0..4].copy_from_slice(&48u32.to_le_bytes());
+            psv[20..24].copy_from_slice(&min_wave.to_le_bytes());
+            psv[24..28].copy_from_slice(&max_wave.to_le_bytes());
+            psv
+        };
+        let cs = make_dxil_part(5);
 
-    #[test]
-    fn hot_compute_replacements_gate_on_portable_heap_and_wave32() {
-        // Depth dilation and auto-exposure histogram are wave-size-independent.
-        for hash in ["488b12f581b37bfc", "fd46520032208bed"] {
-            assert_eq!(incompatible_reason(hash, "compute", true, false, false), None);
-            assert!(incompatible_reason(hash, "compute", false, true, false).is_some());
-            assert_eq!(incompatible_reason(hash, "pixel", false, false, false), None);
-        }
-        // Ray-bin offsets uses [WaveSize(32)] wave intrinsics.
-        let wave32 = "2809db6c31de483d";
-        assert_eq!(incompatible_reason(wave32, "compute", true, true, false), None);
-        assert!(incompatible_reason(wave32, "compute", true, false, false).is_some());
-        assert!(incompatible_reason(wave32, "compute", false, true, false).is_some());
-        assert_eq!(incompatible_reason(wave32, "pixel", false, false, false), None);
+        // Plain shader: no wave size constraint, no wave ops, no native 16-bit ops.
+        let plain_bytes = make_dxbc(&[
+            (FourCC::DXIL, &cs),
+            (FourCC::PSV0, &make_psv_wave(0, u32::MAX)),
+            (FourCC::SFI0, &0u64.to_le_bytes()),
+        ]);
+        let plain_caps = parse_caps(&super::Container::parse(&plain_bytes).unwrap()).unwrap();
+        assert_eq!(plain_caps, Caps { wave_range: None, wave_ops: false, native_16bit: false });
+        assert_eq!(caps_incompatibility(plain_caps, false, 0, 0, false), None);
+
+        // [WaveSize(32)] + WaveOps: accepted on NVIDIA (32..=32) and AMD RDNA (32..=64), rejected on Wave64-only or unknown.
+        let w32_bytes = make_dxbc(&[
+            (FourCC::DXIL, &cs),
+            (FourCC::PSV0, &make_psv_wave(32, 32)),
+            (FourCC::SFI0, &(1u64 << 14).to_le_bytes()),
+        ]);
+        let w32_caps = parse_caps(&super::Container::parse(&w32_bytes).unwrap()).unwrap();
+        assert_eq!(w32_caps, Caps { wave_range: Some((32, 32)), wave_ops: true, native_16bit: false });
+        assert_eq!(caps_incompatibility(w32_caps, true, 32, 32, false), None);
+        assert_eq!(caps_incompatibility(w32_caps, true, 32, 64, false), None);
+        assert!(caps_incompatibility(w32_caps, true, 64, 64, false).is_some());
+        assert!(caps_incompatibility(w32_caps, false, 32, 32, false).is_some());
+        assert!(caps_incompatibility(w32_caps, true, 0, 0, false).is_some());
+
+        // Native 16-bit shader ops (SFI0 bit 18).
+        let f16_bytes = make_dxbc(&[
+            (FourCC::DXIL, &cs),
+            (FourCC::PSV0, &make_psv_wave(0, u32::MAX)),
+            (FourCC::SFI0, &(1u64 << 18).to_le_bytes()),
+        ]);
+        let f16_caps = parse_caps(&super::Container::parse(&f16_bytes).unwrap()).unwrap();
+        assert_eq!(f16_caps, Caps { wave_range: None, wave_ops: false, native_16bit: true });
+        assert_eq!(caps_incompatibility(f16_caps, false, 0, 0, true), None);
+        assert!(caps_incompatibility(f16_caps, true, 32, 64, false).is_some());
     }
 
     #[test]

@@ -906,8 +906,9 @@ if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
     for f in "$SHADERS_SRC"/*; do
       [ -f "$f" ] || continue
       dst="$SHADER_OUT/$(basename "$f")"
-      if [[ "$dst" == *.packed.dxil ]]; then
-        # As for rr_bypass, keep the seed's age and any newer local build.
+      if [[ "$dst" == *.dxil ]]; then
+        # Preserve the seed's age and any newer local build so preflight
+        # cannot bless a stale seed or clobber a locally compiled DXIL.
         if [ ! -f "$dst" ] || { [ "$f" -nt "$dst" ] && ! cmp -s "$f" "$dst"; }; then
           cp -p "$f" "$dst"
         fi
@@ -919,7 +920,8 @@ if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
       # Fresh git checkouts give shaders/replace/*.hlsl newer mtimes than precompiled
       # .dxil files; only refresh timestamps when shaders/replace is clean and newer.
       if [ "$HLSL_DIRTY" -eq 0 ] && [ -n "$NEWEST_HLSL" ] &&
-         { [ "$NEWEST_HLSL" -nt "$dst" ] || [[ "$dst" == *.packed.dxil && "$HERE/shaders/replace" -nt "$dst" ]]; }; then
+         { [ "$NEWEST_HLSL" -nt "$dst" ] ||
+           { [[ "$dst" == *.packed.dxil || "$dst" == *.packed.2m.dxil ]] && [ "$HERE/shaders/replace" -nt "$dst" ]; }; }; then
         touch "$dst"
       fi
     done
@@ -989,25 +991,39 @@ stale_replacement() {
       [ -f "$src" ] || continue
       f="${src##*/}"
       rel="${sub}${f}"
+      # Skip explicit .packed.hlsl siblings here; they are checked under their primary entry.
+      if [[ "$rel" == *.packed.hlsl ]]; then
+        continue
+      fi
       out="$SHADER_OUT/${rel%.hlsl}.dxil"
       if [ ! -s "$out" ] || [ "$src" -nt "$out" ] || { [ -n "$include" ] && [ "$include" -nt "$out" ]; }; then
         printf '%s\n' "$rel"
         return 0
       fi
+      if [ -z "$sub" ]; then
+        out="$SHADER_OUT/${rel%.hlsl}.2m.dxil"
+        if [ ! -s "$out" ] || [ "$src" -nt "$out" ] || { [ -n "$include" ] && [ "$include" -nt "$out" ]; }; then
+          printf '%s\n' "$rel (2m)"
+          return 0
+        fi
+      fi
       # A packed sibling takes precedence over the primary's #ifdef.
       # Directory changes cover switching back after deleting a sibling.
       if [[ "$rel" =~ ^[0-9a-f]{16}\.(pixel|vertex|mesh)\.hlsl$ ]]; then
-        out="$SHADER_OUT/${rel%.hlsl}.packed.dxil"
+        local packed_src="$src"
         if [ -f "${src%.hlsl}.packed.hlsl" ]; then
-          src="${src%.hlsl}.packed.hlsl"
+          packed_src="${src%.hlsl}.packed.hlsl"
         elif ! grep -qF LARP_PACKED_HALVES "$src"; then
           continue
         fi
-        if [ ! -s "$out" ] || [ "$src" -nt "$out" ] || [ "$HERE/shaders/replace" -nt "$out" ] ||
-           { [ -n "$include" ] && [ "$include" -nt "$out" ]; }; then
-          printf '%s\n' "$rel (packed)"
-          return 0
-        fi
+        for variant in "packed" "packed.2m"; do
+          out="$SHADER_OUT/${rel%.hlsl}.${variant}.dxil"
+          if [ ! -s "$out" ] || [ "$packed_src" -nt "$out" ] || [ "$HERE/shaders/replace" -nt "$out" ] ||
+             { [ -n "$include" ] && [ "$include" -nt "$out" ]; }; then
+            printf '%s\n' "$rel ($variant)"
+            return 0
+          fi
+        done
       fi
     done
   done

@@ -1,3 +1,4 @@
+#include "heap_constants.hlsli"
 // b1317a69b11072be, compute: 256-bucket 8-bit MSB radix histogram + exclusive prefix sum + scatter.
 //
 // Original shader contract ([256, 1, 1] thread group):
@@ -35,7 +36,7 @@
 //   5. Preserves `MAX_ELEMENT` (134,217,727) clamping and portable 1M-heap `NULL_SLOT` (999,999);
 //      gated in `shader_replace.rs` on the portable 1M descriptor-heap layout.
 
-static const uint NULL_SLOT = 999999u;
+static const uint NULL_SLOT = LARP_HEAP_LIMIT;
 
 cbuffer UserData : register(b0, space0)
 {

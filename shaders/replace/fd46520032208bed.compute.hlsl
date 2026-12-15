@@ -1,3 +1,4 @@
+#include "heap_constants.hlsli"
 // Optimized replacement for fd46520032208bed.compute (auto-exposure luminance histogram),
 // ported from freaky-larp (`31b1f12`, GPL-3.0-or-later; originated in VIBox / ReVIctory):
 // 1. Hoists 2 constant TextureLoads (tex_lut[2,0], tex_lut[3,0]), 1 constant RawBufferLoad
@@ -13,8 +14,8 @@
 // Wave-size-independent [numthreads(8, 8, 1)] (zero wave intrinsics).
 // Gated by `Needs::Heap` (portable 1M heap constants) in `shader_replace.rs`.
 
-static const uint HEAP_VIEW_SLOT = 606783u;
-static const uint NULL_SLOT      = 999999u;
+static const uint HEAP_VIEW_SLOT = LARP_HEAP_VIEW_SLOT;
+static const uint NULL_SLOT      = LARP_HEAP_LIMIT;
 static const uint MAX_BYTE       = 2147483584u;
 static const uint MAX_BIAS_IDX   = 2097151u;
 

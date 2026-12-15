@@ -29,8 +29,9 @@
 
 #ifndef LARP_SUN_LEAF_ALPHA_INCLUDED
 #define LARP_SUN_LEAF_ALPHA_INCLUDED
+#include "heap_constants.hlsli"
 
-static const uint SUN_LEAF_TITLE_LIMIT = 606782u;
+static const uint SUN_LEAF_TITLE_LIMIT = LARP_TITLE_LIMIT;
 
 ByteAddressBuffer sun_leaf_raw(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 Texture2D<float4> sun_leaf_tex(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }

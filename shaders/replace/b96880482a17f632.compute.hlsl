@@ -1,3 +1,4 @@
+#include "heap_constants.hlsli"
 // b96880482a17f632, compute: CS_ProjDecalReduceClassification_Vectorized. One group per tile of 8 x 8
 // pixels in the list of tiles the classification left (table 1 +0x60, a word a tile): for each pixel,
 // the triangle the visibility texture (table 1 +0x20) names is rebuilt from its object's index and
@@ -56,9 +57,9 @@ ByteAddressBuffer table_lists : register(t252, space1);
 // the heap, except where the sum passes 2^32, as the translation does.
 ByteAddressBuffer view_shifts : register(t253, space1);
 
-static const uint NULL_SLOT = 999999u;        // the heap's null slot
-static const uint TITLE_SLOTS_END = 606782u;  // the null slot that ends the title's slots
-static const uint HEAP_VIEW_SLOT = 606783u;   // the raw view of the title's graphics heap
+static const uint NULL_SLOT = LARP_HEAP_LIMIT;        // the heap's null slot
+static const uint TITLE_SLOTS_END = LARP_TITLE_LIMIT;  // the null slot that ends the title's slots
+static const uint HEAP_VIEW_SLOT = LARP_HEAP_VIEW_SLOT;   // the raw view of the title's graphics heap
 static const uint MAX_BYTE = 2147483584u;     // the translation's bound on a raw byte offset
 static const uint MAX_ELEMENT = 134217727u;   // the translation's bound on a typed element index
 

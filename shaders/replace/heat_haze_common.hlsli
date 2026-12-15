@@ -1,3 +1,4 @@
+#include "heap_constants.hlsli"
 // Diffusion and heat shimmer share a composite. Even with shimmer disabled,
 // keep diffusion, the full-resolution alpha and both half-resolution formats.
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
@@ -20,12 +21,12 @@ uint entry_b(uint index)
 
 uint slot_b(uint index)
 {
-    return min(entry_b(index), 999999u);
+    return min(entry_b(index), LARP_HEAP_LIMIT);
 }
 
 uint raw_word(uint entry, uint off)
 {
-    ByteAddressBuffer buf = ResourceDescriptorHeap[min(entry, 999999u)];
+    ByteAddressBuffer buf = ResourceDescriptorHeap[min(entry, LARP_HEAP_LIMIT)];
     uint shift = _shifts.Load(min(entry, 2097151u) << 2u);
     uint addr = off <= 0xffffffffu - shift ? min(off + shift, 2147483584u) : 2147483584u;
     return buf.Load(addr);
@@ -35,7 +36,7 @@ ByteAddressBuffer constants(uint entry, out uint base)
 {
     bool hi = (entry >> 31u) != 0u;
     base = hi ? entry << 4u : 0u;
-    return ResourceDescriptorHeap[min(hi ? 606783u : entry, 999999u)];
+    return ResourceDescriptorHeap[min(hi ? LARP_HEAP_VIEW_SLOT : entry, LARP_HEAP_LIMIT)];
 }
 
 float4 row(ByteAddressBuffer buf, uint base, uint off)
@@ -45,7 +46,7 @@ float4 row(ByteAddressBuffer buf, uint base, uint off)
 
 uint2 pixel_coord(uint3 gid, uint gi, ByteAddressBuffer K, uint kBase)
 {
-    uint lane = (WaveReadLaneFirst(gi) & ~31u) + WaveGetLaneIndex();
+    uint lane = gi;
     uint2 local = uint2(lane & 7u, (lane >> 3u) & 7u);
 #if HEAT_HAZE_INDIRECT
     uint g = gid.x + ud[1].z;
@@ -70,7 +71,7 @@ float linear_depth(float deviceZ, float2 depthConsts)
 
 bool excluded(uint2 pixel, uint2 maskBounds)
 {
-    Texture2D<float4> bits = ResourceDescriptorHeap[min(table_entry(ud[1].x, 0x8e0), 999999u)];
+    Texture2D<float4> bits = ResourceDescriptorHeap[min(table_entry(ud[1].x, 0x8e0), LARP_HEAP_LIMIT)];
     uint2 at = min(uint2(pixel.x, pixel.y >> 4u), maskBounds);
     return (asuint(bits[at].x) & (1u << (pixel.y & 15u))) != 0u;
 }
@@ -99,8 +100,8 @@ float half_texel_safety(int2 h, float linearZ, float2 invSize, uint2 maskBounds,
 
 float foreground_safety(float2 testUV, float linearZ, float2 size, float2 invSize, uint2 maskBounds, float2 depthConsts)
 {
-    Texture2D<float4> depth = ResourceDescriptorHeap[min(table_entry(ud[1].x, 0x780), 999999u)];
-    Texture2D<float4> bits = ResourceDescriptorHeap[min(table_entry(ud[1].x, 0x8e0), 999999u)];
+    Texture2D<float4> depth = ResourceDescriptorHeap[min(table_entry(ud[1].x, 0x780), LARP_HEAP_LIMIT)];
+    Texture2D<float4> bits = ResourceDescriptorHeap[min(table_entry(ud[1].x, 0x8e0), LARP_HEAP_LIMIT)];
     float2 halfSize = 0.5 * size;
     int2 halfMax = max(int2(1, 1), int2(halfSize)) - 1;
     int2 i = int2(floor(testUV * halfSize - 0.5));
@@ -287,7 +288,7 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     float2 uv = (float2(pixel) + 0.5) * invSize;
     bool inside = all(pixel < uint2(size));
     uint2 maskBounds = max(1u, uint2(raw_word(globals, 0x384), raw_word(globals, 0x388))) - 1u;
-    Texture2D<float4> depth = ResourceDescriptorHeap[min(table_entry(ud[1].x, 0x780), 999999u)];
+    Texture2D<float4> depth = ResourceDescriptorHeap[min(table_entry(ud[1].x, 0x780), LARP_HEAP_LIMIT)];
     float linearZ = linear_depth(depth[pixel].x, projection.zw);
     bool skip = excluded(pixel, maskBounds);
     float2 deltaUV = 0.0;
@@ -353,7 +354,7 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         diffusion = max(diffusion, addedDiffusion * (enhanced ? 0.45 : 1.0));
     }
 
-    Buffer<float4> jitterBuf = ResourceDescriptorHeap[min(table_entry(ud[1].x, 0x1e0), 999999u)];
+    Buffer<float4> jitterBuf = ResourceDescriptorHeap[min(table_entry(ud[1].x, 0x1e0), LARP_HEAP_LIMIT)];
     uint plane = raw_word(globals, 0x5f0) & 7u;
     uint index = (pixel.x & 127u) | ((pixel.y & 127u) << 7u) | (plane << 14u);
     uint seed = asuint(jitterBuf[index].x);

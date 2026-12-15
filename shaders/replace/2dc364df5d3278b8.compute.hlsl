@@ -1,3 +1,4 @@
+#include "heap_constants.hlsli"
 // 2dc364df5d3278b8, compute: Screen-Space Radiance Probe GI sampling (reservoir resampling,
 // L2 SH irradiance with bent-normal cone clamping, distant sky fallback, and octahedral specular probes).
 // High-frequency screen-space radiance probe GI sampling pass.
@@ -32,8 +33,8 @@ ByteAddressBuffer t_shifts : register(t253, space1);
 SamplerState s0 : register(s0, space0);
 SamplerState s1 : register(s1, space0);
 
-static const uint HEAP_VIEW_SLOT = 606783u;
-static const uint NULL_VIEW_SLOT = 999999u;
+static const uint HEAP_VIEW_SLOT = LARP_HEAP_VIEW_SLOT;
+static const uint NULL_VIEW_SLOT = LARP_HEAP_LIMIT;
 static const uint SHIFT_MAX_SLOT = 2097151u;
 static const uint RAW_MAX_OFFSET = 2147483584u;
 static const uint BUF_MAX_INDEX  = 134217727u;
