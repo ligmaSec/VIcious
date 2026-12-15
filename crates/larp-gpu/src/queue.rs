@@ -43,7 +43,7 @@ const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 /// One thing a waiting queue holds back.
 enum Held {
     /// The queue waits for the fence to reach the value.
-    Wait(crate::fence::FenceRef, u64),
+    Wait(crate::fence::FenceWait),
     /// A list of the next submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission: the lists' host sides, taken from the title's lists
@@ -355,11 +355,7 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
             loop {
                 let met = match held.first() {
                     None => break,
-                    Some(Held::Wait(fence, value))
-                        if !all && crate::fence::value(fence.as_this()) < *value =>
-                    {
-                        break;
-                    }
+                    Some(Held::Wait(wait)) if !all && !wait.met() => break,
                     Some(Held::Value(wait)) => match value_met(wait) {
                         None if !all => {
                             at_value = true;
@@ -498,11 +494,12 @@ pub(crate) fn held_report() -> Vec<String> {
         };
         let stands = match held.first() {
             None => "nothing".to_string(),
-            Some(Held::Wait(fence, value)) => {
+            Some(Held::Wait(wait)) => {
                 format!(
-                    "a wait for the fence {:#x} to reach {value} (now {})",
-                    fence.addr(),
-                    crate::fence::value(fence.as_this())
+                    "a wait for the fence {:#x} to reach {} (now {})",
+                    wait.fence.addr(),
+                    wait.target,
+                    crate::fence::value(wait.fence.as_this())
                 )
             }
             Some(Held::Value(wait)) => format!("{wait:?} (in memory now: {:?})", wait.now()),
@@ -766,7 +763,19 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Wait);
     if !this.is_null() {
-        let now = crate::fence::value(fence);
+        let (now, behind) = {
+            // Lock order: queue `held`, then fence `waiters`, also on cancellation.
+            // `fence::set` drops the waiters lock before any queue drain.
+            let mut held = lock(&queue(this).held);
+            let now = crate::fence::value(fence);
+            let behind = !held.is_empty();
+            if (behind || now < value)
+                && let Some(wait) = crate::fence::FenceWait::register(fence, value, behind)
+            {
+                held.push(Held::Wait(wait));
+            }
+            (now, !held.is_empty())
+        };
         // Whether the title uses this at all (the first calls).
         {
             static CALLS: AtomicU64 = AtomicU64::new(0);
@@ -776,14 +785,6 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         }
         #[cfg(feature = "diagnostics")]
         crate::capture::op(this as usize, || format!("WAIT queue kind {} for fence {fence:?} value {value} (now {now})", queue(this).kind));
-        let behind = {
-            let mut held = lock(&queue(this).held);
-            let behind = !held.is_empty() || now < value;
-            if behind {
-                held.push(Held::Wait(crate::fence::FenceRef::retain(fence), value));
-            }
-            behind
-        };
         if behind {
             static SEEN: AtomicU64 = AtomicU64::new(0);
             if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -1251,5 +1252,93 @@ mod tests {
         assert_eq!(release_com(q), 0);
         assert_eq!(refs(gate), 1, "releasing the queue drops held fence references");
         assert_eq!(release_com(gate), 0);
+    }
+
+    #[test]
+    fn queued_wait_remembers_a_threshold_reached_before_rewind() {
+        let make_fence = |initial: u64| -> This {
+            let mut out: This = std::ptr::null();
+            assert_eq!(
+                crate::fence::create(std::ptr::null(), initial, 0, &crate::fence::FENCE_IIDS[0], &mut out),
+                S_OK
+            );
+            out
+        };
+        let make_queue = || -> This {
+            let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+            let mut q: This = std::ptr::null();
+            assert_eq!(create(std::ptr::null(), &raw const desc, &QUEUE_IIDS[0], &mut q), S_OK);
+            q
+        };
+        let release_com = |obj: This| -> u32 {
+            // SAFETY: `obj` is a live COM object; slot 2 is Release.
+            let rel: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*(*obj).table().add(2)) };
+            rel(obj)
+        };
+
+        let (q, gate, done) = (make_queue(), make_fence(0), make_fence(0));
+        assert_eq!(wait(q, gate, 10), S_OK);
+        assert_eq!(signal(q, done, 1), S_OK);
+        // Deferred signal batch reaches 10 then rewinds to 5 before drain runs.
+        crate::fence::set(gate, 10);
+        crate::fence::set(gate, 5);
+        release_held(false, Releaser::Helper);
+        assert_eq!(crate::fence::value(done), 1);
+        assert_eq!(crate::fence::value(gate), 5);
+
+        // A new wait for 10 must not see the earlier latched completion.
+        assert_eq!(wait(q, gate, 10), S_OK);
+        assert_eq!(signal(q, done, 2), S_OK);
+        release_held(false, Releaser::Helper);
+        assert_eq!(crate::fence::value(done), 1);
+        crate::fence::set(gate, 10);
+        release_held(false, Releaser::Helper);
+        assert_eq!(crate::fence::value(done), 2);
+
+        assert_eq!(release_com(q), 0);
+        assert_eq!(release_com(gate), 0);
+        assert_eq!(release_com(done), 0);
+    }
+
+    #[test]
+    fn wait_behind_blocked_work_does_not_latch_a_pre_registration_signal() {
+        let make_fence = |initial: u64| -> This {
+            let mut out: This = std::ptr::null();
+            assert_eq!(
+                crate::fence::create(std::ptr::null(), initial, 0, &crate::fence::FENCE_IIDS[0], &mut out),
+                S_OK
+            );
+            out
+        };
+        let make_queue = || -> This {
+            let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+            let mut q: This = std::ptr::null();
+            assert_eq!(create(std::ptr::null(), &raw const desc, &QUEUE_IIDS[0], &mut q), S_OK);
+            q
+        };
+        let release_com = |obj: This| -> u32 {
+            // SAFETY: `obj` is a live COM object; slot 2 is Release.
+            let rel: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*(*obj).table().add(2)) };
+            rel(obj)
+        };
+
+        let (q, first, gate, done) = (make_queue(), make_fence(0), make_fence(0), make_fence(0));
+        assert_eq!(wait(q, first, 1), S_OK);
+        // Earlier 10 on `gate` before queue can reach it must not latch if `gate` rewinds to 5.
+        crate::fence::set(gate, 10);
+        assert_eq!(wait(q, gate, 10), S_OK);
+        assert_eq!(signal(q, done, 1), S_OK);
+        crate::fence::set(gate, 5);
+        crate::fence::set(first, 1);
+        release_held(false, Releaser::Helper);
+        assert_eq!(crate::fence::value(done), 0);
+        crate::fence::set(gate, 10);
+        release_held(false, Releaser::Helper);
+        assert_eq!(crate::fence::value(done), 1);
+
+        assert_eq!(release_com(q), 0);
+        assert_eq!(release_com(first), 0);
+        assert_eq!(release_com(gate), 0);
+        assert_eq!(release_com(done), 0);
     }
 }
