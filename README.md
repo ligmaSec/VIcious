@@ -59,13 +59,13 @@ VIctory (Marvisak)  ──►  larp (cnf)  ──►  mythical - larp  ──►
 
 ### Windows (Native)
 
-Requires Windows 10/11 x64, Rust ([`rust-toolchain.toml`](rust-toolchain.toml)), Visual Studio 2022 C++17 Build Tools, `dxc.exe` (from Windows 11 SDK, `DXC`, or `PATH`), and **Direct3D 12 Agility SDK 1.620.2** (`D3D12\D3D12Core.dll` placed beside `larp.exe` — see **[docs/WINDOWS-GUIDE.md](docs/WINDOWS-GUIDE.md)** for full NVIDIA, AMD Radeon, and Intel Arc setup instructions):
+**Easiest way (prebuilt release):** download **`VIcious-v0.1.0-windows-x64.zip`** from [Releases](https://github.com/ligmaSec/VIcious/releases), extract it, and double-click **`start-windows.bat`**. On first launch it prompts you to accept the official SDK licenses, verifies SHA-256 checksums, automatically installs the required Direct3D 12 Agility SDK `1.620.2` plus optional AMD FSR / Intel XeSS / NVIDIA DLSS & Streamline DLLs beside `larp.exe`, asks for your title `.exe` once, and launches the game.
+
+**Building from source:** requires Windows 10/11 x64, Rust ([`rust-toolchain.toml`](rust-toolchain.toml)), Visual Studio 2022 C++17 Build Tools, and `dxc.exe` (from Windows 11 SDK, `DXC`, or `PATH` — see **[docs/WINDOWS-GUIDE.md](docs/WINDOWS-GUIDE.md)**):
 
 ```powershell
 cargo build --release -p larp
-# Place Microsoft.Direct3D.D3D12 (1.620.2) D3D12Core.dll in target\release\D3D12\
-# Optional upscalers beside larp.exe: dlss\, streamline\, fsr\, xess\
-.\target\release\larp.exe run 'C:\path\to\game\<title-exe>' --execute
+.\start-windows.bat   # installs D3D12 Agility SDK & optional upscalers after license consent, then launches
 ```
 
 ---

@@ -3,11 +3,23 @@
 Step-by-step guide to building and running **VIcious** natively on **Windows 10 / 11 (x64)** across **Intel/AMD CPUs** and **NVIDIA / AMD Radeon / Intel Arc GPUs**. For the complete list of CLI flags, `F10` settings, and `LARP_*` environment variables, see [docs/OPTIONS.md](OPTIONS.md).
 
 > [!IMPORTANT]
-> **This repository contains no proprietary game files or closed-source vendor SDK DLLs.** You must supply your own copy of the title and download the redistributable Direct3D 12 Agility SDK (and any optional upscaler DLLs) yourself.
+> **This repository contains no proprietary game files or closed-source vendor SDK DLLs.** You must supply your own copy of the title. For the easiest setup, run **`start-windows.bat`** — it prompts you to accept the official SDK licenses once, verifies SHA-256 checksums, installs the required Direct3D 12 Agility SDK and optional upscaler DLLs automatically, remembers your game executable, and launches `larp.exe`.
 
 ---
 
-## 1. Prerequisites
+## Quick Start (Prebuilt Release — Recommended)
+
+1. Download **`VIcious-v0.1.0-windows-x64.zip`** from the [Releases page](https://github.com/ligmaSec/VIcious/releases) and extract it anywhere.
+2. Double-click **`start-windows.bat`** (or drag-and-drop your title `.exe` onto it):
+   - Prompts you to accept the official **Microsoft Direct3D 12 Agility SDK `1.620.2`** license and automatically installs `D3D12\D3D12Core.dll` beside `larp.exe` (SHA-256 + PE64 verified).
+   - Optionally prompts for **AMD FidelityFX FSR `2.4.0`** (all GPUs), **Intel XeSS `3.0.2`** (all GPUs), and — when an NVIDIA GPU is detected — **NVIDIA DLSS `310.9.16`** + **Streamline `2.14.16`**. Choices are remembered in `deps\.licenses` (re-ask anytime with `start-windows.bat --prompt-licenses`, or run setup only with `start-windows.bat --setup`).
+   - Opens a file picker on first run to select your title `.exe` and saves it to `game-exe.txt` (kept separate from Linux's `game-dir.txt`), so every future double-click launches straight into the game.
+
+*(Prefer to build from source or place DLLs manually? Follow the manual steps below.)*
+
+---
+
+## 1. Prerequisites (Building from Source)
 
 1. **Windows 10 (22H2+) or Windows 11 (x64)** with an up-to-date GPU driver supporting **Direct3D 12 Shader Model 6.6**, **Enhanced Barriers**, and **DXR 1.1** (NVIDIA RTX 20/30/40/50, AMD Radeon RX 6000/7000/9000, or Intel Arc).
 2. **Visual Studio 2022 Build Tools** (or Visual Studio 2022) with:

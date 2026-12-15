@@ -5,6 +5,7 @@ data/*
 !data/dualsense-icons/
 logs/
 game-dir.txt
+game-exe.txt
 options.ini
 bin/
 fsr4/

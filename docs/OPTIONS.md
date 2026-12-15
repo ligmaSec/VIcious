@@ -73,6 +73,22 @@ Warming reads `reflection_stability` from the title's `settings.ini`. The filter
 | `FSR_DIR` / `DLSS_DIR` / `STREAMLINE_DIR` | `./bin/fsr`, `./bin/dlss`, `./bin/streamline` | Build-time fetch destinations for AMD FidelityFX (`2.4.0`), NVIDIA DLSS (`310.9.16`), and NVIDIA Streamline (`2.14.16`) DLLs. *(Note: `STREAMLINE_DIR` in the environment is also the folder the launcher loads Streamline from.)* |
 | `FSR_VERSION` / `DLSS_VERSION` / `STREAMLINE_VERSION` | `2.4.0` / `310.9.16` / `2.14.16` | Override fetched SDK release versions (matching SHA-256 overrides required if changed). |
 
+### `start-windows.bat` / `start-windows.ps1` (Native Windows Setup & Launcher)
+
+`start-windows.bat` launches `start-windows.ps1` in STA PowerShell (`-STA -NoProfile -ExecutionPolicy Bypass`) to verify/install required and optional Windows runtime DLLs beside `larp.exe` after explicit license consent (remembered in `deps\.licenses`) and run the title.
+
+| Flag / Variable | Aliases / Default | Purpose |
+|---|---|---|
+| `[path\to\title.exe]` | saved in `game-exe.txt` | Optional title executable path (also supports drag-and-drop onto `start-windows.bat`). Precedence: CLI argument > `LARP_GAME_EXE` > `game-exe.txt` > interactive file picker (uses Linux `game-dir.txt` as initial folder if present, without overwriting it). |
+| `-SetupOnly` | `-setup`, `--setup` | Download/verify runtime DLLs and exit without launching `larp.exe`. |
+| `-PromptLicenses` | `-prompt-licenses`, `--prompt-licenses` | Re-prompt for all SDK license agreements even if previously declined in `deps\.licenses`. |
+| `-Reinstall` | `-reinstall`, `--reinstall` | Re-install pinned runtime DLLs even if already present. |
+| `-AllVendors` | `-all-vendors`, `--all-vendors` | Offer NVIDIA DLSS and Streamline prompts even when no NVIDIA GPU is detected. |
+| `-ShowHelp` | `-h`, `-help`, `--help` | Print Windows launcher usage and exit. |
+| `AGILITY_ACCEPT_LICENSE` | prompt | `1` accepts the Microsoft Direct3D 12 Agility SDK `1.620.2` license (`D3D12\D3D12Core.dll` + `d3d12SDKLayers.dll`, required on Windows); `0` declines. |
+| `FSR_ACCEPT_LICENSE` / `XESS_ACCEPT_LICENSE` / `DLSS_ACCEPT_LICENSE` / `STREAMLINE_ACCEPT_LICENSE` | prompt | `1` accepts and installs the respective pinned optional SDK beside `larp.exe` (`fsr\`, `xess\`, `dlss\`, `streamline\`); `0` skips. |
+| `LARP_GAME_EXE` | unset | Path to the title executable on Windows (overrides `game-exe.txt`). |
+
 ### `update.sh`
 
 `./update.sh` fetches the checked-out branch from `https://github.com/ligmaSec/VIcious.git` over HTTPS (or from Radicle when `LARP_UPDATE_RID` is explicitly set), fast-forwards it, checks that the updated files match the new commit, and runs `build.sh` when `larp.exe` is not a build of that commit (deploying into `bin/` when `bin/larp.exe` exists). On the default GitHub upstream (and on `main` everywhere) it is strictly fast-forward only and never rebases, resets, or stashes; only non-`main` test branches fetched from an explicitly configured Radicle RID (or its explicit non-default `LARP_UPDATE_URL` mirror) can reset dropped upstream test commits (commits recorded by `update.sh` or reachable from a configured remote, never local unpushed commits). Without arguments it shows a menu (arrow keys and Enter) that comes back after each action, and **Branches** lists published branches and switches to the one chosen. Started from a file manager, it opens a terminal for that menu.
