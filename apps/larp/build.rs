@@ -428,10 +428,17 @@ struct RrBypassContext<'a> {
     allow_missing_dxc: bool,
 }
 
-fn write_digest_if_changed(out: &Path, name: &str, digest_path: &Path, bytes: &[u8]) -> Result<(), String> {
+fn write_digest_if_changed(
+    out: &Path,
+    manifest: &Path,
+    name: &str,
+    digest_path: &Path,
+    bytes: &[u8],
+) -> Result<(), String> {
     let hex = primary_container_sha256_hex(bytes)?;
     let expected = format!("{hex}\n");
     if std::fs::read_to_string(digest_path).ok().as_deref() != Some(expected.as_str()) {
+        invalidate_manifest(manifest);
         let part = out.join(format!("{name}.primary.sha256.part"));
         if let Err(e) = std::fs::write(&part, &expected).and_then(|()| std::fs::rename(&part, digest_path)) {
             let _ = std::fs::remove_file(&part);
@@ -439,6 +446,10 @@ fn write_digest_if_changed(out: &Path, name: &str, digest_path: &Path, bytes: &[
         }
     }
     Ok(())
+}
+
+fn invalidate_manifest(manifest: &Path) {
+    let _ = std::fs::remove_file(manifest);
 }
 
 fn compile_dir(
@@ -451,6 +462,7 @@ fn compile_dir(
     compiled_primaries: &mut Vec<String>,
 ) {
     let compute_only = rr_ctx.is_some();
+    let manifest = rr_ctx.map_or_else(|| out.join(".sources.sha256"), |ctx| ctx.primary_out.join(".sources.sha256"));
     let Ok(entries) = std::fs::read_dir(sources) else {
         return;
     };
@@ -509,10 +521,11 @@ fn compile_dir(
         if kind != "hlsl" {
             let to = out.join(format!("{name}.{kind}"));
             expected_outputs.push(to.clone());
-            if modified(&to) < modified(path)
-                && let Err(e) = std::fs::copy(path, &to)
-            {
-                failed.push(format!("{}: {e}", to.display()));
+            if modified(&to) < modified(path) {
+                invalidate_manifest(&manifest);
+                if let Err(e) = std::fs::copy(path, &to) {
+                    failed.push(format!("{}: {e}", to.display()));
+                }
             }
             continue;
         }
@@ -561,6 +574,7 @@ fn compile_dir(
         }
     }
     if !jobs.is_empty() {
+        invalidate_manifest(&manifest);
         let dxc_path = compiler.get_or_insert_with(dxc).clone();
         let workers = std::thread::available_parallelism()
             .map_or(4, |n| n.get())
@@ -611,7 +625,7 @@ fn compile_dir(
                         continue;
                     }
                 };
-                if let Err(e) = write_digest_if_changed(out, name, &digest_path, &bytes) {
+                if let Err(e) = write_digest_if_changed(out, &manifest, name, &digest_path, &bytes) {
                     failed.push(format!("{}: {e}", primary.display()));
                 }
             } else if !digest_path.is_file() {
@@ -636,7 +650,7 @@ fn compile_dir(
                     ctx.allow_missing_dxc,
                 ) {
                     Ok(Some(bytes)) => {
-                        if let Err(e) = write_digest_if_changed(out, name, &digest_path, &bytes) {
+                        if let Err(e) = write_digest_if_changed(out, &manifest, name, &digest_path, &bytes) {
                             failed.push(format!("{}: {e}", primary_src.display()));
                         }
                     }
@@ -661,6 +675,7 @@ fn compile_dir(
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| expected_rr.iter().any(|e| e == n));
             if !keep {
+                invalidate_manifest(&manifest);
                 let _ = std::fs::remove_file(&path);
             }
         }
@@ -684,11 +699,11 @@ fn compile_dir(
                 })
                 .and_then(profile)
                 .is_some();
-            if is_managed
-                && !expected_outputs.contains(&path)
-                && let Err(e) = std::fs::remove_file(&path)
-            {
-                failed.push(format!("{}: {e}", path.display()));
+            if is_managed && !expected_outputs.contains(&path) {
+                invalidate_manifest(&manifest);
+                if let Err(e) = std::fs::remove_file(&path) {
+                    failed.push(format!("{}: {e}", path.display()));
+                }
             }
         }
     }
@@ -963,18 +978,27 @@ printf '%s' "$args" > "$2"
         assert!(!packed_2m.exists());
         assert!(!out.join("1234567890abcdef.mesh.packed.dxil").exists());
         assert!(!out.join("1234567890abcdef.mesh.packed.2m.dxil").exists());
-        // Removing a primary HLSL source or sidecar (.views / .interface) must prune its outputs too.
+        // Removing a primary HLSL source or sidecar (.views / .interface) must prune its outputs
+        // and invalidate any pre-existing .sources.sha256 manifest before modifying outputs.
+        let manifest = out.join(".sources.sha256");
+        std::fs::write(&manifest, "0000\n").unwrap();
         let views_src = sources.join("1234567890abcdef.compute.views");
         let iface_src = sources.join("1234567890abcdef.compute.interface");
         std::fs::write(&views_src, "0 1 2\n").unwrap();
         std::fs::write(&iface_src, "user 0 0\n").unwrap();
         assert!(build(&dxc).is_empty());
+        assert!(!manifest.exists());
         assert!(out.join("1234567890abcdef.compute.views").is_file());
         assert!(out.join("1234567890abcdef.compute.interface").is_file());
+        // A no-op incremental build leaves an existing manifest intact.
+        std::fs::write(&manifest, "1111\n").unwrap();
+        assert!(build(&dxc).is_empty());
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), "1111\n");
         std::fs::remove_file(&views_src).unwrap();
         std::fs::remove_file(&iface_src).unwrap();
         std::fs::remove_file(sources.join("1234567890abcdef.vertex.hlsl")).unwrap();
         assert!(build(&dxc).is_empty());
+        assert!(!manifest.exists());
         assert!(!out.join("1234567890abcdef.compute.views").exists());
         assert!(!out.join("1234567890abcdef.compute.interface").exists());
         assert!(!out.join("1234567890abcdef.vertex.dxil").exists());

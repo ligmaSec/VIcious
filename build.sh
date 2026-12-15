@@ -936,6 +936,24 @@ prune_shader_orphans() {
   shopt -u nullglob
 }
 
+shader_out_has_dxil() {
+  local f
+  shopt -s nullglob
+  for f in "$SHADER_OUT"/*.dxil "$SHADER_OUT/rr_bypass"/*.dxil; do
+    if [ -f "$f" ]; then
+      shopt -u nullglob
+      return 0
+    fi
+  done
+  shopt -u nullglob
+  return 1
+}
+
+EXPECTED_SHADER_HASH="$(shader_sources_hash)"
+SEED_MATCHES_SOURCES=0
+SEED_COMPLETE=0
+CAN_CERTIFY_SHADERS=0
+
 if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
   SHADERS_SRC=""
   for cand in \
@@ -953,9 +971,6 @@ if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
       HLSL_DIRTY=1
     fi
   fi
-  SEED_MATCHES_SOURCES=0
-  SEED_COMPLETE=0
-  EXPECTED_SHADER_HASH="$(shader_sources_hash)"
   if [ -n "$SHADERS_SRC" ] && [ "$HLSL_DIRTY" -eq 0 ] && [ -f "$SHADERS_SRC/.sources.sha256" ]; then
     SEED_SHADER_HASH="$(tr -d '[:space:]' < "$SHADERS_SRC/.sources.sha256" 2>/dev/null || true)"
     if [ -n "$EXPECTED_SHADER_HASH" ] && [ "$SEED_SHADER_HASH" = "$EXPECTED_SHADER_HASH" ]; then
@@ -1151,6 +1166,25 @@ if [ -z "${DXC:-}" ] && ! command -v dxc >/dev/null 2>&1; then
   fi
 fi
 
+# Only certify $SHADER_OUT/.sources.sha256 after a DXC build when every output's
+# provenance is guaranteed: either $SHADER_OUT had no pre-existing DXIL (so
+# build.rs compiles everything fresh), a verified seed matched 1-to-1, or an
+# existing .sources.sha256 already matched $EXPECTED_SHADER_HASH.
+if [ -n "${DXC:-}" ] || command -v dxc >/dev/null 2>&1; then
+  if [ "${SEED_MATCHES_SOURCES:-0}" -eq 1 ] && [ "${SEED_COMPLETE:-0}" -eq 1 ]; then
+    CAN_CERTIFY_SHADERS=1
+  elif ! shader_out_has_dxil; then
+    CAN_CERTIFY_SHADERS=1
+  elif [ -f "$SHADER_OUT/.sources.sha256" ]; then
+    OUT_SHADER_HASH="$(tr -d '[:space:]' < "$SHADER_OUT/.sources.sha256" 2>/dev/null || true)"
+    if [ -n "${EXPECTED_SHADER_HASH:-}" ] && [ "$OUT_SHADER_HASH" = "$EXPECTED_SHADER_HASH" ]; then
+      CAN_CERTIFY_SHADERS=1
+    else
+      rm -f -- "$SHADER_OUT/.sources.sha256"
+    fi
+  fi
+fi
+
 # The F10 menu's optional run-time pieces, after the build's own dependencies.
 fetch_f10_files
 
@@ -1197,8 +1231,9 @@ if [ ! -f "$OUT_BIN" ]; then
 fi
 
 echo "Built: $OUT_BIN ($(du -h "$OUT_BIN" | cut -f1))"
-if [ -d "$SHADER_OUT" ] && { [ -n "${DXC:-}" ] || command -v dxc >/dev/null 2>&1; }; then
-  shader_sources_hash > "$SHADER_OUT/.sources.sha256" || true
+if [ -d "$SHADER_OUT" ] && [ "${CAN_CERTIFY_SHADERS:-0}" -eq 1 ] && [ -n "${EXPECTED_SHADER_HASH:-}" ] &&
+   { [ -n "${DXC:-}" ] || command -v dxc >/dev/null 2>&1; }; then
+  printf '%s\n' "$EXPECTED_SHADER_HASH" > "$SHADER_OUT/.sources.sha256" || true
 fi
 
 # Copies the .dll files of folder $1 into $2, unless they are already there.

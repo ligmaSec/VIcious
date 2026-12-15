@@ -1150,6 +1150,42 @@ class GitDefaultUpstreamTest(Harness):
         self.assertIn("local my-branch has diverged", out)
         self.assertEqual(self.head(), self.commits["B"])
 
+    def test_radicle_fallback_to_default_github_upstream_never_resets(self):
+        # Even with LARP_UPDATE_RID set, falling back to the default GitHub upstream URL
+        # when Radicle fails must stay strictly fast-forward only (no reset on rewind/divergence).
+        self.git("checkout", "-q", "-b", "experimental", self.commits["B"], cwd=self.checkout)
+        self.git("update-ref", "refs/larp-update/experimental", self.commits["B"], cwd=self.checkout)
+        self.publish("mirror", "A", "refs/heads/experimental")
+        self.set_rad(TARGET_ERROR)
+        real_git = shutil.which("git")
+        mirror = str(self.tmp / "mirror.git")
+        self.write_exec(
+            self.tmp / "bin" / "git",
+            f'#!/bin/sh\n'
+            f'for a in "$@"; do\n'
+            f'  if [ "$a" = "https://github.com/ligmaSec/VIcious.git" ]; then\n'
+            f'    set -- "$@" "{mirror}"\n'
+            f'  else\n'
+            f'    set -- "$@" "$a"\n'
+            f'  fi\n'
+            f'  shift\n'
+            f'done\n'
+            f'exec {real_git} "$@"\n',
+        )
+        env = dict(self.env)
+        env.pop("LARP_UPDATE_URL", None)
+        env["LARP_UPDATE_RID"] = "rad:test"
+        res = subprocess.run(
+            ["bash", str(self.checkout / "update.sh"), "--no-build"],
+            cwd=self.checkout,
+            env=env,
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("ahead of the published", res.stdout + res.stderr)
+        self.assertEqual(self.head(), self.commits["B"])
+
     def test_default_url_points_to_vicious_github(self):
         text = (ROOT / "update.sh").read_text()
         self.assertIn("https://github.com/ligmaSec/VIcious.git", text)

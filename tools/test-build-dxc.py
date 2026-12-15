@@ -400,6 +400,64 @@ command() {
             self.assertEqual(packed_2m.read_bytes(), b'seed-packed-2m')
             self.assertGreaterEqual(packed_2m.stat().st_mtime, 750)
 
+            # Provenance guard when DXC becomes available at line 1136:
+            # 1) A differing newer local DXIL (SEED_COMPLETE=0) must keep CAN_CERTIFY_SHADERS=0.
+            # 2) An empty $SHADER_OUT (clean build) must allow CAN_CERTIFY_SHADERS=1.
+            fake_dxc_dir = root / 'fake-dxc'
+            (fake_dxc_dir / 'bin').mkdir(parents=True)
+            fake_dxc = fake_dxc_dir / 'bin/dxc'
+            fake_dxc.write_text('#!/bin/sh\nexit 0\n')
+            fake_dxc.chmod(0o755)
+            write(out / '1234567890abcdef.compute.dxil', 900, b'local-differing')
+            (out / '.sources.sha256').write_text('f' * 64 + '\n')
+
+            def run_with_late_dxc():
+                code = """
+dxc_usable() { return 0; }
+fetch_dxc() { return 1; }
+command() {
+  if [ "${1:-}" = "-v" ] && [ "${2:-}" = "dxc" ]; then return 1; fi
+  builtin command "$@"
+}
+""" + block + '\nprintf "CAN_CERTIFY=%s\\n" "$CAN_CERTIFY_SHADERS"\n'
+                env = {
+                    'HERE': folder,
+                    'SHADER_OUT': str(out),
+                    'SHADER_REPLACE_DIR': str(seed),
+                    'DXC_FETCH': '0',
+                    'DXC_DIR': str(fake_dxc_dir),
+                    'PATH': os.environ['PATH'],
+                }
+                return subprocess.run(['bash', '-euo', 'pipefail', '-c', code], env=env, text=True, capture_output=True)
+
+            res = run_with_late_dxc()
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn('CAN_CERTIFY=0', res.stdout)
+            self.assertFalse((out / '.sources.sha256').exists())
+
+            # Clean output dir with pre-existing DXC -> fresh compile -> CAN_CERTIFY=1.
+            for p in list(out.glob('*.dxil')) + list((out / 'rr_bypass').glob('*.dxil')):
+                p.unlink()
+            code_fresh = """
+dxc_usable() { return 0; }
+fetch_dxc() { return 1; }
+""" + block + '\nprintf "CAN_CERTIFY=%s\\n" "$CAN_CERTIFY_SHADERS"\n'
+            res_fresh = subprocess.run(
+                ['bash', '-euo', 'pipefail', '-c', code_fresh],
+                env={
+                    'HERE': folder,
+                    'SHADER_OUT': str(out),
+                    'DXC': str(fake_dxc),
+                    'DXC_FETCH': '0',
+                    'DXC_DIR': str(fake_dxc_dir),
+                    'PATH': os.environ['PATH'],
+                },
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res_fresh.returncode, 0, res_fresh.stderr)
+            self.assertIn('CAN_CERTIFY=1', res_fresh.stdout)
+
     def test_build_rs_primary_digest_provenance_and_dxbc_validation(self):
         (ROOT / 'cache/build-work').mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=ROOT / 'cache/build-work', prefix='build-rs-test-') as folder:

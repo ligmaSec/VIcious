@@ -396,7 +396,8 @@ main() {
 
   local rid="${LARP_UPDATE_RID:-}"
   local nid="${LARP_UPDATE_NID:-}"
-  local url="${LARP_UPDATE_URL:-https://github.com/ligmaSec/VIcious.git}"
+  local default_url="https://github.com/ligmaSec/VIcious.git"
+  local url="${LARP_UPDATE_URL:-$default_url}"
   # What messages call the upstream remote: its host.
   local mirror="$url"
   case "$url" in
@@ -804,7 +805,10 @@ fetch_published() {
 # rewrote). Prints what it found; returns 1, saying why, when the branch must stay as it is.
 plan_update() {
   local own last="" allow_rewrite=0
-  if [ -n "$rid" ] && [ "$target" != main ]; then
+  if [ -n "$rid" ] && [ "$target" != main ] &&
+     { [ "${from_source#Radicle, }" != "$from_source" ] ||
+       { [ -n "${LARP_UPDATE_URL:-}" ] && [ "$url" != "$default_url" ] &&
+         [ "${from_source#Radicle storage}" = "$from_source" ]; }; }; then
     allow_rewrite=1
     last="$(git rev-parse -q --verify "refs/larp-update/$target")" || last=""
   fi
