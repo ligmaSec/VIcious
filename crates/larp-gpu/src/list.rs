@@ -864,7 +864,10 @@ extern "system" fn list_query(this: This, iid: *const Iid, out: *mut This) -> HR
     object::answer(LIST, iid, object::is(iid, &LIST_IIDS).then_some(this), out)
 }
 extern "system" fn list_release(this: This) -> u32 {
-    object::release_boxed::<List>(this)
+    // Discard any unsubmitted frame-generation recording keyed by `this`
+    // before `Box<List>` is freed and its address can be reused; submitted
+    // lists were already removed from `PENDING` and keep their own GPU refs.
+    object::release_boxed_held::<List, ()>(this, || crate::dlssfg::discard_recording(this))
 }
 extern "system" fn list_type(this: This) -> u32 {
     // SAFETY: `this` is one of our lists.

@@ -730,14 +730,13 @@ pub(crate) struct Dispatched {
 }
 
 /// Our copies of a frame's depth and motion vectors. Whoever names them in
-/// a list holds a share until the list has run.
+/// a list holds a share until the list (and any Streamline present reading it)
+/// has finished.
 struct InputCopies {
     depth: ID3D12Resource,
     vectors: ID3D12Resource,
     /// Width, height and format of the title's two textures.
     made_for: [(u64, u32, i32); 2],
-    /// One of ANR's ring ([`RING`]): the only copies ANR reads.
-    ring: bool,
 }
 
 /// A frame's inputs, from its dispatch to its present.
@@ -757,12 +756,11 @@ struct Inputs {
     camera: Option<Camera>,
 }
 
-static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
-
-/// ANR's copies ([`input_copies`]): a pair is taken again only once nothing
-/// but this ring holds it (no title list that writes it and no list of ours
-/// that reads it is left to run), so frames whose lists run on two queues
-/// never share one. At most [`RING_MOST`].
+/// Bounded ring of depth + motion-vector copy pairs ([`input_copies`]) shared
+/// across all frame generators (DLSS-G, FSR-FG, XeSS-FG, and ANR): a pair is
+/// reused only once nothing but this ring holds it (`Arc::strong_count == 1`),
+/// so recording frame N+1 can never overwrite inputs still being read by frame
+/// N's frame generation pass (`larpcity/larp` FG input-copy ring, GPL-3.0-or-later).
 static RING: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
 const RING_MOST: usize = 8;
 
@@ -835,41 +833,89 @@ fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<I
     }
 }
 
-/// Our copies for a depth and a motion vector texture of the title: the
-/// ones there are if they fit, else new ones. With `ring` (ANR), a free pair
-/// of [`RING`] that fits, else a new one in it; none while every pair is in
-/// use and the ring is full.
-fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource, ring: bool) -> Option<Arc<InputCopies>> {
+/// Non-blocking collection of completed GPU retirements across active
+/// presenters, called outside [`RING`] only when every ring slot is busy.
+fn reap_completed_retirements() {
+    let mut gone = Vec::new();
+    if let Ok(mut presenting) = PRESENTING.try_lock()
+        && let Some(p) = presenting.as_mut()
+    {
+        gone.extend(p.reap_retiring().1);
+    }
+    if let Ok(mut side) = SL_SIDE.try_lock()
+        && let Some(p) = side.as_mut()
+    {
+        gone.extend(p.reap_retiring().1);
+    }
+    drop(gone);
+}
+
+/// A free pair of depth and motion-vector copies from [`RING`] that matches
+/// the title's current dimensions and formats, creating one (outside the ring
+/// lock) if none is free and the ring has room; `None` if every pair is still
+/// in use and the ring is full.
+fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
-    if ring {
-        let mut ring = held(&RING);
-        // Pairs of another size go: lists still naming them hold them.
-        ring.retain(|c| c.made_for == [depth_key, vectors_key]);
-        if let Some(free) = ring.iter().find(|c| Arc::strong_count(c) == 1) {
-            return Some(free.clone());
-        }
-        if ring.len() >= RING_MOST {
-            static SAID: AtomicBool = AtomicBool::new(false);
-            if !SAID.swap(true, Relaxed) {
-                tracing::warn!(
-                    pairs = RING_MOST,
-                    "ANR frame generation: every copy pair of depth and motion vectors is still in use; such frames \
-                     are presented as they are (said once)"
-                );
+    let key = [depth_key, vectors_key];
+    for attempt in 0..2 {
+        let mut stale = Vec::new();
+        let ring_full = {
+            let mut ring = held(&RING);
+            // Pairs of another size/format leave the ring (in-flight lists keep them alive).
+            let mut i = 0;
+            while i < ring.len() {
+                if ring[i].made_for == key {
+                    i += 1;
+                } else {
+                    stale.push(ring.swap_remove(i));
+                }
             }
-            return None;
+            if let Some(free) = ring.iter().find(|c| Arc::strong_count(c) == 1) {
+                let picked = free.clone();
+                drop(ring);
+                drop(stale);
+                return Some(picked);
+            }
+            ring.len() >= RING_MOST
+        };
+        drop(stale);
+        if !ring_full {
+            break;
         }
-        let made = make_copies(depth_desc, vectors_desc, [depth_key, vectors_key], true)?;
-        ring.push(made.clone());
-        return Some(made);
+        if attempt == 0 {
+            // Reap completed retirements outside `RING` before reporting exhaustion.
+            reap_completed_retirements();
+            continue;
+        }
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                pairs = RING_MOST,
+                "frame generation: every copy pair of depth and motion vectors is still in use; such frames are \
+                 presented as they are (said once)"
+            );
+        }
+        return None;
     }
-    let mut slot = held(&COPIES);
-    if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
-        return Some(copies.clone());
+    // Create textures outside `RING` so D3D12 resource creation never stalls other threads.
+    let made = make_copies(depth_desc, vectors_desc, key)?;
+    let mut stale_after = Vec::new();
+    {
+        let mut ring = held(&RING);
+        let mut i = 0;
+        while i < ring.len() {
+            if ring[i].made_for == key {
+                i += 1;
+            } else {
+                stale_after.push(ring.swap_remove(i));
+            }
+        }
+        if ring.len() < RING_MOST {
+            ring.push(made.clone());
+        }
     }
-    let made = make_copies(depth_desc, vectors_desc, [depth_key, vectors_key], false)?;
-    *slot = Some(made.clone());
+    drop(stale_after);
     Some(made)
 }
 
@@ -878,7 +924,6 @@ fn make_copies(
     depth_desc: D3D12_RESOURCE_DESC,
     vectors_desc: D3D12_RESOURCE_DESC,
     [depth_key, vectors_key]: [(u64, u32, i32); 2],
-    ring: bool,
 ) -> Option<Arc<InputCopies>> {
     // As the title's, less what only its own use needs: a copy is written
     // by copies and read by the feature.
@@ -891,7 +936,6 @@ fn make_copies(
         depth: texture(&like(depth_desc), INPUT_REST)?,
         vectors: texture(&like(vectors_desc), INPUT_REST)?,
         made_for: [depth_key, vectors_key],
-        ring,
     });
     COPIES_MADE.fetch_add(1, Relaxed);
     tracing::debug!(
@@ -902,22 +946,38 @@ fn make_copies(
     Some(made)
 }
 
-// A reset or a new recording supersedes an unsubmitted dispatch. Release
-// its pending reference before searching for a free ring pair. In-flight
+/// Maximum unsubmitted recordings retained in [`PENDING`]: reserves one slot
+/// for a Streamline `dlss_inflight` pin plus one incoming dispatch within
+/// [`RING_MOST`].
+const PENDING_MOST: usize = RING_MOST - 1;
+
+fn discard_pending_for<T>(pending: &mut Vec<(usize, T)>, list: usize) -> Vec<(usize, T)> {
+    pending.extract_if(.., |(key, _)| *key == list).collect()
+}
+
+// A reset, final list release, or new recording supersedes an unsubmitted
+// dispatch. Release its pending reference before searching for a free ring
+// pair (or before the released list's address can be reused). In-flight
 // lists retain their own references until their fences complete.
 pub(crate) fn discard_recording(list: This) {
     if PENDING_ANY.load(Relaxed) {
-        let mut pending = held(&PENDING);
-        pending.retain(|(key, _)| *key != list as usize);
-        PENDING_ANY.store(!pending.is_empty(), Relaxed);
+        let removed = {
+            let mut pending = held(&PENDING);
+            let removed = discard_pending_for(&mut pending, list as usize);
+            PENDING_ANY.store(!pending.is_empty(), Relaxed);
+            removed
+        };
+        drop(removed);
     }
 }
 
-fn make_room<T>(pending: &mut Vec<(usize, T)>) {
-    if pending.len() >= RING_MOST {
-        pending.remove(0);
+fn make_room<T>(pending: &mut Vec<(usize, T)>) -> Vec<(usize, T)> {
+    let mut evicted = Vec::new();
+    while pending.len() >= PENDING_MOST {
+        evicted.push(pending.remove(0));
         UNSUBMITTED.fetch_add(1, Relaxed);
     }
+    evicted
 }
 
 /// A present with no usable picture must not lend its inputs to the next.
@@ -937,14 +997,21 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
     discard_recording(title_list);
     if PENDING_ANY.load(Relaxed) {
-        make_room(&mut held(&PENDING));
+        let evicted = {
+            let mut pending = held(&PENDING);
+            let evicted = make_room(&mut pending);
+            PENDING_ANY.store(!pending.is_empty(), Relaxed);
+            evicted
+        };
+        drop(evicted);
     }
     let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
         return;
     };
-    // XeSS reads them on the present's list, after the next frame's title
-    // lists may have been sent: from the ring, as ANR's.
-    let Some(copies) = input_copies(&depth, &vectors, xess || running() == Some(Generator::Anr)) else { return };
+    // Every frame generator (DLSS-G, FSR-FG, XeSS-FG, ANR) reads its copies
+    // at present while later title lists may already be recording: always take
+    // an idle pair from the bounded ring so concurrent frames never collide.
+    let Some(copies) = input_copies(&depth, &vectors) else { return };
     const COPY_SOURCE: u32 = 0x800;
     crate::list::uses(list, d.depth, COPY_SOURCE);
     crate::list::uses(list, d.vectors, COPY_SOURCE);
@@ -987,11 +1054,15 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         camera: CAMERA_SOURCE.get().and_then(|read| read()),
     };
     let key = title_list as usize;
-    let mut pending = held(&PENDING);
-    // Other recording threads may have filled the queue meanwhile.
-    make_room(&mut pending);
-    pending.push((key, inputs));
-    PENDING_ANY.store(true, Relaxed);
+    let evicted = {
+        let mut pending = held(&PENDING);
+        // Other recording threads may have filled the queue meanwhile.
+        let evicted = make_room(&mut pending);
+        pending.push((key, inputs));
+        PENDING_ANY.store(true, Relaxed);
+        evicted
+    };
+    drop(evicted);
 }
 
 /// The title submits `lists`, in this order, on the thread that presents:
@@ -1408,6 +1479,10 @@ struct Presenting {
     refused: Option<Made>,
     /// Things lists of ours name, each until our fence passes its value.
     retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
+    /// Streamline DLSS-G tagged inputs (depth, MVecs, HUD-less) kept pinned
+    /// across the upcoming `Present` until the following `Presenting::run`
+    /// signals a fence strictly after that `Present` on the graphics queue.
+    dlss_inflight: Option<Box<dyn std::any::Any + Send>>,
     /// The pictures still to show of the title's last frame, with their times.
     waiting: VecDeque<(Instant, Shown)>,
     fsr_pacing: pacing::Pacing,
@@ -1449,6 +1524,7 @@ impl Presenting {
             feature: None,
             refused: None,
             retiring: Vec::new(),
+            dlss_inflight: None,
             waiting: VecDeque::new(),
             fsr_pacing: pacing::Pacing::default(),
             last: None,
@@ -1475,6 +1551,13 @@ impl Presenting {
         completed == u64::MAX || (fence_value != u64::MAX && fence_value <= completed)
     }
 
+    /// Whether an owned command list tagged with `list_sent` is idle and safe
+    /// to reset at fence completion `completed`. Never treats the D3D12
+    /// device-removal sentinel (`u64::MAX`) as completed or safe to reuse.
+    fn list_reusable(list_sent: u64, completed: u64) -> bool {
+        completed != u64::MAX && list_sent != u64::MAX && list_sent <= completed
+    }
+
     /// Re-tags every quarantined retirement entry (`u64::MAX`) to a subsequent
     /// confirmed fence value `confirmed` signaled on the same FIFO graphics
     /// queue, so a transient signal failure recovers cleanly once the queue
@@ -1487,16 +1570,60 @@ impl Presenting {
         }
     }
 
+    /// Detaches retired items whose fence value has completed, preserving
+    /// quarantined (`u64::MAX`) entries until device removal.
+    fn take_ready_retirements<T>(retiring: &mut Vec<(u64, T)>, completed: u64) -> Vec<T> {
+        retiring
+            .extract_if(.., |(value, _)| Self::retirement_ready(*value, completed))
+            .map(|(_, item)| item)
+            .collect()
+    }
+
+    /// Queries `self.fence` and detaches completed retirements without
+    /// touching quarantined entries or `dlss_inflight`.
+    fn reap_retiring(&mut self) -> (u64, Vec<Box<dyn std::any::Any + Send>>) {
+        // SAFETY: our fence.
+        let finished = unsafe { self.fence.GetCompletedValue() };
+        let gone = Self::take_ready_retirements(&mut self.retiring, finished);
+        (finished, gone)
+    }
+
+    /// Moves a previous frame's Streamline `dlss_inflight` pin into `retiring`
+    /// at a confirmed graphics-queue fence value strictly after its `Present`.
+    fn retire_inflight_at<T>(dlss_inflight: &mut Option<T>, retiring: &mut Vec<(u64, T)>, confirmed_fence: u64) {
+        if let Some(prev) = dlss_inflight.take() {
+            retiring.push((confirmed_fence, prev));
+        }
+    }
+
+    /// Retires a previous frame's Streamline `dlss_inflight` pin behind a fresh
+    /// FIFO graphics-queue fence (strictly after that previous frame's `Present`)
+    /// when the current present skips DLSS-G generation. If the fence submission
+    /// fails, the pin stays held rather than dropping prematurely.
+    fn retire_dlss_inflight(&mut self, host: &Host) {
+        if self.dlss_inflight.is_some() && self.run(host, |_| true) {
+            Self::retire_inflight_at(
+                &mut self.dlss_inflight,
+                &mut self.retiring,
+                Self::retirement_fence(self.sent, self.unsure),
+            );
+        }
+    }
+
     /// Records with `record` into a list of ours whose last run has
     /// finished (a new one if none has), runs it on the graphics queue and
     /// signals our fence behind it. False if there was no list or it did
     /// not run, or `record` said (false) that what it recorded must not
     /// run: that list is then thrown away unclosed.
     fn run(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList) -> bool) -> bool {
-        // SAFETY: our fence.
-        let finished = unsafe { self.fence.GetCompletedValue() };
-        self.retiring.retain(|(value, _)| !Self::retirement_ready(*value, finished));
-        let mut index = match self.lists.iter().position(|l| l.sent <= finished) {
+        let (finished, gone) = self.reap_retiring();
+        drop(gone);
+        // `u64::MAX` is the D3D12 device-removal sentinel: never reset
+        // allocators or submit further command lists onto a removed device.
+        if finished == u64::MAX {
+            return false;
+        }
+        let mut index = match self.lists.iter().position(|l| Self::list_reusable(l.sent, finished)) {
             Some(i) => i,
             None => {
                 // SAFETY: plain object creation.
@@ -1528,8 +1655,9 @@ impl Presenting {
         self.lists.retain(|l| {
             let i = at;
             at += 1;
-            if i == index || l.sent > finished || idle_kept < KEEP_OWN_LISTS {
-                idle_kept += usize::from(i != index && l.sent <= finished);
+            let idle = Self::list_reusable(l.sent, finished);
+            if i == index || !idle || idle_kept < KEEP_OWN_LISTS {
+                idle_kept += usize::from(i != index && idle);
                 return true;
             }
             gone_before += usize::from(i < index);
@@ -1902,8 +2030,8 @@ fn forget_inputs() {
         PENDING_ANY.store(false, Relaxed);
     }
     *held(&SUBMITTED) = None;
-    *held(&COPIES) = None;
-    held(&RING).clear();
+    let old_ring = std::mem::take(&mut *held(&RING));
+    drop(old_ring);
 }
 
 /// Takes up `wanted`, the generator and count asked for, at this present
@@ -2040,6 +2168,10 @@ pub(crate) fn present(
     }
     let generator = target.0;
     let Some(p) = presenting.as_mut() else { return false };
+    // Collect completed retirements on every active present so early returns
+    // (`plain`, `NO_INPUTS`, `NO_CAMERA`, failures) can never strand the ring.
+    let (_, gone) = p.reap_retiring();
+    drop(gone);
     if p.swap_chain != *swap_chain {
         p.swap_chain = swap_chain.clone();
     }
@@ -2075,9 +2207,7 @@ pub(crate) fn present(
     if plain {
         return aside(p, &STEPPED_ASIDE);
     }
-    // ANR reads only copies of its ring: a pair copied as another
-    // generator's, across a switch, may be overwritten while it reads it.
-    let Some(inputs) = inputs.filter(|i| i.copies.ring || generator != Generator::Anr) else {
+    let Some(inputs) = inputs else {
         return aside(p, &NO_INPUTS);
     };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
@@ -2149,11 +2279,9 @@ pub(crate) fn present(
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
-    if anr {
-        // Its depth and motion copies may have been written by a title list
-        // on the compute queue.
-        host.graphics_after_compute();
-    }
+    // Depth and motion copies may have been written by a title list on the
+    // compute queue, while both FSR-FG and ANR read them on the graphics queue.
+    host.graphics_after_compute();
     let ran = p.run(host, |list| {
         if feature.is_none() {
             let new = make_feature(list, wanted).map(Arc::new);
@@ -2682,6 +2810,11 @@ fn streamline_frame(
     if count == 0 {
         return false;
     }
+    // Collect completed retirements on every active present (preserving
+    // quarantined entries and `dlss_inflight`) so early returns (`plain`,
+    // `NO_INPUTS`, `NO_CAMERA`, `frame == 0`, failures) never strand the ring.
+    let gone = held(&SL_SIDE).as_mut().map(Presenting::reap_retiring);
+    drop(gone);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let inputs = held(&SUBMITTED).take();
     let frame = crate::reflex::presenting_frame();
@@ -2692,12 +2825,22 @@ fn streamline_frame(
         crate::streamline::dlssg(false, count);
         false
     };
+    let early_off = |earlier: &mut Option<View>, counter: &AtomicU64| {
+        // The previous frame's `Present` has already been queued on the FIFO
+        // graphics queue. Retire any prior `dlss_inflight` pin behind a fresh
+        // graphics-queue fence so skipped presents (`NO_INPUTS`, `plain`, etc.)
+        // cannot hold the last ring slot indefinitely.
+        if let Some(p) = held(&SL_SIDE).as_mut() {
+            p.retire_dlss_inflight(host);
+        }
+        off(earlier, counter)
+    };
     if plain {
-        return off(&mut earlier, &STEPPED_ASIDE);
+        return early_off(&mut earlier, &STEPPED_ASIDE);
     }
-    let Some(inputs) = inputs else { return off(&mut earlier, &NO_INPUTS) };
+    let Some(inputs) = inputs else { return early_off(&mut earlier, &NO_INPUTS) };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
-        return off(&mut earlier, &NO_CAMERA);
+        return early_off(&mut earlier, &NO_CAMERA);
     };
     if frame == 0 {
         // No Reflex marker carries this present: its constants would
@@ -2706,7 +2849,7 @@ fn streamline_frame(
         if !SAID.swap(true, Relaxed) {
             tracing::warn!("DLSS frame generation: a present without a Reflex frame; such frames are not generated to (said once)");
         }
-        return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
+        return early_off(&mut earlier, &FAILED[Generator::Dlss.index()]);
     }
     let reset = inputs.reset || earlier.is_none();
     let before = earlier.unwrap_or(view);
@@ -2739,7 +2882,7 @@ fn streamline_frame(
     constants.reset = u8::from(reset);
     constants.motion_vectors_jittered = u8::from(inputs.vectors_jittered);
     if !crate::streamline::set_constants(frame, &constants) {
-        return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
+        return early_off(&mut earlier, &FAILED[Generator::Dlss.index()]);
     }
     let mut side = held(&SL_SIDE);
     if side.is_none() {
@@ -2760,6 +2903,9 @@ fn streamline_frame(
     };
     let mut tagged = false;
     let mut hudless_ready = false;
+    // Depth and motion copies may have been written by a title list on the
+    // compute queue; order the graphics queue behind them before tagging.
+    host.graphics_after_compute();
     let ran = p.run(host, |list| {
         // SAFETY: an open list of ours; the title's picture read where its
         // layout holds a copy's read or bracketed to where one does; our
@@ -2845,7 +2991,27 @@ fn streamline_frame(
         true
     });
     let source = hudless.as_ref().map(|_| shown.texture.clone());
-    p.retire(Box::new((hudless.clone(), inputs.copies.clone(), source)));
+    let this_frame: Box<dyn std::any::Any + Send> = Box::new((hudless.clone(), inputs.copies.clone(), source));
+    if ran {
+        // `p.run()` just submitted on the FIFO graphics queue strictly after
+        // the previous frame's `Present`, so `p.sent` now bounds Streamline's
+        // reads of the previous frame's tagged depth/MVecs/HUD-less textures.
+        Presenting::retire_inflight_at(
+            &mut p.dlss_inflight,
+            &mut p.retiring,
+            Presenting::retirement_fence(p.sent, p.unsure),
+        );
+        if tagged {
+            // Keep this frame's tagged inputs pinned past the upcoming
+            // `Present` (which evaluates DLSS-G after `p.sent`) until the next
+            // `p.run()` fence completes on the graphics queue.
+            p.dlss_inflight = Some(this_frame);
+        } else {
+            p.retire(this_frame);
+        }
+    } else {
+        p.retire(this_frame);
+    }
     if !ran || !tagged {
         return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
     }
@@ -3101,14 +3267,58 @@ mod tests {
 
     #[test]
     fn abandoned_recordings_release_the_oldest_pair_before_allocation() {
+        // 7 abandoned recordings (`PENDING_MOST`) + 1 active Streamline
+        // `dlss_inflight` pin occupy every slot of `RING_MOST = 8`.
+        // `make_room` must still free the oldest abandoned pair before
+        // allocation while preserving the active `dlss_inflight` pin.
         let ring: Vec<_> = (0..RING_MOST).map(Arc::new).collect();
-        let mut pending: Vec<_> = ring.iter().cloned().enumerate().collect();
+        let mut pending: Vec<_> = ring[..PENDING_MOST].iter().cloned().enumerate().collect();
+        let dlss_inflight = Some(ring[PENDING_MOST].clone());
         assert!(ring.iter().all(|p| Arc::strong_count(p) == 2));
-        make_room(&mut pending);
+
+        let evicted = make_room(&mut pending);
+        assert_eq!(evicted.len(), 1);
+        drop(evicted);
         assert_eq!(Arc::strong_count(&ring[0]), 1);
         assert_eq!(pending[0].0, 1);
-        make_room(&mut pending);
-        assert_eq!(pending.len(), RING_MOST - 1);
+        assert_eq!(pending.len(), PENDING_MOST - 1);
+        assert!(dlss_inflight.is_some());
+        assert_eq!(Arc::strong_count(&ring[PENDING_MOST]), 2);
+
+        let evicted_again = make_room(&mut pending);
+        assert!(evicted_again.is_empty());
+        assert_eq!(pending.len(), PENDING_MOST - 1);
+    }
+
+    #[test]
+    fn discard_pending_for_releases_abandoned_lists_and_preserves_gpu_refs() {
+        // 7 abandoned title lists + 1 active Streamline `dlss_inflight` pin
+        // saturate `RING_MOST = 8`. Releasing those lists discards their
+        // `PENDING` entries (freeing all 7 pairs) while preserving both
+        // `dlss_inflight` and any separate GPU-flight reference on a submitted
+        // list.
+        let ring: Vec<_> = (0..RING_MOST).map(Arc::new).collect();
+        let mut pending: Vec<(usize, Arc<usize>)> = (0..PENDING_MOST).map(|i| (0x1000 + i * 0x100, ring[i].clone())).collect();
+        let dlss_inflight = Some(ring[PENDING_MOST].clone());
+        let gpu_flight_ref = ring[0].clone();
+        assert_eq!(Arc::strong_count(&ring[0]), 3);
+        assert!(ring[1..].iter().all(|p| Arc::strong_count(p) == 2));
+
+        for i in 0..PENDING_MOST {
+            let removed = discard_pending_for(&mut pending, 0x1000 + i * 0x100);
+            assert_eq!(removed.len(), 1);
+            drop(removed);
+        }
+        assert!(pending.is_empty());
+        // Submitted/in-flight GPU reference on ring[0] stays intact.
+        assert_eq!(Arc::strong_count(&ring[0]), 2);
+        // Unsubmitted released lists free their ring pairs immediately.
+        assert!(ring[1..PENDING_MOST].iter().all(|p| Arc::strong_count(p) == 1));
+        // Active DLSS-G pin stays intact.
+        assert!(dlss_inflight.is_some());
+        assert_eq!(Arc::strong_count(&ring[PENDING_MOST]), 2);
+        drop(gpu_flight_ref);
+        assert_eq!(Arc::strong_count(&ring[0]), 1);
     }
 
     #[test]
@@ -3197,5 +3407,102 @@ mod tests {
         assert_eq!(retiring[0].1, "failed-sub");
         retiring.retain(|(v, _)| !super::Presenting::retirement_ready(*v, 8));
         assert!(retiring.is_empty());
+    }
+
+    #[test]
+    fn device_removal_sentinel_never_marks_command_lists_reusable() {
+        assert!(super::Presenting::list_reusable(0, 0));
+        assert!(super::Presenting::list_reusable(7, 7));
+        assert!(super::Presenting::list_reusable(7, 8));
+        assert!(!super::Presenting::list_reusable(8, 7));
+        assert!(!super::Presenting::list_reusable(u64::MAX, 100));
+        assert!(!super::Presenting::list_reusable(u64::MAX, u64::MAX - 1));
+        assert!(!super::Presenting::list_reusable(7, u64::MAX));
+        assert!(!super::Presenting::list_reusable(u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn full_ring_recovers_via_retirement_reap_without_new_submission() {
+        // Scenario 1: 6 completed retirements + 1 quarantined retirement + 1
+        // Streamline `dlss_inflight` pin occupy every slot in `RING_MOST = 8`.
+        // Reaping completed retirements on a `NO_INPUTS` present recovers the
+        // completed slots without another `Presenting::run`, while keeping the
+        // quarantined entry and `dlss_inflight` pin intact.
+        let ring: Vec<_> = (0..RING_MOST).map(Arc::new).collect();
+        let mut retiring: Vec<(u64, Arc<usize>)> = (0..6).map(|i| ((i + 1) as u64, ring[i].clone())).collect();
+        retiring.push((u64::MAX, ring[6].clone()));
+        let dlss_inflight = Some(ring[7].clone());
+        assert!(ring.iter().all(|p| Arc::strong_count(p) == 2));
+
+        let gone = super::Presenting::take_ready_retirements(&mut retiring, 6);
+        assert_eq!(gone.len(), 6);
+        drop(gone);
+
+        assert!(ring[..6].iter().all(|p| Arc::strong_count(p) == 1));
+        assert_eq!(retiring.len(), 1);
+        assert_eq!(retiring[0].0, u64::MAX);
+        assert_eq!(Arc::strong_count(&ring[6]), 2);
+        assert!(dlss_inflight.is_some());
+        assert_eq!(Arc::strong_count(&ring[7]), 2);
+
+        // Scenario 2: 6 abandoned pending recordings + 1 completed retirement +
+        // 1 `dlss_inflight` pin saturate the ring even with immediate fence
+        // completion. Collecting completed retirements frees a slot for the
+        // next dispatch without another generation submission.
+        let ring2: Vec<_> = (0..RING_MOST).map(Arc::new).collect();
+        let _pending: Vec<_> = ring2[..6].iter().cloned().collect();
+        let mut retiring2 = vec![(1u64, ring2[6].clone())];
+        let _dlss_inflight2 = Some(ring2[7].clone());
+        assert!(ring2.iter().all(|p| Arc::strong_count(p) == 2));
+
+        let gone2 = super::Presenting::take_ready_retirements(&mut retiring2, 1);
+        drop(gone2);
+
+        assert!(retiring2.is_empty());
+        assert_eq!(Arc::strong_count(&ring2[6]), 1);
+        assert_eq!(Arc::strong_count(&ring2[7]), 2);
+    }
+
+    #[test]
+    fn seven_live_host_lists_and_dlss_pin_recover_via_early_off_retirement() {
+        // 7 unsubmitted but still-live title lists each hold their own
+        // `HostList::hold()` reference alongside `PENDING` (strong_count == 3),
+        // while the 8th pair sits in `dlss_inflight` (strong_count == 2).
+        let ring: Vec<_> = (0..RING_MOST).map(Arc::new).collect();
+        let host_lists: Vec<_> = ring[..PENDING_MOST].iter().cloned().collect();
+        let mut pending: Vec<_> = ring[..PENDING_MOST].iter().cloned().enumerate().collect();
+        let mut dlss_inflight = Some(ring[PENDING_MOST].clone());
+        let mut retiring: Vec<(u64, Arc<usize>)> = Vec::new();
+        assert!(ring[..PENDING_MOST].iter().all(|p| Arc::strong_count(p) == 3));
+        assert_eq!(Arc::strong_count(&ring[PENDING_MOST]), 2);
+
+        // `make_room` evicts the oldest `PENDING` entry (3 -> 2), yet the
+        // live `HostList::hold()` reference still pins every recording pair.
+        let evicted = make_room(&mut pending);
+        drop(evicted);
+        assert_eq!(Arc::strong_count(&ring[0]), 2);
+        assert!(ring.iter().all(|p| Arc::strong_count(p) >= 2));
+
+        // The skipped (`NO_INPUTS`) present retires the prior frame's
+        // `dlss_inflight` pin behind a fresh confirmed FIFO graphics-queue
+        // fence (11) strictly after its `Present`.
+        super::Presenting::retire_inflight_at(&mut dlss_inflight, &mut retiring, 11);
+        assert!(dlss_inflight.is_none());
+        assert_eq!(retiring.len(), 1);
+        assert_eq!(Arc::strong_count(&ring[PENDING_MOST]), 2);
+
+        // Before fence 11 completes, the pair stays pinned for GPU safety.
+        assert!(super::Presenting::take_ready_retirements(&mut retiring, 10).is_empty());
+        assert_eq!(Arc::strong_count(&ring[PENDING_MOST]), 2);
+
+        // Once fence 11 completes, reaping frees the 8th pair even while all
+        // 7 live `HostList::hold()` references remain intact.
+        let gone = super::Presenting::take_ready_retirements(&mut retiring, 11);
+        assert_eq!(gone.len(), 1);
+        drop(gone);
+        assert!(retiring.is_empty());
+        assert_eq!(Arc::strong_count(&ring[PENDING_MOST]), 1);
+        assert_eq!(host_lists.len(), PENDING_MOST);
+        assert!(ring[..PENDING_MOST].iter().all(|p| Arc::strong_count(p) >= 2));
     }
 }
