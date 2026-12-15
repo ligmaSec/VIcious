@@ -724,8 +724,10 @@ mod tests {
             (0x52a86f2c41d1882b, &[4, 0, 0, 0, 0, 0, 0, 0, 0, 12]),
             (0x191ecaed66eea3b1, &[6]),
             (0x922e1d0ee1e19a85, &[6, 11]),
-            (0xab5455fc6abb804f, &[6, 11]),
-            (0xd7db57731ada919b, &[6, 11]),
+            (0xab5455fc6abb804f, &[6]),
+            (0xd7db57731ada919b, &[6]),
+            (0x20b78ee12ecdb57d, &[6, 11]),
+            (0xce79e9eba7ae0348, &[6, 11]),
         ] {
             let mut actual = Feed(blake3::Hasher::new());
             assert_eq!(feed_lowering(&mut actual, h), !words.is_empty());
@@ -852,6 +854,7 @@ mod tests {
     fn screen_space_shadow_tracer_runs_wave_wide_made() {
         let h = 0xeb9a_057a_81d1_8c42;
         assert_eq!(rule_of(h), Some(Rule::WaveWideMade), "{h:#018x}");
+        assert!(idle_lds_reads_of(h), "{h:#018x} missing IDLE_LDS_READS guard");
     }
 
     #[test]
@@ -868,43 +871,34 @@ mod tests {
     }
 
     #[test]
-    fn tiled_shadow_cohort_a_uses_wave_parts_with_stripped_fallback() {
-        let cohort_a = [
-            0xab5455fc6abb804f,
-            0x65de113e23fa4fdd,
-            0x31d703207b51549a,
-            0x804b342cb4b9d1e9,
-            0x240cb516c1af0bc3,
-            0x1d44a723bdebbf27,
+    fn tiled_shadow_writers_use_lane_pairs_with_stripped_fallback() {
+        let paired = [
+            0x804b342cb4b9d1e9, // CS_ShadowRenderTiledMiscCB
+            0xab5455fc6abb804f, // CS_ShadowRenderTiledCascadesAlpha
+            0x31d703207b51549a, // CS_ShadowRenderTiledMiscAlpha
+            0x1d44a723bdebbf27, // CS_ShadowRenderTiledMiscHairAlpha
+            0x65de113e23fa4fdd, // CS_ShadowRenderTiledMisc
+            0x466ec41d3f9d24c0, // CS_ShadowRenderTiledMiscPPPC
+            0x56f3bf2d9388e5a7, // CS_ShadowRenderTiledMiscCBPPPC
+            0x240cb516c1af0bc3, // CS_ShadowRenderTiledMiscHair
+            0xb4b0427232707598, // CS_ShadowRenderTiledMiscHairPPPC
+            0xabd7a22106898c66, // CS_ShadowRenderTiledMiscHairAlphaPPPC
+            0xd7db57731ada919b, // CS_ShadowRenderTiledCascadesAlphaPPPC
         ];
-        for h in cohort_a {
-            assert!(wave_parts_of(h), "{h:#018x} missing from WAVE_PARTS");
+        for h in paired {
+            assert_eq!(rule_of(h), Some(Rule::LanePairs), "{h:#018x} missing Rule::LanePairs");
+            assert!(!wave_parts_of(h), "{h:#018x} should not be shadowed by WAVE_PARTS");
             assert!(stripped_gone_of(h), "{h:#018x} missing STRIPPED_GONE fallback");
         }
     }
 
     #[test]
-    fn tiled_shadow_cohort_b_uses_wave_parts_with_stripped_fallback() {
-        let cohort_b = [
-            0xd7db57731ada919b,
-            0x20b78ee12ecdb57d,
-            0xce79e9eba7ae0348,
-            0x56f3bf2d9388e5a7,
-            0xabd7a22106898c66,
-            0xb4b0427232707598,
-            0x466ec41d3f9d24c0,
-        ];
-        for h in cohort_b {
+    fn remaining_wave_parts_retain_stripped_fallback() {
+        assert_eq!(WAVE_PARTS.len(), 4);
+        for &h in [0x922e1d0ee1e19a85, 0xbe6ce5d849d51127, 0x20b78ee12ecdb57d, 0xce79e9eba7ae0348].iter() {
             assert!(wave_parts_of(h), "{h:#018x} missing from WAVE_PARTS");
             assert!(stripped_gone_of(h), "{h:#018x} missing STRIPPED_GONE fallback");
-        }
-    }
-
-    #[test]
-    fn all_wave_parts_retain_stripped_fallback() {
-        assert_eq!(WAVE_PARTS.len(), 15);
-        for &h in WAVE_PARTS {
-            assert!(stripped_gone_of(h), "{h:#018x} missing STRIPPED_GONE fallback");
+            assert_eq!(rule_of(h), None, "{h:#018x} must stay off WHOLE");
         }
         // Keep 191ecaed66eea3b1 on its HLSL replacement and hold the two high-escape PPPC variants.
         for excluded in [0x191ecaed66eea3b1, 0xf133e35efed2a48a, 0xfa0bd10a35bfef3c] {

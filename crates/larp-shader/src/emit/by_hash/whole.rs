@@ -2,6 +2,27 @@
 // an entry means); not part of the translator's identity (`crate::sources`): each
 // program's cache key takes what applies to it (`crate::emit::rules_for`).
 &[
+    // CS_ShadowRenderTiledMiscCB (8 x 16 threads: one 16 x 16-pixel tile of checkerboarded
+    // local-light shadows per group, two console waves). Running paired lanes eliminates the
+    // 16 x 16-pixel "staircase" tile artifacts seen in local-light shadows and avoids wave-part
+    // split dispatches and cross-wave LDS exchange barriers (cf. skuza-oss/vodka / Whiskey,
+    // GPL-3.0-or-later).
+    (0x804b342cb4b9d1e9, Rule::LanePairs),
+
+    // Ten unreplaced tiled shadow writers with independent console waves and 0 B guest LDS.
+    // Paired lanes keep 64-lane ballots inside a single 32-lane host wave without wave-part
+    // split dispatches or cross-wave rendezvous barriers; STRIPPED_GONE remains as fallback.
+    (0xab5455fc6abb804f, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlpha
+    (0x31d703207b51549a, Rule::LanePairs), // CS_ShadowRenderTiledMiscAlpha
+    (0x1d44a723bdebbf27, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlpha
+    (0x65de113e23fa4fdd, Rule::LanePairs), // CS_ShadowRenderTiledMisc
+    (0x466ec41d3f9d24c0, Rule::LanePairs), // CS_ShadowRenderTiledMiscPPPC
+    (0x56f3bf2d9388e5a7, Rule::LanePairs), // CS_ShadowRenderTiledMiscCBPPPC
+    (0x240cb516c1af0bc3, Rule::LanePairs), // CS_ShadowRenderTiledMiscHair
+    (0xb4b0427232707598, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairPPPC
+    (0xabd7a22106898c66, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlphaPPPC
+    (0xd7db57731ada919b, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaPPPC
+
     // CS_GenerateShadowMasks_HairOnly (8 x 8 threads: one 8 x 8-pixel tile per console wave).
     // The wave is the tile, and its 64 lanes are also 64 workers on a list:
     // - 0x7128-0x7364: six reductions over all 64 lanes (`s_or_saveexec_b64 s16, -1`, DPP
