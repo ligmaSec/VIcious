@@ -3183,10 +3183,18 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         let pool = copy_positions.then_some(&ready.copies._pool);
         let (pre_targets, pre_len) = pre_copy_uav_targets(&from_resource, &resource, pool);
         let pre_barriers = pre_targets.map(resource_uav_barrier);
+        // Under Wine/vkd3d-proton, legacy UAV barriers do not synchronize
+        // Vulkan's `ACCELERATION_STRUCTURE_COPY_BIT_KHR` stage; emit explicit
+        // RTAS copy-stage Enhanced Barriers around the AS copy
+        // (`larpcity/larp#5996`, GPL-3.0-or-later).
+        let wine_rtas_copy_sync = crate::host::on_wine();
         // SAFETY: an open list; both structures (and the process-lifetime
         // positions pool) live while the list holds them.
         unsafe {
             crate::barriers::resource_barrier_host(l, &pre_barriers[..pre_len]);
+            if wine_rtas_copy_sync {
+                crate::barriers::wait(l, crate::barriers::Wait::RtCopyBefore);
+            }
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
         }
         if let (Some(f), Some(r)) = (&from_range, &range) {
@@ -3216,6 +3224,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         // SAFETY: an open list; destination AS (and positions pool if copied)
         // finish before later reads.
         unsafe { crate::barriers::resource_barrier_host(l, &post_barriers[..post_len]) };
+        if wine_rtas_copy_sync {
+            crate::barriers::wait(l, crate::barriers::Wait::RtCopyAfter);
+        }
         l.keep(&from_resource);
         l.keep(&resource);
         l.note_rt_read();
