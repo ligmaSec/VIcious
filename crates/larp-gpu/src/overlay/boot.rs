@@ -456,12 +456,8 @@ enum BootTick {
 fn boot_stage_label(phase: u8, made: u64, total: u64) -> &'static str {
     if phase != PHASE_COMPILING {
         "Ready"
-    } else if total == 0 {
-        "Preparing graphics"
-    } else if made >= total {
-        "Finishing"
     } else {
-        "Building pipelines"
+        after_sunset::compiling_stage_label(made, total)
     }
 }
 
@@ -474,6 +470,22 @@ struct RetainedState {
     last_output: (u32, u32, u32, u32, bool, u32),
     published_ready: bool,
     last_snap_sig: Option<u64>,
+}
+
+fn advance_display_frac(prev: f32, target_frac: f32, dt: f32, compiling: bool) -> f32 {
+    if !compiling {
+        return 1.0;
+    }
+    let alpha = 1.0 - (-dt / 0.10).exp();
+    let mut next = if target_frac < prev {
+        target_frac
+    } else {
+        prev + (target_frac - prev) * alpha
+    };
+    if (target_frac - next).abs() < 0.002 {
+        next = target_frac;
+    }
+    next
 }
 
 impl RetainedState {
@@ -533,15 +545,7 @@ impl RetainedState {
         } else {
             0.0
         };
-        let alpha = 1.0 - (-dt / 0.10).exp();
-        if target_frac < self.display_frac && phase == PHASE_COMPILING {
-            self.display_frac = target_frac;
-        } else {
-            self.display_frac += (target_frac - self.display_frac) * alpha;
-        }
-        if (target_frac - self.display_frac).abs() < 0.002 {
-            self.display_frac = target_frac;
-        }
+        self.display_frac = advance_display_frac(self.display_frac, target_frac, dt, phase == PHASE_COMPILING);
 
         let pipe_rate = if phase == PHASE_COMPILING {
             sample_rate(&mut self.pipe_samples, now, made)
@@ -2191,5 +2195,17 @@ mod tests {
         assert!(is_done());
         assert!(check_dismissed());
         assert!(!active());
+    }
+
+    #[test]
+    fn retained_ready_snaps_display_frac_immediately() {
+        // An unsettled compile fraction snaps straight to 1.0 when Ready arrives
+        // so the worker publishes once and parks at 0 Hz instead of smoothing for ~600 ms.
+        assert_eq!(advance_display_frac(0.25, 1.0, 0.05, false), 1.0);
+        // While compiling, forward progress smooths incrementally toward `target_frac`.
+        let mid = advance_display_frac(0.25, 1.0, 0.05, true);
+        assert!(mid > 0.25 && mid < 1.0, "expected smoothed fraction, got {mid}");
+        // Backward target resets snap immediately during compilation.
+        assert_eq!(advance_display_frac(0.75, 0.20, 0.05, true), 0.20);
     }
 }

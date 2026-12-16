@@ -15927,6 +15927,7 @@ impl Host {
                     if hdr {
                         crate::hdr::prepare(&p.swap_chain);
                     }
+                    crate::overlay::set_output_state(format, width, height);
                     p.ui.spawn_prepare(format, width, height);
                     tracing::info!(
                         width,
@@ -15975,6 +15976,9 @@ impl Host {
         // inspect presenter-local fields only (zero extra atomics on hidden gameplay).
         if !vis.boot() && p.ui.has_boot_resources() {
             p.ui.release_boot_if_done();
+        }
+        if !vis.has_progress() && p.ui.has_legacy_progress_cache() {
+            p.ui.release_legacy_progress_cache();
         }
         if p.ahead.iter().any(|(_, _, h)| h.is_some()) {
             let finished = FINISHED.load(Ordering::Acquire);
@@ -16214,14 +16218,101 @@ impl Host {
                     })
                     .flatten()
             };
-            // The layer's panel over the frame, if one shows (only transition
-            // `back` to COPY_DEST when the overlay actually draws).
+            // The layer's panel over the frame, if one shows (never while booting).
+            // Retained GPU UI composites active Progress (and HUD in Phase 2B) in
+            // one pass; legacy CPU upload runs only for surfaces still using the
+            // legacy painter (HUD/F10 until Phases 2B-3, or shader/runtime fallback).
             if overlay_shown {
-                if state != D3D12_RESOURCE_STATE_COPY_DEST {
-                    to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                let retained_hud_published = vis.has_hud()
+                    && crate::overlay::batch::retained_ready()
+                    && crate::overlay::after_sunset::published_version(crate::overlay::batch::Surface::Hud) != 0;
+                // Record active legacy HUD panels BEFORE retained Progress so
+                // frame-local `legacy_hud_rects` reflects the exact rects drawn
+                // into this command list (immune to concurrent show/hide races).
+                let mut legacy_hud_drawn = false;
+                let mut legacy_hud_rects = [None; 2];
+                if vis.has_hud_panel() && !retained_hud_published {
+                    if state != D3D12_RESOURCE_STATE_COPY_DEST {
+                        to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                    }
+                    let recorded = crate::overlay::record_filtered(
+                        self,
+                        list,
+                        &back,
+                        format,
+                        width,
+                        height,
+                        false,
+                        true,
+                        true,
+                    );
+                    legacy_hud_rects = recorded.hud_rects;
+                    if let Some(panels) = recorded.panels {
+                        let hold = ui_hold.get_or_insert_with(crate::overlay::batch::Hold::empty);
+                        if let Some(existing) = hold.legacy_panels.as_mut() {
+                            existing.extend(panels);
+                        } else {
+                            hold.legacy_panels = Some(panels);
+                        }
+                    }
+                    legacy_hud_drawn = true;
                 }
-                if let Some(panels) = crate::overlay::record(self, list, &back, format, width, height) {
-                    ui_hold.get_or_insert_with(crate::overlay::batch::Hold::empty).legacy_panels = Some(panels);
+                let (hud_drawn, prog_drawn) = if vis.has_hud() || vis.has_progress() {
+                    let hold = ui_hold.get_or_insert_with(crate::overlay::batch::Hold::empty);
+                    p.ui.draw_retained_surfaces(
+                        self,
+                        list,
+                        &back,
+                        &mut state,
+                        format,
+                        width,
+                        height,
+                        vis,
+                        &legacy_hud_rects,
+                        hold,
+                    )
+                } else {
+                    (false, false)
+                };
+                if vis.has_progress()
+                    && !prog_drawn
+                    && crate::overlay::batch::use_legacy_fallback()
+                    && let Some(copy_src) = p.ui.resolve_legacy_progress(format, width, height)
+                {
+                    if state != D3D12_RESOURCE_STATE_COPY_DEST {
+                        to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                    }
+                    let buf =
+                        crate::overlay::copy_legacy_progress(list, &back, width, height, &legacy_hud_rects, copy_src);
+                    ui_hold
+                        .get_or_insert_with(crate::overlay::batch::Hold::empty)
+                        .legacy_progress = Some(buf);
+                }
+                let need_fallback_hud = vis.has_hud_panel() && !hud_drawn && !legacy_hud_drawn;
+                if vis.has_menu() || need_fallback_hud {
+                    if state != D3D12_RESOURCE_STATE_COPY_DEST {
+                        to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                    }
+                    if let Some(panels) = crate::overlay::record_filtered(
+                        self,
+                        list,
+                        &back,
+                        format,
+                        width,
+                        height,
+                        !need_fallback_hud,
+                        true,
+                        !vis.has_menu(),
+                    )
+                    .panels
+                    {
+                        let hold = ui_hold.get_or_insert_with(crate::overlay::batch::Hold::empty);
+                        if let Some(existing) = hold.legacy_panels.as_mut() {
+                            existing.extend(panels);
+                        } else {
+                            hold.legacy_panels = Some(panels);
+                        }
+                    }
                 }
             }
             #[cfg(feature = "diagnostics")]
@@ -16447,6 +16538,7 @@ impl Host {
             // Publish output size and queue non-blocking off-Present GPU UI prep on
             // the coordinator pre-started in `Host::new` (zero allocations/spawns here).
             crate::overlay::perf::set_output_size(width, height);
+            crate::overlay::set_output_state(format, width, height);
             let mut ui = crate::overlay::batch::UiOutput::with_coordinator(Arc::clone(&self.ui_prep_host));
             ui.spawn_prepare(format, width, height);
             Ok(Presenter {

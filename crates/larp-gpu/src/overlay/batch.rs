@@ -43,6 +43,7 @@ pub(crate) fn retained_ready() -> bool {
 }
 
 static FALLBACK_NOTIFY_PENDING: AtomicBool = AtomicBool::new(false);
+static PROGRESS_REPUBLISH_PENDING: AtomicBool = AtomicBool::new(false);
 static FALLBACK_COORD: OnceLock<Arc<PrepCoordinator>> = OnceLock::new();
 /// Registry of pre-started `PrepCoordinator` instances (touched ONLY off-Present
 /// during `Host::new` and `boot-ui` teardown) so post-boot cleanup strips Boot
@@ -71,6 +72,31 @@ pub(crate) fn renderer_failed() -> bool {
     RENDERER_READY.load(Ordering::Acquire) == RENDERER_FAILED
 }
 
+/// True when retained GPU UI cannot run (embedded shaders absent or runtime
+/// device/PSO initialization failed) and legacy off-Present fallback is active.
+#[inline]
+pub(crate) fn use_legacy_fallback() -> bool {
+    !shaders_available() || renderer_failed()
+}
+
+/// Lock-free, zero-allocation Present-safe wake requesting an off-Present
+/// `Surface::Progress` / legacy progress rebuild (on swapchain format, size,
+/// or HDR state change). Coalesces duplicate wakes until the worker consumes
+/// the pending flag.
+pub(crate) fn wake_progress_republish_nonblocking() {
+    if !PROGRESS_REPUBLISH_PENDING.swap(true, Ordering::AcqRel)
+        && let Some(coord) = FALLBACK_COORD.get()
+    {
+        coord.unpark_worker();
+    }
+}
+
+/// Atomically consume a pending progress-republish request (used by both
+/// `larp-ui-prep` and `pipeline::make::progress()` fallback recovery).
+pub(crate) fn take_progress_republish_pending() -> bool {
+    PROGRESS_REPUBLISH_PENDING.swap(false, Ordering::AcqRel)
+}
+
 /// Lock-free, zero-allocation Present-safe failure publication: atomically
 /// disables the retained renderer and unparks the pre-started off-Present
 /// `larp-ui-prep` worker via a sticky permit token (zero lost-wakeup race).
@@ -83,9 +109,10 @@ pub(crate) fn mark_renderer_failed_atomic() {
 }
 
 /// Off-Present fallback recovery (ONLY called from the `larp-ui-prep` worker
-/// thread, never from Present): wakes boot and HUD workers.
+/// thread, never from Present): wakes boot, progress, and HUD workers.
 fn notify_renderer_failed_off_present() {
     super::boot::wake_worker();
+    super::republish_progress_on_fallback();
     super::perf::wake_on_fallback();
 }
 
@@ -838,6 +865,7 @@ pub(crate) struct Hold {
     pub(crate) atlas_init_pending: bool,
     pub(crate) composited: bool,
     pub(crate) legacy_boot: Option<ID3D12Resource>,
+    pub(crate) legacy_progress: Option<ID3D12Resource>,
     pub(crate) legacy_panels: Option<Vec<super::Held>>,
     #[cfg(test)]
     pub(crate) test_drop_tx: Option<std::sync::mpsc::Sender<std::thread::ThreadId>>,
@@ -868,6 +896,7 @@ impl Hold {
             && self.atlas_init_staging.is_none()
             && !self.atlas_init_pending
             && self.legacy_boot.is_none()
+            && self.legacy_progress.is_none()
             && self.legacy_panels.is_none();
         #[cfg(test)]
         {
@@ -890,6 +919,7 @@ impl Hold {
             atlas_init_pending: false,
             composited: false,
             legacy_boot: None,
+            legacy_progress: None,
             legacy_panels: None,
             #[cfg(test)]
             test_drop_tx: None,
@@ -1371,6 +1401,7 @@ impl PrepSpec {
 
 enum PrepJob {
     FallbackNotify,
+    ProgressRepublish,
     Build(u64, PrepSpec),
 }
 
@@ -1656,6 +1687,7 @@ struct RetiredUi {
     upload_rings: [Option<UploadRing>; SURFACE_COUNT],
     cached_comp_pso: Option<(i32, bool, ID3D12PipelineState)>,
     legacy_boot: Option<ID3D12Resource>,
+    legacy_progress: Option<ID3D12Resource>,
     hold: Option<Hold>,
     #[cfg(test)]
     test_drop_tx: Option<std::sync::mpsc::Sender<std::thread::ThreadId>>,
@@ -1684,6 +1716,7 @@ impl RetiredUi {
             upload_rings: [const { None }; SURFACE_COUNT],
             cached_comp_pso: None,
             legacy_boot: None,
+            legacy_progress: None,
             hold: None,
             #[cfg(test)]
             test_drop_tx: None,
@@ -1705,6 +1738,7 @@ impl RetiredUi {
             && self.scratch.is_none()
             && self.cached_comp_pso.is_none()
             && self.legacy_boot.is_none()
+            && self.legacy_progress.is_none()
             && self.hold.is_none()
             && self.caches.iter().all(Option::is_none)
             && self.upload_rings.iter().all(Option::is_none);
@@ -1800,6 +1834,7 @@ impl PrepCoordinator {
                 while let Some(job) = worker_coord.wait_next() {
                     match job {
                         PrepJob::FallbackNotify => notify_renderer_failed_off_present(),
+                        PrepJob::ProgressRepublish => super::republish_progress_off_present(),
                         PrepJob::Build(epoch, req) => {
                             if !shaders_available()
                                 || worker_coord.latest_gen.load(Ordering::Acquire) != epoch
@@ -1812,6 +1847,7 @@ impl PrepCoordinator {
                             {
                                 if ok {
                                     super::boot::ensure_worker();
+                                    super::republish_progress_on_retained_ready();
                                     super::perf::wake_on_fallback();
                                 } else {
                                     notify_renderer_failed_off_present();
@@ -1930,6 +1966,9 @@ impl PrepCoordinator {
             if fallback {
                 return Some(PrepJob::FallbackNotify);
             }
+            if self.is_fallback_coord && PROGRESS_REPUBLISH_PENDING.swap(false, Ordering::AcqRel) {
+                return Some(PrepJob::ProgressRepublish);
+            }
             let mut obsolete_completed = None;
             {
                 let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -1955,6 +1994,25 @@ impl PrepCoordinator {
             drop(obsolete_completed);
             std::thread::park();
         }
+    }
+
+    /// Non-blocking single-step job poll used by unit tests (never parks).
+    #[cfg(test)]
+    fn poll_next_nonblocking(&self) -> Option<PrepJob> {
+        let fallback = self.fallback_pending.swap(false, Ordering::AcqRel)
+            || (self.is_fallback_coord && FALLBACK_NOTIFY_PENDING.swap(false, Ordering::AcqRel));
+        if fallback {
+            return Some(PrepJob::FallbackNotify);
+        }
+        if self.is_fallback_coord && PROGRESS_REPUBLISH_PENDING.swap(false, Ordering::AcqRel) {
+            return Some(PrepJob::ProgressRepublish);
+        }
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let cur_gen = self.latest_gen.load(Ordering::Acquire);
+        q.pending
+            .take()
+            .filter(|(ep, _)| *ep == cur_gen)
+            .map(|(epoch, req)| PrepJob::Build(epoch, req))
     }
 
     /// Non-blocking pop helper used by deterministic unit tests.
@@ -2184,6 +2242,9 @@ pub(crate) struct UiOutput {
     /// Last validated legacy fallback boot snapshot cached per presenter so
     /// momentary `LEGACY_READY.try_lock()` contention never flashes black.
     legacy_boot_cache: Option<super::boot::LegacyBootCopy>,
+    /// Last validated legacy fallback progress snapshot cached per presenter so
+    /// momentary `LEGACY_PROGRESS_READY.try_lock()` contention never flashes.
+    legacy_progress_cache: Option<super::LegacyProgressCopy>,
     /// Unique owner token matching `PrepCoordinator::active_owner` (`0` = detached).
     owner_id: u64,
     /// Bounded single-worker coalescing coordinator (max 1 thread per presenter).
@@ -2221,6 +2282,7 @@ impl UiOutput {
             target_output: None,
             pending_spec: None,
             legacy_boot_cache: None,
+            legacy_progress_cache: None,
             owner_id: 0,
             prep: None,
             retire: None,
@@ -2333,6 +2395,10 @@ impl UiOutput {
             upload_rings: std::mem::replace(&mut self.upload_rings, [const { None }; SURFACE_COUNT]),
             cached_comp_pso: self.cached_comp_pso.take(),
             legacy_boot: self.legacy_boot_cache.take().map(super::boot::LegacyBootCopy::into_resource),
+            legacy_progress: self
+                .legacy_progress_cache
+                .take()
+                .map(super::LegacyProgressCopy::into_resource),
             hold: None,
             #[cfg(test)]
             test_drop_tx: None,
@@ -2383,6 +2449,81 @@ impl UiOutput {
                 }
                 None
             }
+        }
+    }
+
+    /// True when the presenter's cached legacy progress snapshot already matches
+    /// the latest published version and current output key (skip lock, skip
+    /// cache replacement, and skip retirement on steady-state frames).
+    #[inline]
+    fn legacy_progress_cache_current(cached_ver: u64, cur_ver: u64, cached_matches: bool) -> bool {
+        cur_ver != 0 && cached_ver == cur_ver && cached_matches
+    }
+
+    /// Resolve a validated legacy fallback progress snapshot for
+    /// `(format, width, height)`. Reuses the presenter's cached snapshot with
+    /// zero lock, zero replacement, and zero retirement on steady-state frames,
+    /// preserves the cached snapshot across momentary contention, and retires
+    /// replaced/cleared snapshots off-Present via `larp-ui-retire`.
+    pub(crate) fn resolve_legacy_progress(
+        &mut self,
+        format: DXGI_FORMAT,
+        width: u32,
+        height: u32,
+    ) -> Option<super::LegacyProgressCopy> {
+        let hdr_bits = crate::hdr::panel_look();
+        let cur_ver = super::legacy_progress_version();
+        if let Some(cached) = self.legacy_progress_cache.as_ref()
+            && Self::legacy_progress_cache_current(
+                cached.version(),
+                cur_ver,
+                cached.matches(format, width, height, hdr_bits),
+            )
+        {
+            super::note_progress_present_output(format, width, height);
+            return Some(cached.clone());
+        }
+        match super::peek_legacy_progress(format, width, height, hdr_bits) {
+            super::LegacyProgressPeek::Ready(fresh) => {
+                if self
+                    .legacy_progress_cache
+                    .as_ref()
+                    .is_some_and(|c| c.version() == fresh.version())
+                {
+                    return Some(fresh);
+                }
+                if let Some(old) = self.legacy_progress_cache.replace(fresh.clone()) {
+                    let mut r = RetiredUi::empty();
+                    r.legacy_progress = Some(old.into_resource());
+                    self.retire_ui(r);
+                }
+                Some(fresh)
+            }
+            super::LegacyProgressPeek::Contended => self
+                .legacy_progress_cache
+                .as_ref()
+                .filter(|c| c.matches(format, width, height, hdr_bits))
+                .cloned(),
+            super::LegacyProgressPeek::Unavailable => {
+                self.release_legacy_progress_cache();
+                None
+            }
+        }
+    }
+
+    /// Fast local-field check (zero atomics) for whether a cached legacy
+    /// progress upload buffer is still resident on this presenter.
+    #[inline]
+    pub(crate) fn has_legacy_progress_cache(&self) -> bool {
+        self.legacy_progress_cache.is_some()
+    }
+
+    /// Release any cached legacy progress snapshot off-Present via `larp-ui-retire`.
+    pub(crate) fn release_legacy_progress_cache(&mut self) {
+        if let Some(old) = self.legacy_progress_cache.take() {
+            let mut r = RetiredUi::empty();
+            r.legacy_progress = Some(old.into_resource());
+            self.retire_ui(r);
         }
     }
 
@@ -2442,6 +2583,10 @@ impl UiOutput {
                     upload_rings: std::mem::replace(&mut self.upload_rings, [const { None }; SURFACE_COUNT]),
                     cached_comp_pso: self.cached_comp_pso.take(),
                     legacy_boot: None,
+                    legacy_progress: self
+                        .legacy_progress_cache
+                        .take()
+                        .map(super::LegacyProgressCopy::into_resource),
                     hold: None,
                     #[cfg(test)]
                     test_drop_tx: None,
@@ -2481,6 +2626,10 @@ impl UiOutput {
             upload_rings: [const { None }; SURFACE_COUNT],
             cached_comp_pso: self.cached_comp_pso.take(),
             legacy_boot: self.legacy_boot_cache.take().map(super::boot::LegacyBootCopy::into_resource),
+            legacy_progress: self
+                .legacy_progress_cache
+                .take()
+                .map(super::LegacyProgressCopy::into_resource),
             hold: None,
             #[cfg(test)]
             test_drop_tx: None,
@@ -2703,6 +2852,127 @@ impl UiOutput {
             true,
             hold,
         )
+    }
+
+    /// Composite active retained HUD and/or Progress surfaces in a single pass
+    /// with zero D3D12 allocations or blocking locks on Present.
+    /// Returns `(hud_drawn, progress_drawn)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_retained_surfaces(
+        &mut self,
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        back_state: &mut D3D12_RESOURCE_STATES,
+        format: DXGI_FORMAT,
+        back_w: u32,
+        back_h: u32,
+        vis: super::Visible,
+        legacy_hud_rects: &[Option<Rect>; 2],
+        hold: &mut Hold,
+    ) -> (bool, bool) {
+        self.flush_pending_prep();
+        if !vis.has_hud() && !vis.has_progress() {
+            return (false, false);
+        }
+        if vis.has_progress() {
+            super::note_progress_present_output(format, back_w, back_h);
+        }
+        if !retained_ready() || !self.poll_prepared_inner(false) {
+            if self.device.is_none() && self.pending_spec.is_none() {
+                self.request_prep_spec_nonblocking(PrepSpec::for_output(format, back_w, back_h));
+            }
+            return (false, false);
+        }
+        let hdr_active = crate::hdr::active();
+        let back_is_pq = crate::hdr::back_is_pq();
+        let transfer = Transfer::resolve(format, back_is_pq, hdr_active);
+        let ui_white = crate::hdr::ui_white_nits().max(80.0);
+
+        let (rtv_format, eff_transfer) = match (format, transfer) {
+            (DXGI_FORMAT_R8G8B8A8_UNORM, Transfer::LinearSdr) => (DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, Transfer::LinearSdr),
+            (DXGI_FORMAT_B8G8R8A8_UNORM, Transfer::LinearSdr) => (DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, Transfer::LinearSdr),
+            (DXGI_FORMAT_R16G16B16A16_FLOAT, t @ (Transfer::LinearSdr | Transfer::ScRgb)) => (format, t),
+            (_, t) => (format, t),
+        };
+        let direct = eff_transfer.is_direct();
+        let pso_ok = self
+            .cached_comp_pso
+            .as_ref()
+            .is_some_and(|(f, d, _)| *f == rtv_format.0 && *d == direct);
+        if !pso_ok || self.srv_heap.is_none() || self.rtv_heap.is_none() {
+            self.request_prep_spec_nonblocking(PrepSpec::for_output(format, back_w, back_h));
+            return (false, false);
+        }
+
+        let mut items: [(Surface, Rect); 2] = [(Surface::Hud, Rect::default()); 2];
+        let mut n = 0usize;
+        let mut hud_rect: Option<Rect> = None;
+        let mut hud_ready = false;
+        let mut prog_ready = false;
+
+        if vis.has_hud()
+            && let Some((w, h, placement, inset)) = self.sync_surface(host, list, Surface::Hud, hold)
+        {
+            let r = super::after_sunset::place_rect(placement, w, h, inset, back_w, back_h);
+            if !r.is_empty() {
+                hud_rect = Some(r);
+                items[n] = (Surface::Hud, r);
+                n += 1;
+                hud_ready = true;
+            }
+        }
+        if vis.has_progress()
+            && let Some((w, h, _, inset)) = self.sync_surface(host, list, Surface::Progress, hold)
+        {
+            let gap = (inset / 2).max(12);
+            let mut avoid = [Rect::default(); 2];
+            let mut avoid_n = 0usize;
+            if let Some(r) = hud_rect {
+                avoid[0] = r;
+                avoid_n = 1;
+            } else {
+                for rect in legacy_hud_rects.iter().flatten() {
+                    avoid[avoid_n] = *rect;
+                    avoid_n += 1;
+                }
+            }
+            let r = super::after_sunset::resolve_progress_rect_avoiding(
+                w,
+                h,
+                inset,
+                gap,
+                back_w,
+                back_h,
+                &avoid[..avoid_n],
+            );
+            if !r.is_empty() {
+                items[n] = (Surface::Progress, r);
+                n += 1;
+                prog_ready = true;
+            }
+        }
+        if n == 0 {
+            return (false, false);
+        }
+        if self.record_composite(
+            host,
+            list,
+            back,
+            back_state,
+            format,
+            back_w,
+            back_h,
+            transfer,
+            ui_white,
+            &items[..n],
+            false,
+            hold,
+        ) {
+            (hud_ready, prog_ready)
+        } else {
+            (false, false)
+        }
     }
 
     fn composite_pso_cached(
@@ -3915,5 +4185,25 @@ mod tests {
         assert_eq!(retire.pending_counts(), (1, 0), "old owner resources must retire through RetireWorker");
         retire.drain_once();
         drop(ui_new);
+    }
+
+    #[test]
+    fn progress_republish_wake_dispatches_and_coalesces_on_fallback_coord() {
+        let _guard = crate::overlay::PROGRESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let coord = PrepCoordinator::new(true);
+        let _ = take_progress_republish_pending();
+        wake_progress_republish_nonblocking();
+        wake_progress_republish_nonblocking();
+        assert!(matches!(coord.poll_next_nonblocking(), Some(PrepJob::ProgressRepublish)));
+        assert!(coord.poll_next_nonblocking().is_none());
+        assert!(!take_progress_republish_pending());
+    }
+
+    #[test]
+    fn legacy_progress_cache_current_skips_steady_state_replacement() {
+        assert!(UiOutput::legacy_progress_cache_current(7, 7, true));
+        assert!(!UiOutput::legacy_progress_cache_current(7, 8, true));
+        assert!(!UiOutput::legacy_progress_cache_current(7, 0, true));
+        assert!(!UiOutput::legacy_progress_cache_current(7, 7, false));
     }
 }

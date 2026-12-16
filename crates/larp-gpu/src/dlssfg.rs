@@ -1529,6 +1529,7 @@ impl Presenting {
         // SAFETY: plain object creation.
         let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
         let ui = if prepare_ui {
+            crate::overlay::set_output_state(window.1, window.0[0], window.0[1]);
             let mut ui = crate::overlay::batch::UiOutput::with_coordinator(Arc::clone(&host.ui_prep_fg));
             ui.spawn_prepare(window.1, window.0[0], window.0[1]);
             ui
@@ -1835,6 +1836,9 @@ impl Presenting {
                 if !booting && ui.has_boot_resources() {
                     ui.release_boot_if_done();
                 }
+                if !vis.has_progress() && ui.has_legacy_progress_cache() {
+                    ui.release_legacy_progress_cache();
+                }
                 let mut boot_drawn = false;
                 if booting {
                     let retained_ok = {
@@ -1926,9 +1930,96 @@ impl Presenting {
                     }
                 }
                 if overlay_shown {
-                    to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                    if let Some(bufs) = crate::overlay::record(host, list, &back, format, size[0], size[1]) {
-                        ui_hold.get_or_insert_with(crate::overlay::batch::Hold::empty).legacy_panels = Some(bufs);
+                    let retained_hud_published = vis.has_hud()
+                        && crate::overlay::batch::retained_ready()
+                        && crate::overlay::after_sunset::published_version(crate::overlay::batch::Surface::Hud) != 0;
+                    // Record active legacy HUD panels BEFORE retained Progress so
+                    // frame-local `legacy_hud_rects` reflects the exact rects drawn
+                    // into this command list (immune to concurrent show/hide races).
+                    let mut legacy_hud_drawn = false;
+                    let mut legacy_hud_rects = [None; 2];
+                    if vis.has_hud_panel() && !retained_hud_published {
+                        to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                        let recorded = crate::overlay::record_filtered(
+                            host,
+                            list,
+                            &back,
+                            format,
+                            size[0],
+                            size[1],
+                            false,
+                            true,
+                            true,
+                        );
+                        legacy_hud_rects = recorded.hud_rects;
+                        if let Some(bufs) = recorded.panels {
+                            let hold = ui_hold.get_or_insert_with(crate::overlay::batch::Hold::empty);
+                            if let Some(existing) = hold.legacy_panels.as_mut() {
+                                existing.extend(bufs);
+                            } else {
+                                hold.legacy_panels = Some(bufs);
+                            }
+                        }
+                        legacy_hud_drawn = true;
+                    }
+                    let (hud_drawn, prog_drawn) = if vis.has_hud() || vis.has_progress() {
+                        let hold = ui_hold.get_or_insert_with(crate::overlay::batch::Hold::empty);
+                        ui.draw_retained_surfaces(
+                            host,
+                            list,
+                            &back,
+                            &mut state,
+                            format,
+                            size[0],
+                            size[1],
+                            vis,
+                            &legacy_hud_rects,
+                            hold,
+                        )
+                    } else {
+                        (false, false)
+                    };
+                    if vis.has_progress()
+                        && !prog_drawn
+                        && crate::overlay::batch::use_legacy_fallback()
+                        && let Some(copy_src) = ui.resolve_legacy_progress(format, size[0], size[1])
+                    {
+                        to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                        let buf = crate::overlay::copy_legacy_progress(
+                            list,
+                            &back,
+                            size[0],
+                            size[1],
+                            &legacy_hud_rects,
+                            copy_src,
+                        );
+                        ui_hold
+                            .get_or_insert_with(crate::overlay::batch::Hold::empty)
+                            .legacy_progress = Some(buf);
+                    }
+                    let need_fallback_hud = vis.has_hud_panel() && !hud_drawn && !legacy_hud_drawn;
+                    if vis.has_menu() || need_fallback_hud {
+                        to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                        if let Some(bufs) = crate::overlay::record_filtered(
+                            host,
+                            list,
+                            &back,
+                            format,
+                            size[0],
+                            size[1],
+                            !need_fallback_hud,
+                            true,
+                            !vis.has_menu(),
+                        )
+                        .panels
+                        {
+                            let hold = ui_hold.get_or_insert_with(crate::overlay::batch::Hold::empty);
+                            if let Some(existing) = hold.legacy_panels.as_mut() {
+                                existing.extend(bufs);
+                            } else {
+                                hold.legacy_panels = Some(bufs);
+                            }
+                        }
                     }
                 }
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
@@ -2297,6 +2388,9 @@ pub(crate) fn present(
     if !vis.boot() && p.ui.has_boot_resources() {
         p.ui.release_boot_if_done();
     }
+    if !vis.has_progress() && p.ui.has_legacy_progress_cache() {
+        p.ui.release_legacy_progress_cache();
+    }
     if p.swap_chain != *swap_chain {
         p.swap_chain = swap_chain.clone();
     }
@@ -2305,6 +2399,7 @@ pub(crate) fn present(
     if p.window != (window, back) || p.ui_invalidated {
         p.window = (window, back);
         p.ui_invalidated = false;
+        crate::overlay::set_output_state(back, window[0], window[1]);
         p.ui.spawn_prepare(back, window[0], window[1]);
     }
     if crate::hdr::active() && p.spaces.first() != spaces.first() {

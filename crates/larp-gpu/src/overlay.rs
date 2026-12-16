@@ -14,18 +14,18 @@
 //! on the recording threads.
 
 pub(crate) mod after_sunset;
-#[allow(dead_code)] // Phase 1 retained GPU UI foundation; consumed across Phases 1-3.
+#[allow(dead_code)] // Retained GPU UI foundation; remaining menu/notice helpers consumed in Phases 2B-3.
 pub(crate) mod batch;
 mod blend;
 pub mod boot;
 mod font;
 mod hud;
 pub mod perf;
-#[allow(dead_code)] // Phase 1 After Sunset color/transfer contract; consumed across Phases 2-3.
+#[allow(dead_code)] // Full 22-token After Sunset brand & PQ verification contract (remaining tokens consumed in Phases 2B-3).
 pub(crate) mod style;
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 /// Which corner of the output the performance telemetry card sits in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,7 +266,7 @@ pub struct Panel {
 
 /// A place a panel is drawn at, each with a panel of its own: the middle
 /// of the output (the menu's, [`show`]), any corner ([`show_in_corner`]),
-/// the middle of the top (pipelines' progress, [`show_at_top`]), and the
+/// the middle of the top (pipelines' progress, [`show_progress`]), and the
 /// single-row horizontal HUD/specs bar along the top or bottom edge ([`show_bar`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
@@ -297,6 +297,91 @@ static USER_SCALE_EIGHTHS: AtomicU32 = AtomicU32::new(8);
 /// Last rendered pixel height of `Place::Bar` (0 while hidden), so corner
 /// cards never overlap the bar.
 static BAR_PIXEL_H: AtomicU32 = AtomicU32::new(0);
+
+/// Authoritative swapchain output parameters observed on presenter creation,
+/// resize, or active Progress Present frames (`0` = not yet supplied by a
+/// presenter). Used off-Present to size retained `Surface::Progress` packets
+/// and encode legacy fallback buffers with exact format & HDR parameters.
+static PROGRESS_OUTPUT_WH: AtomicU64 = AtomicU64::new(0);
+static PROGRESS_OUTPUT_FMT: AtomicI32 = AtomicI32::new(0);
+static PROGRESS_OUTPUT_HDR: AtomicU32 = AtomicU32::new(0);
+/// Monotonic non-zero sequence bumped on every Progress content, output
+/// `(wh, fmt, hdr)`, or renderer-mode transition so out-of-order builds never
+/// commit stale geometry and failed legacy builds suppress redundant retries
+/// until state actually changes.
+static PROGRESS_CHANGE_SEQ: AtomicU64 = AtomicU64::new(1);
+/// `PROGRESS_CHANGE_SEQ` value whose legacy build failed (`LegacyBuild::Clear`);
+/// `0` = none. Suppresses per-frame Present re-wakes while unchanged.
+static LEGACY_PROGRESS_FAILED_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn bump_progress_change_seq() -> u64 {
+    let next = PROGRESS_CHANGE_SEQ.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    if next == 0 {
+        PROGRESS_CHANGE_SEQ.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+    } else {
+        next
+    }
+}
+
+#[inline]
+fn should_wake_legacy_progress(cur_seq: u64, failed_seq: u64) -> bool {
+    failed_seq == 0 || cur_seq != failed_seq
+}
+
+#[cfg(test)]
+pub(super) static PROGRESS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[inline]
+fn pack_u32_pair(a: u32, b: u32) -> u64 {
+    (u64::from(a) << 32) | u64::from(b)
+}
+
+#[inline]
+fn unpack_u32_pair(v: u64) -> (u32, u32) {
+    ((v >> 32) as u32, (v & 0xFFFF_FFFF) as u32)
+}
+
+/// Record authoritative swapchain `(format, width, height)` on cold presenter
+/// creation or resize and wake off-Present Progress rebuild if Progress is shown.
+pub(crate) fn set_output_state(
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    width: u32,
+    height: u32,
+) {
+    let wh = pack_u32_pair(width, height);
+    let hdr_bits = crate::hdr::panel_look();
+    let prev_wh = PROGRESS_OUTPUT_WH.swap(wh, Ordering::AcqRel);
+    let prev_fmt = PROGRESS_OUTPUT_FMT.swap(format.0, Ordering::AcqRel);
+    let prev_hdr = PROGRESS_OUTPUT_HDR.swap(hdr_bits, Ordering::AcqRel);
+    if prev_wh != wh || prev_fmt != format.0 || prev_hdr != hdr_bits {
+        bump_progress_change_seq();
+        if visible().has_progress() {
+            batch::wake_progress_republish_nonblocking();
+        }
+    }
+}
+
+/// Lock-free Present-path observation of `(format, width, height, hdr_bits)`
+/// invoked ONLY while `vis.has_progress()` is true (never on hidden frames).
+pub(crate) fn note_progress_present_output(
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    width: u32,
+    height: u32,
+) {
+    let wh = pack_u32_pair(width, height);
+    let hdr_bits = crate::hdr::panel_look();
+    let changed = PROGRESS_OUTPUT_WH.load(Ordering::Acquire) != wh
+        || PROGRESS_OUTPUT_FMT.load(Ordering::Acquire) != format.0
+        || PROGRESS_OUTPUT_HDR.load(Ordering::Acquire) != hdr_bits;
+    if changed {
+        PROGRESS_OUTPUT_WH.store(wh, Ordering::Release);
+        PROGRESS_OUTPUT_FMT.store(format.0, Ordering::Release);
+        PROGRESS_OUTPUT_HDR.store(hdr_bits, Ordering::Release);
+        bump_progress_change_seq();
+        batch::wake_progress_republish_nonblocking();
+    }
+}
 /// Visibility bitmask packed into a single `AtomicU32` so Present reads ONE
 /// acquire atomic and skips all overlay/HUD/telemetry work when zero.
 pub(crate) const VIS_BOOT: u32 = 1 << 0;
@@ -338,8 +423,23 @@ impl Visible {
     }
 
     #[inline]
+    pub(crate) const fn has_hud_panel(self) -> bool {
+        self.0 & (VIS_HUD_BAR | VIS_HUD_CORNER) != 0
+    }
+
+    #[inline]
     pub(crate) const fn has_hud_detailed(self) -> bool {
         self.0 & VIS_HUD_DETAILED != 0
+    }
+
+    #[inline]
+    pub(crate) const fn has_progress(self) -> bool {
+        self.0 & VIS_PROGRESS != 0
+    }
+
+    #[inline]
+    pub(crate) const fn has_menu(self) -> bool {
+        self.0 & VIS_MENU != 0
     }
 }
 
@@ -501,15 +601,253 @@ pub(crate) fn reset_user_scale() {
     USER_SCALE_EIGHTHS.store(SCALE_DEFAULT_EIGHTHS, Ordering::Relaxed);
 }
 
-/// Shows `panel` in the middle of the top from the next present on, in
-/// place of the one shown there.
-pub(crate) fn show_at_top(panel: Panel) {
-    put(Place::Top, panel);
+struct ProgressState {
+    generation: u64,
+    active: bool,
+    made: u64,
+    total: u64,
+    fallback_panel: Option<std::sync::Arc<Panel>>,
+    /// `(generation, (back_w, back_h, dpi, client_h))` of the last published
+    /// retained `Surface::Progress` packet.
+    retained_published: Option<(u64, (u32, u32, u32, u32))>,
 }
 
-/// Shows no panel at the top from the next present on.
-pub(crate) fn hide_top() {
-    take_away(Place::Top);
+static PROGRESS_STATE: Mutex<ProgressState> = Mutex::new(ProgressState {
+    generation: 0,
+    active: false,
+    made: 0,
+    total: 0,
+    fallback_panel: None,
+    retained_published: None,
+});
+
+fn resolve_retained_progress_output() -> (u32, u32, u32, u32) {
+    let packed = PROGRESS_OUTPUT_WH.load(Ordering::Acquire);
+    let (aw, ah) = unpack_u32_pair(packed);
+    let (back_w, back_h) = if aw > 0 && ah > 0 {
+        (aw, ah)
+    } else {
+        perf::output_size_public().unwrap_or((1920, 1080))
+    };
+    let (dpi, client_h) = crate::host::shown_dpi().unwrap_or((96, back_h.max(1080)));
+    (back_w, back_h, dpi, client_h)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProgressCommitCheck {
+    Commit,
+    Hidden,
+    Superseded,
+}
+
+fn check_progress_commit(
+    active: bool,
+    current_gen: u64,
+    built_gen: u64,
+    current_seq: u64,
+    built_seq: u64,
+    mode_matches: bool,
+) -> ProgressCommitCheck {
+    if !active {
+        ProgressCommitCheck::Hidden
+    } else if current_gen != built_gen || current_seq != built_seq || !mode_matches {
+        ProgressCommitCheck::Superseded
+    } else {
+        ProgressCommitCheck::Commit
+    }
+}
+
+/// Publish lightweight background pipeline compilation progress state from the
+/// compile-gate thread (`pipeline::make::progress`) and wake `larp-ui-prep` to
+/// build the retained packet or legacy upload off-thread.
+///
+/// Never rasterizes, allocates GPU uploads, queries Win32 DPI, or blocks behind
+/// `larp-ui-prep`, so input-gate release (`HOLD`) can never be delayed by UI work.
+pub(crate) fn show_progress(made: u64, total: u64, fallback_panel: impl FnOnce() -> Panel) {
+    let panel = std::sync::Arc::new(fallback_panel());
+    {
+        let mut st = PROGRESS_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        st.generation = st.generation.wrapping_add(1);
+        st.active = true;
+        st.made = made;
+        st.total = total;
+        st.fallback_panel = Some(panel);
+        bump_progress_change_seq();
+        LEGACY_PROGRESS_FAILED_SEQ.store(0, Ordering::Release);
+        update_visible(VIS_PROGRESS, 0);
+    }
+    batch::wake_progress_republish_nonblocking();
+}
+
+/// Hides the background pipeline compilation progress strip from the next present on.
+/// Brief pointer-swap critical section only (never waits on `larp-ui-prep` builds).
+pub(crate) fn hide_progress() {
+    let (old_panel, displaced_legacy) = {
+        let mut st = PROGRESS_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        st.generation = st.generation.wrapping_add(1);
+        st.active = false;
+        let old_panel = st.fallback_panel.take();
+        st.retained_published = None;
+        bump_progress_change_seq();
+        LEGACY_PROGRESS_FAILED_SEQ.store(0, Ordering::Release);
+        after_sunset::clear_packet(batch::Surface::Progress);
+        let displaced_legacy = copy::clear_legacy_progress_deferred();
+        take_away(Place::Top);
+        (old_panel, displaced_legacy)
+    };
+    drop(old_panel);
+    drop(displaced_legacy);
+    let _ = batch::take_progress_republish_pending();
+}
+
+/// Off-Present rebuild of the active Progress surface executed exclusively on
+/// the single fallback `larp-ui-prep` worker (`PrepJob::ProgressRepublish`).
+/// Performs all DPI lookup, packet building, rasterization, GPU upload
+/// allocation, and encoding outside `PROGRESS_STATE`, then validates both
+/// compilation generation and `PROGRESS_CHANGE_SEQ` at commit so out-of-order
+/// resizes, hides, or mode changes can never commit stale geometry.
+pub(crate) fn republish_progress_off_present() {
+    for _attempt in 0..3 {
+        let seq = PROGRESS_CHANGE_SEQ.load(Ordering::Acquire);
+        let snap = {
+            let st = PROGRESS_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.active {
+                return;
+            }
+            (
+                st.generation,
+                st.made,
+                st.total,
+                st.fallback_panel.clone(),
+                st.retained_published,
+            )
+        };
+        let (epoch, made, total, fallback_panel, prev_retained) = snap;
+        if !batch::use_legacy_fallback() {
+            let output = resolve_retained_progress_output();
+            if prev_retained == Some((epoch, output))
+                && PROGRESS_CHANGE_SEQ.load(Ordering::Acquire) == seq
+                && after_sunset::published_version(batch::Surface::Progress) != 0
+                && copy::legacy_progress_version() == 0
+            {
+                return;
+            }
+            let pkt = after_sunset::build_progress_packet(made, total, output.0, output.1, output.2, output.3);
+            let displaced = {
+                let mut st = PROGRESS_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                let cur_seq = PROGRESS_CHANGE_SEQ.load(Ordering::Acquire);
+                match check_progress_commit(st.active, st.generation, epoch, cur_seq, seq, !batch::use_legacy_fallback()) {
+                    ProgressCommitCheck::Hidden => return,
+                    ProgressCommitCheck::Superseded => continue,
+                    ProgressCommitCheck::Commit => {
+                        after_sunset::publish_packet(batch::Surface::Progress, pkt);
+                        st.retained_published = Some((epoch, output));
+                        LEGACY_PROGRESS_FAILED_SEQ.store(0, Ordering::Release);
+                        update_visible(VIS_PROGRESS, 0);
+                        copy::clear_legacy_progress_deferred()
+                    }
+                }
+            };
+            drop(displaced);
+            return;
+        }
+
+        let Some(panel) = fallback_panel else {
+            return;
+        };
+        match copy::build_legacy_progress_off_present(&panel) {
+            copy::LegacyBuild::RetryChanged => continue,
+            copy::LegacyBuild::Defer => {
+                let mut st = PROGRESS_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                let cur_seq = PROGRESS_CHANGE_SEQ.load(Ordering::Acquire);
+                match check_progress_commit(st.active, st.generation, epoch, cur_seq, seq, batch::use_legacy_fallback()) {
+                    ProgressCommitCheck::Hidden => return,
+                    ProgressCommitCheck::Superseded => continue,
+                    ProgressCommitCheck::Commit => {
+                        after_sunset::clear_packet(batch::Surface::Progress);
+                        st.retained_published = None;
+                        return;
+                    }
+                }
+            }
+            copy::LegacyBuild::Clear => {
+                let (retry, displaced) = {
+                    let mut st = PROGRESS_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                    let cur_seq = PROGRESS_CHANGE_SEQ.load(Ordering::Acquire);
+                    match check_progress_commit(
+                        st.active,
+                        st.generation,
+                        epoch,
+                        cur_seq,
+                        seq,
+                        batch::use_legacy_fallback(),
+                    ) {
+                        ProgressCommitCheck::Hidden => (false, None),
+                        ProgressCommitCheck::Superseded => (true, None),
+                        ProgressCommitCheck::Commit => {
+                            LEGACY_PROGRESS_FAILED_SEQ.store(seq, Ordering::Release);
+                            after_sunset::clear_packet(batch::Surface::Progress);
+                            st.retained_published = None;
+                            (false, copy::clear_legacy_progress_deferred())
+                        }
+                    }
+                };
+                drop(displaced);
+                if !retry {
+                    return;
+                }
+            }
+            copy::LegacyBuild::Ready(ready) => {
+                let (retry, displaced) = {
+                    let mut st = PROGRESS_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                    let cur_seq = PROGRESS_CHANGE_SEQ.load(Ordering::Acquire);
+                    match check_progress_commit(
+                        st.active,
+                        st.generation,
+                        epoch,
+                        cur_seq,
+                        seq,
+                        batch::use_legacy_fallback(),
+                    ) {
+                        ProgressCommitCheck::Hidden => (false, Some(ready)),
+                        ProgressCommitCheck::Superseded => (true, Some(ready)),
+                        ProgressCommitCheck::Commit => {
+                            LEGACY_PROGRESS_FAILED_SEQ.store(0, Ordering::Release);
+                            after_sunset::clear_packet(batch::Surface::Progress);
+                            st.retained_published = None;
+                            update_visible(VIS_PROGRESS, 0);
+                            (false, copy::install_legacy_progress_deferred(ready))
+                        }
+                    }
+                };
+                drop(displaced);
+                if !retry {
+                    return;
+                }
+            }
+        }
+    }
+    batch::wake_progress_republish_nonblocking();
+}
+
+/// Route fallback transition through the single `FALLBACK_COORD` progress worker
+/// so host and FG coordinators never run concurrent progress rebuilds.
+pub(crate) fn republish_progress_on_fallback() {
+    bump_progress_change_seq();
+    LEGACY_PROGRESS_FAILED_SEQ.store(0, Ordering::Release);
+    if visible().has_progress() {
+        batch::wake_progress_republish_nonblocking();
+    }
+}
+
+/// Route retained-ready transition through the single `FALLBACK_COORD` progress
+/// worker so host and FG coordinators never run concurrent progress rebuilds.
+pub(crate) fn republish_progress_on_retained_ready() {
+    bump_progress_change_seq();
+    LEGACY_PROGRESS_FAILED_SEQ.store(0, Ordering::Release);
+    if visible().has_progress() {
+        batch::wake_progress_republish_nonblocking();
+    }
 }
 
 /// A cell of the grid before scaling: the smoothed glyph (10 x 18) and a
@@ -1200,12 +1538,15 @@ fn picture(place: Place, drawn: u64, look_of: impl FnOnce(&Panel) -> Option<Look
     Some((number, raster(&panel, look), look))
 }
 
-pub(crate) use copy::{Held, record};
+pub(crate) use copy::{
+    Held, LegacyProgressCopy, LegacyProgressPeek, copy_legacy_progress, legacy_progress_version, peek_legacy_progress,
+    record_filtered,
+};
 
 /// The copy of the drawn panel into the back buffer (D3D12).
 mod copy {
     use std::sync::{Arc, Mutex};
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
@@ -1214,6 +1555,272 @@ mod copy {
         BAR_PIXEL_H, Band, BarAlign, BarEdge, Corner, Look, PLACES, Panel, Place, SLOTS, Texel, bar_align, bar_edge,
         corner, encode, hud_bar_natural_width, picture, scale, size, user_scale_eighths,
     };
+
+    /// Result of `record_filtered`: fence-held upload tokens plus the exact
+    /// frame-local screen rects `[bar, corner]` recorded into this command list.
+    pub(crate) struct RecordedLegacy {
+        pub(crate) panels: Option<Vec<Held>>,
+        pub(crate) hud_rects: [Option<super::batch::Rect>; 2],
+    }
+
+    /// Validated off-Present legacy fallback progress upload buffer + placement
+    /// metadata. Present reuses its cached handle across steady-state frames
+    /// without lock, replacement, or retirement whenever `version` matches
+    /// [`legacy_progress_version`], and retires replaced handles off-Present
+    /// via `larp-ui-retire`.
+    #[derive(Clone)]
+    pub(crate) struct LegacyProgressCopy {
+        version: u64,
+        resource: ID3D12Resource,
+        footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+        inset: u32,
+        output_w: u32,
+        output_h: u32,
+        format: i32,
+        hdr_bits: u32,
+    }
+
+    // SAFETY: `ID3D12Resource` is free-threaded.
+    unsafe impl Send for LegacyProgressCopy {}
+    unsafe impl Sync for LegacyProgressCopy {}
+
+    impl LegacyProgressCopy {
+        #[inline]
+        pub(crate) fn version(&self) -> u64 {
+            self.version
+        }
+
+        #[inline]
+        pub(crate) fn matches(&self, format: DXGI_FORMAT, width: u32, height: u32, hdr_bits: u32) -> bool {
+            let f = self.footprint.Footprint;
+            self.format == format.0
+                && self.output_w == width
+                && self.output_h == height
+                && self.hdr_bits == hdr_bits
+                && f.Width <= width
+                && f.Height <= height
+        }
+
+        #[inline]
+        pub(crate) fn into_resource(self) -> ID3D12Resource {
+            self.resource
+        }
+    }
+
+    pub(crate) enum LegacyProgressPeek {
+        Ready(LegacyProgressCopy),
+        Contended,
+        Unavailable,
+    }
+
+    static LEGACY_PROGRESS_SEQ: AtomicU64 = AtomicU64::new(1);
+    /// Current published legacy progress version (`0` = hidden / unavailable).
+    static LEGACY_PROGRESS_CUR_VER: AtomicU64 = AtomicU64::new(0);
+    static LEGACY_PROGRESS_READY: Mutex<Option<Arc<LegacyProgressCopy>>> = Mutex::new(None);
+
+    /// Single Acquire load of the current published legacy progress version (`0` if none).
+    #[inline]
+    pub(crate) fn legacy_progress_version() -> u64 {
+        LEGACY_PROGRESS_CUR_VER.load(Ordering::Acquire)
+    }
+
+    pub(super) enum LegacyBuild {
+        Ready(Arc<LegacyProgressCopy>),
+        RetryChanged,
+        Defer,
+        Clear,
+    }
+
+    pub(super) fn clear_legacy_progress_deferred() -> Option<Arc<LegacyProgressCopy>> {
+        LEGACY_PROGRESS_CUR_VER.store(0, Ordering::Release);
+        LEGACY_PROGRESS_READY.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    pub(super) fn install_legacy_progress_deferred(ready: Arc<LegacyProgressCopy>) -> Option<Arc<LegacyProgressCopy>> {
+        let version = ready.version;
+        let hdr_bits = ready.hdr_bits;
+        let old = LEGACY_PROGRESS_READY
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(ready);
+        super::PROGRESS_OUTPUT_HDR.store(hdr_bits, Ordering::Release);
+        LEGACY_PROGRESS_CUR_VER.store(version, Ordering::Release);
+        old
+    }
+
+    /// Resolve the consistent texel encoding for `(format, hdr_bits)` and
+    /// confirm `post_hdr_bits == pre_hdr_bits` so a mid-encode SDR<->PQ or
+    /// UI-white transition can never publish mismatched pixels under the wrong key.
+    pub(super) fn validate_legacy_encoding_key(
+        format: DXGI_FORMAT,
+        pre_hdr_bits: u32,
+        post_hdr_bits: u32,
+    ) -> Option<Texel> {
+        if pre_hdr_bits != post_hdr_bits {
+            return None;
+        }
+        texel_for_pq(format, pre_hdr_bits != 0)
+    }
+
+    /// Rasterize and encode the legacy progress panel completely off-Present
+    /// (and outside `PROGRESS_STATE`) using a single consistent pre/post HDR
+    /// transfer key and authoritative swapchain `(format, width, height)`.
+    pub(super) fn build_legacy_progress_off_present(panel: &Panel) -> LegacyBuild {
+        let fmt_raw = super::PROGRESS_OUTPUT_FMT.load(Ordering::Acquire);
+        let wh_packed = super::PROGRESS_OUTPUT_WH.load(Ordering::Acquire);
+        let (width, height) = super::unpack_u32_pair(wh_packed);
+        if fmt_raw == 0 || width == 0 || height == 0 {
+            return LegacyBuild::Defer;
+        }
+        let format = DXGI_FORMAT(fmt_raw);
+        // Capture the complete HDR/PQ key BEFORE selecting `texel` so `Pq10` vs
+        // `Rgb10a2` and `hdr_bits` are strictly derived from the same snapshot.
+        let hdr_bits = crate::hdr::panel_look();
+        let Some(texel) = texel_for_pq(format, hdr_bits != 0) else {
+            return LegacyBuild::Clear;
+        };
+        let Some(host) = crate::host::host_if_initialized() else {
+            return LegacyBuild::Defer;
+        };
+        const AT_96_DPI: f32 = 0.75;
+        let (dpi, client_height) = crate::host::shown_dpi().unwrap_or((96, height));
+        let stretch = if client_height > 0 { height as f32 / client_height as f32 } else { 1.0 };
+        let base = ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0);
+        let (w, h) = size(panel, &Look::corner(base));
+        let Some(look) = fit_card(base, w, h, width, height) else {
+            return LegacyBuild::Clear;
+        };
+        let picture = super::raster(panel, look);
+        let pitch = (picture.width as u64 * texel.bytes() as u64)
+            .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+        let Some((resource, data)) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))
+        else {
+            return LegacyBuild::Clear;
+        };
+        let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: format,
+                Width: picture.width,
+                Height: picture.height,
+                Depth: 1,
+                RowPitch: pitch as u32,
+            },
+        };
+        // SAFETY: `data` points to the mapped upload buffer of `pitch * picture.height` bytes.
+        unsafe { encode(&picture, texel, data, pitch as usize) };
+        // Discard and retry if HDR state, paper white, format, or swapchain size
+        // changed while we were rasterizing/encoding.
+        let post_hdr_bits = crate::hdr::panel_look();
+        if validate_legacy_encoding_key(format, hdr_bits, post_hdr_bits).is_none()
+            || super::PROGRESS_OUTPUT_FMT.load(Ordering::Acquire) != fmt_raw
+            || super::PROGRESS_OUTPUT_WH.load(Ordering::Acquire) != wh_packed
+        {
+            return LegacyBuild::RetryChanged;
+        }
+        let version = LEGACY_PROGRESS_SEQ.fetch_add(1, Ordering::Relaxed);
+        LegacyBuild::Ready(Arc::new(LegacyProgressCopy {
+            version,
+            resource,
+            footprint,
+            inset: look.px(CORNER_INSET),
+            output_w: width,
+            output_h: height,
+            format: format.0,
+            hdr_bits,
+        }))
+    }
+
+    /// Non-blocking Present-thread peek of the latest off-Present legacy
+    /// progress snapshot. Updates authoritative output atomics and wakes
+    /// off-Present rebuild whenever format, size, or HDR state changed.
+    pub(crate) fn peek_legacy_progress(
+        format: DXGI_FORMAT,
+        width: u32,
+        height: u32,
+        hdr_bits: u32,
+    ) -> LegacyProgressPeek {
+        super::note_progress_present_output(format, width, height);
+        let cur_seq = super::PROGRESS_CHANGE_SEQ.load(Ordering::Acquire);
+        let failed_seq = super::LEGACY_PROGRESS_FAILED_SEQ.load(Ordering::Acquire);
+        if LEGACY_PROGRESS_CUR_VER.load(Ordering::Acquire) == 0 {
+            if super::should_wake_legacy_progress(cur_seq, failed_seq) {
+                super::batch::wake_progress_republish_nonblocking();
+            }
+            return LegacyProgressPeek::Unavailable;
+        }
+        match LEGACY_PROGRESS_READY.try_lock() {
+            Err(_) => LegacyProgressPeek::Contended,
+            Ok(guard) => {
+                if let Some(ready) = guard.as_ref()
+                    && ready.matches(format, width, height, hdr_bits)
+                {
+                    let copy = (**ready).clone();
+                    drop(guard);
+                    LegacyProgressPeek::Ready(copy)
+                } else {
+                    drop(guard);
+                    if super::should_wake_legacy_progress(cur_seq, failed_seq) {
+                        super::batch::wake_progress_republish_nonblocking();
+                    }
+                    LegacyProgressPeek::Unavailable
+                }
+            }
+        }
+    }
+
+    /// Record a zero-allocation `CopyTextureRegion` for a validated off-Present
+    /// legacy progress snapshot, avoiding the exact frame-local HUD rects
+    /// recorded into this command list. Always returns the owned `ID3D12Resource`
+    /// so the caller pins and retires it off-Present.
+    pub(crate) fn copy_legacy_progress(
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        width: u32,
+        height: u32,
+        hud_rects: &[Option<super::batch::Rect>; 2],
+        copy_src: LegacyProgressCopy,
+    ) -> ID3D12Resource {
+        let f = copy_src.footprint.Footprint;
+        let gap = (copy_src.inset / 2).max(8);
+        let mut avoid = [super::batch::Rect::default(); 2];
+        let mut avoid_n = 0usize;
+        for rect in hud_rects.iter().flatten() {
+            avoid[avoid_n] = *rect;
+            avoid_n += 1;
+        }
+        let dst = super::after_sunset::resolve_progress_rect_avoiding(
+            f.Width,
+            f.Height,
+            copy_src.inset,
+            gap,
+            width,
+            height,
+            &avoid[..avoid_n],
+        );
+        if !dst.is_empty()
+            && dst.x.saturating_add(f.Width) <= width
+            && dst.y.saturating_add(f.Height) <= height
+        {
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: borrowed pointer; returned `ID3D12Resource` is pinned in `Hold.legacy_progress`.
+                pResource: unsafe { std::mem::transmute_copy(&copy_src.resource) },
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: copy_src.footprint,
+                },
+            };
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: borrowed pointer to active swapchain back buffer.
+                pResource: unsafe { std::mem::transmute_copy(back) },
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            // SAFETY: open direct command list; `back` is in `COPY_DEST` and fits `(dst.x, dst.y, f.Width, f.Height)`.
+            unsafe { list.CopyTextureRegion(&to, dst.x, dst.y, 0, &from, None) };
+        }
+        copy_src.into_resource()
+    }
 
     /// A reusable upload buffer with its persistent CPU mapping.
     /// Safe to overwrite only when `Arc::get_mut` succeeds (no in-flight
@@ -1327,37 +1934,69 @@ mod copy {
 
     static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
 
-    fn texel(format: DXGI_FORMAT) -> Option<Texel> {
+    fn texel_for_pq(format: DXGI_FORMAT, back_is_pq: bool) -> Option<Texel> {
         Some(match format {
             DXGI_FORMAT_R8G8B8A8_UNORM => Texel::Rgba8,
             DXGI_FORMAT_B8G8R8A8_UNORM => Texel::Bgra8,
-            DXGI_FORMAT_R10G10B10A2_UNORM if crate::hdr::back_is_pq() => Texel::Pq10,
+            DXGI_FORMAT_R10G10B10A2_UNORM if back_is_pq => Texel::Pq10,
             DXGI_FORMAT_R10G10B10A2_UNORM => Texel::Rgb10a2,
             DXGI_FORMAT_R16G16B16A16_FLOAT => Texel::Rgba16f,
             _ => return None,
         })
     }
 
-    pub(crate) fn record(
+    fn texel(format: DXGI_FORMAT) -> Option<Texel> {
+        texel_for_pq(format, crate::hdr::back_is_pq())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_filtered(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
         back: &ID3D12Resource,
         format: DXGI_FORMAT,
         width: u32,
         height: u32,
-    ) -> Option<Vec<Held>> {
-        let texel = texel(format)?;
+        skip_hud: bool,
+        skip_progress: bool,
+        skip_menu: bool,
+    ) -> RecordedLegacy {
+        let mut hud_rects = [None; 2];
+        if !skip_hud {
+            BAR_PIXEL_H.store(0, Ordering::Release);
+        }
+        let Some(texel) = texel(format) else {
+            return RecordedLegacy { panels: None, hud_rects };
+        };
         // Draw Bar before Corner so `BAR_PIXEL_H` is fresh for corner clearance.
         let order = [Place::Top, Place::Bar, Place::Corner, Place::Middle];
         // One preference per present, even while the menu is being edited.
         let fade = super::perf::fade();
-        let buffers: Vec<Held> = order
-            .into_iter()
-            .filter(|&place| SLOTS[place as usize].shown.load(Ordering::Acquire))
-            .filter_map(|place| record_one(host, list, back, format, texel, width, height, place, fade))
-            .collect();
+        let mut buffers = Vec::new();
+        for place in order {
+            let allowed = match place {
+                Place::Bar | Place::Corner if skip_hud => false,
+                Place::Top if skip_progress => false,
+                Place::Middle if skip_menu => false,
+                _ => SLOTS[place as usize].shown.load(Ordering::Acquire),
+            };
+            if !allowed {
+                continue;
+            }
+            if let Some((held, rect)) = record_one(host, list, back, format, texel, width, height, place, fade) {
+                if place == Place::Bar {
+                    hud_rects[0] = Some(rect);
+                } else if place == Place::Corner {
+                    hud_rects[1] = Some(rect);
+                }
+                buffers.push(held);
+            }
+        }
         let _ = PLACES;
-        (!buffers.is_empty()).then_some(buffers)
+        RecordedLegacy {
+            panels: (!buffers.is_empty()).then_some(buffers),
+            hud_rects,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1371,7 +2010,7 @@ mod copy {
         height: u32,
         place: Place,
         fade: u8,
-    ) -> Option<Held> {
+    ) -> Option<(Held, super::batch::Rect)> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let edge_top = bar_edge() == BarEdge::Top;
         let scale_key = if matches!(place, Place::Bar | Place::Corner) { user_scale_eighths() } else { 8 };
@@ -1514,11 +2153,12 @@ mod copy {
                 ((width - f.Width) / 2, y.min(height - f.Height))
             }
         };
+        let drawn_rect = super::batch::Rect::new(x, y, f.Width, f.Height);
         if matches!(place, Place::Bar | Place::Corner) && fade > 0
             && super::blend::record(host, list, back, buffer, &f, x, y, texel, d.backgrounds, fade,
                 if place == Place::Corner { inset } else { 0 })
         {
-            return Some(Held(Arc::clone(slot)));
+            return Some((Held(Arc::clone(slot)), drawn_rect));
         }
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1536,7 +2176,7 @@ mod copy {
         // holds the footprint at (x, y); the caller keeps the buffer until
         // the list has run.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
-        Some(Held(Arc::clone(slot)))
+        Some((Held(Arc::clone(slot)), drawn_rect))
     }
 }
 
@@ -1637,5 +2277,106 @@ mod upload_pool_tests {
 
         mask.update(0, VIS_MENU | VIS_HUD_ACTIVE | VIS_HUD_DETAILED);
         assert!(mask.load().empty());
+    }
+
+    #[test]
+    fn progress_show_hide_and_post_hide_republish_stay_serialized() {
+        use std::sync::atomic::Ordering;
+
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
+        };
+
+        use super::{
+            LEGACY_PROGRESS_FAILED_SEQ, PROGRESS_CHANGE_SEQ, PROGRESS_OUTPUT_FMT, PROGRESS_OUTPUT_WH,
+            PROGRESS_TEST_LOCK, Panel, ProgressCommitCheck, Texel, check_progress_commit,
+            copy::{peek_legacy_progress, validate_legacy_encoding_key},
+            hide_progress, note_progress_present_output, republish_progress_off_present,
+            republish_progress_on_retained_ready, should_wake_legacy_progress, show_progress, visible,
+        };
+
+        let _guard = PROGRESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Always start clean.
+        hide_progress();
+        assert!(!visible().has_progress());
+
+        let dummy_panel = || Panel { columns: 40, rows: Vec::new() };
+        show_progress(10, 50, dummy_panel);
+        assert!(visible().has_progress());
+        assert!(super::batch::take_progress_republish_pending());
+
+        // Present observing an output change records authoritative atomics,
+        // advances `PROGRESS_CHANGE_SEQ`, and marks the off-Present republish flag.
+        let seq_before = PROGRESS_CHANGE_SEQ.load(Ordering::Acquire);
+        note_progress_present_output(DXGI_FORMAT_R8G8B8A8_UNORM, 2560, 1440);
+        let seq_after = PROGRESS_CHANGE_SEQ.load(Ordering::Acquire);
+        assert_eq!(PROGRESS_OUTPUT_FMT.load(Ordering::Acquire), DXGI_FORMAT_R8G8B8A8_UNORM.0);
+        assert_eq!(PROGRESS_OUTPUT_WH.load(Ordering::Acquire), super::pack_u32_pair(2560, 1440));
+        assert!(seq_after > seq_before);
+        assert!(super::batch::take_progress_republish_pending());
+
+        // Out-of-order resize / superseded generation / hidden commits are rejected.
+        assert_eq!(check_progress_commit(true, 5, 5, 10, 10, true), ProgressCommitCheck::Commit);
+        assert_eq!(check_progress_commit(false, 5, 5, 10, 10, true), ProgressCommitCheck::Hidden);
+        assert_eq!(check_progress_commit(true, 6, 5, 10, 10, true), ProgressCommitCheck::Superseded);
+        assert_eq!(
+            check_progress_commit(true, 5, 5, 11, 10, true),
+            ProgressCommitCheck::Superseded,
+            "out-of-order output resize must supersede stale packet"
+        );
+        assert_eq!(check_progress_commit(true, 5, 5, 10, 10, false), ProgressCommitCheck::Superseded);
+
+        // Failed legacy build (`LegacyBuild::Clear`) suppresses repeated Present
+        // re-wakes while output and progress remain unchanged, then retries on change.
+        assert!(should_wake_legacy_progress(seq_after, 0));
+        assert!(!should_wake_legacy_progress(seq_after, seq_after));
+        assert!(should_wake_legacy_progress(seq_after + 1, seq_after));
+        LEGACY_PROGRESS_FAILED_SEQ.store(seq_after, Ordering::Release);
+        let _ = super::batch::take_progress_republish_pending();
+        assert!(matches!(
+            peek_legacy_progress(DXGI_FORMAT_R8G8B8A8_UNORM, 2560, 1440, crate::hdr::panel_look()),
+            super::LegacyProgressPeek::Unavailable
+        ));
+        assert!(
+            !super::batch::take_progress_republish_pending(),
+            "unchanged failed legacy key must not re-wake rebuild loop"
+        );
+        // Output change or retained-ready transition clears suppression and wakes once.
+        republish_progress_on_retained_ready();
+        assert!(super::batch::take_progress_republish_pending());
+
+        // Legacy HDR key validation rejects mid-encode SDR<->PQ and white-nits drift.
+        let pq_203 = 203.0f32.to_bits();
+        let pq_300 = 300.0f32.to_bits();
+        assert_eq!(
+            validate_legacy_encoding_key(DXGI_FORMAT_R10G10B10A2_UNORM, 0, 0),
+            Some(Texel::Rgb10a2)
+        );
+        assert_eq!(
+            validate_legacy_encoding_key(DXGI_FORMAT_R10G10B10A2_UNORM, pq_203, pq_203),
+            Some(Texel::Pq10)
+        );
+        assert_eq!(
+            validate_legacy_encoding_key(DXGI_FORMAT_R10G10B10A2_UNORM, 0, pq_203),
+            None
+        );
+        assert_eq!(
+            validate_legacy_encoding_key(DXGI_FORMAT_R10G10B10A2_UNORM, pq_203, 0),
+            None
+        );
+        assert_eq!(
+            validate_legacy_encoding_key(DXGI_FORMAT_R10G10B10A2_UNORM, pq_203, pq_300),
+            None
+        );
+
+        // Hide clears visibility, published packet, and suppresses any subsequent
+        // off-Present republish callback (can never resurrect hidden progress).
+        hide_progress();
+        assert!(!visible().has_progress());
+        assert_eq!(super::after_sunset::published_version(super::batch::Surface::Progress), 0);
+        republish_progress_off_present();
+        assert!(!visible().has_progress());
+        assert_eq!(super::after_sunset::published_version(super::batch::Surface::Progress), 0);
     }
 }

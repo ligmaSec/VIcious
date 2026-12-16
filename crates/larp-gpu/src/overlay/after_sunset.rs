@@ -23,7 +23,7 @@ use super::{BarAlign, BarEdge, Corner};
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // `TopCenter`/`Corner`/`Bar` consumed by Child 2A-2 Progress & Child 2B F9 HUD.
+#[allow(dead_code)] // `Corner`/`Bar` consumed by Child 2B F9 HUD.
 pub(crate) enum Placement {
     Center,
     TopCenter,
@@ -124,6 +124,106 @@ pub(crate) fn place_rect(
         }
     };
     Rect::new(x, y, cw, ch)
+}
+
+/// True when two non-empty screen rects overlap.
+#[inline]
+pub(crate) fn rects_overlap(a: Rect, b: Rect) -> bool {
+    !a.is_empty()
+        && !b.is_empty()
+        && a.x < b.x.saturating_add(b.w)
+        && b.x < a.x.saturating_add(a.w)
+        && a.y < b.y.saturating_add(b.h)
+        && b.y < a.y.saturating_add(a.h)
+}
+
+/// Resolve a disjoint screen-space destination rect for `Surface::Progress`
+/// avoiding a single optional HUD rect.
+#[cfg(test)]
+pub(crate) fn resolve_progress_rect(
+    prog_w: u32,
+    prog_h: u32,
+    inset: u32,
+    gap_px: u32,
+    back_w: u32,
+    back_h: u32,
+    hud_rect: Option<Rect>,
+) -> Rect {
+    match hud_rect {
+        Some(h) => resolve_progress_rect_avoiding(prog_w, prog_h, inset, gap_px, back_w, back_h, &[h]),
+        None => resolve_progress_rect_avoiding(prog_w, prog_h, inset, gap_px, back_w, back_h, &[]),
+    }
+}
+
+/// Resolve a disjoint destination rect for `Progress` avoiding every rect in
+/// `avoid` (supports both retained HUD and dual-panel legacy Bar + Corner HUD
+/// layouts). Returns an empty rect if no non-overlapping placement fits.
+pub(crate) fn resolve_progress_rect_avoiding(
+    prog_w: u32,
+    prog_h: u32,
+    inset: u32,
+    gap_px: u32,
+    back_w: u32,
+    back_h: u32,
+    avoid: &[Rect],
+) -> Rect {
+    let mut r = place_rect(Placement::TopCenter, prog_w, prog_h, inset, back_w, back_h);
+    let fits_and_clear = |c: Rect| -> bool {
+        !c.is_empty()
+            && c.x.saturating_add(c.w) <= back_w
+            && c.y.saturating_add(c.h) <= back_h
+            && avoid.iter().all(|&h| h.is_empty() || !rects_overlap(c, h))
+    };
+    if fits_and_clear(r) {
+        return r;
+    }
+    // 1. Directly below each colliding top-half HUD rect (or below the lowest avoided top rect).
+    let mut max_top_bottom = 0u32;
+    for &h in avoid {
+        if !h.is_empty() && rects_overlap(r, h) {
+            let below = Rect::new(r.x, h.y.saturating_add(h.h).saturating_add(gap_px), r.w, r.h);
+            if fits_and_clear(below) {
+                return below;
+            }
+        }
+        if !h.is_empty() && h.y < back_h / 2 {
+            max_top_bottom = max_top_bottom.max(h.y.saturating_add(h.h));
+        }
+    }
+    if max_top_bottom > 0 {
+        let below_all_top = Rect::new(r.x, max_top_bottom.saturating_add(gap_px), r.w, r.h);
+        if fits_and_clear(below_all_top) {
+            return below_all_top;
+        }
+    }
+    // 2. Bottom-center, above avoided bottom HUD rects, and opposite corners.
+    let bottom_center = Rect::new(r.x, back_h.saturating_sub(r.h.saturating_add(inset)), r.w, r.h);
+    if fits_and_clear(bottom_center) {
+        return bottom_center;
+    }
+    for &h in avoid {
+        if !h.is_empty() {
+            let above = Rect::new(r.x, h.y.saturating_sub(gap_px.saturating_add(r.h)), r.w, r.h);
+            if fits_and_clear(above) {
+                return above;
+            }
+        }
+    }
+    let corners = [
+        place_rect(Placement::Corner(Corner::TopRight), prog_w, prog_h, inset, back_w, back_h),
+        place_rect(Placement::Corner(Corner::TopLeft), prog_w, prog_h, inset, back_w, back_h),
+        place_rect(Placement::Corner(Corner::BottomRight), prog_w, prog_h, inset, back_w, back_h),
+        place_rect(Placement::Corner(Corner::BottomLeft), prog_w, prog_h, inset, back_w, back_h),
+    ];
+    for c in corners {
+        if fits_and_clear(c) {
+            return c;
+        }
+    }
+    // Extreme viewport where no disjoint placement fits: omit progress rather than overlapping.
+    r.w = 0;
+    r.h = 0;
+    r
 }
 
 /// Compute clear color `[f32; 4]` for the `Canvas` (`#110A22`) boot backdrop in
@@ -616,12 +716,84 @@ pub(crate) fn build_boot_packet(snap: &BootSnapshot, back_w: u32, back_h: u32, d
     d.finish(next_packet_version(), Placement::Center, 0)
 }
 
+/// Shared pipeline-compilation stage label used by both the Splash/Boot card
+/// and the Top Progress Strip (design §5.1).
+pub(crate) fn compiling_stage_label(made: u64, total: u64) -> &'static str {
+    if total == 0 {
+        "Preparing graphics"
+    } else if made >= total {
+        "Finishing"
+    } else {
+        "Building pipelines"
+    }
+}
+
+/// Resolve Top Progress Strip stage label and clamped fill fraction (`< 1.0`
+/// while still finishing inside the 3-second quiet gate; `0.0` when total is unknown).
+pub(crate) fn progress_stage_and_frac(made: u64, total: u64) -> (&'static str, f32) {
+    let stage = compiling_stage_label(made, total);
+    let frac = if total == 0 {
+        0.0
+    } else if made >= total {
+        0.99
+    } else {
+        (made as f64 / total as f64).clamp(0.0, 0.99) as f32
+    };
+    (stage, frac)
+}
+
+/// Build the top-center `420x64` "After Sunset" background pipeline progress strip.
+pub(crate) fn build_progress_packet(
+    made: u64,
+    total: u64,
+    back_w: u32,
+    back_h: u32,
+    dpi: u32,
+    client_h: u32,
+) -> SurfacePacket {
+    const W: f32 = 420.0;
+    const H: f32 = 64.0;
+    let base = style::base_scale(client_h, dpi, back_h);
+    let fit = ((back_w.saturating_sub(48)) as f32 / W).min(2.5).max(0.5);
+    let scale = base.min(fit).clamp(0.5, 2.5);
+    let inset_px = (style::SAFE_MARGIN * scale).round() as u32;
+
+    let mut d = DrawList::new(W, H, scale);
+    d.rect(0.0, 0.0, W, H, style::GLASS, 12.0);
+    d.border(0.0, 0.0, W, H, style::HAIRLINE, 12.0, 1.0);
+    // Opaque Ink reading field.
+    d.rect(8.0, 8.0, W - 16.0, H - 16.0, style::INK, 8.0);
+    // Short 48-unit top accent rule.
+    d.sunset(16.0, 8.0, 48.0, 2.0, 0.0, 1.0, 1.0);
+
+    let (stage, frac) = progress_stage_and_frac(made, total);
+    let _ = d.text_left(Face::Value, stage, 16.0, 25.0, 12.0, style::TEXT);
+    let count = if total == 0 {
+        "--".to_owned()
+    } else {
+        format!("{} / {}", format_commas(made), format_commas(total.max(made)))
+    };
+    let _ = d.text_right(Face::Value, &count, W - 16.0, 25.0, 12.0, style::AQUA);
+
+    let tx = 16.0;
+    let ty = 42.0;
+    let tw = W - 32.0;
+    d.rect(tx, ty, tw, 6.0, style::RAISED, 3.0);
+    let fw = (tw * frac).max(if frac > 0.001 { 4.0 } else { 0.0 });
+    if fw > 0.0 {
+        d.sunset(tx, ty, fw, 6.0, 0.0, frac.max(0.01), 3.0);
+        d.rect((tx + fw - 2.0).max(tx), ty, 2.0, 6.0, style::AQUA, 1.0);
+    }
+
+    d.finish(next_packet_version(), Placement::TopCenter, inset_px)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn boot_produces_valid_bounded_packet() {
+    fn boot_and_progress_produce_valid_bounded_packets() {
         let boot = BootSnapshot {
             stage: "Building pipelines",
             ready: false,
@@ -643,6 +815,48 @@ mod tests {
         let bp = build_boot_packet(&boot, 3840, 2160, 96, 2160);
         assert_eq!((bp.width, bp.height), (1280, 688));
         assert!(!bp.instances.is_empty() && bp.instances.len() <= UPLOAD_CAPACITY_INSTANCES);
+
+        let pp = build_progress_packet(35, 120, 3840, 2160, 96, 2160);
+        assert_eq!((pp.width, pp.height), (840, 128));
+        assert_eq!(pp.placement, Placement::TopCenter);
+        assert!(!pp.instances.is_empty() && pp.instances.len() <= UPLOAD_CAPACITY_INSTANCES);
+
+        // Zero-of-zero initial state must not produce a full bar or panic.
+        let pp0 = build_progress_packet(0, 0, 1920, 1080, 96, 1080);
+        assert_eq!((pp0.width, pp0.height), (420, 64));
+        assert!(!pp0.instances.is_empty());
+
+        // Stage semantics match design §5.1 / boot.rs and never assert 100% before ready.
+        assert_eq!(progress_stage_and_frac(0, 0), ("Preparing graphics", 0.0));
+        let (mid_stage, mid_frac) = progress_stage_and_frac(35, 120);
+        assert_eq!(mid_stage, "Building pipelines");
+        assert!(mid_frac > 0.25 && mid_frac < 0.35);
+        assert_eq!(progress_stage_and_frac(120, 120), ("Finishing", 0.99));
+    }
+
+    #[test]
+    fn progress_rect_avoids_single_and_dual_hud_overlap() {
+        let hud = place_rect(Placement::Bar(BarEdge::Top, BarAlign::Center), 288, 96, 48, 3840, 2160);
+        let prog = resolve_progress_rect(840, 128, 48, 24, 3840, 2160, Some(hud));
+        assert!(!rects_overlap(hud, prog), "hud={hud:?} prog={prog:?}");
+        assert_eq!(prog.y, hud.y + hud.h + 24);
+
+        let tall_hud = Rect::new(200, 100, 400, 380);
+        let prog2 = resolve_progress_rect(420, 64, 24, 12, 800, 500, Some(tall_hud));
+        assert!(!rects_overlap(tall_hud, prog2), "tall_hud={tall_hud:?} prog2={prog2:?}");
+
+        // Dual legacy Bar + Corner layout.
+        let bar = Rect::new(0, 0, 1920, 48);
+        let corner = Rect::new(12, 56, 360, 260);
+        let prog3 = resolve_progress_rect_avoiding(420, 64, 24, 12, 1920, 1080, &[bar, corner]);
+        assert!(!prog3.is_empty());
+        assert!(!rects_overlap(bar, prog3));
+        assert!(!rects_overlap(corner, prog3));
+
+        // Extreme tiny viewport where HUD covers everything -> omit cleanly.
+        let full = Rect::new(0, 0, 420, 64);
+        let omitted = resolve_progress_rect_avoiding(420, 64, 8, 8, 420, 64, &[full]);
+        assert!(omitted.is_empty());
     }
 
     #[test]
