@@ -5515,6 +5515,25 @@ struct Sent {
     layers: Vec<crate::cardzones::Layer>,
     /// How its lists were sent (`crate::cardzones::sent_at`).
     sent_at: crate::cardzones::Sending,
+    /// When the submission finished preparing and was queued onto the host.
+    submitted_at: std::time::Instant,
+}
+
+/// Whether a flight in [`LINE`] came from title command lists or an internal
+/// present copy (`Host::execute_own`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlightKind {
+    Title,
+    PresentCopy,
+}
+
+impl FlightKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Title => "title",
+            Self::PresentCopy => "present",
+        }
+    }
 }
 
 /// A submission on the card that has not been waited for ([`late`]): its
@@ -5522,6 +5541,7 @@ struct Sent {
 /// what is to be done once it has run.
 struct Flight {
     number: u64,
+    kind: FlightKind,
     /// The host queue its lists run on (`crate::queues`), and the value
     /// signalled on that queue's fence behind them.
     queue: usize,
@@ -5538,6 +5558,8 @@ struct Flight {
     layers: Vec<crate::cardzones::Layer>,
     /// As [`Sent`]'s.
     sent_at: crate::cardzones::Sending,
+    /// As [`Sent`]'s.
+    submitted_at: std::time::Instant,
 }
 
 /// What a submission's own work beside the title's commands did, for the
@@ -5957,10 +5979,11 @@ const WHY_STALE: usize = 5;
 const WHY_READ: usize = 6;
 const WHY_RUN: usize = 7;
 const WHY_MOST: usize = 8;
+const WHY_RESULTS: usize = 9;
 const WHY_FENCE: usize = 10;
 
 /// Since the last frame-rate line: submissions sent without a wait;
-/// settles; settles by reason ([`WHY_SYNC`]..; 3, 9 and 11 unused);
+/// settles; settles by reason ([`WHY_SYNC`]..; 3 and 11 unused);
 /// microseconds settles waited for the card; value waits met by a flight's
 /// bottom-of-pipe write; fence signals set behind flights.
 /// Then: the settles for title memory read, by what read it (a buffer
@@ -7298,6 +7321,8 @@ fn relay_worker() {
     let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
         fail(format_args!("no event for the thread that lands submissions sent ahead"));
     };
+    let mut events = RelayEventPool::new(event);
+    let mut reg_fail = RelayRegFailLog::default();
     let mut fetch: Option<RelayFetch> = None;
     loop {
         let next = {
@@ -7312,7 +7337,33 @@ fn relay_worker() {
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
                 let n = match landable(&line.line, completed) {
                     Ok(n) => n,
-                    Err(wait) => break Err(wait),
+                    Err((queue, target)) => {
+                        let ctx = match line.line.first() {
+                            Some(Late::Run(f)) => RelayWaitContext {
+                                flight: f.number,
+                                kind: f.kind,
+                                queue: f.queue,
+                                target: f.fence,
+                                done_at_arm: completed[f.queue],
+                                submitted_at: f.submitted_at,
+                                list_count: f.order.len(),
+                                line_lists: line.lists,
+                                line_items: line.line.len(),
+                            },
+                            _ => RelayWaitContext {
+                                flight: 0,
+                                kind: FlightKind::Title,
+                                queue,
+                                target,
+                                done_at_arm: completed[queue],
+                                submitted_at: std::time::Instant::now(),
+                                list_count: 0,
+                                line_lists: line.lists,
+                                line_items: line.line.len(),
+                            },
+                        };
+                        break Err(ctx);
+                    }
                 };
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
@@ -7327,18 +7378,13 @@ fn relay_worker() {
             }
         };
         match next {
-            Ok(items) => host.relay_land(items, &mut fetch),
-            Err((queue, target)) => {
+            Ok(items) => {
+                reg_fail.clear();
+                host.relay_land(items, &mut fetch);
+            }
+            Err(ctx) => {
                 let waiting = std::time::Instant::now();
-                // SAFETY: the flight's queue's fence and this thread's event.
-                let waited = unsafe {
-                    host.fences[queue].SetEventOnCompletion(target, event).map(|()| {
-                        wait_card(event, "the relay");
-                    })
-                };
-                if waited.is_err() {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
+                wait_relay_card(host, ctx, &mut events, &mut reg_fail);
                 RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
         }
@@ -7399,7 +7445,7 @@ fn late_line(frames: f64) {
         "submissions sent ahead per frame: {:.1} in {:.1} settles, {:.1} ms waiting for the card in them; \
          settled for: a synchronous submission or present {:.1}, a wait for a memory value {:.1}, \
          title memory changed under shader writes {:.1}, title memory read {:.1} (by a buffer copy {:.1}, a fill of upload memory {:.1}, \
-         another copy {:.1}), a step of ours {:.1}, lists in the air {:.1}, \
+         another copy {:.1}), a step of ours {:.1}, lists in the air {:.1}, compare results low {:.1}, \
          a blocking fence wait {:.1}; \
          {:.1} waits for memory values met by a flight's bottom-of-pipe write, {:.1} fence signals set behind flights",
         s[0],
@@ -7414,6 +7460,7 @@ fn late_line(frames: f64) {
         s[17],
         s[WHY_RUN],
         s[WHY_MOST],
+        s[WHY_RESULTS],
         s[WHY_FENCE],
         s[13],
         s[14],
@@ -7438,13 +7485,14 @@ fn late_line(frames: f64) {
         tracing::debug!(
             "of the waiting for the card in settles, per frame, by what settled: a synchronous submission or present {:.1} ms, \
              a wait for a memory value {:.1}, title memory changed under shader writes {:.1}, \
-             title memory read {:.1}, a step of ours {:.1}, lists in the air {:.1}, a blocking fence wait {:.1}",
+             title memory read {:.1}, a step of ours {:.1}, lists in the air {:.1}, compare results low {:.1}, a blocking fence wait {:.1}",
             w[WHY_SYNC],
             w[WHY_VALUE],
             w[WHY_STALE],
             w[WHY_READ],
             w[WHY_RUN],
             w[WHY_MOST],
+            w[WHY_RESULTS],
             w[WHY_FENCE],
         );
     }
@@ -10730,6 +10778,7 @@ fn mips_ops_need_compute_wait(ops: &[crate::mips::Op]) -> bool {
             *flying += order.len();
             items.push(Late::Run(Flight {
                 number: sent.number,
+                kind: FlightKind::Title,
                 queue: sent.queue,
                 fence: sent.fence,
                 lists,
@@ -10741,6 +10790,7 @@ fn mips_ops_need_compute_wait(ops: &[crate::mips::Op]) -> bool {
                 touch: sent.touch,
                 layers: sent.layers,
                 sent_at: sent.sent_at,
+                submitted_at: sent.submitted_at,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
             *flying >= LATE_MOST
@@ -10821,6 +10871,7 @@ fn mips_ops_need_compute_wait(ops: &[crate::mips::Op]) -> bool {
             *flying += 1;
             items.push(Late::Run(Flight {
                 number,
+                kind: FlightKind::PresentCopy,
                 queue: sent.queue,
                 fence: sent.fence,
                 lists: Vec::new(),
@@ -10832,6 +10883,7 @@ fn mips_ops_need_compute_wait(ops: &[crate::mips::Op]) -> bool {
                 touch: sent.touch,
                 layers: sent.layers,
                 sent_at: sent.sent_at,
+                submitted_at: sent.submitted_at,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
         }
@@ -11270,7 +11322,7 @@ fn mips_ops_need_compute_wait(ops: &[crate::mips::Op]) -> bool {
         let flown = late;
         if flown && self.card_results_low() {
             let settling = std::time::Instant::now();
-            self.settle(&mut submitted, WHY_MOST);
+            self.settle(&mut submitted, WHY_RESULTS);
             settled += settling.elapsed();
         }
         // The pieces' uploads (`crate::pieces`): ahead of everything of
@@ -11427,6 +11479,7 @@ fn mips_ops_need_compute_wait(ops: &[crate::mips::Op]) -> bool {
                 touch,
                 layers: crate::cardzones::layers_sent(runs.len(), queue),
                 sent_at: crate::cardzones::sent_at(),
+                submitted_at: prepared,
             };
             working(was_working);
             return Some((submitted, sent));
@@ -11481,11 +11534,13 @@ fn mips_ops_need_compute_wait(ops: &[crate::mips::Op]) -> bool {
                             device_removed,
                             |_| {},
                         ) {
-                            CardWaitOutcome::Signaled => {}
+                            CardWaitOutcome::Signaled | CardWaitOutcome::CompletedWithoutEvent(_) => {}
                             CardWaitOutcome::DeviceRemoved => {
+                                log_release_wait_fences("a host submission", "card wait: host GPU device removed; fence snapshot");
                                 fail_sync(runs, format_args!("host GPU device removed while a host submission waited for the card"));
                             }
                             CardWaitOutcome::WaitFailed(code) => {
+                                log_release_wait_fences("a host submission", "card wait: WaitForSingleObject failed; fence snapshot");
                                 fail_sync(runs, format_args!(
                                     "WaitForSingleObject failed (status {code:#x}) while a host submission waited for the card"
                                 ));
@@ -14533,20 +14588,56 @@ impl WaitSlice {
     }
 }
 
+/// Result of classifying a host fence value on a relay timeout or poll step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FenceRecheck {
+    Incomplete(u64),
+    Reached(u64),
+    DeviceRemoved,
+}
+
+fn classify_fence_recheck(done: u64, target: u64, removed: bool) -> FenceRecheck {
+    if removed || done == u64::MAX {
+        FenceRecheck::DeviceRemoved
+    } else if done >= target {
+        FenceRecheck::Reached(done)
+    } else {
+        FenceRecheck::Incomplete(done)
+    }
+}
+
+fn first_unobserved_signal(done: u64, sent: u64) -> Option<u64> {
+    (done != u64::MAX && sent > done).then(|| done.saturating_add(1))
+}
+
+/// Pre-watchdog 1-second timeout slices at which the relay logs stall progress
+/// (`1s`, `5s`, `10s`, `20s`).
+fn relay_progress_secs(slice: u32) -> Option<u64> {
+    match slice {
+        0 => Some(1),
+        4 => Some(5),
+        9 => Some(10),
+        19 => Some(20),
+        _ => None,
+    }
+}
+
 /// Outcome of up to `max_slices` bounded 1 s wait slices on a card event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CardWaitOutcome {
     Signaled,
+    CompletedWithoutEvent(u64),
     DeviceRemoved,
     WaitFailed(u32),
     LongWait,
 }
 
-fn wait_card_bounded(
+fn wait_card_bounded_recheck(
     max_slices: u32,
     mut wait_slice: impl FnMut(u32) -> WaitSlice,
     mut device_removed: impl FnMut() -> bool,
-    mut on_live_timeout: impl FnMut(u32),
+    mut recheck_fence: impl FnMut(&mut dyn FnMut() -> bool) -> FenceRecheck,
+    mut on_live_timeout: impl FnMut(u32, u64),
 ) -> CardWaitOutcome {
     for slice in 0..max_slices {
         match wait_slice(slice) {
@@ -14555,7 +14646,11 @@ fn wait_card_bounded(
                 if device_removed() {
                     return CardWaitOutcome::DeviceRemoved;
                 }
-                on_live_timeout(slice);
+                match recheck_fence(&mut device_removed) {
+                    FenceRecheck::DeviceRemoved => return CardWaitOutcome::DeviceRemoved,
+                    FenceRecheck::Reached(done) => return CardWaitOutcome::CompletedWithoutEvent(done),
+                    FenceRecheck::Incomplete(done) => on_live_timeout(slice, done),
+                }
             }
             WaitSlice::Failed(code) => {
                 if device_removed() {
@@ -14568,12 +14663,352 @@ fn wait_card_bounded(
     CardWaitOutcome::LongWait
 }
 
-#[cfg(not(feature = "diagnostics"))]
+fn wait_card_bounded(
+    max_slices: u32,
+    wait_slice: impl FnMut(u32) -> WaitSlice,
+    device_removed: impl FnMut() -> bool,
+    mut on_live_timeout: impl FnMut(u32),
+) -> CardWaitOutcome {
+    wait_card_bounded_recheck(
+        max_slices,
+        wait_slice,
+        device_removed,
+        |_| FenceRecheck::Incomplete(0),
+        |slice, _| on_live_timeout(slice),
+    )
+}
+
+/// Front flight metadata snapshotted while `LINE` is held before arming the
+/// relay's card wait; `LINE` is dropped before any COM call, wait, or tracing.
+#[derive(Clone, Copy, Debug)]
+struct RelayWaitContext {
+    flight: u64,
+    kind: FlightKind,
+    queue: usize,
+    target: u64,
+    done_at_arm: u64,
+    submitted_at: std::time::Instant,
+    list_count: usize,
+    line_lists: usize,
+    line_items: usize,
+}
+
+/// Maximum number of missed-event Win32 handles quarantined before the relay
+/// switches to paced fence polling for the remainder of the process.
+const RELAY_MAX_EVENT_QUARANTINES: usize = 8;
+
+/// How the relay currently waits on a host queue fence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelayWaitMode<E> {
+    Event(E),
+    Polling,
+}
+
+/// Owns the relay thread's wait event and retires handles that miss a completed
+/// fence wake so a delayed delivery can never hit a recycled handle or cause a
+/// spurious wake on a future wait.
+struct RelayEventPool<E> {
+    mode: RelayWaitMode<E>,
+    quarantined: Vec<E>,
+    max_quarantines: usize,
+}
+
+impl<E: Copy> RelayEventPool<E> {
+    fn new(initial: E) -> Self {
+        Self::with_limit(initial, RELAY_MAX_EVENT_QUARANTINES)
+    }
+
+    fn with_limit(initial: E, max_quarantines: usize) -> Self {
+        Self {
+            mode: RelayWaitMode::Event(initial),
+            quarantined: Vec::new(),
+            max_quarantines,
+        }
+    }
+
+    fn mode(&self) -> RelayWaitMode<E> {
+        self.mode
+    }
+
+    fn quarantined_len(&self) -> usize {
+        self.quarantined.len()
+    }
+
+    /// Retires the current event handle without closing it and either allocates
+    /// a fresh handle or switches to paced polling when `max_quarantines` is
+    /// reached or allocation fails. Returns `true` when now in polling mode.
+    fn quarantine_current(&mut self, create_event: impl FnOnce() -> Option<E>) -> bool {
+        if let RelayWaitMode::Event(old) = self.mode {
+            self.quarantined.push(old);
+            if self.quarantined.len() < self.max_quarantines
+                && let Some(fresh) = create_event()
+            {
+                self.mode = RelayWaitMode::Event(fresh);
+                return false;
+            }
+            self.mode = RelayWaitMode::Polling;
+            return true;
+        }
+        true
+    }
+}
+
+/// Outcome of one bounded 60-slice cycle of `wait_relay_card`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelayAttemptOutcome {
+    Ready,
+    RecoveredWithoutEvent {
+        done: u64,
+        quarantined: usize,
+        switched_to_polling: bool,
+    },
+    RegistrationFailed {
+        hresult: u32,
+        done: u64,
+    },
+    DeviceRemoved,
+    WaitFailed(u32),
+    LongWait,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn relay_wait_cycle<E: Copy>(
+    pool: &mut RelayEventPool<E>,
+    target: u64,
+    max_slices: u32,
+    already_registered: bool,
+    mut register_event: impl FnMut(u64, E) -> Result<(), u32>,
+    mut wait_slice: impl FnMut(E, u32) -> WaitSlice,
+    mut poll_slice: impl FnMut(u32) -> FenceRecheck,
+    mut read_fence: impl FnMut() -> u64,
+    mut device_removed: impl FnMut() -> bool,
+    mut create_event: impl FnMut() -> Option<E>,
+    mut on_live_timeout: impl FnMut(u32, u64),
+) -> RelayAttemptOutcome {
+    match pool.mode() {
+        RelayWaitMode::Event(event) => {
+            if !already_registered
+                && let Err(hresult) = register_event(target, event)
+            {
+                if device_removed() {
+                    return RelayAttemptOutcome::DeviceRemoved;
+                }
+                let done = read_fence();
+                return match classify_fence_recheck(done, target, done >= target && device_removed()) {
+                    FenceRecheck::DeviceRemoved => RelayAttemptOutcome::DeviceRemoved,
+                    FenceRecheck::Reached(_) => RelayAttemptOutcome::Ready,
+                    FenceRecheck::Incomplete(done) => RelayAttemptOutcome::RegistrationFailed { hresult, done },
+                };
+            }
+            let outcome = wait_card_bounded_recheck(
+                max_slices,
+                |slice| wait_slice(event, slice),
+                &mut device_removed,
+                |check_removed| {
+                    let done = read_fence();
+                    classify_fence_recheck(done, target, done >= target && check_removed())
+                },
+                on_live_timeout,
+            );
+            match outcome {
+                CardWaitOutcome::Signaled => RelayAttemptOutcome::Ready,
+                CardWaitOutcome::CompletedWithoutEvent(done) => {
+                    let switched_to_polling = pool.quarantine_current(&mut create_event);
+                    RelayAttemptOutcome::RecoveredWithoutEvent {
+                        done,
+                        quarantined: pool.quarantined_len(),
+                        switched_to_polling,
+                    }
+                }
+                CardWaitOutcome::DeviceRemoved => RelayAttemptOutcome::DeviceRemoved,
+                CardWaitOutcome::WaitFailed(code) => RelayAttemptOutcome::WaitFailed(code),
+                CardWaitOutcome::LongWait => RelayAttemptOutcome::LongWait,
+            }
+        }
+        RelayWaitMode::Polling => {
+            for slice in 0..max_slices {
+                match poll_slice(slice) {
+                    FenceRecheck::DeviceRemoved => return RelayAttemptOutcome::DeviceRemoved,
+                    FenceRecheck::Reached(_) => return RelayAttemptOutcome::Ready,
+                    FenceRecheck::Incomplete(_) => {
+                        if device_removed() {
+                            return RelayAttemptOutcome::DeviceRemoved;
+                        }
+                        let done = read_fence();
+                        match classify_fence_recheck(done, target, done >= target && device_removed()) {
+                            FenceRecheck::DeviceRemoved => return RelayAttemptOutcome::DeviceRemoved,
+                            FenceRecheck::Reached(_) => return RelayAttemptOutcome::Ready,
+                            FenceRecheck::Incomplete(done) => on_live_timeout(slice, done),
+                        }
+                    }
+                }
+            }
+            RelayAttemptOutcome::LongWait
+        }
+    }
+}
+
+fn poll_fence_slice(
+    fence: &ID3D12Fence,
+    target: u64,
+    slice_duration: std::time::Duration,
+    step: std::time::Duration,
+    mut device_removed: impl FnMut() -> bool,
+) -> FenceRecheck {
+    let deadline = std::time::Instant::now() + slice_duration;
+    loop {
+        // SAFETY: plain query on a live host fence.
+        let done = unsafe { fence.GetCompletedValue() };
+        match classify_fence_recheck(done, target, done >= target && device_removed()) {
+            FenceRecheck::Incomplete(done) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return FenceRecheck::Incomplete(done);
+                }
+                std::thread::sleep(step.min(deadline - now));
+            }
+            other => return other,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LineProgressSnapshot {
+    lists: usize,
+    flights: usize,
+    writes: usize,
+    signals: usize,
+}
+
+impl std::fmt::Display for LineProgressSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "lists={} flights={} writes={} signals={}",
+            self.lists, self.flights, self.writes, self.signals
+        )
+    }
+}
+
+fn snapshot_line_nonblocking() -> Option<LineProgressSnapshot> {
+    let line = LINE.try_lock().ok()?;
+    let mut flights = 0usize;
+    let mut writes = 0usize;
+    let mut signals = 0usize;
+    for item in &line.line {
+        match item {
+            Late::Run(_) => flights += 1,
+            Late::Write(..) => writes += 1,
+            Late::Signal(..) => signals += 1,
+        }
+    }
+    Some(LineProgressSnapshot {
+        lists: line.lists,
+        flights,
+        writes,
+        signals,
+    })
+}
+
+fn device_removal_status(host: &Host) -> (&'static str, u32) {
+    // SAFETY: plain query on a live host device.
+    match unsafe { host.device.GetDeviceRemovedReason() } {
+        Ok(()) => ("no device removal reported", 0),
+        Err(e) => ("device removed", e.code().0 as u32),
+    }
+}
+
+#[derive(Default)]
+struct RelayRegFailLog {
+    streak: u64,
+    first_at: Option<std::time::Instant>,
+    last_log_at: Option<std::time::Instant>,
+    dumped_fences_at_10s: bool,
+}
+
+impl RelayRegFailLog {
+    fn clear(&mut self) {
+        if self.streak != 0 {
+            *self = Self::default();
+        }
+    }
+
+    fn record_and_log(&mut self, host: &Host, ctx: RelayWaitContext, hresult: u32, done: u64) {
+        let now = std::time::Instant::now();
+        self.streak = self.streak.saturating_add(1);
+        let first = *self.first_at.get_or_insert(now);
+        let should_log = self
+            .last_log_at
+            .is_none_or(|last| now.duration_since(last) >= std::time::Duration::from_secs(5));
+        if should_log {
+            self.last_log_at = Some(now);
+            let sent = host.signalled[ctx.queue].load(Ordering::Acquire);
+            let (removal_status, removal_hr) = device_removal_status(host);
+            tracing::warn!(
+                owner = "the relay",
+                frame = crate::frame::current(),
+                flight = ctx.flight,
+                kind = ctx.kind.as_str(),
+                queue = crate::queues::name(ctx.queue),
+                target = ctx.target,
+                done_at_arm = ctx.done_at_arm,
+                done,
+                sent,
+                first_unobserved = ?first_unobserved_signal(done, sent),
+                hresult = format_args!("{hresult:#010x}"),
+                streak = self.streak,
+                elapsed_ms = now.duration_since(first).as_millis() as u64,
+                removal_status,
+                removal_hr = format_args!("{removal_hr:#010x}"),
+                "relay card wait: SetEventOnCompletion failed; pacing retry"
+            );
+        }
+        if !self.dumped_fences_at_10s && now.duration_since(first) >= std::time::Duration::from_secs(10) {
+            self.dumped_fences_at_10s = true;
+            log_release_wait_fences("the relay", "card wait: SetEventOnCompletion failing for 10 s; fence snapshot");
+        }
+    }
+}
+
+fn log_relay_wait_progress(host: &Host, ctx: RelayWaitContext, done: u64, started: std::time::Instant, secs: u64) {
+    // Snapshot LINE non-blockingly and drop its guard before COM queries or tracing.
+    let line_now = snapshot_line_nonblocking();
+    let sent = host.signalled[ctx.queue].load(Ordering::Acquire);
+    let (removal_status, removal_hr) = device_removal_status(host);
+    tracing::warn!(
+        owner = "the relay",
+        frame = crate::frame::current(),
+        flight = ctx.flight,
+        kind = ctx.kind.as_str(),
+        queue = crate::queues::name(ctx.queue),
+        target = ctx.target,
+        done_at_arm = ctx.done_at_arm,
+        done,
+        delta_since_arm = done.saturating_sub(ctx.done_at_arm),
+        sent,
+        first_unobserved = ?first_unobserved_signal(done, sent),
+        age_ms = ctx.submitted_at.elapsed().as_millis() as u64,
+        waited_ms = started.elapsed().as_millis() as u64,
+        list_count = ctx.list_count,
+        line_lists_at_arm = ctx.line_lists,
+        line_items_at_arm = ctx.line_items,
+        line_now = %match line_now {
+            Some(ref s) => format!("{s}"),
+            None => "busy".to_owned(),
+        },
+        removal_status,
+        removal_hr = format_args!("{removal_hr:#010x}"),
+        "relay card wait: not ended after {secs} s, {removal_status}"
+    );
+}
+
 fn log_release_wait_fences(what: &str, msg: &str) {
     if let Some(host) = host_if_initialized() {
         // SAFETY: plain fence queries on live host fences.
         let done = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
         let sent = host.signalled.each_ref().map(|v| v.load(Ordering::Acquire));
+        let graphics_first_unobserved = first_unobserved_signal(done[0], sent[0]);
+        let compute_first_unobserved = first_unobserved_signal(done[1], sent[1]);
         let copy_done = unsafe { host.copy_fence.GetCompletedValue() };
         let copy_sent = host.copy_sent.load(Ordering::Acquire);
         let tiles_done = unsafe { host.tiles_fence.GetCompletedValue() };
@@ -14589,12 +15024,15 @@ fn log_release_wait_fences(what: &str, msg: &str) {
             })
         });
         let heap_upload = host.heap_upload_wait_snapshot();
+        let (removal_status, removal_hr) = device_removal_status(host);
         tracing::warn!(
             what,
             graphics_done = done[0],
             compute_done = done[1],
             graphics_signalled = sent[0],
             compute_signalled = sent[1],
+            ?graphics_first_unobserved,
+            ?compute_first_unobserved,
             copy_done,
             copy_sent,
             tiles_done,
@@ -14604,8 +15042,172 @@ fn log_release_wait_fences(what: &str, msg: &str) {
             ?copy_waited,
             ?relay_fetch,
             ?heap_upload,
+            removal_status,
+            removal_hr = format_args!("{removal_hr:#010x}"),
             "{msg}"
         );
+    }
+}
+
+/// Relay-specific card wait: notes the exact target in `stall::doing`, rechecks
+/// the queue fence on each 1 s timeout slice to recover cleanly from a missed
+/// Win32 event wake (quarantining that event handle and falling back to paced
+/// polling if repeated), and logs pre-watchdog progress at `1s / 5s / 10s / 20s`.
+fn wait_relay_card(
+    host: &Host,
+    ctx: RelayWaitContext,
+    pool: &mut RelayEventPool<HANDLE>,
+    reg_fail: &mut RelayRegFailLog,
+) {
+    let _noted = crate::stall::doing(crate::stall::Doing::CardWait, ctx.target);
+    let started = std::time::Instant::now();
+    let mut warned = false;
+    let mut registered = false;
+    let mut cycle = 0u32;
+    loop {
+        let outcome = relay_wait_cycle(
+            pool,
+            ctx.target,
+            60,
+            registered,
+            |target, event| {
+                // SAFETY: the flight's queue fence and the relay's own event.
+                unsafe { host.fences[ctx.queue].SetEventOnCompletion(target, event) }
+                    .map_err(|e| e.code().0 as u32)
+            },
+            |event, _| {
+                // SAFETY: an event owned by the relay thread.
+                WaitSlice::from_win32(unsafe { WaitForSingleObject(event, 1_000) })
+            },
+            |_| {
+                poll_fence_slice(
+                    &host.fences[ctx.queue],
+                    ctx.target,
+                    std::time::Duration::from_secs(1),
+                    std::time::Duration::from_millis(1),
+                    device_removed,
+                )
+            },
+            || {
+                // SAFETY: plain query on a live host fence.
+                unsafe { host.fences[ctx.queue].GetCompletedValue() }
+            },
+            device_removed,
+            || {
+                // SAFETY: plain auto-reset event allocated only on the exceptional quarantine path.
+                unsafe { CreateEventW(None, false, false, None) }.ok()
+            },
+            |slice, done| {
+                if cycle == 0
+                    && let Some(secs) = relay_progress_secs(slice)
+                {
+                    warned = true;
+                    log_relay_wait_progress(host, ctx, done, started, secs);
+                    if secs == 10 || secs == 20 {
+                        log_release_wait_fences(
+                            "the relay",
+                            if secs == 10 {
+                                "card wait: not ended after 10 s, no device removal reported"
+                            } else {
+                                "card wait: not ended after 20 s, no device removal reported"
+                            },
+                        );
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    if secs == 10 {
+                        unfinished_flights();
+                    }
+                }
+            },
+        );
+        match outcome {
+            RelayAttemptOutcome::Ready => {
+                reg_fail.clear();
+                if warned {
+                    tracing::warn!(
+                        owner = "the relay",
+                        flight = ctx.flight,
+                        kind = ctx.kind.as_str(),
+                        queue = crate::queues::name(ctx.queue),
+                        target = ctx.target,
+                        ms = started.elapsed().as_millis() as u64,
+                        "card wait: ended after all"
+                    );
+                }
+                return;
+            }
+            RelayAttemptOutcome::RecoveredWithoutEvent {
+                done,
+                quarantined,
+                switched_to_polling,
+            } => {
+                reg_fail.clear();
+                let sent = host.signalled[ctx.queue].load(Ordering::Acquire);
+                tracing::warn!(
+                    owner = "the relay",
+                    frame = crate::frame::current(),
+                    flight = ctx.flight,
+                    kind = ctx.kind.as_str(),
+                    queue = crate::queues::name(ctx.queue),
+                    target = ctx.target,
+                    done_at_arm = ctx.done_at_arm,
+                    done,
+                    sent,
+                    first_unobserved = ?first_unobserved_signal(done, sent),
+                    age_ms = ctx.submitted_at.elapsed().as_millis() as u64,
+                    waited_ms = started.elapsed().as_millis() as u64,
+                    list_count = ctx.list_count,
+                    line_lists_at_arm = ctx.line_lists,
+                    quarantined_events = quarantined,
+                    switched_to_polling,
+                    "relay card wait: fence reached target without event wake; quarantined event and returning to landable"
+                );
+                return;
+            }
+            RelayAttemptOutcome::RegistrationFailed { hresult, done } => {
+                reg_fail.record_and_log(host, ctx, hresult, done);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                return;
+            }
+            RelayAttemptOutcome::DeviceRemoved => {
+                // SAFETY: plain query on a live host fence.
+                let done = unsafe { host.fences[ctx.queue].GetCompletedValue() };
+                log_relay_wait_progress(host, ctx, done, started, started.elapsed().as_secs());
+                log_release_wait_fences("the relay", "card wait: host GPU device removed; fence snapshot");
+                fail(format_args!("host GPU device removed while the relay waited for the card"));
+            }
+            RelayAttemptOutcome::WaitFailed(code) => {
+                // SAFETY: plain query on a live host fence.
+                let done = unsafe { host.fences[ctx.queue].GetCompletedValue() };
+                log_relay_wait_progress(host, ctx, done, started, started.elapsed().as_secs());
+                log_release_wait_fences("the relay", "card wait: WaitForSingleObject failed; fence snapshot");
+                #[cfg(feature = "diagnostics")]
+                unfinished_flights();
+                fail(format_args!(
+                    "WaitForSingleObject failed (status {code:#x}) while the relay waited for the card"
+                ));
+            }
+            RelayAttemptOutcome::LongWait => {
+                warned = true;
+                registered = true;
+                cycle = cycle.saturating_add(1);
+                // SAFETY: plain query on a live host fence.
+                let done = unsafe { host.fences[ctx.queue].GetCompletedValue() };
+                log_relay_wait_progress(host, ctx, done, started, started.elapsed().as_secs());
+                log_release_wait_fences("the relay", "card wait: still not ended; fence snapshot");
+                #[cfg(feature = "diagnostics")]
+                unfinished_flights();
+                tracing::warn!(
+                    owner = "the relay",
+                    flight = ctx.flight,
+                    kind = ctx.kind.as_str(),
+                    queue = crate::queues::name(ctx.queue),
+                    target = ctx.target,
+                    secs = started.elapsed().as_secs(),
+                    "card wait: still not ended; no device removal reported, waiting on"
+                );
+            }
+        }
     }
 }
 
@@ -14616,7 +15218,6 @@ fn log_release_wait_fences(what: &str, msg: &str) {
 /// `d3d12_device_removed_unblocks_fences`), so an infinite wait would never end.
 fn wait_long(event: HANDLE, what: &str, runs: &[&HostList]) {
     let started = std::time::Instant::now();
-    #[cfg(not(feature = "diagnostics"))]
     let mut warned = false;
     loop {
         let outcome = wait_card_bounded(
@@ -14627,34 +15228,32 @@ fn wait_long(event: HANDLE, what: &str, runs: &[&HostList]) {
             },
             device_removed,
             |slice| {
-                #[cfg(not(feature = "diagnostics"))]
                 if slice == 9 && !warned {
                     warned = true;
-                    log_release_wait_fences(what, "card wait: not ended after 10 s, the device working");
+                    log_release_wait_fences(what, "card wait: not ended after 10 s, no device removal reported");
                 }
-                #[cfg(feature = "diagnostics")]
-                let _ = slice;
             },
         );
         match outcome {
-            CardWaitOutcome::Signaled => return,
+            CardWaitOutcome::Signaled | CardWaitOutcome::CompletedWithoutEvent(_) => return,
             CardWaitOutcome::DeviceRemoved => {
+                log_release_wait_fences(what, "card wait: host GPU device removed; fence snapshot");
                 fail_sync(runs, format_args!("host GPU device removed while {what} waited for the card"));
             }
             CardWaitOutcome::WaitFailed(code) => {
+                log_release_wait_fences(what, "card wait: WaitForSingleObject failed; fence snapshot");
                 fail_sync(runs, format_args!(
                     "WaitForSingleObject failed (status {code:#x}) while {what} waited for the card"
                 ));
             }
             CardWaitOutcome::LongWait => {
+                log_release_wait_fences(what, "card wait: still not ended; fence snapshot");
                 #[cfg(feature = "diagnostics")]
                 unfinished_flights();
-                #[cfg(not(feature = "diagnostics"))]
-                log_release_wait_fences(what, "card wait: still not ended; fence snapshot");
                 tracing::warn!(
                     what,
                     secs = started.elapsed().as_secs(),
-                    "card wait: still not ended; the device is still present, waiting on"
+                    "card wait: still not ended; no device removal reported, waiting on"
                 );
             }
         }
@@ -14682,27 +15281,25 @@ fn wait_card(event: HANDLE, what: &'static str) {
             |slice| {
                 if slice == 9 && !warned {
                     warned = true;
+                    log_release_wait_fences(what, "card wait: not ended after 10 s, no device removal reported");
                     #[cfg(feature = "diagnostics")]
-                    {
-                        tracing::warn!(what, "card wait: not ended after 10 s");
-                        unfinished_flights();
-                    }
-                    #[cfg(not(feature = "diagnostics"))]
-                    log_release_wait_fences(what, "card wait: not ended after 10 s, the device working");
+                    unfinished_flights();
                 }
             },
         );
         match outcome {
-            CardWaitOutcome::Signaled => {
+            CardWaitOutcome::Signaled | CardWaitOutcome::CompletedWithoutEvent(_) => {
                 if warned {
                     tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
                 }
                 return;
             }
             CardWaitOutcome::DeviceRemoved => {
+                log_release_wait_fences(what, "card wait: host GPU device removed; fence snapshot");
                 fail(format_args!("host GPU device removed while {what} waited for the card"));
             }
             CardWaitOutcome::WaitFailed(code) => {
+                log_release_wait_fences(what, "card wait: WaitForSingleObject failed; fence snapshot");
                 #[cfg(feature = "diagnostics")]
                 unfinished_flights();
                 fail(format_args!(
@@ -14710,14 +15307,13 @@ fn wait_card(event: HANDLE, what: &'static str) {
                 ));
             }
             CardWaitOutcome::LongWait => {
+                log_release_wait_fences(what, "card wait: still not ended; fence snapshot");
                 #[cfg(feature = "diagnostics")]
                 unfinished_flights();
-                #[cfg(not(feature = "diagnostics"))]
-                log_release_wait_fences(what, "card wait: still not ended; fence snapshot");
                 tracing::warn!(
                     what,
                     secs = started.elapsed().as_secs(),
-                    "card wait: still not ended; the device is still present, waiting on"
+                    "card wait: still not ended; no device removal reported, waiting on"
                 );
             }
         }
@@ -14726,7 +15322,11 @@ fn wait_card(event: HANDLE, what: &'static str) {
 
 #[cfg(test)]
 mod card_wait_tests {
-    use super::{CardWaitOutcome, ClockState, WaitSlice, wait_card_bounded};
+    use super::{
+        CardWaitOutcome, ClockState, FenceRecheck, LATE_STATS, LATE_WAITED, RelayAttemptOutcome, RelayEventPool,
+        RelayWaitMode, WHY_MOST, WHY_RESULTS, WaitSlice, classify_fence_recheck, first_unobserved_signal,
+        relay_progress_secs, relay_wait_cycle, wait_card_bounded, wait_card_bounded_recheck,
+    };
 
     #[test]
     fn signals_without_checking_device_removal() {
@@ -14796,6 +15396,346 @@ mod card_wait_tests {
 
         let out_removed = wait_card_bounded(60, |_| WaitSlice::from_win32(WAIT_FAILED), || true, |_| {});
         assert_eq!(out_removed, CardWaitOutcome::DeviceRemoved);
+    }
+
+    #[test]
+    fn relay_incomplete_wait_keeps_event_and_hits_pre_watchdog_marks() {
+        let mut pool = RelayEventPool::with_limit(10u32, 3);
+        let mut progress_marks = Vec::new();
+        let mut register_calls = 0;
+        let out = relay_wait_cycle(
+            &mut pool,
+            340_337,
+            25,
+            false,
+            |target, ev| {
+                register_calls += 1;
+                assert_eq!(target, 340_337);
+                assert_eq!(ev, 10);
+                Ok(())
+            },
+            |ev, _| {
+                assert_eq!(ev, 10);
+                WaitSlice::TimedOut
+            },
+            |_| unreachable!("event mode must not poll"),
+            || 340_336,
+            || false,
+            || unreachable!("incomplete wait must not replace event"),
+            |slice, done| {
+                assert_eq!(done, 340_336);
+                if let Some(secs) = relay_progress_secs(slice) {
+                    progress_marks.push(secs);
+                }
+            },
+        );
+        assert_eq!(out, RelayAttemptOutcome::LongWait);
+        assert_eq!(register_calls, 1);
+        assert_eq!(pool.mode(), RelayWaitMode::Event(10));
+        assert_eq!(pool.quarantined_len(), 0);
+        assert_eq!(progress_marks, vec![1, 5, 10, 20]);
+        assert_eq!(first_unobserved_signal(340_336, 340_350), Some(340_337));
+        assert_eq!(first_unobserved_signal(340_350, 340_350), None);
+        assert_eq!(first_unobserved_signal(u64::MAX, 340_350), None);
+
+        // Continuation cycle after LongWait must not re-register the same event.
+        let mut second_register_calls = 0;
+        let cont = relay_wait_cycle(
+            &mut pool,
+            340_337,
+            5,
+            true,
+            |_, _| {
+                second_register_calls += 1;
+                Ok(())
+            },
+            |ev, _| {
+                assert_eq!(ev, 10);
+                WaitSlice::Signaled
+            },
+            |_| unreachable!(),
+            || 340_337,
+            || false,
+            || unreachable!(),
+            |_, _| unreachable!(),
+        );
+        assert_eq!(cont, RelayAttemptOutcome::Ready);
+        assert_eq!(second_register_calls, 0);
+    }
+
+    #[test]
+    fn relay_recovers_when_fence_reaches_target_without_event_wake() {
+        let mut pool = RelayEventPool::with_limit(100u32, 3);
+        let slices = std::cell::Cell::new(0u32);
+        let mut timeouts = Vec::new();
+        let out = relay_wait_cycle(
+            &mut pool,
+            50,
+            60,
+            false,
+            |_, _| Ok(()),
+            |ev, _| {
+                assert_eq!(ev, 100);
+                slices.set(slices.get() + 1);
+                WaitSlice::TimedOut
+            },
+            |_| unreachable!(),
+            || if slices.get() == 1 { 49 } else { 52 },
+            || false,
+            || Some(101),
+            |slice, done| timeouts.push((slice, done)),
+        );
+        assert_eq!(
+            out,
+            RelayAttemptOutcome::RecoveredWithoutEvent {
+                done: 52,
+                quarantined: 1,
+                switched_to_polling: false,
+            }
+        );
+        assert_eq!(timeouts, vec![(0, 49)]);
+        assert_eq!(pool.mode(), RelayWaitMode::Event(101));
+        assert_eq!(pool.quarantined_len(), 1);
+    }
+
+    #[test]
+    fn relay_quarantines_stale_events_and_falls_back_to_paced_polling() {
+        let mut pool = RelayEventPool::with_limit(1u32, 2);
+        let mut seen_events = Vec::new();
+        let mut next_event = 2u32;
+
+        // First missed event quarantines 1 and allocates 2.
+        let out1 = relay_wait_cycle(
+            &mut pool,
+            10,
+            5,
+            false,
+            |_, ev| {
+                seen_events.push(ev);
+                Ok(())
+            },
+            |_, _| WaitSlice::TimedOut,
+            |_| unreachable!(),
+            || 10,
+            || false,
+            || {
+                let ev = next_event;
+                next_event += 1;
+                Some(ev)
+            },
+            |_, _| unreachable!(),
+        );
+        assert_eq!(
+            out1,
+            RelayAttemptOutcome::RecoveredWithoutEvent {
+                done: 10,
+                quarantined: 1,
+                switched_to_polling: false,
+            }
+        );
+        assert_eq!(pool.mode(), RelayWaitMode::Event(2));
+
+        // Second missed event must use fresh handle 2 (never stale handle 1),
+        // quarantine 2, and switch to paced polling without allocating again.
+        let out2 = relay_wait_cycle(
+            &mut pool,
+            20,
+            5,
+            false,
+            |_, ev| {
+                seen_events.push(ev);
+                Ok(())
+            },
+            |_, _| WaitSlice::TimedOut,
+            |_| unreachable!(),
+            || 21,
+            || false,
+            || unreachable!("limit reached; must not allocate another handle"),
+            |_, _| unreachable!(),
+        );
+        assert_eq!(
+            out2,
+            RelayAttemptOutcome::RecoveredWithoutEvent {
+                done: 21,
+                quarantined: 2,
+                switched_to_polling: true,
+            }
+        );
+        assert_eq!(seen_events, vec![1, 2]);
+        assert_eq!(pool.mode(), RelayWaitMode::Polling);
+        assert_eq!(pool.quarantined_len(), 2);
+
+        // Third wait runs in paced polling mode without touching events.
+        let mut poll_calls = 0u32;
+        let out3 = relay_wait_cycle(
+            &mut pool,
+            30,
+            5,
+            false,
+            |_, _| unreachable!("polling mode must not register events"),
+            |_, _| unreachable!("polling mode must not wait on events"),
+            |slice| {
+                poll_calls += 1;
+                if slice == 0 {
+                    FenceRecheck::Incomplete(29)
+                } else {
+                    FenceRecheck::Reached(30)
+                }
+            },
+            || 29,
+            || false,
+            || unreachable!(),
+            |slice, done| {
+                assert_eq!((slice, done), (0, 29));
+            },
+        );
+        assert_eq!(out3, RelayAttemptOutcome::Ready);
+        assert_eq!(poll_calls, 2);
+
+        // Allocation failure on first quarantine also falls back cleanly to polling.
+        let mut pool_oom = RelayEventPool::with_limit(50u32, 4);
+        assert!(pool_oom.quarantine_current(|| None));
+        assert_eq!(pool_oom.mode(), RelayWaitMode::Polling);
+        assert_eq!(pool_oom.quarantined_len(), 1);
+    }
+
+    #[test]
+    fn relay_treats_u64_max_removal_sentinel_as_device_removed() {
+        assert_eq!(classify_fence_recheck(u64::MAX, 10, false), FenceRecheck::DeviceRemoved);
+        assert_eq!(classify_fence_recheck(10, 10, true), FenceRecheck::DeviceRemoved);
+        assert_eq!(classify_fence_recheck(10, 10, false), FenceRecheck::Reached(10));
+        assert_eq!(classify_fence_recheck(9, 10, false), FenceRecheck::Incomplete(9));
+
+        // Even if device_removed() has not tripped yet, u64::MAX must go straight
+        // to DeviceRemoved and must never quarantine the event or trigger timeout logs.
+        let mut pool = RelayEventPool::with_limit(7u32, 3);
+        let out = relay_wait_cycle(
+            &mut pool,
+            100,
+            10,
+            false,
+            |_, _| Ok(()),
+            |_, _| WaitSlice::TimedOut,
+            |_| unreachable!(),
+            || u64::MAX,
+            || false,
+            || unreachable!("removal sentinel must not quarantine event"),
+            |_, _| unreachable!("removal sentinel must not log live timeout"),
+        );
+        assert_eq!(out, RelayAttemptOutcome::DeviceRemoved);
+        assert_eq!(pool.mode(), RelayWaitMode::Event(7));
+        assert_eq!(pool.quarantined_len(), 0);
+
+        // Direct wait_card_bounded_recheck also turns FenceRecheck::DeviceRemoved into DeviceRemoved.
+        let bounded = wait_card_bounded_recheck(
+            5,
+            |_| WaitSlice::TimedOut,
+            || false,
+            |_| classify_fence_recheck(u64::MAX, 1, false),
+            |_, _| unreachable!(),
+        );
+        assert_eq!(bounded, CardWaitOutcome::DeviceRemoved);
+
+        // Polling mode also treats u64::MAX as DeviceRemoved.
+        let mut polling = RelayEventPool::with_limit(9u32, 1);
+        assert!(polling.quarantine_current(|| None));
+        let polled = relay_wait_cycle(
+            &mut polling,
+            100,
+            5,
+            false,
+            |_, _| unreachable!(),
+            |_, _| unreachable!(),
+            |_| FenceRecheck::Incomplete(50),
+            || u64::MAX,
+            || false,
+            || unreachable!(),
+            |_, _| unreachable!(),
+        );
+        assert_eq!(polled, RelayAttemptOutcome::DeviceRemoved);
+    }
+
+    #[test]
+    fn relay_handles_registration_failure_live_removed_and_already_reached() {
+        // Live incomplete target: returns RegistrationFailed with exact HRESULT and done.
+        let mut pool = RelayEventPool::with_limit(42u32, 3);
+        let live = relay_wait_cycle(
+            &mut pool,
+            500,
+            10,
+            false,
+            |_, _| Err(0x8007_000E),
+            |_, _| unreachable!("must not wait after failed registration"),
+            |_| unreachable!(),
+            || 499,
+            || false,
+            || unreachable!(),
+            |_, _| unreachable!(),
+        );
+        assert_eq!(
+            live,
+            RelayAttemptOutcome::RegistrationFailed {
+                hresult: 0x8007_000E,
+                done: 499,
+            }
+        );
+        assert_eq!(pool.mode(), RelayWaitMode::Event(42));
+
+        // Device removed (or sentinel): escalates to DeviceRemoved instead of retrying.
+        let removed = relay_wait_cycle(
+            &mut pool,
+            500,
+            10,
+            false,
+            |_, _| Err(0x887A_0005),
+            |_, _| unreachable!(),
+            |_| unreachable!(),
+            || 499,
+            || true,
+            || unreachable!(),
+            |_, _| unreachable!(),
+        );
+        assert_eq!(removed, RelayAttemptOutcome::DeviceRemoved);
+
+        let sentinel = relay_wait_cycle(
+            &mut pool,
+            500,
+            10,
+            false,
+            |_, _| Err(0x8000_4005),
+            |_, _| unreachable!(),
+            |_| unreachable!(),
+            || u64::MAX,
+            || false,
+            || unreachable!(),
+            |_, _| unreachable!(),
+        );
+        assert_eq!(sentinel, RelayAttemptOutcome::DeviceRemoved);
+
+        // Fence already completed before/during failed registration: returns Ready cleanly.
+        let reached = relay_wait_cycle(
+            &mut pool,
+            500,
+            10,
+            false,
+            |_, _| Err(0x8007_000E),
+            |_, _| unreachable!(),
+            |_| unreachable!(),
+            || 500,
+            || false,
+            || unreachable!(),
+            |_, _| unreachable!(),
+        );
+        assert_eq!(reached, RelayAttemptOutcome::Ready);
+    }
+
+    #[test]
+    fn settle_reasons_distinguish_list_cap_from_results_space() {
+        assert_ne!(WHY_MOST, WHY_RESULTS);
+        assert!(WHY_MOST < LATE_STATS.len());
+        assert!(WHY_RESULTS < LATE_STATS.len());
+        assert!(WHY_MOST < LATE_WAITED.len());
+        assert!(WHY_RESULTS < LATE_WAITED.len());
     }
 
     #[test]

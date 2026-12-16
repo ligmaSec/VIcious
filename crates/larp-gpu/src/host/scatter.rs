@@ -295,8 +295,7 @@ impl Host {
     }
 
     /// Non-blocking snapshot of the async heap upload queue's fence progress
-    /// for 10 s card-wait stall diagnostics (`try_lock` so it cannot deadlock).
-    #[cfg(not(feature = "diagnostics"))]
+    /// for card-wait stall and device-removed diagnostics (`try_lock` so it cannot deadlock).
     pub(super) fn heap_upload_wait_snapshot(&self) -> Option<(u64, Option<(u64, [u64; 2], [u64; 2], usize)>)> {
         let upload = self.heap_queue()?;
         // SAFETY: plain fence completion query; never panics on device removal.
