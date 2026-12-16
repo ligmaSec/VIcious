@@ -3341,6 +3341,12 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         // RTAS copy-stage Enhanced Barriers around the AS copy
         // (`larpcity/larp#5996`, GPL-3.0-or-later).
         let wine_rtas_copy_sync = crate::host::on_wine();
+        let split_rt_copy_after = split_copy_after_rtas(
+            wine_rtas_copy_sync,
+            copy_positions,
+            wine_rtas_copy_sync && copy_positions && barrier_after_copies(true),
+        );
+        l.used_pipeline("[layer: host ray-tracing copies]");
         // SAFETY: an open list; both structures (and the process-lifetime
         // positions pool) live while the list holds them.
         unsafe {
@@ -3349,6 +3355,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 crate::barriers::wait(l, crate::barriers::Wait::RtCopyBefore);
             }
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
+        }
+        if split_rt_copy_after {
+            crate::barriers::wait(l, crate::barriers::Wait::RtCopyAfter);
         }
         if let (Some(f), Some(r)) = (&from_range, &range) {
             let copies = &ready.copies;
@@ -3377,7 +3386,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         // SAFETY: an open list; destination AS (and positions pool if copied)
         // finish before later reads.
         unsafe { crate::barriers::resource_barrier_host(l, &post_barriers[..post_len]) };
-        if wine_rtas_copy_sync {
+        if wine_rtas_copy_sync && !split_rt_copy_after {
             crate::barriers::wait(l, crate::barriers::Wait::RtCopyAfter);
         }
         l.keep(&from_resource);
@@ -4995,6 +5004,15 @@ fn barrier_after_copies(copied: bool) -> bool {
 /// (`off` is asked only there).
 fn copy_barrier(wine_nvidia: bool, off: impl FnOnce() -> bool) -> bool {
     wine_nvidia && !off()
+}
+
+/// Whether `Wait::RtCopyAfter` runs immediately after
+/// `CopyRaytracingAccelerationStructure` and before `copies.copy` rather than
+/// after `post_barriers`: on NVIDIA under Wine (unless `LARP_RT_COPY_BARRIER=0`),
+/// running the RTAS copy concurrently with the positions-pool compute dispatch
+/// hits the same Xid 109 context-switch timeout as [`barrier_after_copies`].
+fn split_copy_after_rtas(wine_rtas_copy_sync: bool, copy_positions: bool, copy_barrier: bool) -> bool {
+    wine_rtas_copy_sync && copy_positions && copy_barrier
 }
 
 /// A [`PostBuild`] of `qwords` qwords, zeroed; `None` (counted: no buffer) when it cannot be
@@ -7225,6 +7243,18 @@ mod kept_whole_tests {
         assert!(!copy_barrier(false, || false));
         // (the switch is not read off NVIDIA under Wine)
         assert!(!copy_barrier(false, || panic!("asked")));
+    }
+
+    #[test]
+    fn rt_copy_after_splits_before_positions_copy_only_on_wine_with_copy_barrier() {
+        use super::split_copy_after_rtas;
+        // NVIDIA under Wine with positions copy and copy barrier active: split Wait::RtCopyAfter before dispatch.
+        assert!(split_copy_after_rtas(true, true, true));
+        // Native Windows, no positions copy, or LARP_RT_COPY_BARRIER=0 / non-NVIDIA: keep Wait::RtCopyAfter after post_barriers (or off).
+        assert!(!split_copy_after_rtas(false, true, true));
+        assert!(!split_copy_after_rtas(true, false, true));
+        assert!(!split_copy_after_rtas(true, true, false));
+        assert!(!split_copy_after_rtas(false, false, false));
     }
 
     #[test]
