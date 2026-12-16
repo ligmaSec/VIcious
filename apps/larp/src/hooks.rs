@@ -2459,6 +2459,8 @@ static SETTINGS_APPLY: AtomicUsize = AtomicUsize::new(0);
 static SETTINGS_UPDATE: AtomicUsize = AtomicUsize::new(0);
 /// `frame_settings_mgr_needs_update` as it was.
 static SETTINGS_ASK: AtomicUsize = AtomicUsize::new(0);
+/// `frame_settings_needs_restart_cmp` as it was.
+static SETTINGS_COMPARE_RESTART: AtomicUsize = AtomicUsize::new(0);
 
 /// In place of `frame_settings_mgr_apply(manager, settings, flag)`: the
 /// layer's settings go into the block (`larp_hle::settings`), then the
@@ -2504,6 +2506,28 @@ extern "system" fn settings_asked(manager: usize) -> u64 {
     // SAFETY: the function as it was, with its argument.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(SETTINGS_ASK.load(Ordering::Acquire)) };
     original(manager)
+}
+
+/// In place of `frame_settings_needs_restart_cmp(out_flags, cur_sys, new_sys)`:
+/// runs the title's own restart comparison, then also flags a frame reset if
+/// any of the reset-callback-only fields omitted from the title's comparator
+/// (`larp_game::settings::EXTRA_RESET_FIELDS`) differ between `cur_sys` and
+/// `new_sys`.
+extern "system" fn settings_compare_restart(out_flags: *mut u8, cur_sys: *const u8, new_sys: *const u8) {
+    // SAFETY: the function as it was (`rcx = out_flags`, `rdx = cur_sys`, `r8 = new_sys`).
+    let original: extern "system" fn(*mut u8, *const u8, *const u8) =
+        unsafe { std::mem::transmute(SETTINGS_COMPARE_RESTART.load(Ordering::Acquire)) };
+    original(out_flags, cur_sys, new_sys);
+    if !out_flags.is_null() && !cur_sys.is_null() && !new_sys.is_null() {
+        // SAFETY: `cur_sys` and `new_sys` point to `rage__fwSystemSettingsCollection`
+        // (`block + 0x450`) with the twelve `EXTRA_RESET_FIELDS` initialized, and
+        // `out_flags` is writable.
+        unsafe {
+            if (*out_flags & 1) == 0 && larp_game::settings::extra_reset_fields_differ(cur_sys, new_sys) {
+                *out_flags |= 1;
+            }
+        }
+    }
 }
 
 /// `pass_rain_collision_render_prepare_q` as it was.
@@ -2648,6 +2672,36 @@ pub fn settings(blake3_hex: &str, base: usize) {
             false
         }
     };
+    let compare_restart = if live {
+        if let Some(f) = m.compare_restart.as_ref() {
+            // SAFETY: as above.
+            match unsafe {
+                larp_loader::detour(
+                    base + f.rva,
+                    f.entry,
+                    f.rip_relative,
+                    settings_compare_restart as *const () as usize,
+                    &SETTINGS_COMPARE_RESTART,
+                )
+            } {
+                Ok(()) => {
+                    tracing::debug!("hook: frame_settings_needs_restart_cmp at title+{:#x} (extra live resets)", f.rva);
+                    true
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "settings: frame_settings_needs_restart_cmp at title+{:#x} not placed: {e}; extra reset-only fields wait for the next start",
+                        f.rva
+                    );
+                    false
+                }
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     #[cfg(feature = "diagnostics")]
     {
         let f = &m.update;
@@ -2659,7 +2713,7 @@ pub fn settings(blake3_hex: &str, base: usize) {
             Err(e) => tracing::debug!("settings: frame_settings_mgr_update at title+{:#x} not placed: {e}; its calls are not counted", f.rva),
         }
     }
-    larp_hle::settings::hooked(m, live);
+    larp_hle::settings::hooked(m, live, compare_restart);
 }
 
 /// Mip streaming's decisions as they were, for the diagnostics counts

@@ -164,10 +164,12 @@ struct State {
     file: file::File,
     opts: Vec<Opt>,
     menu: menu::Menu,
-    /// The title's settings manager as the hooks found it, and whether its
-    /// update is hooked (changes at once).
+    /// The title's settings manager as the hooks found it, whether its
+    /// update is hooked (changes at once), and whether its restart comparator
+    /// is hooked (live resets for extra reset-callback-only fields).
     manager: Option<&'static SettingsManager>,
     live: bool,
+    compare_restart: bool,
     /// The title's first apply was seen.
     applied: bool,
     /// How this run started, for the menu's restart page.
@@ -503,7 +505,16 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     {
         return Some(Some(i));
     }
-    let n = value.parse::<f64>().ok()?;
+    let mut n = value.parse::<f64>().ok()?;
+    if matches!(
+        s.key,
+        "directional_screen_space_shadow_quality" | "world_height_shadow_quality"
+    ) && ((n - 2.0).abs() < 1e-4 || (n - 3.0).abs() < 1e-4)
+    {
+        // Legacy settings.ini files may hold 2 or 3 from the older 0..=3 list;
+        // the title clamps both floats to [0.0, 1.0], so map them to 1.0.
+        n = 1.0;
+    }
     if s.target == Target::MapUnzoom && !(1.0..=6.0).contains(&n) {
         return None;
     }
@@ -1172,6 +1183,7 @@ pub fn load(path: PathBuf) {
         menu: menu::Menu::default(),
         manager: None,
         live: false,
+        compare_restart: false,
         applied: false,
         launch,
         gated: false,
@@ -1179,11 +1191,14 @@ pub fn load(path: PathBuf) {
 }
 
 /// The title's settings manager is hooked: its apply always, its update's
-/// condition if `live` (else every change waits for the next start).
-pub fn hooked(manager: &'static SettingsManager, live: bool) {
+/// condition if `live` (else every change waits for the next start), and its
+/// restart comparator if `compare_restart` (else extra reset-callback-only
+/// fields wait for the next start).
+pub fn hooked(manager: &'static SettingsManager, live: bool, compare_restart: bool) {
     if let Some(s) = state().as_mut() {
         s.manager = Some(manager);
         s.live = live;
+        s.compare_restart = live && compare_restart;
     }
     #[cfg(feature = "diagnostics")]
     if live {

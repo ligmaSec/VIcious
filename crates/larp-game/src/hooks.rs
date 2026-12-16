@@ -763,6 +763,13 @@ pub struct SettingsManager {
     /// block otherwise. The title's menu pages change a setting so: a copy
     /// of the current block, the field changed, this call.
     pub set_slot: usize,
+    /// `frame_settings_needs_restart_cmp(out_flags, cur_sys, new_sys)`:
+    /// compares the system parts (`block + 0x450`) of the current and new
+    /// blocks and sets `*out_flags` bit 0 when a frame reset is needed.
+    /// Detoured so reset-callback-only fields omitted from the title's own
+    /// list (`larp_game::settings::EXTRA_RESET_FIELDS`) also request a frame
+    /// reset on live F10 edits.
+    pub compare_restart: Option<Function>,
     /// The player targeting settings' runtime copies, which the Free Aim
     /// of mouse aiming overrides (`larp_hle` `gameinput::aim`).
     pub targeting: Option<Targeting>,
@@ -2117,6 +2124,14 @@ const HOOKS: &[Hooks] = &[Hooks {
         pending_flag_at: 0x2488,
         restart_flag_at: 0x248B,
         set_slot: 0x40,
+        // mov eax, [rdx+1F8h]; cmp eax, [r8+1F8h]; setne byte ptr [rcx].
+        compare_restart: Some(Function {
+            rva: 0x224_48C0,
+            entry: &[
+                0x8B, 0x82, 0xF8, 0x01, 0x00, 0x00, 0x41, 0x3B, 0x80, 0xF8, 0x01, 0x00, 0x00, 0x0F, 0x95, 0x01,
+            ],
+            rip_relative: &[],
+        }),
         targeting: Some(Targeting {
             callback: 0x19C_6160,
             // From `mov eax, [rdx+3A0h]` through `mov [rip+disp], al` of +0x256.
@@ -2858,5 +2873,19 @@ mod audio_mix_tests {
             .and_then(|h| h.audio_mix_unlock)
             .expect("the build's entry");
         assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
+    }
+
+    #[test]
+    fn settings_compare_restart_entry_is_valid_detour_prologue() {
+        let cmp = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.settings)
+            .and_then(|s| s.compare_restart)
+            .expect("the build's compare_restart hook");
+        assert_eq!(cmp.rva, 0x224_48C0);
+        assert_eq!(
+            cmp.entry,
+            &[0x8B, 0x82, 0xF8, 0x01, 0x00, 0x00, 0x41, 0x3B, 0x80, 0xF8, 0x01, 0x00, 0x00, 0x0F, 0x95, 0x01]
+        );
+        assert!(cmp.rip_relative.is_empty());
     }
 }

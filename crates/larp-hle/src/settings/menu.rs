@@ -703,7 +703,14 @@ fn effective_timing(s: &State, opt: &Opt, pick: Pick) -> Timing {
             return Timing::MapReopen;
         }
     }
-    Timing::When(opt.when_for(s.live, pick))
+    let when = opt.when_for(s.live, pick);
+    if when == When::Reset
+        && !s.compare_restart
+        && larp_game::settings::needs_compare_restart_hook(opt.def.target)
+    {
+        return Timing::When(When::Start("no hook of the settings manager's restart check"));
+    }
+    Timing::When(when)
 }
 
 fn timing_badge(timing: Timing) -> Badge {
@@ -1452,6 +1459,7 @@ mod tests {
             menu: Menu::default(),
             manager: None,
             live: false,
+            compare_restart: false,
             applied: false,
             launch: Default::default(),
             gated: false,
@@ -1561,6 +1569,7 @@ mod tests {
             menu: Menu { open: true, page: PAGE_COUNT - 1, ..Default::default() },
             manager: None,
             live: false,
+            compare_restart: false,
             applied: false,
             gated: false,
         }
@@ -2312,6 +2321,7 @@ mod tests {
             },
             manager: None,
             live: false,
+            compare_restart: false,
             applied: false,
             launch: Default::default(),
             gated: false,
@@ -2438,5 +2448,50 @@ mod tests {
         menuhook::set_map_lifecycle_hooked(prev_life);
         menuhook::ask_map_unzoom(prev_factor);
         let _ = std::fs::remove_file(&s.path);
+    }
+
+    #[test]
+    fn extra_reset_fields_require_compare_restart_hook_for_live_reset() {
+        let mut s = fresh("compare-restart");
+        s.live = true;
+        s.compare_restart = false;
+        let bvh = option(&s, "bvh_quality");
+        let amb = option(&s, "ambient_lighting_quality");
+        // Without compare_restart hooked, extra reset-callback-only fields degrade to Start,
+        // while fields natively checked by the title stay Reset.
+        assert!(matches!(
+            effective_timing(&s, &s.opts[bvh], Some(4)),
+            Timing::When(When::Start("no hook of the settings manager's restart check"))
+        ));
+        assert!(matches!(effective_timing(&s, &s.opts[amb], Some(3)), Timing::When(When::Reset)));
+
+        s.compare_restart = true;
+        assert!(matches!(effective_timing(&s, &s.opts[bvh], Some(4)), Timing::When(When::Reset)));
+        let _ = std::fs::remove_file(&s.path);
+    }
+
+    #[test]
+    fn clamped_shadow_settings_accept_legacy_two_and_three_as_one() {
+        for key in ["directional_screen_space_shadow_quality", "world_height_shadow_quality"] {
+            let def = larp_game::settings::SETTINGS
+                .iter()
+                .find(|d| d.key == key)
+                .unwrap_or_else(|| panic!("missing {key}"));
+            let max_idx = super::super::parse(def, "1").flatten().expect("choice 1");
+            assert_eq!(def.choices[max_idx].text, "1");
+            assert_eq!(super::super::parse(def, "2"), Some(Some(max_idx)), "{key} legacy 2");
+            assert_eq!(super::super::parse(def, "2.0"), Some(Some(max_idx)), "{key} legacy 2.0");
+            assert_eq!(super::super::parse(def, "3"), Some(Some(max_idx)), "{key} legacy 3");
+            assert_eq!(super::super::parse(def, "3.0"), Some(Some(max_idx)), "{key} legacy 3.0");
+            assert_eq!(super::super::parse(def, "0.5").flatten().map(|i| def.choices[i].text), Some("0.5"));
+            assert_eq!(super::super::parse(def, "4"), None, "{key} out of range 4");
+        }
+        // Other settings must not alias 2 or 3 to 1.
+        let phys = larp_game::settings::SETTINGS
+            .iter()
+            .find(|d| d.key == "physics_quality")
+            .unwrap();
+        assert_eq!(super::super::parse(phys, "2"), None);
+        assert_eq!(super::super::parse(phys, "3"), None);
     }
 }

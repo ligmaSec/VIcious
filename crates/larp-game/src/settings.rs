@@ -11,6 +11,78 @@
 
 /// The size of a settings block.
 pub const BLOCK_SIZE: usize = 0x6F8;
+/// Start of `rage__fwSystemSettingsCollection` inside a settings block.
+pub const SYSTEM_PART_OFFSET: usize = 0x450;
+/// Length of `rage__fwSystemSettingsCollection` inside a settings block.
+pub const SYSTEM_PART_SIZE: usize = BLOCK_SIZE - SYSTEM_PART_OFFSET;
+
+/// Block offsets of reset-callback-only system fields that the title's own
+/// `frame_settings_needs_restart_cmp` omits. Our detour compares these fields
+/// inside `cur_sys` / `new_sys` (`block + SYSTEM_PART_OFFSET`) so live F10
+/// edits trigger the frame reset that consumes them.
+pub const EXTRA_RESET_FIELDS: &[(usize, Kind)] = &[
+    (0x4F8, Kind::I32),  // bvh_quality
+    (0x51C, Kind::I32),  // hair_gpu_memory_budget
+    (0x568, Kind::I32),  // lens_flares_screen_res_div_exponent
+    (0x588, Kind::I32),  // rt_directional_shadows
+    (0x58C, Kind::I32),  // rt_local_shadows
+    (0x590, Kind::Bool), // rt_lod_light_shadows
+    (0x591, Kind::Bool), // rt_dynamic_shadows
+    (0x59C, Kind::I32),  // shadow_alpha_shadow_quality
+    (0x5F0, Kind::I32),  // water_reflection_res_x
+    (0x5F4, Kind::I32),  // water_reflection_res_y
+    (0x608, Kind::I32),  // water_surface_wave_sim_quality
+    (0x60C, Kind::I32),  // water_tessellation_quality
+];
+
+/// Whether live changes to `target` depend on our `compare_restart` detour to
+/// trigger a frame reset.
+pub fn needs_compare_restart_hook(target: Target) -> bool {
+    matches!(target, Target::Field { at, kind } if EXTRA_RESET_FIELDS.contains(&(at, kind)))
+}
+
+/// Returns `true` if any [`EXTRA_RESET_FIELDS`] entry differs between two
+/// `rage__fwSystemSettingsCollection` byte slices (`block + 0x450`, length
+/// `>= SYSTEM_PART_SIZE`).
+pub fn extra_reset_sys_bytes_differ(cur_sys: &[u8], new_sys: &[u8]) -> bool {
+    if cur_sys.len() < SYSTEM_PART_SIZE || new_sys.len() < SYSTEM_PART_SIZE {
+        return false;
+    }
+    // SAFETY: both slices have length >= `SYSTEM_PART_SIZE`, covering every
+    // verified field in `EXTRA_RESET_FIELDS`.
+    unsafe { extra_reset_fields_differ(cur_sys.as_ptr(), new_sys.as_ptr()) }
+}
+
+/// Compares only the twelve verified [`EXTRA_RESET_FIELDS`] members inside
+/// two foreign `rage__fwSystemSettingsCollection` pointers (`block + 0x450`),
+/// reading each field directly via raw pointer arithmetic without forming a
+/// slice over unverified or padding bytes.
+///
+/// # Safety
+/// Both `cur_sys` and `new_sys` must point to allocations whose twelve
+/// `EXTRA_RESET_FIELDS` members (`block_off - SYSTEM_PART_OFFSET`, 1 byte for
+/// `Kind::Bool` and 4 bytes for 32-bit fields) are valid and initialized for
+/// reads.
+pub unsafe fn extra_reset_fields_differ(cur_sys: *const u8, new_sys: *const u8) -> bool {
+    for &(block_off, kind) in EXTRA_RESET_FIELDS {
+        let sys_off = block_off - SYSTEM_PART_OFFSET;
+        // SAFETY: caller guarantees each verified field offset is readable and
+        // initialized; 32-bit reads use `read_unaligned` to avoid alignment UB.
+        let differs = unsafe {
+            match kind {
+                Kind::Bool => (cur_sys.add(sys_off).read() != 0) != (new_sys.add(sys_off).read() != 0),
+                Kind::U32 | Kind::I32 | Kind::F32 => {
+                    cur_sys.add(sys_off).cast::<u32>().read_unaligned()
+                        != new_sys.add(sys_off).cast::<u32>().read_unaligned()
+                }
+            }
+        };
+        if differs {
+            return true;
+        }
+    }
+    false
+}
 
 /// How a field is stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -794,8 +866,8 @@ pub const SETTINGS: &[Setting] = &[
         key: "scaling_mode",
         page: Page::Picture,
         label: "Render scale (title's)",
-        about: "The title's own render size as a part of the output size; while DLSS, FSR or XeSS upscales its size is used instead.",
-        // advancedGraphics.scalingMode: frame_render_ratio_by_mode_q.
+        about: "The title's own render size as a part of the output size; while DLSS, FSR or XeSS upscales its size is used instead. Ratios above 1/1 supersample above output resolution and increase GPU and VRAM load.",
+        // advancedGraphics.scalingMode: frame_render_ratio_by_mode_q (modes 1..=15).
         target: field(0x594, Kind::I32),
         choices: &[
             c("1/1", 0.0),
@@ -809,6 +881,11 @@ pub const SETTINGS: &[Setting] = &[
             c("11/12", 8.0),
             c("14/15", 9.0),
             c("29/30", 10.0),
+            c("5/4", 11.0),
+            c("3/2", 12.0),
+            c("7/4", 13.0),
+            c("2/1", 14.0),
+            c("5/2", 15.0),
         ],
         when: When::Reset,
         env: None,
@@ -1123,6 +1200,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("directional_shadow_quality", "Sun shadow quality", "Size of the sun's shadow map (low 1536, medium 1280, high 2048, ultra 4096).", 0x4a0, Kind::I32, QUALITY, When::Reset),
     untested("global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY, When::Reset),
     untested("graphics_quality_preset", "Graphics quality preset", "The title's graphics preset number; no reader of it was found.", 0x4ac, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
+    untested("hair_quality", "Hair quality", "Hair strand and vertex budgets and quality tier.", 0x4b0, Kind::I32, QUALITY, When::Reset),
     untested("lighting_quality", "Lighting quality", "Quality of the lighting.", 0x4b4, Kind::I32, QUALITY, When::Now),
     untested("local_shadow_quality", "Local shadow quality", "Quality of the shadows of local lights.", 0x4b8, Kind::I32, QUALITY, When::Reset),
     untested("mirror_quality", "Mirror quality", "Quality of mirror reflections.", 0x4bc, Kind::I32, QUALITY, When::Reset),
@@ -1135,15 +1213,15 @@ pub const SETTINGS: &[Setting] = &[
     untested("water_quality", "Water quality", "Quality of water.", 0x4dc, Kind::I32, QUALITY, When::Now),
     untested("async_compute_enabled", "Asynchronous compute", "Lets the title run work on its asynchronous compute queue.", 0x4f0, Kind::Bool, SWITCH, When::Now),
     untested("alpha_transmission", "Light through thin surfaces", "Quality of light through thin surfaces (leaves, cloth).", 0x4f4, Kind::I32, QUALITY, When::Now),
-    untested("bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures (`ultra+` enables full-detail RT meshes and uses more of the RT positions pool).", 0x4f8, Kind::I32, BVH_QUALITY, When::Now),
+    untested("bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures (`ultra+` enables full-detail RT meshes and uses more of the RT positions pool).", 0x4f8, Kind::I32, BVH_QUALITY, When::Reset),
     untested("damage_models_enabled", "Damage models", "Damage models of vehicles and objects.", 0x4fc, Kind::Bool, SWITCH, When::Now),
     untested("decal_quality", "Decal quality", "Quality of decals.", 0x500, Kind::I32, QUALITY, When::Now),
     untested("decoration_resolution_shift", "Decoration texture shift", "Resolution of decoration textures, as a power-of-two shift down.", 0x504, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Reset),
     untested("deepsurface_quality", "Deep surface quality", "Quality of deep surfaces (snow, mud, sand that deforms).", 0x508, Kind::I32, QUALITY, When::Reset),
-    untested("directional_screen_space_shadow_quality", "Sun screen-space shadows", "Quality of the sun's screen-space shadows.", 0x50c, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
+    untested("directional_screen_space_shadow_quality", "Sun screen-space shadows", "Quality of the sun's screen-space shadows (clamped to 0..1).", 0x50c, Kind::F32, &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0)], When::Now),
     untested("fur_display_quality", "Fur display quality", "Quality of fur.", 0x514, Kind::I32, QUALITY, When::Now),
     untested("grass_lod", "Grass detail distance", "Distance scale of grass detail.", 0x518, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
-    untested("hair_gpu_memory_budget", "Hair memory budget", "Memory budget of hair on the card.", 0x51c, Kind::I32, QUALITY, When::Now),
+    untested("hair_gpu_memory_budget", "Hair memory budget", "Memory budget of hair on the card.", 0x51c, Kind::I32, QUALITY, When::Reset),
     untested("hair_simulation_quality", "Hair simulation quality", "Quality of the hair simulation.", 0x520, Kind::I32, QUALITY, When::Now),
     untested("lod_scale", "Object detail distance", "Distance scale of object detail.", 0x524, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
     untested("tex_lod_scale_global", "Texture distance, all", "Texture detail distance scale, all textures.", 0x528, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
@@ -1162,50 +1240,54 @@ pub const SETTINGS: &[Setting] = &[
     untested("small_cull_threshold", "Small object cull size", "Size under which small objects are not drawn.", 0x55c, Kind::F32, &[c("0", 0.0), c("0.5", 0.5), c("1", 1.0), c("2", 2.0), c("4", 4.0)], When::Now),
     untested("max_tex_upgrades_per_frame", "Texture upgrades a frame", "Texture detail upgrades the streamer makes a frame at most.", 0x560, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("5", 5.0), c("10", 10.0), c("20", 20.0), c("40", 40.0)], When::Now),
     untested("texture_streaming_quality", "Texture streaming quality", "Quality of texture streaming.", 0x564, Kind::I32, QUALITY, When::Now),
-    untested("lens_flares_screen_res_div_exponent", "Lens flare resolution shift", "Resolution of lens flares, as a power-of-two division of the screen.", 0x568, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)], When::Now),
+    untested("lens_flares_screen_res_div_exponent", "Lens flare resolution shift", "Resolution of lens flares, as a power-of-two division of the screen.", 0x568, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)], When::Reset),
     // particleLightingQuality (title default: low): traced in build 1.0.2.1
     // (zeldapkmn/larp-RT f42667c); selects a per-level parameter row at frame reset.
     untested("particle_lighting_quality", "Particle lighting quality", "Quality of the lighting of particles.", 0x578, Kind::I32, QUALITY, When::Reset),
     untested("ped_max_texture_quality", "People texture limit", "Highest texture quality of people.", 0x57c, Kind::I32, QUALITY, When::Now),
-    untested("ped_prop_max_texture_quality", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
+    untested("ped_prop_max_texture_quality", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Start("read once at boot")),
     untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
-    untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun.", 0x588, Kind::I32, QUALITY, When::Now),
-    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Now),
-    untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
-    untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
-    untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Resolution of shadows of see-through surfaces (low 1/4, medium 1/2, high full, ultra 1/2).", 0x59c, Kind::I32, QUALITY, When::Now),
+    untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun.", 0x588, Kind::I32, QUALITY, When::Reset),
+    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Reset),
+    untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Reset),
+    untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Reset),
+    untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Resolution of shadows of see-through surfaces (low 1/4, medium 1/2, high full, ultra 1/2).", 0x59c, Kind::I32, QUALITY, When::Reset),
     untested("shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Tinted shadows of see-through surfaces.", 0x5a0, Kind::Bool, SWITCH, When::Now),
     untested("shadow_grass_shadows", "Grass shadows", "Quality of grass shadows.", 0x5a4, Kind::I32, QUALITY, When::Now),
     untested("shadow_long_shadows", "Long shadows", "Long shadows.", 0x5a8, Kind::Bool, SWITCH, When::Now),
     untested("shadow_particle_shadows", "Particle shadows", "Shadows of particles.", 0x5a9, Kind::Bool, SWITCH, When::Now),
     untested("shadow_soft_shadows", "Soft shadows", "Soft shadows.", 0x5ac, Kind::I32, QUALITY, When::Reset),
+    untested("sharpen_enabled", "Title sharpening", "Enables the title's own sharpening pass.", 0x5b0, Kind::Bool, SWITCH, When::Now),
     untested("sharpen_intensity", "Sharpening strength (adv.)", "A second sharpening strength, of the advanced part; no reader of it was found.", 0x5b4, Kind::F32, &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.25", 1.25), c("1.5", 1.5), c("2", 2.0)], When::Now),
     untested("ssro_sample_count", "Screen-space samples", "Samples of the screen-space reflection and occlusion.", 0x5b8, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("4", 4.0), c("8", 8.0)], When::Now),
+    untested("terrain_quality", "Terrain quality", "Quality of terrain geometry and detail.", 0x5bc, Kind::I32, &[c("low", 0.0), c("medium", 1.0), c("high", 2.0)], When::Reset),
     untested("transfer_queues_enabled", "Transfer queues", "Lets the title use its transfer queues.", 0x5c4, Kind::Bool, SWITCH, When::Now),
     untested("tree_quality", "Tree quality", "Quality of trees.", 0x5c8, Kind::I32, QUALITY, When::Now),
     untested("tree_tessellation_enabled", "Tree tessellation", "Tessellation of trees.", 0x5cc, Kind::Bool, SWITCH, When::Now),
     untested("imposter_quality", "Imposter quality", "Quality of imposters (flat stand-ins for distant objects).", 0x5d0, Kind::I32, QUALITY, When::Now),
     untested("vehicle_lod_bias", "Vehicle detail bias", "Detail bias of vehicles.", 0x5d4, Kind::F32, &[c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
-    untested("vehicle_max_texture_quality", "Vehicle texture limit", "Highest texture quality of vehicles.", 0x5d8, Kind::I32, QUALITY, When::Now),
-    untested("vehicle_hd_count", "High-detail vehicles", "Vehicles in high detail at once.", 0x5dc, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("6", 6.0), c("8", 8.0)], When::Now),
+    untested("vehicle_max_texture_quality", "Vehicle texture limit", "Highest texture quality of vehicles.", 0x5d8, Kind::I32, QUALITY, When::Start("read once at boot")),
+    untested("vehicle_hd_count", "High-detail vehicles", "Vehicles in high detail at once.", 0x5dc, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("6", 6.0), c("8", 8.0)], When::Start("read once at boot")),
     untested("volumetrics_lighting_quality", "Volumetric lighting quality", "Quality of the lighting of volumetric effects.", 0x5e0, Kind::I32, QUALITY, When::Reset),
     // volumetricsRaymarchQuality (title default: medium): traced in build 1.0.2.1
     // (zeldapkmn/larp-RT f42667c); selects a distinct ray-march tier per level at frame reset.
     untested("volumetrics_raymarch_quality", "Volumetric ray-march quality", "Quality of the ray marching of volumetric effects.", 0x5e4, Kind::I32, QUALITY, When::Reset),
     untested("volumetrics_raymarch_resolution_unclamped", "Volumetric full resolution", "Ray marching of volumetric effects at an unclamped resolution.", 0x5e8, Kind::Bool, SWITCH, When::Reset),
     untested("water_lighting_quality", "Water lighting quality", "Quality of the lighting of water.", 0x5ec, Kind::I32, QUALITY, When::Reset),
-    untested("water_reflection_res_x", "Water reflection width", "Width of the water reflection.", 0x5f0, Kind::I32, &[c("256", 256.0), c("512", 512.0), c("1024", 1024.0), c("2048", 2048.0)], When::Now),
-    untested("water_reflection_res_y", "Water reflection height", "Height of the water reflection.", 0x5f4, Kind::I32, &[c("128", 128.0), c("256", 256.0), c("512", 512.0), c("1024", 1024.0)], When::Now),
+    untested("water_reflection_res_x", "Water reflection width", "Width of the water reflection.", 0x5f0, Kind::I32, &[c("256", 256.0), c("512", 512.0), c("1024", 1024.0), c("2048", 2048.0)], When::Reset),
+    untested("water_reflection_res_y", "Water reflection height", "Height of the water reflection.", 0x5f4, Kind::I32, &[c("128", 128.0), c("256", 256.0), c("512", 512.0), c("1024", 1024.0)], When::Reset),
     untested("water_reflection_ssr", "Water screen-space reflection", "Screen-space reflections on water.", 0x5f8, Kind::Bool, SWITCH, When::Now),
     untested("water_simulation_quality", "Water simulation quality", "Quality of the water simulation.", 0x604, Kind::I32, QUALITY, When::Reset),
-    untested("water_surface_wave_sim_quality", "Water wave simulation", "Quality of the water surface wave simulation.", 0x608, Kind::I32, QUALITY, When::Now),
-    untested("water_tessellation_quality", "Water tessellation", "Tessellation of water.", 0x60c, Kind::I32, QUALITY, When::Now),
+    untested("water_surface_wave_sim_quality", "Water wave simulation", "Quality of the water surface wave simulation.", 0x608, Kind::I32, QUALITY, When::Reset),
+    untested("water_tessellation_quality", "Water tessellation", "Tessellation of water.", 0x60c, Kind::I32, QUALITY, When::Reset),
     untested("weapon_max_texture_quality", "Weapon texture limit", "Highest texture quality of weapons.", 0x610, Kind::I32, QUALITY, When::Now),
-    untested("world_height_shadow_quality", "Height-map shadow quality", "Quality of the world height-map shadows.", 0x614, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
+    untested("world_height_shadow_quality", "Height-map shadow quality", "Quality of the world height-map shadows (clamped to 0..1).", 0x614, Kind::F32, &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0)], When::Now),
     untested("map_msaa", "Map multisampling", "Multisampling of the map.", 0x618, Kind::Bool, SWITCH, When::Now),
-    untested("vrs_enabled", "Variable-rate shading", "Variable-rate shading.", 0x619, Kind::Bool, SWITCH, When::Now),
+    untested("vrs_enabled", "Variable-rate shading", "Variable-rate shading.", 0x619, Kind::Bool, SWITCH, When::Start("read once at boot")),
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
-    untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
+    untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Start("applied when the upscaler pass context is built")),
+    untested("ai_timeslicing", "AI time-slicing", "AI update time-slicing budget (`off` disables time-slicing at higher CPU cost).", 0x694, Kind::I32, &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("off", 3.0)], When::Now),
+    untested("physics_quality", "Physics quality", "Physics solver and substep LOD tier.", 0x6e8, Kind::I32, &[c("low", 0.0), c("high", 1.0)], When::Now),
 ];
 
 #[cfg(test)]
@@ -1508,6 +1590,105 @@ mod tests {
             let (s1, _, k1) = pair[1];
             assert!(e0 <= s1, "field overlap: {k0} [{s0:#x}..{e0:#x}) overlaps {k1} at {s1:#x}");
         }
-        assert_eq!(SETTINGS.iter().filter(|s| s.page == Page::Untested).count(), 84);
+        assert_eq!(SETTINGS.iter().filter(|s| s.page == Page::Untested).count(), 89);
+        for &(start, end, key) in &spans {
+            assert!(end <= BLOCK_SIZE, "{key} [{start:#x}..{end:#x}) exceeds BLOCK_SIZE {BLOCK_SIZE:#x}");
+        }
+    }
+
+    #[test]
+    fn extra_reset_fields_match_settings_and_detect_each_change() {
+        assert_eq!(EXTRA_RESET_FIELDS.len(), 12);
+        for &(block_off, kind) in EXTRA_RESET_FIELDS {
+            assert!(block_off >= SYSTEM_PART_OFFSET);
+            let len = match kind {
+                Kind::Bool => 1,
+                Kind::U32 | Kind::I32 | Kind::F32 => 4,
+            };
+            assert!(block_off + len <= BLOCK_SIZE);
+            let s = SETTINGS
+                .iter()
+                .find(|s| s.target == field(block_off, kind))
+                .unwrap_or_else(|| panic!("missing setting for EXTRA_RESET_FIELDS {block_off:#x}"));
+            assert_eq!(s.when, When::Reset, "{}", s.key);
+            assert!(needs_compare_restart_hook(s.target), "{}", s.key);
+
+            let cur = vec![0u8; SYSTEM_PART_SIZE];
+            let mut new = cur.clone();
+            assert!(!extra_reset_sys_bytes_differ(&cur, &new));
+            new[block_off - SYSTEM_PART_OFFSET] = 1;
+            assert!(extra_reset_sys_bytes_differ(&cur, &new), "{}", s.key);
+            if kind == Kind::Bool {
+                let mut cur_nz = cur.clone();
+                cur_nz[block_off - SYSTEM_PART_OFFSET] = 2;
+                assert!(!extra_reset_sys_bytes_differ(&cur_nz, &new), "canonical bool {}", s.key);
+            }
+        }
+        // Unrelated system offsets must not falsely trigger a reset.
+        let cur = vec![0u8; SYSTEM_PART_SIZE];
+        let mut unrelated = cur.clone();
+        unrelated[0x4B0 - SYSTEM_PART_OFFSET] = 3; // hair_quality is natively compared
+        assert!(!extra_reset_sys_bytes_differ(&cur, &unrelated));
+        assert!(!extra_reset_sys_bytes_differ(&cur[..16], &unrelated[..16]));
+
+        // Pointer API must only read the twelve verified fields even when surrounding
+        // padding bytes are uninitialized.
+        let mut raw_a = [std::mem::MaybeUninit::<u8>::uninit(); SYSTEM_PART_SIZE];
+        let mut raw_b = [std::mem::MaybeUninit::<u8>::uninit(); SYSTEM_PART_SIZE];
+        for &(block_off, kind) in EXTRA_RESET_FIELDS {
+            let sys_off = block_off - SYSTEM_PART_OFFSET;
+            let len = if kind == Kind::Bool { 1 } else { 4 };
+            for i in 0..len {
+                raw_a[sys_off + i].write(0);
+                raw_b[sys_off + i].write(0);
+            }
+        }
+        // SAFETY: all twelve verified fields in both buffers are initialized.
+        assert!(!unsafe {
+            extra_reset_fields_differ(raw_a.as_ptr().cast::<u8>(), raw_b.as_ptr().cast::<u8>())
+        });
+        raw_b[0x4F8 - SYSTEM_PART_OFFSET].write(4);
+        // SAFETY: same as above.
+        assert!(unsafe {
+            extra_reset_fields_differ(raw_a.as_ptr().cast::<u8>(), raw_b.as_ptr().cast::<u8>())
+        });
+    }
+
+    #[test]
+    fn quality_caps_and_new_live_settings_match_verified_ranges() {
+        // OOB-risk quality tables must never expose >= 4, and bvh_quality must never expose >= 5.
+        for key in ["ambient_lighting_quality", "particle_quality", "particle_lighting_quality"] {
+            let s = setting(key);
+            assert!(s.choices.iter().all(|c| c.value <= 3.0), "{key} must stay <= 3");
+        }
+        assert!(setting("bvh_quality").choices.iter().all(|c| c.value <= 4.0));
+        assert_eq!(setting("terrain_quality").choices.iter().map(|c| c.value).collect::<Vec<_>>(), [0.0, 1.0, 2.0]);
+        assert_eq!(setting("hair_quality").when, When::Reset);
+        assert_eq!(setting("terrain_quality").when, When::Reset);
+        assert_eq!(setting("sharpen_enabled").when, When::Now);
+        assert_eq!(setting("ai_timeslicing").when, When::Now);
+        assert_eq!(setting("physics_quality").when, When::Now);
+
+        // Boot-only fields must stay When::Start.
+        for key in [
+            "ped_prop_max_texture_quality",
+            "vehicle_max_texture_quality",
+            "vehicle_hd_count",
+            "vrs_enabled",
+            "manual_mip_bias",
+        ] {
+            assert!(matches!(setting(key).when, When::Start(_)), "{key}");
+        }
+
+        // Clamped [0..=1] shadow quality floats.
+        for key in ["directional_screen_space_shadow_quality", "world_height_shadow_quality"] {
+            let vals: Vec<_> = setting(key).choices.iter().map(|c| c.value).collect();
+            assert_eq!(vals, [0.0, 0.25, 0.5, 0.75, 1.0], "{key}");
+        }
+
+        // Native scaling_mode now includes SSAA 11..=15.
+        let scales: Vec<_> = setting("scaling_mode").choices.iter().map(|c| (c.text, c.value)).collect();
+        assert_eq!(scales.len(), 16);
+        assert_eq!(&scales[11..], [("5/4", 11.0), ("3/2", 12.0), ("7/4", 13.0), ("2/1", 14.0), ("5/2", 15.0)]);
     }
 }
