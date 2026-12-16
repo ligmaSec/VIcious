@@ -2613,6 +2613,125 @@ unsafe extern "system" fn heat_haze_enabled(config: *const u8) -> u8 {
     }
 }
 
+/// `larp_reflection_constants_upload` as it was.
+static RR_REFLECTION_CONSTANTS_UPLOAD: AtomicUsize = AtomicUsize::new(0);
+/// Address of `larp_reflection_option_38` (`i32`, initial `4`) in the title image.
+static RR_OPTION_38_ADDR: AtomicUsize = AtomicUsize::new(0);
+/// Last positive `larp_reflection_option_38` written by the title (`0x1eea9e0`).
+static RR_OPTION_38_SAVED: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(4);
+/// Whether this hook actively overrode a positive `option_38` to `0` (so we
+/// never overwrite a title-owned `0` on non-RR runs or clobber a title rewrite).
+static RR_OPTION_38_OVERRIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Detour for `larp_reflection_constants_upload()` (`0x358df90`, render thread):
+/// overrides a positive `larp_reflection_option_38` (`0x6b4e030`) to `0` while
+/// DLSS Ray Reconstruction denoiser bypass is actively armed, and restores the
+/// saved positive value only when relinquishing our own override.
+extern "system" fn rr_reflection_constants_uploading() {
+    let addr = RR_OPTION_38_ADDR.load(Ordering::Acquire);
+    if addr != 0 {
+        let ptr = addr as *mut i32;
+        // SAFETY: `ptr` is the verified `.data` `i32` global `larp_reflection_option_38`
+        // inside the mapped title image; only the render thread runs this upload
+        // and `larp_reflection_resources_setup` runs sequentially on frame reset.
+        let cur = unsafe { ptr.read() };
+        if larp_hle::rr::bypass_active() {
+            if cur > 0 {
+                RR_OPTION_38_SAVED.store(cur, Ordering::Relaxed);
+                RR_OPTION_38_OVERRIDDEN.store(true, Ordering::Relaxed);
+                // SAFETY: as above.
+                unsafe { ptr.write(0) };
+                static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !SAID.swap(true, Ordering::Relaxed) {
+                    tracing::info!("Ray Reconstruction: skipping opaque reflection bilateral blur (option_38 = 0)");
+                }
+            }
+        } else if RR_OPTION_38_OVERRIDDEN.swap(false, Ordering::Relaxed) && cur == 0 {
+            let saved = RR_OPTION_38_SAVED.load(Ordering::Relaxed);
+            // SAFETY: as above.
+            unsafe { ptr.write(saved) };
+        }
+    }
+    // SAFETY: detour publishes the trampoline before installing the jump; the
+    // original function takes no arguments and returns void.
+    let original: extern "system" fn() = unsafe { std::mem::transmute(RR_REFLECTION_CONSTANTS_UPLOAD.load(Ordering::Acquire)) };
+    original();
+}
+
+/// Detours `larp_reflection_constants_upload` (`0x358df90`) after verifying all
+/// three code byte guards (`0x358df90`, `0x358e54a`, `0x52d22f0`) and the
+/// initial `option_38` global value (`4`), enabling live opaque bilateral-blur
+/// skipping while DLSS Ray Reconstruction is actively denoising.
+pub fn rr_bilateral_bypass(blake3_hex: &str, base: usize) {
+    let Some(h) = larp_game::hooks::hooks(blake3_hex).and_then(|hooks| hooks.rr_bilateral_bypass) else {
+        tracing::warn!("hook: no RR opaque bilateral-blur bypass for this build");
+        return;
+    };
+    let site_ok = unsafe {
+        std::slice::from_raw_parts((base + h.option_38_site_rva) as *const u8, h.option_38_site_bytes.len())
+            == h.option_38_site_bytes
+    };
+    if !site_ok {
+        tracing::warn!(
+            "hook: RR bilateral-blur bypass aborted: byte guard mismatch at title+{:#x}",
+            h.option_38_site_rva
+        );
+        return;
+    }
+    let aux_ok = unsafe {
+        std::slice::from_raw_parts((base + h.aux_enabled_rva) as *const u8, h.aux_enabled_bytes.len())
+            == h.aux_enabled_bytes
+    };
+    if !aux_ok {
+        tracing::warn!(
+            "hook: RR bilateral-blur bypass aborted: byte guard mismatch at title+{:#x}",
+            h.aux_enabled_rva
+        );
+        return;
+    }
+    let option_addr = base + h.option_38_rva;
+    // SAFETY: mapped `.data` global in the title image before title threads start.
+    let initial = unsafe { (option_addr as *const i32).read() };
+    if initial != h.option_38_expected_initial {
+        tracing::warn!(
+            initial,
+            expected = h.option_38_expected_initial,
+            "hook: RR bilateral-blur bypass aborted: unexpected initial option_38 at title+{:#x}",
+            h.option_38_rva
+        );
+        return;
+    }
+    RR_OPTION_38_SAVED.store(initial, Ordering::Relaxed);
+    RR_OPTION_38_ADDR.store(option_addr, Ordering::Release);
+    let hook = rr_reflection_constants_uploading as *const () as usize;
+    // SAFETY: all byte guards and initial global state verified before patching.
+    match unsafe {
+        larp_loader::detour(
+            base + h.constants_upload.rva,
+            h.constants_upload.entry,
+            h.constants_upload.rip_relative,
+            hook,
+            &RR_REFLECTION_CONSTANTS_UPLOAD,
+        )
+    } {
+        Ok(()) => {
+            larp_hle::rr::note_bilateral_hooked();
+            tracing::debug!(
+                "hook: RR opaque bilateral-blur bypass at title+{:#x} (option_38 at title+{:#x} = {initial})",
+                h.constants_upload.rva,
+                h.option_38_rva
+            );
+        }
+        Err(e) => {
+            RR_OPTION_38_ADDR.store(0, Ordering::Release);
+            tracing::warn!(
+                "hook: RR opaque bilateral-blur bypass at title+{:#x} unchanged: {e}",
+                h.constants_upload.rva
+            );
+        }
+    }
+}
+
 /// Let the title skip mask generation and select its fallback texture when
 /// heat haze is off. Install before the title runs so the mode can change live.
 pub fn heat_haze(blake3_hex: &str, base: usize) {

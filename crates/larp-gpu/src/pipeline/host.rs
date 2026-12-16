@@ -1295,6 +1295,7 @@ impl HostPipeline {
                         device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
                     })
                     .inspect(|_| {
+                        crate::rr::note_bypass_pso_ready();
                         tracing::info!(
                             hash = %stage.shader.hash,
                             "Ray Reconstruction bypass (LARP_RR_BYPASS=1): one-tap compute PSO ready"

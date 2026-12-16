@@ -1473,6 +1473,26 @@ pub struct RtReflectionResolution {
     pub reset_request: usize,
 }
 
+/// Live per-frame opaque stochastic-reflection bilateral-blur bypass under
+/// DLSS Ray Reconstruction (`apps/larp/src/hooks.rs::rr_bilateral_bypass`).
+///
+/// Detours `larp_reflection_constants_upload` (`0x358df90`, zero-argument
+/// render-thread function) to override `larp_reflection_option_38` (`0x6b4e030`,
+/// initial `4`) to `0` while `rr::bypass_active()` is true and restore the
+/// saved positive value when RR disarms, skipping the three opaque (`ch == 0`)
+/// bilateral-blur passes and four barriers while keeping `71883e40` temporal
+/// resolve and alpha/water channels untouched.
+#[derive(Debug, Clone, Copy)]
+pub struct RrBilateralBypass {
+    pub constants_upload: Function,
+    pub option_38_site_rva: usize,
+    pub option_38_site_bytes: &'static [u8],
+    pub aux_enabled_rva: usize,
+    pub aux_enabled_bytes: &'static [u8],
+    pub option_38_rva: usize,
+    pub option_38_expected_initial: i32,
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1558,6 +1578,7 @@ pub struct Hooks {
     /// Call-site hook decoupling stochastic RT reflection resolution from GI tier.
     pub rt_reflection_resolution: Option<RtReflectionResolution>,
     pub settings: Option<SettingsManager>,
+    pub rr_bilateral_bypass: Option<RrBilateralBypass>,
     pub copy_back: Option<CopyBack>,
     pub mip_counts: Option<MipCounts>,
     pub video_planes: Option<VideoPlanes>,
@@ -2509,6 +2530,28 @@ const HOOKS: &[Hooks] = &[Hooks {
         as3_release_1: 0x528_2AF0,
         as3_release_2: 0x1A1_BBD0,
     }),
+    rr_bilateral_bypass: Some(RrBilateralBypass {
+        // push r15; push r14; push rsi; push rdi; push rbp; push rbx; sub rsp, 0x498
+        constants_upload: Function {
+            rva: 0x358_DF90,
+            entry: &[
+                0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x98, 0x04, 0x00, 0x00,
+            ],
+            rip_relative: &[],
+        },
+        // mov eax, [rip + 0x035bfae0] -> 0x6b4e030; vmovss [rsp+0x2b4], xmm1
+        option_38_site_rva: 0x358_E54A,
+        option_38_site_bytes: &[
+            0x8B, 0x05, 0xE0, 0xFA, 0x5B, 0x03, 0xC5, 0xFA, 0x11, 0x8C, 0x24, 0xB4, 0x02, 0x00, 0x00, 0xC5,
+        ],
+        // cmp dword ptr [rip + 0x0187bd39], 0 -> 0x6b4e030; setg al; and al, [rip + 0x0187bc28]
+        aux_enabled_rva: 0x52D_22F0,
+        aux_enabled_bytes: &[
+            0x83, 0x3D, 0x39, 0xBD, 0x87, 0x01, 0x00, 0x0F, 0x9F, 0xC0, 0x22, 0x05, 0x28, 0xBC, 0x87, 0x01,
+        ],
+        option_38_rva: 0x6B4_E030,
+        option_38_expected_initial: 4,
+    }),
     weather: Some(Weather {
         // Weather constant producer, upload descriptor through CALL, then
         // the forwarding thunk and upload prologue (rbx = source descriptor).
@@ -2943,5 +2986,27 @@ mod audio_mix_tests {
         assert_eq!(r.tier_target, 0x545_1E10);
         assert_eq!(r.tier_entry.len(), 16);
         assert_eq!(r.reset_request, 0x75D_E420);
+    }
+
+    #[test]
+    fn rr_bilateral_bypass_guards_decode_to_option_38() {
+        let rr = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.rr_bilateral_bypass)
+            .expect("the build's rr_bilateral_bypass hook");
+        assert_eq!(rr.constants_upload.rva, 0x358_DF90);
+        assert_eq!(rr.constants_upload.entry.len(), 15);
+        assert!(rr.constants_upload.rip_relative.is_empty());
+        assert_eq!(rr.option_38_expected_initial, 4);
+
+        // 0x358e54a: mov eax, [rip + disp32] (6-byte instruction)
+        assert_eq!(&rr.option_38_site_bytes[..2], &[0x8B, 0x05]);
+        let disp1 = i32::from_le_bytes(rr.option_38_site_bytes[2..6].try_into().unwrap()) as isize;
+        assert_eq!((rr.option_38_site_rva + 6).wrapping_add_signed(disp1), rr.option_38_rva);
+
+        // 0x52d22f0: cmp dword ptr [rip + disp32], 0 (7-byte instruction)
+        assert_eq!(&rr.aux_enabled_bytes[..2], &[0x83, 0x3D]);
+        assert_eq!(rr.aux_enabled_bytes[6], 0x00);
+        let disp2 = i32::from_le_bytes(rr.aux_enabled_bytes[2..6].try_into().unwrap()) as isize;
+        assert_eq!((rr.aux_enabled_rva + 7).wrapping_add_signed(disp2), rr.option_38_rva);
     }
 }

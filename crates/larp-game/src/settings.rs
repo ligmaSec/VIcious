@@ -116,6 +116,9 @@ pub enum Target {
     Fsr3Tuning,
     /// DLSS Ray Reconstruction (`larp_gpu::rr`): 0 off, 1 on.
     RayReconstruction,
+    /// Bypass redundant console reflection/shadow denoisers while DLSS Ray
+    /// Reconstruction is actively denoising (`larp_gpu::rr`): 0 off, 1 on.
+    RrDenoiserBypass,
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
     FrameGeneration,
@@ -204,6 +207,7 @@ impl Target {
             Target::Sharpening => Some("off"),
             Target::Fsr3Tuning => Some("off"),
             Target::RayReconstruction => Some("off"),
+            Target::RrDenoiserBypass => Some("on"),
             Target::Reflex => Some("on"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
@@ -243,7 +247,7 @@ impl Target {
     pub const fn only(self) -> Option<Vendor> {
         match self {
             // NVAPI low latency and NGX Ray Reconstruction both require NVIDIA's driver.
-            Target::Reflex | Target::RayReconstruction => Some(Vendor::Nvidia),
+            Target::Reflex | Target::RayReconstruction | Target::RrDenoiserBypass => Some(Vendor::Nvidia),
             _ => None,
         }
     }
@@ -278,6 +282,7 @@ impl Target {
             | Target::Sharpening
             | Target::Fsr3Tuning
             | Target::RayReconstruction
+            | Target::RrDenoiserBypass
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -736,6 +741,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: Some("LARP_RR"),
+    },
+    Setting {
+        key: "rr_denoiser_bypass",
+        page: Page::Picture,
+        label: "RR denoiser bypass",
+        about: "Skip redundant console reflection and shadow spatial denoisers and opaque reflection bilateral blur while DLSS Ray Reconstruction is actively denoising. Inactive when Ray Reconstruction is off.",
+        target: Target::RrDenoiserBypass,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_RR_BYPASS"),
     },
     Setting {
         key: "upscaler_sharpening",

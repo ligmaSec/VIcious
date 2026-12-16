@@ -11,7 +11,7 @@
 mod convert;
 pub(crate) mod gbuffer;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -26,6 +26,11 @@ const GIVE_UP_AFTER: u64 = 30;
 
 /// Override from `settings.rs`: 0 = unset (use env), 1 = off, 2 = on.
 static ASKED_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+/// Override for `rr_denoiser_bypass`: 0 = unset (use env / default on), 1 = off, 2 = on.
+static BYPASS_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+static BYPASS_ARMED: AtomicBool = AtomicBool::new(false);
+static BYPASS_PSOS_READY: AtomicU32 = AtomicU32::new(0);
+static BILATERAL_HOOKED: AtomicBool = AtomicBool::new(false);
 static GIVEN_UP: AtomicBool = AtomicBool::new(false);
 static FAILED_IN_A_ROW: AtomicU64 = AtomicU64::new(0);
 static USED: AtomicU64 = AtomicU64::new(0);
@@ -108,36 +113,80 @@ pub(crate) fn ready() -> bool {
     asked() && crate::dlss::upscaler() == crate::dlss::DLSS && crate::dlss::rr_available() && !GIVEN_UP.load(Relaxed)
 }
 
-/// Opt-in (`LARP_RR_BYPASS=1`): load and bind runtime-switched one-tap
-/// denoiser bypass pipelines while DLSS Ray Reconstruction is actively
-/// denoising in steady state.
-///
-/// Readiness is keyed to the frame number and reset generation of the most
-/// recent steady-state RR evaluation (`now.saturating_sub(frame) <= 1`) and
-/// invalidated on any skipped frame, reset, context transition, or failed
-/// dispatch. When `LARP_RR_BYPASS` is off, every readiness/invalidation hook
-/// short-circuits without locking or touching bypass state.
+pub fn ask_bypass(on: Option<bool>) {
+    let code = match on {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    BYPASS_OVERRIDE.store(code, Relaxed);
+    if !bypass_asked() {
+        disarm_bypass();
+    }
+}
+
+fn env_bypass_flag() -> Option<bool> {
+    static ENV: OnceLock<Option<bool>> = OnceLock::new();
+    *ENV.get_or_init(|| env_flag("LARP_RR_BYPASS"))
+}
+
+pub fn bypass_asked() -> bool {
+    match BYPASS_OVERRIDE.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => env_bypass_flag().unwrap_or(true),
+    }
+}
+
+const fn resolve_bypass_pso_load(
+    bypass_asked: bool,
+    rr_asked: bool,
+    dlss_active: bool,
+    env_bypass: Option<bool>,
+) -> bool {
+    bypass_asked && ((rr_asked && dlss_active) || matches!(env_bypass, Some(true)))
+}
+
+/// Whether one-tap denoiser bypass compute PSOs (`shaders/replace/rr_bypass/`)
+/// should be loaded and compiled at pipeline creation time. Returns `false`
+/// with zero filesystem I/O and zero pipeline-cache delta on runs that start
+/// without DLSS Ray Reconstruction (including `LARP_UPSCALER=off` or non-DLSS
+/// upscalers even if `settings.ini` has `ray_reconstruction = on`, unless
+/// `LARP_RR_BYPASS=1` is explicitly set).
 pub(crate) fn bypass_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| env_flag("LARP_RR_BYPASS").unwrap_or(false))
+    resolve_bypass_pso_load(
+        bypass_asked(),
+        asked(),
+        crate::dlss::upscaler() == crate::dlss::DLSS,
+        env_bypass_flag(),
+    )
+}
+
+pub(crate) fn note_bypass_pso_ready() {
+    BYPASS_PSOS_READY.fetch_add(1, Relaxed);
+}
+
+pub fn note_bilateral_hooked() {
+    BILATERAL_HOOKED.store(true, Relaxed);
 }
 
 pub(crate) fn bypass_gen() -> u64 {
-    if !bypass_enabled() {
+    if !bypass_asked() {
         return 0;
     }
     BYPASS_GATE.lock().unwrap_or_else(|e| e.into_inner()).epoch
 }
 
 pub(crate) fn disarm_bypass() {
-    if !bypass_enabled() {
+    if !BYPASS_ARMED.load(Relaxed) && !bypass_asked() {
         return;
     }
     BYPASS_GATE.lock().unwrap_or_else(|e| e.into_inner()).disarm();
+    BYPASS_ARMED.store(false, Release);
 }
 
-pub(crate) fn bypass_active() -> bool {
-    if !bypass_enabled() || !ready() || CREATION_REFUSED.load(Acquire) {
+pub fn bypass_active() -> bool {
+    if !BYPASS_ARMED.load(Acquire) || !bypass_asked() || !ready() || CREATION_REFUSED.load(Acquire) {
         return false;
     }
     let now = crate::queue::presented() + 1;
@@ -145,10 +194,34 @@ pub(crate) fn bypass_active() -> bool {
     if on {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
-            tracing::info!("Ray Reconstruction: spatial denoiser bypass active (LARP_RR_BYPASS=1)");
+            tracing::info!(
+                psos = BYPASS_PSOS_READY.load(Relaxed),
+                bilateral_hook = BILATERAL_HOOKED.load(Relaxed),
+                "Ray Reconstruction: redundant console denoiser bypass active"
+            );
         }
     }
     on
+}
+
+pub fn bypass_status() -> String {
+    if !bypass_asked() {
+        return String::new();
+    }
+    if !crate::dlss::rr_available() || !ready() {
+        return "Idle until DLSS Ray Reconstruction is running.".to_owned();
+    }
+    if !bypass_active() {
+        return "Idle (waiting for steady-state DLSS Ray Reconstruction frame).".to_owned();
+    }
+    let psos = BYPASS_PSOS_READY.load(Relaxed);
+    let bilateral = BILATERAL_HOOKED.load(Relaxed);
+    match (psos > 0, bilateral) {
+        (true, true) => format!("Active: {psos} one-tap compute PSOs + live opaque bilateral-blur skip."),
+        (true, false) => format!("Active: {psos} one-tap compute PSOs (bilateral-blur hook unavailable)."),
+        (false, true) => "Bilateral-blur skip active; restart with Ray Reconstruction on to also load one-tap compute PSOs.".to_owned(),
+        (false, false) => "Restart with Ray Reconstruction on (and 1M view heap) to load one-tap compute PSOs.".to_owned(),
+    }
 }
 
 pub fn status() -> String {
@@ -517,9 +590,11 @@ pub(crate) fn took(by_rr: bool) {
 pub(crate) fn eval_succeeded_frame(reset: bool, expected_gen: u64) {
     FAILED_IN_A_ROW.store(0, Relaxed);
     USED.fetch_add(1, Relaxed);
-    if bypass_enabled() {
+    if bypass_asked() {
         let now = crate::queue::presented() + 1;
-        BYPASS_GATE.lock().unwrap_or_else(|e| e.into_inner()).arm(reset, expected_gen, now);
+        let mut gate = BYPASS_GATE.lock().unwrap_or_else(|e| e.into_inner());
+        gate.arm(reset, expected_gen, now);
+        BYPASS_ARMED.store(gate.armed.is_some(), Release);
     }
 }
 
@@ -1080,5 +1155,21 @@ mod tests {
         assert!(gate.active_at(21));
         gate.disarm();
         assert!(!gate.active_at(21));
+    }
+
+    #[test]
+    fn bypass_pso_load_skips_non_rr_runs_unless_env_forced() {
+        // Default raw-4K / non-RR run: bypass_asked=true, rr_asked=false, dlss_active=false, env=None -> false (0 PSOs loaded).
+        assert!(!resolve_bypass_pso_load(true, false, false, None));
+        // Saved ray_reconstruction=on in settings.ini with LARP_UPSCALER=off (or FSR/XeSS): dlss_active=false -> false (0 PSOs loaded).
+        assert!(!resolve_bypass_pso_load(true, true, false, None));
+        // DLSS + RR enabled with default bypass: loads 10 bypass PSOs.
+        assert!(resolve_bypass_pso_load(true, true, true, None));
+        // Explicit LARP_RR_BYPASS=0 disables even when DLSS + RR are on.
+        assert!(!resolve_bypass_pso_load(false, true, true, Some(false)));
+        // Explicit LARP_RR_BYPASS=1 preloads even when RR/DLSS start off (for live F10 RR enable).
+        assert!(resolve_bypass_pso_load(true, false, false, Some(true)));
+        // Settings override off still overrides env=Some(true).
+        assert!(!resolve_bypass_pso_load(false, true, true, Some(true)));
     }
 }
