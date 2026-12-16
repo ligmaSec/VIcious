@@ -126,6 +126,9 @@ pub enum Target {
     TextureDetail,
     /// Use a wider neighbourhood weighting for opaque reflection statistics.
     ReflectionStability,
+    /// Override stochastic RT reflection resolution shift (opaque, alpha, water)
+    /// independently of `global_illumination_quality`: 0 title, 1 full (1x), 2 half (1/2x).
+    RtReflectionResolution,
     /// The gain of the controller-speaker sounds on a DualSense's speaker,
     /// in dB on top of the title's mix (`larp_loader::haptics`
     /// `ask_speaker_gain`).
@@ -197,7 +200,7 @@ impl Target {
         match self {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
-            Target::UpscalerScale => Some("performance"),
+            Target::UpscalerScale => Some("quality below 4K, performance at 4K"),
             Target::Sharpening => Some("off"),
             Target::Fsr3Tuning => Some("off"),
             Target::RayReconstruction => Some("off"),
@@ -206,6 +209,7 @@ impl Target {
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
             Target::ReflectionStability => Some("on"),
+            Target::RtReflectionResolution => Some("title"),
             Target::SpeakerGain => Some("10 dB"),
             Target::HdrMode => Some("auto"),
             Target::HdrTonemapper => Some("title"),
@@ -278,6 +282,7 @@ impl Target {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::ReflectionStability
+            | Target::RtReflectionResolution
             | Target::SpeakerGain
             | Target::HdrMode
             | Target::HdrTonemapper
@@ -710,7 +715,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Render size while DLSS, FSR or XeSS upscales, as a part of the output's: native 1.0 (1:1), quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
+        about: "Render size for DLSS, FSR or XeSS as a share of output (default quality below 4K, performance at 4K): native 1.0, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333.",
         target: Target::UpscalerScale,
         choices: &[
             c("native", 1.0),
@@ -815,6 +820,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Start("the reflection shader is compiled for the whole run"),
         env: None,
+    },
+    Setting {
+        key: "rt_reflection_resolution",
+        page: Page::Picture,
+        label: "RT reflection resolution",
+        about: "Override RT reflection trace resolution (opaque, alpha, water) without changing GI quality: title, full (1x render size), or half (1/2x).",
+        target: Target::RtReflectionResolution,
+        choices: &[c("title", 0.0), c("full", 1.0), c("half", 2.0)],
+        when: When::Reset,
+        env: Some("LARP_RT_REFLECTION_RESOLUTION"),
     },
     Setting {
         key: "hdr",
@@ -1690,5 +1705,22 @@ mod tests {
         let scales: Vec<_> = setting("scaling_mode").choices.iter().map(|c| (c.text, c.value)).collect();
         assert_eq!(scales.len(), 16);
         assert_eq!(&scales[11..], [("5/4", 11.0), ("3/2", 12.0), ("7/4", 13.0), ("2/1", 14.0), ("5/2", 15.0)]);
+    }
+
+    #[test]
+    fn rt_reflection_resolution_is_opt_in_reset_and_upscaler_mode_default_is_resolution_aware() {
+        let rt = setting("rt_reflection_resolution");
+        assert_eq!(rt.target, Target::RtReflectionResolution);
+        assert_eq!(rt.target.layer_default(), Some("title"));
+        assert!(!rt.target.in_block());
+        assert!(!rt.target.default_is_a_mode());
+        assert_eq!(rt.target.only(), None);
+        assert_eq!(rt.when, When::Reset);
+        assert_eq!(rt.page, Page::Picture);
+        assert_eq!(rt.env, Some("LARP_RT_REFLECTION_RESOLUTION"));
+        let choices: Vec<_> = rt.choices.iter().map(|c| (c.text, c.value)).collect();
+        assert_eq!(choices, [("title", 0.0), ("full", 1.0), ("half", 2.0)]);
+
+        assert_eq!(Target::UpscalerScale.layer_default(), Some("quality below 4K, performance at 4K"));
     }
 }

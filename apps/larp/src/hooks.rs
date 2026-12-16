@@ -1487,6 +1487,7 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
     larp_hle::reflex::frame_posted(token);
     larp_hle::dlss::render_frame_begins();
+    larp_hle::settings::rt_reflection_render_frame_begins();
     original(token)
 }
 
@@ -1517,6 +1518,7 @@ pub fn reflex(blake3_hex: &str, base: usize) {
                 tracing::debug!("hook: {name} at title+{:#x} (Reflex)", f.rva);
                 if std::ptr::eq(original, &POST_FRAME_TOKEN) {
                     larp_hle::dlss::render_thread_hooked();
+                    larp_hle::settings::rt_reflection_render_thread_hooked();
                 }
             }
             Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e}; {without}", f.rva),
@@ -2623,6 +2625,124 @@ pub fn heat_haze(blake3_hex: &str, base: usize) {
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &HEAT_HAZE) } {
         Ok(()) => tracing::debug!("hook: heat haze predicate at title+{:#x}", f.rva),
         Err(e) => tracing::warn!("hook: heat haze predicate at title+{:#x} unchanged: {e}", f.rva),
+    }
+}
+
+const RT_REFL_ROW_LEN: usize = 256;
+
+#[repr(C, align(16))]
+struct AlignedTierRow(std::cell::UnsafeCell<[u8; RT_REFL_ROW_LEN]>);
+
+// SAFETY: `larp_reflection_resources_setup` runs sequentially on the render thread
+// during boot and frame resets, and `RT_REFL_ROW_LOCK` serializes writes into the
+// 256-byte row copy before returning its pointer for immediate consumption.
+unsafe impl Sync for AlignedTierRow {}
+
+static RT_REFL_TIER_TARGET: AtomicUsize = AtomicUsize::new(0);
+static RT_REFL_ROW: AlignedTierRow = AlignedTierRow(std::cell::UnsafeCell::new([0u8; RT_REFL_ROW_LEN]));
+static RT_REFL_ROW_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static RT_REFL_LOGGED_MODE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(larp_hle::settings::RT_REFL_TITLE);
+
+/// Call-site wrapper for `larp_gi_get_quality_tier(tier)` at `0x1EEAA4A` inside
+/// `larp_reflection_resources_setup` (`0x1EEA9E0`), the sole reader of the three
+/// stochastic RT reflection resolution shift dwords (`+0x20`, `+0x24`, `+0x28`).
+extern "system" fn rt_reflection_tier_hook(tier: i32) -> *const u8 {
+    // SAFETY: target stored with Release ordering before `call_site` patched `0x1EEAA4A`.
+    let original: extern "system" fn(i32) -> *const u8 =
+        unsafe { std::mem::transmute(RT_REFL_TIER_TARGET.load(Ordering::Acquire)) };
+    let row = original(tier);
+    let mode = larp_hle::settings::rt_reflection_take_mode();
+    if row.is_null() {
+        return row;
+    }
+    let prev = RT_REFL_LOGGED_MODE.swap(mode, Ordering::Relaxed);
+    let Some(shift) = larp_hle::settings::rt_reflection_shift(mode) else {
+        if prev != mode {
+            println!("rt reflections tier {tier}: restored title GI tier reflection shift");
+        }
+        return row;
+    };
+    let _guard = RT_REFL_ROW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: `row` points to a 256-byte entry in `larp_gi_quality_tier_table`;
+    // `RT_REFL_ROW` is 16-byte aligned and read only by `larp_reflection_resources_setup`
+    // on the render thread during boot and frame resets.
+    unsafe {
+        let dst = &mut *RT_REFL_ROW.0.get();
+        std::ptr::copy_nonoverlapping(row, dst.as_mut_ptr(), RT_REFL_ROW_LEN);
+        let shift_bytes = shift.to_le_bytes();
+        dst[0x20..0x24].copy_from_slice(&shift_bytes);
+        dst[0x24..0x28].copy_from_slice(&shift_bytes);
+        dst[0x28..0x2C].copy_from_slice(&shift_bytes);
+        if prev != mode {
+            println!(
+                "rt reflections tier {tier}: override shift={shift} ({}) for opaque/alpha/water",
+                if shift == 0 { "full 1x" } else { "half 1/2x" },
+            );
+        }
+        dst.as_ptr()
+    }
+}
+
+/// Hooks the GI quality tier lookup inside `larp_reflection_resources_setup`
+/// (`0x1EEAA4A -> 0x5451E10`) so `rt_reflection_resolution` can decouple
+/// stochastic RT reflection resolution (`full` 1x / `half` 1/2x) from Screen-Probe
+/// RTGI and Irradiance Cache tiers. Default (`title`) is a pure passthrough.
+pub fn rt_reflection_resolution(blake3_hex: &str, base: usize) {
+    let Some(r) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.rt_reflection_resolution) else {
+        tracing::warn!("hook: none for this build (rt_reflection_resolution)");
+        return;
+    };
+    let Some(decoded_target) = decode_call_target(base, r.tier_call) else {
+        tracing::warn!("hook: rt_reflection_resolution skipped (invalid call-site opcode)");
+        return;
+    };
+    let expected_target = base + r.tier_target;
+    if decoded_target != expected_target {
+        tracing::warn!(
+            "hook: rt_reflection_resolution skipped (decoded target {decoded_target:#x} != {expected_target:#x})"
+        );
+        return;
+    }
+    // SAFETY: title image is mapped at `base` and no title threads run yet.
+    let found_site = unsafe { std::slice::from_raw_parts((base + r.tier_call.rva) as *const u8, r.site_bytes.len()) };
+    if found_site != r.site_bytes {
+        tracing::warn!(
+            "hook: rt_reflection_resolution skipped (site at title+{:#x} bytes mismatch)",
+            r.tier_call.rva
+        );
+        return;
+    }
+    // SAFETY: as above.
+    let found_entry = unsafe { std::slice::from_raw_parts(expected_target as *const u8, r.tier_entry.len()) };
+    if found_entry != r.tier_entry {
+        tracing::warn!(
+            "hook: rt_reflection_resolution skipped (target at title+{:#x} bytes mismatch)",
+            r.tier_target
+        );
+        return;
+    }
+    RT_REFL_TIER_TARGET.store(expected_target, Ordering::Release);
+    // SAFETY: call site and target bytes verified above; no title threads run yet.
+    match unsafe {
+        larp_loader::call_site(
+            base + r.tier_call.rva,
+            &r.tier_call.bytes,
+            rt_reflection_tier_hook as *const () as usize,
+        )
+    } {
+        Ok(()) => {
+            larp_hle::settings::rt_reflection_hooked(base + r.reset_request);
+            tracing::debug!(
+                "hook: rt_reflection_resolution call site at title+{:#x} -> title+{:#x}",
+                r.tier_call.rva,
+                r.tier_target
+            );
+        }
+        Err(e) => tracing::warn!(
+            "hook: rt_reflection_resolution at title+{:#x} not placed: {e}",
+            r.tier_call.rva
+        ),
     }
 }
 

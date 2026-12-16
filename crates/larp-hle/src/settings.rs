@@ -27,7 +27,7 @@ pub(crate) static HUD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(()
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::modules::gameinput::menuhook;
 use larp_game::hooks::SettingsManager;
@@ -88,6 +88,9 @@ impl Opt {
             When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !larp_gpu::dlss::live() => {
                 When::Start("upscaling or frame reset hooks unavailable")
             }
+            When::Reset if self.def.target == Target::RtReflectionResolution && !rt_reflection_live() => {
+                When::Start("RT reflection resolution or frame reset hooks unavailable")
+            }
             w => w,
         }
     }
@@ -108,6 +111,7 @@ impl Opt {
                 None => self.def.choices[i].text.to_owned(),
             },
             None if self.def.key == TAA && taa_default_off() => "default (0)".to_owned(),
+            None if self.def.target == Target::UpscalerScale => upscaler_scale_default_text(),
             None if let Some(ours) = self.def.target.layer_default_on(every_choice_shown(self.def)) => {
                 if self.def.target.default_is_a_mode() {
                     ours.to_owned()
@@ -409,6 +413,113 @@ static REQUESTED_OUTPUT: AtomicU64 = AtomicU64::new(0);
 static FOV_SCALE: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static FIRST_PERSON: AtomicBool = AtomicBool::new(false);
 
+/// Stochastic RT reflection resolution override (`0` title, `1` full, `2` half).
+pub const RT_REFL_TITLE: u8 = 0;
+pub const RT_REFL_FULL: u8 = 1;
+pub const RT_REFL_HALF: u8 = 2;
+const RT_REFL_NOT_TAKEN: u8 = u8::MAX;
+static RT_REFL_ASKED: AtomicU8 = AtomicU8::new(RT_REFL_TITLE);
+static RT_REFL_TAKEN: AtomicU8 = AtomicU8::new(RT_REFL_NOT_TAKEN);
+static RT_REFL_HOOKED: AtomicBool = AtomicBool::new(false);
+static RT_REFL_RENDER_THREAD: AtomicBool = AtomicBool::new(false);
+static RT_REFL_RESET_REQUEST: AtomicUsize = AtomicUsize::new(0);
+
+/// Records that the `rt_reflection_resolution` call-site hook is active and
+/// stores the mapped address of `g_frame_reset_request`.
+pub fn rt_reflection_hooked(reset_request: usize) {
+    RT_REFL_RESET_REQUEST.store(reset_request, Ordering::Relaxed);
+    RT_REFL_HOOKED.store(true, Ordering::Release);
+}
+
+/// Records that the render thread's `frame_post_frame_token` hook is active,
+/// enabling live `When::Reset` requests for `rt_reflection_resolution`.
+pub fn rt_reflection_render_thread_hooked() {
+    RT_REFL_RENDER_THREAD.store(true, Ordering::Release);
+}
+
+/// Returns the asked `rt_reflection_resolution` mode and latches it as the
+/// active mode consumed by `larp_reflection_resources_setup`.
+pub fn rt_reflection_take_mode() -> u8 {
+    let mode = RT_REFL_ASKED.load(Ordering::Acquire);
+    RT_REFL_TAKEN.store(mode, Ordering::Release);
+    mode
+}
+
+/// Maps an `rt_reflection_resolution` mode (`RT_REFL_*`) to the GI-table shift
+/// dword (`0` = full 1x render size, `1` = half 1/2x), or `None` for `title`.
+pub const fn rt_reflection_shift(mode: u8) -> Option<u32> {
+    match mode {
+        RT_REFL_FULL => Some(0),
+        RT_REFL_HALF => Some(1),
+        _ => None,
+    }
+}
+
+/// Called on the title's render thread at frame begin (`frame_post_frame_token`):
+/// raises `g_frame_reset_request` when `rt_reflection_resolution` was changed
+/// live in F10 so the title re-runs `larp_reflection_resources_setup`.
+pub fn rt_reflection_render_frame_begins() {
+    if !RT_REFL_HOOKED.load(Ordering::Acquire) {
+        return;
+    }
+    let request = RT_REFL_RESET_REQUEST.load(Ordering::Relaxed);
+    let taken = RT_REFL_TAKEN.load(Ordering::Acquire);
+    let asked = RT_REFL_ASKED.load(Ordering::Acquire);
+    if request != 0 && taken != RT_REFL_NOT_TAKEN && taken != asked {
+        // SAFETY: `g_frame_reset_request` in the title's mapped image, a byte
+        // written by the title and read on its render/update threads.
+        unsafe { (request as *mut u8).write_volatile(1) };
+    }
+}
+
+fn rt_reflection_live() -> bool {
+    RT_REFL_HOOKED.load(Ordering::Acquire)
+        && RT_REFL_RESET_REQUEST.load(Ordering::Relaxed) != 0
+        && RT_REFL_RENDER_THREAD.load(Ordering::Acquire)
+}
+
+fn ask_rt_reflection(value: Option<f64>) {
+    let mode = match value.map(|v| v.round() as u32) {
+        Some(1) => RT_REFL_FULL,
+        Some(2) => RT_REFL_HALF,
+        _ => RT_REFL_TITLE,
+    };
+    RT_REFL_ASKED.store(mode, Ordering::Release);
+}
+
+fn rt_reflection_status() -> String {
+    if !RT_REFL_HOOKED.load(Ordering::Acquire) {
+        return "RT reflection resolution hook unavailable for this build; title setting kept.".to_owned();
+    }
+    let asked = RT_REFL_ASKED.load(Ordering::Acquire);
+    let taken = RT_REFL_TAKEN.load(Ordering::Acquire);
+    if taken != RT_REFL_NOT_TAKEN && taken != asked {
+        return if rt_reflection_live() {
+            "Waits for the title's frame reset.".to_owned()
+        } else {
+            "Taken at the next start.".to_owned()
+        };
+    }
+    let active = if taken == RT_REFL_NOT_TAKEN { asked } else { taken };
+    match active {
+        RT_REFL_FULL => "Stochastic RT reflections (opaque, alpha, water) at full render resolution (1x).".to_owned(),
+        RT_REFL_HALF => "Stochastic RT reflections (opaque, alpha, water) at half render resolution (1/2x).".to_owned(),
+        _ => "Using the title's GI tier reflection resolution.".to_owned(),
+    }
+}
+
+fn upscaler_scale_default_text() -> String {
+    upscaler_scale_default_text_for(run_output().or_else(requested_output))
+}
+
+fn upscaler_scale_default_text_for(output: Option<(u32, u32)>) -> String {
+    match output {
+        Some((_, h)) if h > 0 && h < 2160 => "default (quality)".to_owned(),
+        Some((_, h)) if h >= 2160 => "default (performance)".to_owned(),
+        _ => "default (auto)".to_owned(),
+    }
+}
+
 /// The view manager consumes this preference on its own update thread.
 pub fn first_person() -> bool {
     FIRST_PERSON.load(Ordering::Relaxed)
@@ -682,6 +793,12 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             _ => None,
         },
         Target::ReflectionStability => None,
+        Target::RtReflectionResolution => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "title" | "default" => Some(0.0),
+            "1" | "full" => Some(1.0),
+            "2" | "half" => Some(2.0),
+            _ => None,
+        },
         // These have no environment variable of their own; `load` seeds
         // them from the launcher's owned-durables list (`licenses` in
         // `options.ini`).
@@ -710,13 +827,14 @@ fn ours(target: Target, value: Option<f64>) {
             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
-        Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
+        Target::UpscalerScale => larp_gpu::dlss::ask_scale(value),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Fsr3Tuning => larp_gpu::fsr::ask_tuning(value.unwrap_or(0.0) as u32),
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::ReflectionStability => larp_gpu::set_reflection_stability(value != Some(0.0)),
+        Target::RtReflectionResolution => ask_rt_reflection(value),
         Target::SpeakerGain => larp_loader::haptics::ask_speaker_gain(value.map(|v| v as f32)),
         Target::HdrMode => larp_gpu::hdr::ask_mode(value.map(|v| v as u32)),
         Target::HdrTonemapper | Target::HdrPeak | Target::HdrPaperWhite => {
@@ -882,6 +1000,7 @@ fn ours_status(target: Target) -> String {
         }
         Target::Vignette => larp_gpu::vignette::status(),
         Target::HeatHaze => larp_gpu::heat_haze::status(),
+        Target::RtReflectionResolution => rt_reflection_status(),
         Target::DlcUltimateEdition => crate::modules::xstore::dlc_status(crate::modules::xstore::Dlc::UltimateEdition),
         Target::DlcViceCityPack => crate::modules::xstore::dlc_status(crate::modules::xstore::Dlc::ViceCityPack),
         Target::ReflectionStability
@@ -1348,6 +1467,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::ReflectionStability
+            | Target::RtReflectionResolution
             | Target::SpeakerGain
             | Target::HdrMode
             | Target::HdrTonemapper
@@ -1398,6 +1518,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::ReflectionStability
+            | Target::RtReflectionResolution
             | Target::SpeakerGain
             | Target::HdrMode
             | Target::HdrTonemapper
@@ -1914,5 +2035,35 @@ mod tests {
         for (text, value) in [("off", Some(0.0)), ("stability", Some(1.0)), (" Motion ", Some(2.0)), ("0", Some(0.0)), ("2", Some(2.0)), ("3", None), ("custom", None)] {
             assert_eq!(from_env(Target::Fsr3Tuning, text).map(|(_, v)| v), value, "tuning {text:?}");
         }
+        for (text, value) in [
+            ("title", Some(0.0)),
+            ("default", Some(0.0)),
+            ("0", Some(0.0)),
+            ("full", Some(1.0)),
+            (" FULL ", Some(1.0)),
+            ("1", Some(1.0)),
+            ("half", Some(2.0)),
+            ("2", Some(2.0)),
+            ("quarter", None),
+            ("3", None),
+        ] {
+            assert_eq!(
+                from_env(Target::RtReflectionResolution, text).map(|(_, v)| v),
+                value,
+                "rt_reflection_resolution {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn upscaler_scale_default_text_tracks_output_height_and_rt_refl_shifts_match() {
+        assert_eq!(upscaler_scale_default_text_for(Some((2560, 1440))), "default (quality)");
+        assert_eq!(upscaler_scale_default_text_for(Some((1920, 1080))), "default (quality)");
+        assert_eq!(upscaler_scale_default_text_for(Some((3440, 1440))), "default (quality)");
+        assert_eq!(upscaler_scale_default_text_for(Some((3840, 2160))), "default (performance)");
+        assert_eq!(upscaler_scale_default_text_for(None), "default (auto)");
+        assert_eq!(rt_reflection_shift(RT_REFL_TITLE), None);
+        assert_eq!(rt_reflection_shift(RT_REFL_FULL), Some(0));
+        assert_eq!(rt_reflection_shift(RT_REFL_HALF), Some(1));
     }
 }

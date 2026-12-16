@@ -1454,6 +1454,25 @@ pub struct FrameTrace {
     pub fence: usize,
 }
 
+/// Call site inside `larp_reflection_resources_setup` (`0x1EEAA4A -> 0x5451E10`)
+/// that fetches the active GI quality tier row (`0x146B4D760`), the sole reader
+/// of the three stochastic RT reflection shift dwords (`+0x20`, `+0x24`, `+0x28`).
+#[derive(Debug, Clone, Copy)]
+pub struct RtReflectionResolution {
+    /// `call larp_gi_get_quality_tier` (`E8 C1 73 56 03`).
+    pub tier_call: CallSite,
+    /// Full 23-byte instruction signature at `tier_call.rva` (`call` + `add rsp, 20h`
+    /// + loads of `+0x38`, `+0x20`, `+0x24`, `+0x28`), checked before patching.
+    pub site_bytes: &'static [u8],
+    /// Expected target RVA (`larp_gi_get_quality_tier`, `0x5451E10`).
+    pub tier_target: usize,
+    /// Expected entry bytes at `tier_target`, checked before patching.
+    pub tier_entry: &'static [u8],
+    /// `g_frame_reset_request` (`0x75DE420`), raised on the render thread when
+    /// `rt_reflection_resolution` changes live in F10.
+    pub reset_request: usize,
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1536,6 +1555,8 @@ pub struct Hooks {
     pub stream_band: Option<Function>,
     /// Read-only predicate shared by heat-haze mask generation and the composite's enable flag.
     pub heat_haze: Option<Function>,
+    /// Call-site hook decoupling stochastic RT reflection resolution from GI tier.
+    pub rt_reflection_resolution: Option<RtReflectionResolution>,
     pub settings: Option<SettingsManager>,
     pub copy_back: Option<CopyBack>,
     pub mip_counts: Option<MipCounts>,
@@ -2090,6 +2111,25 @@ const HOOKS: &[Hooks] = &[Hooks {
             entry: &[0x56, 0x48, 0x81, 0xEC, 0x10, 0x02, 0x00, 0x00],
             rip_relative: &[],
         },
+        reset_request: 0x75D_E420,
+    }),
+    rt_reflection_resolution: Some(RtReflectionResolution {
+        tier_call: CallSite {
+            rva: 0x1EE_AA4A,
+            bytes: [0xE8, 0xC1, 0x73, 0x56, 0x03],
+        },
+        site_bytes: &[
+            0xE8, 0xC1, 0x73, 0x56, 0x03, // call larp_gi_get_quality_tier
+            0x48, 0x83, 0xC4, 0x20, // add rsp, 20h
+            0x8B, 0x48, 0x38, // mov ecx, [rax+38h]
+            0x44, 0x8A, 0x70, 0x20, // mov r14b, [rax+20h]
+            0x8A, 0x58, 0x24, // mov bl, [rax+24h]
+            0x40, 0x8A, 0x78, 0x28, // mov dil, [rax+28h]
+        ],
+        tier_target: 0x545_1E10,
+        tier_entry: &[
+            0x83, 0xF9, 0x03, 0xB8, 0x03, 0x00, 0x00, 0x00, 0x0F, 0x4C, 0xC1, 0x89, 0xC1, 0xC1, 0xF9, 0x1F,
+        ],
         reset_request: 0x75D_E420,
     }),
     // sub rsp, 28h; mov dl, 1.
@@ -2887,5 +2927,21 @@ mod audio_mix_tests {
             &[0x8B, 0x82, 0xF8, 0x01, 0x00, 0x00, 0x41, 0x3B, 0x80, 0xF8, 0x01, 0x00, 0x00, 0x0F, 0x95, 0x01]
         );
         assert!(cmp.rip_relative.is_empty());
+    }
+
+    #[test]
+    fn rt_reflection_resolution_call_site_decodes_to_tier_lookup() {
+        let r = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.rt_reflection_resolution)
+            .expect("the build's rt_reflection_resolution hook");
+        assert_eq!(r.tier_call.rva, 0x1EE_AA4A);
+        assert_eq!(r.tier_call.bytes[0], 0xE8);
+        assert!(r.site_bytes.starts_with(&r.tier_call.bytes));
+        assert_eq!(r.site_bytes.len(), 23);
+        let rel = i32::from_le_bytes(r.tier_call.bytes[1..].try_into().unwrap());
+        assert_eq!((r.tier_call.rva + 5).wrapping_add_signed(rel as isize), r.tier_target);
+        assert_eq!(r.tier_target, 0x545_1E10);
+        assert_eq!(r.tier_entry.len(), 16);
+        assert_eq!(r.reset_request, 0x75D_E420);
     }
 }

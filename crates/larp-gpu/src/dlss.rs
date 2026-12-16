@@ -69,11 +69,39 @@ pub const FSR: u32 = 2;
 pub const XESS: u32 = 3;
 /// Asked for: the default ([`ask_upscaler`]).
 const DEFAULT: u32 = u32::MAX;
+/// Asked scale sentinel: resolution-aware default (`quality` below 4K,
+/// `performance` at 4K). Valid explicit scales are in `0.33..=1.0`, never 0.
+const SCALE_DEFAULT: u32 = 0;
+/// Default upscaler render scale at 4K (`height >= 2160`): `performance` (`0.5`).
+pub const DEFAULT_SCALE_4K: f64 = 0.5;
+/// Default upscaler render scale below 4K (`height < 2160`): `quality` (`2/3`).
+pub const DEFAULT_SCALE_SUB_4K: f64 = 2.0 / 3.0;
 
 /// What is asked for: the upscaler, and the render size as a part of the
-/// output size (an `f32`'s bits).
+/// output size (an `f32`'s bits, or [`SCALE_DEFAULT`] for resolution-aware default).
 static ASKED_UPSCALER: AtomicU32 = AtomicU32::new(DEFAULT);
-static ASKED_SCALE: AtomicU32 = AtomicU32::new(0x3F00_0000);
+static ASKED_SCALE: AtomicU32 = AtomicU32::new(SCALE_DEFAULT);
+/// Most recently observed output height from [`render_size`], used to resolve
+/// [`SCALE_DEFAULT`] in status/telemetry helpers.
+static LAST_OUTPUT_HEIGHT: AtomicU32 = AtomicU32::new(0);
+
+/// Default render scale when `upscaler_mode = default`: `quality` (`2/3`) when
+/// output height `< 2160`, and `performance` (`0.5`) at `4K` (`height >= 2160`).
+pub fn default_scale_for_height(height: i32) -> f64 {
+    if height > 0 && height < 2160 {
+        DEFAULT_SCALE_SUB_4K
+    } else {
+        DEFAULT_SCALE_4K
+    }
+}
+
+fn scale_for_height(bits: u32, height: i32) -> f64 {
+    if bits == SCALE_DEFAULT {
+        default_scale_for_height(height)
+    } else {
+        f64::from(f32::from_bits(bits))
+    }
+}
 
 /// What the title is answered with: the scale's bits, the upscaler above
 /// them ([`UPSCALER_SHIFT`]); nothing until the title first asks.
@@ -170,11 +198,16 @@ pub fn missing(upscaler: u32, why: &str) {
     }
 }
 
-/// Asks for a render size of `scale` of the output size (to the title's
-/// grid: [`render_size`]); from any thread, taken at the title's frame
+/// Asks for a render size of `scale` of the output size (`None` for the
+/// resolution-aware default: `quality` below 4K, `performance` at 4K), to the
+/// title's grid ([`render_size`]); from any thread, taken at the title's frame
 /// reset.
-pub fn ask_scale(scale: f64) {
-    ASKED_SCALE.store((scale as f32).to_bits(), Relaxed);
+pub fn ask_scale(scale: Option<f64>) {
+    let bits = match scale {
+        Some(s) if s.is_finite() && s > 0.0 => (s as f32).to_bits(),
+        _ => SCALE_DEFAULT,
+    };
+    ASKED_SCALE.store(bits, Relaxed);
 }
 
 /// The title's frame reset is hooked ([`resetting`] is called from it) and
@@ -281,7 +314,7 @@ pub(crate) fn active_upscaler() -> (UpscalerKind, Option<String>, Option<f32>) {
         NOT_TAKEN => asked_for(),
         taken => taken,
     };
-    let s = f32::from_bits(packed as u32);
+    let s = scale_for_height(packed as u32, LAST_OUTPUT_HEIGHT.load(Relaxed) as i32) as f32;
     match upscaler_of(packed) {
         DLSS => (UpscalerKind::Dlss, None, Some(s)),
         FSR => (UpscalerKind::Fsr, crate::fsr::version(), Some(s)),
@@ -335,9 +368,14 @@ pub fn resetting() {
         if was != NOT_TAKEN {
             crate::mips::prepare_for_reset();
         }
+        let scale_bits = asked as u32;
+        let last_h = LAST_OUTPUT_HEIGHT.load(Relaxed) as i32;
+        let resolved = (scale_bits != SCALE_DEFAULT || last_h > 0)
+            .then(|| scale_for_height(scale_bits, last_h) as f32);
         tracing::info!(
             upscaler = name(upscaler_of(asked)),
-            scale = f32::from_bits(asked as u32),
+            scale = ?resolved,
+            default_scale = scale_bits == SCALE_DEFAULT,
             "upscaler: the settings' choice taken at the title's frame reset"
         );
     } else if was != NOT_TAKEN && upscaler_of(was) == DLSS {
@@ -360,9 +398,12 @@ pub fn answers() -> bool {
 /// [`crate::xess::MOST_SCALING`]: no preset of XeSS's takes a smaller one
 /// (2560x1440 at a third would round to 848x480, past ultra performance).
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
+    if height > 0 {
+        LAST_OUTPUT_HEIGHT.store(height as u32, Relaxed);
+    }
     let taken = taken();
     let most = (upscaler_of(taken) == XESS).then_some(crate::xess::MOST_SCALING);
-    render_size_of(width, height, f64::from(f32::from_bits(taken as u32)), most)
+    render_size_of(width, height, scale_for_height(taken as u32, height), most)
 }
 
 /// [`render_size`] for a scale of `scale` and the most the upscaler takes
@@ -2220,5 +2261,26 @@ mod tests {
         assert_eq!(deduped[0], slash_variant);
         assert_eq!(deduped[1], "C:\\custom\\sl");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn default_upscaler_scale_uses_quality_below_4k_and_performance_at_4k() {
+        assert_eq!(default_scale_for_height(2160), DEFAULT_SCALE_4K);
+        assert_eq!(default_scale_for_height(2880), DEFAULT_SCALE_4K);
+        assert_eq!(default_scale_for_height(0), DEFAULT_SCALE_4K);
+        assert_eq!(default_scale_for_height(1440), DEFAULT_SCALE_SUB_4K);
+        assert_eq!(default_scale_for_height(1600), DEFAULT_SCALE_SUB_4K);
+        assert_eq!(default_scale_for_height(1080), DEFAULT_SCALE_SUB_4K);
+        assert_eq!(default_scale_for_height(720), DEFAULT_SCALE_SUB_4K);
+
+        assert_eq!(render_size_of(3840, 2160, scale_for_height(SCALE_DEFAULT, 2160), None), (1920, 1088));
+        assert_eq!(render_size_of(2560, 1440, scale_for_height(SCALE_DEFAULT, 1440), None), (1712, 960));
+        assert_eq!(render_size_of(3440, 1440, scale_for_height(SCALE_DEFAULT, 1440), None), (2288, 960));
+        assert_eq!(render_size_of(1920, 1080, scale_for_height(SCALE_DEFAULT, 1080), None), (1280, 720));
+        assert_eq!(render_size_of(1280, 720, scale_for_height(SCALE_DEFAULT, 720), None), (848, 480));
+
+        // Explicit scale overrides the resolution-aware default at every height.
+        let perf_bits = (0.5f32).to_bits();
+        assert_eq!(render_size_of(2560, 1440, scale_for_height(perf_bits, 1440), None), (1280, 720));
     }
 }

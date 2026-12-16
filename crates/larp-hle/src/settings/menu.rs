@@ -1315,7 +1315,7 @@ fn settings_panel(s: &State, page: usize, this_page: Page) -> Panel {
                     None => opt.wanted_text(),
                     Some(p) => opt.text(p),
                 };
-                let val_clipped = clip(&edit_text, 18);
+                let val_clipped = clip(&edit_text, 22);
                 let val_len = val_clipped.chars().count() as u16;
                 spans.push(span(VALUE_AT, "<", Tone::Rgb([239, 68, 68])));
                 spans.push(span(VALUE_AT + 2, val_clipped, Tone::Heading));
@@ -1540,6 +1540,61 @@ mod tests {
 
         let editing = format!("< {} >", def.choices[native_idx].text);
         assert!(VALUE_AT as usize + editing.len() < WHEN_AT as usize);
+        for default_text in ["default (quality)", "default (performance)", "default (auto)"] {
+            assert_eq!(clip(default_text, 22), default_text);
+            let editing = format!("< {default_text} >");
+            assert!(
+                VALUE_AT as usize + editing.len() < WHEN_AT as usize,
+                "{editing:?} runs into the timing"
+            );
+        }
+        // Verify rendered edit spans in `settings_panel` do not truncate 4K or sub-4K defaults.
+        let mut s = fresh("upscaler-mode-edit-render");
+        let idx = option(&s, "upscaler_mode");
+        let page = 0; // Page::Picture
+        let list = on_page(&s, page);
+        let pos = list.iter().position(|&o| o == idx).unwrap();
+        s.menu.page = page;
+        s.menu.cursor[page] = pos;
+        s.menu.top[page] = pos;
+        s.menu.edit = Some(0); // default pick
+        let prev_req = super::super::REQUESTED_OUTPUT.swap((3840u64 << 32) | 2160u64, std::sync::atomic::Ordering::Relaxed);
+        let panel_4k = settings_panel(&s, page, Page::Picture);
+        super::super::REQUESTED_OUTPUT.store((2560u64 << 32) | 1440u64, std::sync::atomic::Ordering::Relaxed);
+        let panel_1440p = settings_panel(&s, page, Page::Picture);
+        super::super::REQUESTED_OUTPUT.store(prev_req, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            panel_4k.rows[3].spans.iter().any(|sp| sp.text == "default (performance)"),
+            "4K edit span truncated: {:?}",
+            panel_4k.rows[3].spans
+        );
+        assert!(
+            panel_1440p.rows[3].spans.iter().any(|sp| sp.text == "default (quality)"),
+            "1440p edit span truncated: {:?}",
+            panel_1440p.rows[3].spans
+        );
+        let _ = std::fs::remove_file(&s.path);
+    }
+
+    #[test]
+    fn rt_reflection_resolution_fits_the_menu() {
+        let def = larp_game::settings::SETTINGS
+            .iter()
+            .find(|d| d.key == "rt_reflection_resolution")
+            .expect("rt_reflection_resolution setting");
+        let lines = wrap(def.about, usize::from(COLUMNS - 2));
+        assert!(
+            lines.len() <= ABOUT_ROWS,
+            "rt_reflection_resolution about takes {} lines",
+            lines.len()
+        );
+        for text in ["default (title)", "title", "full", "half"] {
+            let editing = format!("< {text} >");
+            assert!(
+                VALUE_AT as usize + editing.len() < WHEN_AT as usize,
+                "{editing:?} runs into the timing"
+            );
+        }
     }
 
     /// A state with every option at default, as a run with an empty file
