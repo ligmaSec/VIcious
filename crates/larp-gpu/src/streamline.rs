@@ -1002,20 +1002,21 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
 /// frames generated.
 static GIVEN: AtomicU32 = AtomicU32::new(0);
 
-/// DLSS-G on (`count` frames generated to each of the title's) or off,
-/// for the presents after this; given only where it changes. Its resources
-/// are kept while it is off, so it comes back without a stall.
-pub(crate) fn dlssg(on: bool, count: u32) -> bool {
+const fn dlssg_flags(retain_when_off: bool) -> u32 {
+    if retain_when_off { RETAIN_RESOURCES_WHEN_OFF } else { 0 }
+}
+
+fn dlssg_set(on: bool, count: u32, retain_when_off: bool) -> bool {
     let Some(api) = api() else { return false };
     let key = 1 + u32::from(on) * 8 + count;
-    if GIVEN.load(Relaxed) == key {
+    if retain_when_off && GIVEN.load(Relaxed) == key {
         return true;
     }
     let options = DlssgOptions {
         base: Base::new(Guid(0xfac5f1cb, 0x2dfd, 0x4f36, [0xa1, 0xe6, 0x3a, 0x9e, 0x86, 0x52, 0x56, 0xc5]), 5),
         mode: u32::from(on),
         num_frames_to_generate: count.max(1),
-        flags: RETAIN_RESOURCES_WHEN_OFF,
+        flags: dlssg_flags(retain_when_off),
         dynamic_res_width: 0,
         dynamic_res_height: 0,
         num_back_buffers: 0,
@@ -1040,10 +1041,28 @@ pub(crate) fn dlssg(on: bool, count: u32) -> bool {
     said("slDLSSGSetOptions", result);
     let ok = dlssg_result_ok(result);
     if ok {
-        GIVEN.store(key, Relaxed);
-        tracing::debug!(on, count, result, "Streamline: DLSS-G options given");
+        GIVEN.store(if retain_when_off { key } else { 0 }, Relaxed);
+        tracing::debug!(on, count, retain_when_off, result, "Streamline: DLSS-G options given");
     }
     ok
+}
+
+/// DLSS-G on (`count` frames generated to each of the title's) or off,
+/// for the presents after this; given only where it changes. Its resources
+/// are kept while it is off, so transient menu/cutscene skips come back
+/// without a stall.
+pub(crate) fn dlssg(on: bool, count: u32) -> bool {
+    dlssg_set(on, count, true)
+}
+
+/// Turns DLSS-G off without `RETAIN_RESOURCES_WHEN_OFF` so Streamline releases
+/// its internal optical-flow/swap-chain resources at the next `Present` (used
+/// on input-geometry changes, swap-chain resize, explicit shutdown, and
+/// stuck-1x recovery). Clears the cached option key so the next `dlssg(true)`
+/// always re-arms Streamline cleanly.
+pub(crate) fn dlssg_reset(count: u32) -> bool {
+    GIVEN.store(0, Relaxed);
+    dlssg_set(false, count, false)
 }
 
 /// DLSS-G's state: its status bits (`DLSSGStatus`, 0 fine), the frames it
@@ -1073,7 +1092,7 @@ pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
 
 #[cfg(test)]
 mod dlssg_result_tests {
-    use super::{RESULT_OK, RESULT_WARN_OUT_OF_VRAM, dlssg_result_ok};
+    use super::{RETAIN_RESOURCES_WHEN_OFF, RESULT_OK, RESULT_WARN_OUT_OF_VRAM, dlssg_flags, dlssg_result_ok};
 
     #[test]
     fn dlssg_accepts_ok_and_warn_out_of_vram_only() {
@@ -1084,6 +1103,12 @@ mod dlssg_result_tests {
         assert!(!dlssg_result_ok(38));
         assert!(!dlssg_result_ok(40));
         assert!(!dlssg_result_ok(-1));
+    }
+
+    #[test]
+    fn dlssg_reset_clears_retain_flag() {
+        assert_eq!(dlssg_flags(true), RETAIN_RESOURCES_WHEN_OFF);
+        assert_eq!(dlssg_flags(false), 0);
     }
 }
 

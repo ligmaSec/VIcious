@@ -70,7 +70,10 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU8, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
@@ -157,16 +160,24 @@ pub fn set(mode: Mode) {
     WANTED.store(mode as u8, Relaxed);
 }
 
-/// The mode given to the driver: the one asked for on an NVIDIA card; off
-/// on another maker's (the menu does not offer it there, and its default,
-/// on, is not tried), unless every maker's features are shown
+/// The mode given to the driver: the one asked for on an NVIDIA card (held at
+/// least `Mode::On` while Streamline DLSS-G is active, since DLSS-G requires
+/// Reflex and stops generating with status `0x2` when Reflex is off); off on
+/// another maker's card unless every maker's features are shown
 /// (`crate::vendor::nvidia_features`).
 fn wanted() -> u8 {
-    wanted_on(WANTED.load(Relaxed), crate::vendor::nvidia_features())
+    wanted_effective(WANTED.load(Relaxed), crate::vendor::nvidia_features(), crate::dlssfg::dlss_needs_reflex())
 }
 
-fn wanted_on(asked: u8, nvidia: bool) -> u8 {
-    if nvidia { asked } else { Mode::Off as u8 }
+fn wanted_effective(asked: u8, nvidia: bool, dlss_fg: bool) -> u8 {
+    if !nvidia {
+        return Mode::Off as u8;
+    }
+    if dlss_fg && asked == Mode::Off as u8 {
+        Mode::On as u8
+    } else {
+        asked
+    }
 }
 
 /// For the settings menu: how the mode stands now.
@@ -176,9 +187,14 @@ pub fn status() -> String {
                 reduction may run beside it."
             .to_owned();
     }
-    let wanted = wanted();
+    let asked = WANTED.load(Relaxed);
+    let dlss_fg = crate::dlssfg::dlss_needs_reflex();
+    let wanted = wanted_effective(asked, crate::vendor::nvidia_features(), dlss_fg);
     if GIVEN.load(Relaxed) != wanted {
         return "Given to the driver at the title's next frame.".to_owned();
+    }
+    if dlss_fg && asked == Mode::Off as u8 && wanted != Mode::Off as u8 && ACTIVE.load(Relaxed) {
+        return "On while DLSS frame generation runs: DLSS-G requires Reflex.".to_owned();
     }
     match API.get() {
         Some(Err(why)) if wanted != Mode::Off as u8 => format!("Not there: {why}."),
@@ -238,6 +254,15 @@ static PRESENTING_TICKED: AtomicBool = AtomicBool::new(false);
 
 /// The mode is being given to the driver, or taken from it for XeLL.
 static GIVING: Mutex<()> = Mutex::new(());
+/// True between [`present_begin`] claiming a non-XeLL Reflex frame and
+/// [`present_end`] closing its markers, synchronized under [`GIVING`] so a
+/// concurrent update-thread call cannot switch the driver to `Mode::Off`
+/// before the claimed present's `SubmitEnd`/`PresentStart`/`PresentEnd` close.
+static PRESENT_CLAIMED: AtomicBool = AtomicBool::new(false);
+
+const fn should_defer_off(wanted: u8, present_claimed: bool) -> bool {
+    wanted == Mode::Off as u8 && present_claimed
+}
 
 /// XeSS frame generation presents: NVIDIA's mode goes off (Intel: no other
 /// latency reduction beside XeLL), once, said in the log. Given again as
@@ -280,24 +305,40 @@ fn nvapi_off_for_xell() {
 #[cold]
 fn give(wanted: u8) {
     let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
-    // XeSS's swap chain was made meanwhile: XeLL's turn ([`api`]).
-    if GIVEN.load(Relaxed) == wanted || crate::xefg::live() {
+    give_locked(wanted);
+}
+
+/// Caller must hold [`GIVING`].
+fn give_locked(wanted: u8) {
+    // XeSS's swap chain was made meanwhile (XeLL's turn), or a claimed present
+    // has not yet closed its markers (defer `Mode::Off` until `present_end`).
+    if GIVEN.load(Relaxed) == wanted || crate::xefg::live() || should_defer_off(wanted, PRESENT_CLAIMED.load(Acquire)) {
         return;
     }
     let on = wanted != Mode::Off as u8;
     if crate::streamline::active() {
-        // Through Streamline, whose markers DLSS-G needs whatever the mode:
-        // they are given with the mode off too.
+        // Through Streamline: turn Reflex on (and keep ACTIVE true) whenever
+        // requested or required by DLSS-G; when off and DLSS-G is inactive,
+        // stop issuing `slReflexSleep` and `slPCLSetMarker` per frame so raw
+        // and non-FG runs pay zero Streamline Reflex overhead.
         let given = crate::streamline::reflex_mode(u32::from(wanted));
+        let active = given && on;
         if given {
-            tracing::info!(
-                mode = ?[Mode::Off, Mode::On, Mode::Boost][usize::from(wanted.min(2))],
-                "Reflex: through Streamline; the update thread sleeps before each game tick as it says"
-            );
+            if active {
+                let forced_by_dlss_fg =
+                    WANTED.load(Relaxed) == Mode::Off as u8 && crate::dlssfg::dlss_needs_reflex();
+                tracing::info!(
+                    mode = ?[Mode::Off, Mode::On, Mode::Boost][usize::from(wanted.min(2))],
+                    forced_by_dlss_fg,
+                    "Reflex: through Streamline; the update thread sleeps before each game tick as it says"
+                );
+            } else {
+                tracing::info!("Reflex: off through Streamline; no sleep and no markers");
+            }
         } else {
             tracing::warn!("Reflex: Streamline refused the mode; no sleep and no markers");
         }
-        ACTIVE.store(given, Relaxed);
+        ACTIVE.store(active, Relaxed);
         GIVEN.store(wanted, Relaxed);
         return;
     }
@@ -593,33 +634,171 @@ pub(crate) fn submit_begin(origin: u64) {
     }
 }
 
-/// The title presents: the frame its submission ends and its present
-/// begins with, for [`present_end`]; 0 without the mode.
+const PHASE_IDLE: u8 = 0;
+const PHASE_BEGUN: u8 = 1;
+const PHASE_SUBMITTED: u8 = 2;
+const PHASE_PRESENTING: u8 = 3;
+const PHASE_ENDED: u8 = 4;
+
+const BACKEND_NONE: u8 = 0;
+const BACKEND_NVAPI: u8 = 1;
+const BACKEND_STREAMLINE: u8 = 2;
+const BACKEND_XELL: u8 = 3;
+
+/// Phase and claimed backend of the active present's Reflex markers
+/// (`PHASE_IDLE..=PHASE_ENDED`), ensuring `SubmitEnd` runs after the present's
+/// command list submits, `PresentStart`/`PresentEnd` tightly bracket
+/// `IDXGISwapChain::Present`, and a live DLSS-G shutdown or generator switch
+/// mid-present still closes all remaining markers on the claimed backend before
+/// applying `Mode::Off`.
+static PRESENT_PHASE: AtomicU8 = AtomicU8::new(PHASE_IDLE);
+static PRESENT_BACKEND: AtomicU8 = AtomicU8::new(BACKEND_NONE);
+
+fn backend_tag(api: Backend) -> u8 {
+    match api {
+        Backend::Nvapi(_) => BACKEND_NVAPI,
+        Backend::Streamline => BACKEND_STREAMLINE,
+        Backend::Xell => BACKEND_XELL,
+    }
+}
+
+fn backend_from_tag(tag: u8) -> Option<Backend> {
+    match tag {
+        BACKEND_STREAMLINE => crate::streamline::active().then_some(Backend::Streamline),
+        BACKEND_NVAPI => API.get()?.as_ref().ok().map(Backend::Nvapi),
+        BACKEND_XELL => Some(Backend::Xell),
+        _ => None,
+    }
+}
+
+fn phase_markers(from: u8, to: u8) -> &'static [Kind] {
+    match (from, to) {
+        (PHASE_BEGUN, PHASE_SUBMITTED) => &[Kind::SubmitEnd],
+        (PHASE_BEGUN, PHASE_PRESENTING) => &[Kind::SubmitEnd, Kind::PresentStart],
+        (PHASE_BEGUN, PHASE_ENDED) => &[Kind::SubmitEnd, Kind::PresentStart, Kind::PresentEnd],
+        (PHASE_SUBMITTED, PHASE_PRESENTING) => &[Kind::PresentStart],
+        (PHASE_SUBMITTED, PHASE_ENDED) => &[Kind::PresentStart, Kind::PresentEnd],
+        (PHASE_PRESENTING, PHASE_ENDED) => &[Kind::PresentEnd],
+        _ => &[],
+    }
+}
+
+/// Pure state step for present marker progression, independent of live driver
+/// state so mid-present mode changes cannot drop markers for an already-claimed
+/// frame.
+fn step_present_markers(phase: &mut u8, claimed_backend: u8, target: u8) -> (u8, &'static [Kind]) {
+    if *phase == PHASE_IDLE || *phase >= target {
+        return (BACKEND_NONE, &[]);
+    }
+    let prev = *phase;
+    *phase = target;
+    if claimed_backend == BACKEND_NONE || claimed_backend == BACKEND_XELL {
+        return (BACKEND_NONE, &[]);
+    }
+    (claimed_backend, phase_markers(prev, target))
+}
+
+fn advance_present_phase(frame: u64, target: u8) {
+    if frame == 0 {
+        return;
+    }
+    let mut phase = PRESENT_PHASE.load(Relaxed);
+    let claimed = PRESENT_BACKEND.load(Relaxed);
+    let (emit_backend, kinds) = step_present_markers(&mut phase, claimed, target);
+    PRESENT_PHASE.store(phase, Relaxed);
+    if !kinds.is_empty()
+        && let Some(api) = backend_from_tag(emit_backend)
+    {
+        for &kind in kinds {
+            mark(api, frame, kind);
+        }
+    }
+}
+
+/// The title presents: claims the frame's Reflex number and backend for the
+/// present path (0 without the mode). `SubmitEnd`, `PresentStart` and
+/// `PresentEnd` are emitted around the present's command-list submission and
+/// `Present` call by [`submit_end`], [`present_starting`], [`present_ending`]
+/// and [`present_end`].
 pub(crate) fn present_begin() -> u64 {
-    let Some(api) = api() else { return 0 };
+    let api = if crate::xefg::live() {
+        nvapi_off_for_xell();
+        Backend::Xell
+    } else {
+        let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
+        let wanted = wanted();
+        if GIVEN.load(Relaxed) != wanted {
+            give_locked(wanted);
+        }
+        if !ACTIVE.load(Relaxed) {
+            return 0;
+        }
+        let Some(backend) = (if crate::streamline::active() {
+            Some(Backend::Streamline)
+        } else {
+            API.get().and_then(|r| r.as_ref().ok()).map(Backend::Nvapi)
+        }) else {
+            return 0;
+        };
+        PRESENT_CLAIMED.store(true, Release);
+        backend
+    };
     let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
     let ticked = ticked && (!matches!(api, Backend::Xell) || frame >= FIRST_XELL.load(Relaxed));
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
-    // XeSS marks the submission's end and its present itself, around its
-    // present's list and its Present (`crate::xefg::Presentation`).
-    if !matches!(api, Backend::Xell) {
-        mark(api, frame, Kind::SubmitEnd);
-        mark(api, frame, Kind::PresentStart);
-    }
     PRESENTING_TICKED.store(ticked && matches!(api, Backend::Xell), Relaxed);
     PRESENTING.store(frame, Relaxed);
+    PRESENT_BACKEND.store(backend_tag(api), Relaxed);
+    PRESENT_PHASE.store(PHASE_BEGUN, Relaxed);
     frame
 }
 
-/// The present [`present_begin`] opened has been made.
+/// The present's command list (the frame's last GPU submission) has been sent
+/// to the graphics queue.
+pub(crate) fn submit_end() {
+    let frame = PRESENTING.load(Relaxed);
+    if frame != 0 {
+        advance_present_phase(frame, PHASE_SUBMITTED);
+    }
+}
+
+/// Immediately before `IDXGISwapChain::Present`.
+pub(crate) fn present_starting() {
+    let frame = PRESENTING.load(Relaxed);
+    if frame != 0 {
+        advance_present_phase(frame, PHASE_PRESENTING);
+    }
+}
+
+/// Immediately after `IDXGISwapChain::Present`.
+pub(crate) fn present_ending() {
+    let frame = PRESENTING.load(Relaxed);
+    if frame != 0 {
+        advance_present_phase(frame, PHASE_ENDED);
+    }
+}
+
+/// The present [`present_begin`] opened has returned; closes any markers not
+/// yet emitted (e.g. FSR/ANR pacer hand-off or early return) on the claimed
+/// backend, clears the active presenting frame, and applies any deferred mode
+/// change (such as turning Reflex off after DLSS-G shut down mid-present).
 pub(crate) fn present_end(frame: u64) {
+    if frame != 0 {
+        advance_present_phase(frame, PHASE_ENDED);
+    }
     PRESENTING.store(0, Relaxed);
     PRESENTING_TICKED.store(false, Relaxed);
-    if frame != 0
-        && let Some(api) = api()
-        && !matches!(api, Backend::Xell)
-    {
-        mark(api, frame, Kind::PresentEnd);
+    PRESENT_BACKEND.store(BACKEND_NONE, Relaxed);
+    PRESENT_PHASE.store(PHASE_IDLE, Relaxed);
+    if PRESENT_CLAIMED.load(Relaxed) {
+        let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
+        PRESENT_CLAIMED.store(false, Release);
+        if !crate::xefg::live() {
+            let wanted = wanted();
+            if GIVEN.load(Relaxed) != wanted {
+                give_locked(wanted);
+            }
+        }
     }
 }
 
@@ -645,7 +824,10 @@ pub(crate) fn line() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Mode, wanted_on};
+    use super::{
+        BACKEND_NONE, BACKEND_STREAMLINE, BACKEND_XELL, Kind, Mode, PHASE_BEGUN, PHASE_ENDED, PHASE_IDLE,
+        PHASE_PRESENTING, PHASE_SUBMITTED, phase_markers, should_defer_off, step_present_markers, wanted_effective,
+    };
 
     #[test]
     fn early_origin_only_accepts_its_own_tick_once() {
@@ -661,8 +843,92 @@ mod tests {
     #[test]
     fn the_mode_is_off_on_another_makers_card() {
         for mode in [Mode::Off, Mode::On, Mode::Boost] {
-            assert_eq!(wanted_on(mode as u8, true), mode as u8);
-            assert_eq!(wanted_on(mode as u8, false), Mode::Off as u8, "{mode:?}: not tried off NVIDIA");
+            assert_eq!(wanted_effective(mode as u8, true, false), mode as u8);
+            assert_eq!(wanted_effective(mode as u8, false, false), Mode::Off as u8, "{mode:?}: not tried off NVIDIA");
+            assert_eq!(wanted_effective(mode as u8, false, true), Mode::Off as u8, "{mode:?}: not tried off NVIDIA");
         }
+    }
+
+    #[test]
+    fn dlss_fg_holds_reflex_at_least_on_without_downgrading_boost() {
+        assert_eq!(wanted_effective(Mode::Off as u8, true, true), Mode::On as u8);
+        assert_eq!(wanted_effective(Mode::On as u8, true, true), Mode::On as u8);
+        assert_eq!(wanted_effective(Mode::Boost as u8, true, true), Mode::Boost as u8);
+        assert_eq!(wanted_effective(Mode::Off as u8, true, false), Mode::Off as u8);
+    }
+
+    #[test]
+    fn present_phase_emits_ordered_markers_without_duplicates() {
+        let as_u32 = |ks: &[Kind]| ks.iter().map(|&k| k as u32).collect::<Vec<_>>();
+        assert_eq!(as_u32(phase_markers(PHASE_BEGUN, PHASE_SUBMITTED)), vec![Kind::SubmitEnd as u32]);
+        assert_eq!(as_u32(phase_markers(PHASE_SUBMITTED, PHASE_PRESENTING)), vec![Kind::PresentStart as u32]);
+        assert_eq!(as_u32(phase_markers(PHASE_PRESENTING, PHASE_ENDED)), vec![Kind::PresentEnd as u32]);
+        // Early return straight from begun closes all three in order.
+        assert_eq!(
+            as_u32(phase_markers(PHASE_BEGUN, PHASE_ENDED)),
+            vec![Kind::SubmitEnd as u32, Kind::PresentStart as u32, Kind::PresentEnd as u32]
+        );
+        // Idle or already-ended transitions emit nothing.
+        assert!(phase_markers(PHASE_IDLE, PHASE_ENDED).is_empty());
+        assert!(phase_markers(PHASE_ENDED, PHASE_ENDED).is_empty());
+    }
+
+    #[test]
+    fn live_dlss_fg_shutdown_and_fsr_handoff_finish_claimed_markers_before_off() {
+        let as_u32 = |ks: &[Kind]| ks.iter().map(|&k| k as u32).collect::<Vec<_>>();
+
+        // Case 1: Forced-On (Reflex=Off + DLSS-G on) -> user disables DLSS-G
+        // mid-present (wanted_effective drops to Off before copy submit).
+        // All three markers still emit on the claimed Streamline backend.
+        assert_eq!(wanted_effective(Mode::Off as u8, true, true), Mode::On as u8);
+        let claimed = BACKEND_STREAMLINE;
+        let mut phase = PHASE_BEGUN;
+        assert_eq!(wanted_effective(Mode::Off as u8, true, false), Mode::Off as u8);
+
+        let (b1, m1) = step_present_markers(&mut phase, claimed, PHASE_SUBMITTED);
+        assert_eq!((b1, as_u32(m1)), (BACKEND_STREAMLINE, vec![Kind::SubmitEnd as u32]));
+        let (b2, m2) = step_present_markers(&mut phase, claimed, PHASE_PRESENTING);
+        assert_eq!((b2, as_u32(m2)), (BACKEND_STREAMLINE, vec![Kind::PresentStart as u32]));
+        let (b3, m3) = step_present_markers(&mut phase, claimed, PHASE_ENDED);
+        assert_eq!((b3, as_u32(m3)), (BACKEND_STREAMLINE, vec![Kind::PresentEnd as u32]));
+        // Closing present_end does not duplicate markers.
+        let (b4, m4) = step_present_markers(&mut phase, claimed, PHASE_ENDED);
+        assert_eq!((b4, as_u32(m4)), (BACKEND_NONE, vec![]));
+
+        // Case 2: Forced-On -> direct switch to FSR/ANR (dlssfg::present
+        // returns true, skipping submit_end/present_starting/present_ending).
+        // present_end still closes all three markers on Streamline in order.
+        let mut phase = PHASE_BEGUN;
+        let (b, m) = step_present_markers(&mut phase, BACKEND_STREAMLINE, PHASE_ENDED);
+        assert_eq!(
+            (b, as_u32(m)),
+            (BACKEND_STREAMLINE, vec![Kind::SubmitEnd as u32, Kind::PresentStart as u32, Kind::PresentEnd as u32])
+        );
+
+        // XeLL frames emit no Reflex markers through this tracker.
+        let mut phase = PHASE_BEGUN;
+        let (b, m) = step_present_markers(&mut phase, BACKEND_XELL, PHASE_ENDED);
+        assert_eq!((b, as_u32(m)), (BACKEND_NONE, vec![]));
+
+        // Case 3: Intervening update-thread mode request (`tick_begin` /
+        // `tick_end`) asks for `Mode::Off` after `streamline_off` clears
+        // `SL_EACH` while a claimed present is still open. `should_defer_off`
+        // holds the driver at `Mode::On` until `present_end` clears the claim.
+        let mut driver_mode = Mode::On as u8;
+        let mut present_claimed = true;
+        let requested_by_update_thread = wanted_effective(Mode::Off as u8, true, false);
+        assert_eq!(requested_by_update_thread, Mode::Off as u8);
+        if !should_defer_off(requested_by_update_thread, present_claimed) {
+            driver_mode = requested_by_update_thread;
+        }
+        assert_eq!(driver_mode, Mode::On as u8, "update thread must not disable Reflex mid-present");
+        // Upgrading On -> Boost is not deferred.
+        assert!(!should_defer_off(Mode::Boost as u8, present_claimed));
+        // Once present_end closes markers and clears the claim, Off applies.
+        present_claimed = false;
+        if !should_defer_off(requested_by_update_thread, present_claimed) {
+            driver_mode = requested_by_update_thread;
+        }
+        assert_eq!(driver_mode, Mode::Off as u8);
     }
 }

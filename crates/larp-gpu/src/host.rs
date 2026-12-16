@@ -16095,24 +16095,30 @@ impl Host {
                 let b = vis.boot() && !crate::overlay::boot::check_dismissed();
                 (b, !b && vis.has_panels())
             };
-            // XeSS frame generation (`crate::xefg`) is given the frame's
-            // inputs once the scene is in the back buffer, before the title's
-            // planes over it are drawn: the back buffer then is the scene
-            // without the interface (HUD-less colour), and the interface is
-            // laid over the generated frame, not generated. Once a frame; a
-            // frame read back at once, or stretched to the window's shape,
-            // or the boot screen, is given none.
+            // XeSS (`crate::xefg`) and Streamline DLSS-G (`crate::streamline`)
+            // are given the frame's inputs once the scene is in the back buffer,
+            // before the title's planes or our overlay are drawn over it: the
+            // back buffer then is the scene without the interface (HUD-less
+            // colour), avoiding any separate 4K HUD-less copy or second command
+            // list submission.
             let stretched = u64::from(own.0) * u64::from(height) != u64::from(own.1) * u64::from(width);
-            let plain = read_now || stretched || booting;
-            // The scene drawn alone first, only for a frame XeSS generates to.
-            let scene_for_xess = p.xefg.is_some() && !plain && crate::dlssfg::xess_inputs_waiting();
-            let mut xess = p.xefg.as_mut().map(|x| (x, plain));
-            // An interface plane is laid over the picture: a frame tagged
-            // without the scene before it gets no generated frame.
+            let plain_xess = read_now || stretched || booting;
+            let plain_sl = read_now || booting;
+            let sl_active = p.xefg.is_none() && crate::dlssfg::streamline_active();
+            // The scene drawn alone first under HDR only for a frame XeSS or
+            // Streamline generates to.
+            let scene_for_fg = (p.xefg.is_some() && !plain_xess && crate::dlssfg::xess_inputs_waiting())
+                || (sl_active && !plain_sl && crate::dlssfg::streamline_inputs_waiting());
+            let mut xess = p.xefg.as_mut().map(|x| (x, plain_xess));
+            let mut sl = sl_active.then_some(plain_sl);
+            // An interface plane or overlay is laid over the picture: a frame
+            // tagged without the scene before it gets no HUD-less copy.
             let hud = !over.is_empty() || overlay_shown;
             let mut tag = |hudless: Option<crate::dlssfg::Hudless<'_>>| {
                 if let Some((x, plain)) = xess.take() {
                     crate::dlssfg::tag_xess(self, x, copy, frame, [width, height], plain, hud, hudless);
+                } else if let Some(plain) = sl.take() {
+                    crate::dlssfg::tag_streamline(self, copy, [width, height], format, plain, hudless);
                 }
             };
             if !booting && p.ui.has_boot_resources() {
@@ -16180,10 +16186,11 @@ impl Host {
                         let planes: Vec<crate::hdr::Plane> = std::iter::once((texture, picture_format, space_of(0)))
                             .chain(over.iter().map(|plane| (&plane.0.texture, plane.1, plane.4)))
                             .collect();
-                        // The HDR pass draws all planes at once: for XeSS the
-                        // scene alone first, then all of them over it.
+                        // The HDR pass draws all planes at once: for XeSS or
+                        // Streamline DLSS-G, draw the scene alone first, tag
+                        // it HUD-less, then composite all planes over it.
                         if !over.is_empty()
-                            && scene_for_xess
+                            && scene_for_fg
                             && crate::hdr::record_hudless(self, list, &back, [width, height], format, planes[0])
                         {
                             tag(Some(scene()));
@@ -16357,10 +16364,15 @@ impl Host {
                     0
                 }
             };
-            // The frame's submission ends with the present's list (XeLL's
-            // marker, `crate::xefg`).
+            // Retire prior Streamline DLSS-G input-copy pins strictly behind
+            // this graphics-queue submission (fast-path no-op when inactive).
+            crate::dlssfg::streamline_after_submit(flown);
+            // The frame's submission ends with the present's list (XeLL's or
+            // Reflex/PCL's marker).
             if let Some(xefg) = p.xefg.as_mut() {
                 xefg.submitted();
+            } else {
+                crate::reflex::submit_end();
             }
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
@@ -16389,7 +16401,12 @@ impl Host {
                         presented_with_vis(result, vis);
                     }
                     None => {
+                        crate::reflex::present_starting();
                         let result = p.swap_chain.Present(0, present_flags());
+                        crate::reflex::present_ending();
+                        if sl_active {
+                            crate::dlssfg::streamline_after_present(vis);
+                        }
                         if vis.has_hud_detailed() {
                             crate::dlssfg::sample_present_with_vis(result, called.elapsed(), vis);
                         }
