@@ -1,77 +1,51 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 184" width="920" height="184" role="img" aria-label="VIcious">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 200" width="920" height="200" role="img" aria-label="VIcious">
   <defs>
-    <linearGradient id="topBar" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#991b1b" stop-opacity="0.2"/>
-      <stop offset="22%" stop-color="#ef4444"/>
-      <stop offset="68%" stop-color="#dc2626"/>
-      <stop offset="100%" stop-color="#a855f7"/>
-    </linearGradient>
-    <linearGradient id="horizonArc" x1="0%" y1="100%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#dc2626" stop-opacity="0"/>
-      <stop offset="55%" stop-color="#dc2626" stop-opacity="0.35"/>
-      <stop offset="100%" stop-color="#a855f7" stop-opacity="0.45"/>
-    </linearGradient>
-    <radialGradient id="eclipseGlow" cx="50%" cy="50%" r="50%">
-      <stop offset="55%" stop-color="#ef4444" stop-opacity="0.16"/>
-      <stop offset="80%" stop-color="#7e22ce" stop-opacity="0.06"/>
-      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    <radialGradient id="horizonLeft" cx="14%" cy="100%" r="58%">
+      <stop offset="0%" stop-color="#FF3D7F" stop-opacity="0.18"/>
+      <stop offset="52%" stop-color="#FF8A5B" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#08070D" stop-opacity="0"/>
     </radialGradient>
-    <clipPath id="cardClip">
-      <rect x="2" y="2" width="916" height="180" rx="16"/>
-    </clipPath>
+    <radialGradient id="horizonRight" cx="88%" cy="100%" r="50%">
+      <stop offset="0%" stop-color="#18D8F0" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#08070D" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sunsetHairline" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#FF3D7F"/>
+      <stop offset="44%" stop-color="#FF8A5B"/>
+      <stop offset="76%" stop-color="#FFD166"/>
+      <stop offset="100%" stop-color="#18D8F0"/>
+    </linearGradient>
+    <linearGradient id="focusWash" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#FF3D7F" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#FF8A5B" stop-opacity="0"/>
+    </linearGradient>
   </defs>
 
-  <!-- Pure #000000 OLED canvas -->
-  <g clip-path="url(#cardClip)">
-    <rect x="2" y="2" width="916" height="180" fill="#000000"/>
-    <rect x="2" y="2" width="916" height="2" fill="url(#topBar)"/>
+  <!-- Full-bleed obsidian editorial canvas (0px corners, 1px hairline border) -->
+  <rect width="920" height="200" fill="#08070D"/>
+  <rect width="920" height="200" fill="url(#horizonLeft)"/>
+  <rect width="920" height="200" fill="url(#horizonRight)"/>
+  <rect x="0.5" y="0.5" width="919" height="199" fill="none" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="1"/>
 
-    <!-- Subtle deep-space orbital horizon arcs on the right -->
-    <circle cx="955" cy="240" r="215" fill="none" stroke="url(#horizonArc)" stroke-width="1"/>
-    <circle cx="965" cy="255" r="275" fill="none" stroke="#3b164d" stroke-width="0.9" opacity="0.45"/>
+  <!-- Subtle architectural vertical focus accent on left edge -->
+  <rect x="1" y="1" width="2" height="198" fill="#FF3D7F"/>
+  <rect x="3" y="1" width="160" height="198" fill="url(#focusWash)"/>
 
-    <!-- Minimal restrained starlight pinpoints -->
-    <g>
-      <circle cx="758" cy="36" r="1.1" fill="#e4e4e7" opacity="0.5"/>
-      <circle cx="814" cy="64" r="0.9" fill="#fca5a5" opacity="0.45"/>
-      <circle cx="868" cy="32" r="1.2" fill="#d8b4fe" opacity="0.55"/>
-      <circle cx="888" cy="88" r="0.85" fill="#e4e4e7" opacity="0.35"/>
-      <circle cx="840" cy="116" r="1.0" fill="#a855f7" opacity="0.4"/>
-      <circle cx="782" cy="148" r="0.8" fill="#e4e4e7" opacity="0.3"/>
-      <circle cx="892" cy="152" r="0.95" fill="#f87171" opacity="0.4"/>
-    </g>
-  </g>
-  <rect x="2" y="2" width="916" height="180" rx="16" fill="none" stroke="#221218" stroke-width="1.2"/>
+  <!-- Top safe-margin metadata row (plain tracked uppercase, zero pill boxes) -->
+  <text x="42" y="34" fill="#F4F2F8" fill-opacity="0.46" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" letter-spacing="1.4">VICIOUS RUNTIME · GPL-3.0-OR-LATER</text>
+  <text x="878" y="34" text-anchor="end" fill="#F4F2F8" fill-opacity="0.56" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="500" letter-spacing="1.1">LINUX / PROTON · WINDOWS 10 / 11 · NVIDIA · AMD · INTEL</text>
+  <line x1="42" y1="48" x2="878" y2="48" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="1"/>
 
-  <!-- Event Horizon emblem (centered at 96, 92) -->
-  <g transform="translate(96, 92)">
-    <circle cx="0" cy="0" r="64" fill="url(#eclipseGlow)"/>
-    <g transform="scale(0.88) translate(-80, -80)">
-      <circle cx="80" cy="80" r="50.5" fill="#000000"/>
-      <path fill="#ef4444" d="M37 53a51 51 0 1 1 60 75 55 55 0 0 0 27-43 50 50 0 0 0-87-32Z"/>
-      <path fill="#fafafa" d="M31 68a50 50 0 0 0 54 62 47 47 0 0 1-54-62Z"/>
-    </g>
-  </g>
+  <!-- Lower-third editorial wordmark + right-aligned runtime signature -->
+  <text x="42" y="124" fill="#F7F5FC" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="52" font-weight="800" letter-spacing="-1.2">VI<tspan font-weight="300" fill="#E6E2F0" letter-spacing="-0.4">cious</tspan></text>
+  <text x="878" y="106" text-anchor="end" fill="#F4F2F8" fill-opacity="0.42" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="1.4">TRANSLATION TARGET</text>
+  <text x="878" y="125" text-anchor="end" fill="#18D8F0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600" letter-spacing="0.8">D3D12.X → DX12 / DXIL</text>
 
-  <!-- Title & subtitle -->
-  <text x="176" y="84" fill="#ffffff" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="40" font-weight="700" letter-spacing="-0.6">VI<tspan fill="#ef4444" font-weight="500">cious</tspan></text>
-  <text x="176" y="114" fill="#a1a1aa" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="14.5" font-weight="400">Xbox Series compatibility layer · Linux (Proton/Wine) &amp; Windows · Intel/AMD/NVIDIA</text>
+  <!-- Full-width 2px sunset-to-cyan horizon hairline + 2x8px cyan terminal tick -->
+  <rect x="42" y="142" width="836" height="2" fill="url(#sunsetHairline)"/>
+  <rect x="876" y="139" width="2" height="8" fill="#18D8F0"/>
 
-  <!-- Pure-black OLED capability pills -->
-  <g transform="translate(176, 132)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600">
-    <rect x="0" y="0" width="112" height="24" rx="12" fill="#000000" stroke="#991b1b" stroke-width="1.1"/>
-    <text x="56" y="16" text-anchor="middle" fill="#fca5a5">Linux / Proton</text>
-
-    <rect x="122" y="0" width="112" height="24" rx="12" fill="#000000" stroke="#be123c" stroke-width="1.1"/>
-    <text x="178" y="16" text-anchor="middle" fill="#fda4af">AMD &amp; NVIDIA</text>
-
-    <rect x="244" y="0" width="118" height="24" rx="12" fill="#000000" stroke="#7e22ce" stroke-width="1.1"/>
-    <text x="303" y="16" text-anchor="middle" fill="#d8b4fe">HDR10 / Wide</text>
-
-    <rect x="372" y="0" width="136" height="24" rx="12" fill="#000000" stroke="#b91c1c" stroke-width="1.1"/>
-    <text x="440" y="16" text-anchor="middle" fill="#f87171">DualSense + KBM</text>
-
-    <rect x="518" y="0" width="94" height="24" rx="12" fill="#000000" stroke="#3f3f46" stroke-width="1.1"/>
-    <text x="565" y="16" text-anchor="middle" fill="#e4e4e7">GPL-3.0+</text>
-  </g>
+  <!-- Bottom single-line editorial metadata row -->
+  <text x="42" y="170" fill="#F4F2F8" fill-opacity="0.66" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="400">Linux/Proton &amp; Native Windows 10/11 Compatibility Layer · NVIDIA · AMD · Intel</text>
+  <text x="878" y="170" text-anchor="end" fill="#F4F2F8" fill-opacity="0.46" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="500" letter-spacing="1.0">HDR10 · WIDESCREEN · DUALSENSE · KBM</text>
 </svg>

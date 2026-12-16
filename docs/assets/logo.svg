@@ -1,5 +1,33 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160" width="160" height="160" role="img" aria-label="mythical - larp">
-  <rect width="160" height="160" fill="#000000"/>
-  <path fill="#ef4444" d="M37 53a51 51 0 1 1 60 75 55 55 0 0 0 27-43 50 50 0 0 0-87-32Z"/>
-  <path fill="#fafafa" d="M31 68a50 50 0 0 0 54 62 47 47 0 0 1-54-62Z"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="VIcious">
+  <defs>
+    <radialGradient id="glowLeft" cx="14%" cy="94%" r="72%">
+      <stop offset="0%" stop-color="#FF3D7F" stop-opacity="0.22"/>
+      <stop offset="55%" stop-color="#FF8A5B" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#08070D" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowRight" cx="88%" cy="92%" r="64%">
+      <stop offset="0%" stop-color="#18D8F0" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#08070D" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sunsetLine" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#FF3D7F"/>
+      <stop offset="46%" stop-color="#FF8A5B"/>
+      <stop offset="78%" stop-color="#FFD166"/>
+      <stop offset="100%" stop-color="#18D8F0"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Sharp obsidian field -->
+  <rect width="256" height="256" fill="#08070D"/>
+  <rect width="256" height="256" fill="url(#glowLeft)"/>
+  <rect width="256" height="256" fill="url(#glowRight)"/>
+  <rect x="0.5" y="0.5" width="255" height="255" fill="none" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="1"/>
+
+  <!-- Geometric VI monogram (font-independent, legible 16px-512px) -->
+  <polygon fill="#F7F5FC" points="36,52 68,52 98,136 128,52 160,52 114,174 82,174"/>
+  <rect x="184" y="52" width="32" height="122" fill="#F7F5FC"/>
+
+  <!-- Signature Editorial Console sunset-to-cyan horizon cut line + cyan terminal tick -->
+  <rect x="36" y="198" width="180" height="8" fill="url(#sunsetLine)"/>
+  <rect x="210" y="191" width="6" height="22" fill="#18D8F0"/>
 </svg>
