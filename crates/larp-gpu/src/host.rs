@@ -125,6 +125,14 @@ pub(crate) struct Host {
     adapter: Option<IDXGIAdapter3>,
     /// Static adapter name, VRAM, vendor/device ID, and UMD version cached once at init.
     adapter_info: Option<AdapterInfo>,
+    /// Pre-allocated 2-slot CPU RTV heap for boot canvas/black clears
+    /// (slot 0 = Host presenter, slot 1 = FG presenter; avoids lazy thread-local
+    /// RTV/DSV heap creation during Present).
+    boot_clear_rtv: Option<ID3D12DescriptorHeap>,
+    /// Pre-started off-Present UI preparation coordinators (zero thread spawns,
+    /// allocations, or COM drops on Present / Presenter creation / resize).
+    pub(crate) ui_prep_host: Arc<crate::overlay::batch::PrepCoordinator>,
+    pub(crate) ui_prep_fg: Arc<crate::overlay::batch::PrepCoordinator>,
 }
 
 /// Static information about the host D3D12 adapter for the performance overlay.
@@ -3099,6 +3107,23 @@ fn create() -> windows::core::Result<Host> {
                 umd_version,
             }
         });
+        // Pre-allocate 2-slot CPU RTV heap and pre-start off-Present UI workers
+        // during D3D12 device init (long before the first Present).
+        let boot_clear_rtv = device
+            .CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: 2,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+            .ok();
+        crate::overlay::batch::prestart_retire_worker();
+        let ui_prep_host = crate::overlay::batch::PrepCoordinator::prestart(true);
+        let ui_prep_fg = crate::overlay::batch::PrepCoordinator::prestart(false);
+        if crate::overlay::boot::enabled() {
+            crate::overlay::boot::ensure_worker();
+        }
+        crate::overlay::perf::ensure_worker_if_active();
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             // Complete the ordered pass before host() publishes the device to any worker.
@@ -3127,6 +3152,9 @@ fn create() -> windows::core::Result<Host> {
             presenter: Mutex::new(None),
             adapter,
             adapter_info,
+            boot_clear_rtv,
+            ui_prep_host,
+            ui_prep_fg,
         })
     }
 }
@@ -11804,6 +11832,27 @@ fn mips_ops_need_compute_wait(ops: &[crate::mips::Op]) -> bool {
         })
     }
 
+    /// Pre-allocated 2-slot CPU RTV handle reserved at `Host::new` for boot
+    /// clears (`slot` `0` = Host presenter, `1` = FG presenter), avoiding lazy
+    /// RTV/DSV descriptor heap allocation on the presenting thread.
+    pub(crate) fn boot_clear_rtv(
+        &self,
+        resource: &ID3D12Resource,
+        desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>,
+        slot: usize,
+    ) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        let heap = self.boot_clear_rtv.as_ref()?;
+        let slot = slot.min(1);
+        // SAFETY: pre-allocated 2-slot CPU RTV heap; each presenter uses its own slot.
+        unsafe {
+            let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: heap.GetCPUDescriptorHandleForHeapStart().ptr + slot * self.rtv_size as usize,
+            };
+            self.device.CreateRenderTargetView(resource, desc.map(|d| d as *const _), handle);
+            Some(handle)
+        }
+    }
+
     /// A host render target view of `resource` in this thread's render
     /// target slot `slot` (below [`TARGET_SLOTS`]), valid until it is
     /// recorded or this thread makes another view at that slot
@@ -15380,7 +15429,7 @@ impl Meter {
             self.copy_stats_frames += 1;
         }
         self.plots.frame(frame, now, interval);
-        if vis.has_hud() {
+        if vis.has_hud() && !vis.boot() {
             crate::overlay::perf::frame();
         }
         crate::cardzones::frame();
@@ -15869,7 +15918,9 @@ impl Host {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
                     for entry in &mut p.ahead {
-                        entry.2 = None;
+                        if let Some(h) = entry.2.take() {
+                            p.ui.retire_hold(h);
+                        }
                     }
                     p.ui.invalidate();
                     crate::overlay::perf::set_output_size(width, height);
@@ -15892,6 +15943,11 @@ impl Host {
                     if p.xefg.is_some() {
                         // ResizeBuffers itself failed after a completed wait.
                         // Fall back once instead of failing every present.
+                        for entry in &mut p.ahead {
+                            if let Some(h) = entry.2.take() {
+                                p.ui.retire_hold(h);
+                            }
+                        }
                         crate::xefg::give_up("the proxy refused ResizeBuffers");
                         *presenter = None;
                     }
@@ -15913,6 +15969,23 @@ impl Host {
         // Single Acquire visibility load for the entire Present path: when empty,
         // zero overlay, boot, or HUD telemetry work runs.
         let vis = crate::overlay::visible();
+        // Drain host-side post-boot resources and completed `p.ahead` holds
+        // BEFORE `dlssfg::present` can early-return so active frame generation
+        // cannot strand Host presenter boot resources or holds. Both outer gates
+        // inspect presenter-local fields only (zero extra atomics on hidden gameplay).
+        if !vis.boot() && p.ui.has_boot_resources() {
+            p.ui.release_boot_if_done();
+        }
+        if p.ahead.iter().any(|(_, _, h)| h.is_some()) {
+            let finished = FINISHED.load(Ordering::Acquire);
+            for entry in &mut p.ahead {
+                if entry.1 <= finished
+                    && let Some(h) = entry.2.take()
+                {
+                    p.ui.retire_hold(h);
+                }
+            }
+        }
         // XeSS's swap chain shows its frames itself (`crate::xefg`).
         if p.xefg.is_none() && crate::dlssfg::present(
             self,
@@ -15950,21 +16023,28 @@ impl Host {
                     Some(p.ahead.len() - 1)
                 });
                 // Release finished idle entries' allocator leases and inline UI
-                // holds, and drop excess spike entries beyond a steady-state pool.
+                // holds off-Present, and drop excess spike entries beyond a steady-state pool.
                 const AHEAD_KEEP: usize = 4;
                 if let Some(mut new_chosen) = chosen {
-                    p.ahead[new_chosen].2 = None;
+                    if let Some(h) = p.ahead[new_chosen].2.take() {
+                        p.ui.retire_hold(h);
+                    }
                     let mut idle_kept = 0usize;
                     let mut i = 0;
                     while i < p.ahead.len() {
                         if i != new_chosen && p.ahead[i].1 <= finished {
                             if idle_kept < AHEAD_KEEP {
                                 p.ahead[i].0.release();
-                                p.ahead[i].2 = None;
+                                if let Some(h) = p.ahead[i].2.take() {
+                                    p.ui.retire_hold(h);
+                                }
                                 idle_kept += 1;
                                 i += 1;
                             } else {
-                                p.ahead.remove(i);
+                                let (_, _, old_hold) = p.ahead.remove(i);
+                                if let Some(h) = old_hold {
+                                    p.ui.retire_hold(h);
+                                }
                                 if i < new_chosen {
                                     new_chosen -= 1;
                                 }
@@ -16005,10 +16085,11 @@ impl Host {
                 crate::barriers::resource_barrier(list, &[transition(&back, *state, next)]);
                 *state = next;
             };
-            let (booting, overlay_shown) = if vis.empty() {
+            let (booting, mut overlay_shown) = if vis.empty() {
                 (false, false)
             } else {
-                (vis.boot(), vis.has_panels())
+                let b = vis.boot() && !crate::overlay::boot::check_dismissed();
+                (b, !b && vis.has_panels())
             };
             // XeSS frame generation (`crate::xefg`) is given the frame's
             // inputs once the scene is in the back buffer, before the title's
@@ -16030,14 +16111,57 @@ impl Host {
                     crate::dlssfg::tag_xess(self, x, copy, frame, [width, height], plain, hud, hudless);
                 }
             };
+            if !booting && p.ui.has_boot_resources() {
+                p.ui.release_boot_if_done();
+            }
             let mut ui_hold: Option<crate::overlay::batch::Hold> = None;
-            let capture = if booting {
-                to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                crate::overlay::boot::clear_black(self, list, &back);
-                to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                if let Some(buf) = crate::overlay::boot::record(self, list, &back, format, width, height, vis) {
-                    ui_hold.get_or_insert_with(crate::overlay::batch::Hold::empty).legacy_boot = Some(buf);
+            let mut boot_drawn = false;
+            if booting {
+                let retained_ok = {
+                    let hold = ui_hold.get_or_insert_with(crate::overlay::batch::Hold::empty);
+                    p.ui.draw_boot(self, list, &back, &mut state, format, width, height, hold)
+                };
+                if retained_ok {
+                    boot_drawn = true;
+                } else {
+                    match crate::overlay::boot::resolve_boot_fallback(
+                        crate::overlay::boot::check_dismissed(),
+                        crate::overlay::batch::shaders_available(),
+                        crate::overlay::batch::renderer_failed(),
+                    ) {
+                        crate::overlay::boot::BootFallbackAction::RenderScene => {
+                            p.ui.rollback_unsubmitted();
+                            overlay_shown = vis.has_panels();
+                        }
+                        crate::overlay::boot::BootFallbackAction::ClearCanvas => {
+                            to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                            crate::overlay::boot::clear_canvas(self, list, &back, format, 0);
+                            boot_drawn = true;
+                        }
+                        crate::overlay::boot::BootFallbackAction::LegacyFallback => {
+                            if let Some(copy_src) = p.ui.resolve_legacy_boot(format, width, height, vis) {
+                                to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                                crate::overlay::boot::clear_black(self, list, &back, 0);
+                                to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                                let buf =
+                                    crate::overlay::boot::copy_legacy_ready(list, &back, width, height, copy_src);
+                                ui_hold
+                                    .get_or_insert_with(crate::overlay::batch::Hold::empty)
+                                    .legacy_boot = Some(buf);
+                                boot_drawn = true;
+                            } else if crate::overlay::boot::check_dismissed() {
+                                p.ui.rollback_unsubmitted();
+                                overlay_shown = vis.has_panels();
+                            } else {
+                                to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                                crate::overlay::boot::clear_black(self, list, &back, 0);
+                                boot_drawn = true;
+                            }
+                        }
+                    }
                 }
+            }
+            let capture = if boot_drawn {
                 tag(None);
                 None
             } else {
@@ -16120,17 +16244,25 @@ impl Host {
                     // any recorded first-draw atlas init before storing or dropping.
                     if let Some(h) = ui_hold.as_mut() {
                         h.confirm_submitted();
+                        p.ui.commit_submitted();
                     }
-                    p.ahead[i].2 = if flown != 0 { ui_hold } else { None };
+                    if flown != 0 {
+                        p.ahead[i].2 = ui_hold;
+                    } else if let Some(h) = ui_hold {
+                        p.ui.retire_hold(h);
+                    }
                     flown
                 }
                 None => {
                     self.execute(&[copy]);
-                    // Synchronous execute completed on the GPU; confirm then drop `ui_hold`.
+                    // Synchronous execute completed on the GPU; confirm then retire `ui_hold` off-Present.
                     if let Some(h) = ui_hold.as_mut() {
                         h.confirm_submitted();
+                        p.ui.commit_submitted();
                     }
-                    drop(ui_hold);
+                    if let Some(h) = ui_hold {
+                        p.ui.retire_hold(h);
+                    }
                     0
                 }
             };
@@ -16312,13 +16444,11 @@ impl Host {
                 "swap chain: presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");
-            // Initialize one-time overlay visibility & output size before the first Present,
-            // and kick off asynchronous off-Present GPU UI preparation (zero D3D12 work on Present).
+            // Publish output size and queue non-blocking off-Present GPU UI prep on
+            // the coordinator pre-started in `Host::new` (zero allocations/spawns here).
             crate::overlay::perf::set_output_size(width, height);
-            let _ = crate::overlay::boot::enabled();
-            let mut ui = crate::overlay::batch::UiOutput::new();
+            let mut ui = crate::overlay::batch::UiOutput::with_coordinator(Arc::clone(&self.ui_prep_host));
             ui.spawn_prepare(format, width, height);
-            crate::overlay::perf::ensure_worker_if_active();
             Ok(Presenter {
                 swap_chain,
                 xefg,

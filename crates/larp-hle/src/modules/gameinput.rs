@@ -553,6 +553,128 @@ fn is_boot_ignored_key(vk: u8) -> bool {
     )
 }
 
+/// Consume F9 (and its recognized arrow/scale chord partners), F10, and
+/// View+Menu shortcuts during boot and keep swallowing any shortcut or chord
+/// partner held during boot until a poll observes it released, so held
+/// shortcuts never dismiss Ready or leak to the title/overlay on boot exit.
+fn consume_boot_shortcuts(
+    mut pads: [Option<PadState>; PADS],
+    mut keys: Vec<KeyState>,
+    boot_active: bool,
+) -> ([Option<PadState>; PADS], Vec<KeyState>) {
+    static HELD_F9: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static HELD_F10: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static HELD_COMBO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static HELD_F9_CHORDS: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+    const VK_F9: u8 = 0x78;
+    const VK_F10: u8 = 0x79;
+    const MENU_COMBO: u32 = VIEW | MENU;
+    // Matches `perf_key::CHORDS` (arrows, +/-, 0, numpad +/-/0).
+    const F9_CHORD_KEYS: [(u8, u16); 10] = [
+        (0x25, 1 << 0), // Left
+        (0x26, 1 << 1), // Up
+        (0x27, 1 << 2), // Right
+        (0x28, 1 << 3), // Down
+        (0xBB, 1 << 4), // VK_OEM_PLUS
+        (0x6B, 1 << 5), // VK_ADD
+        (0xBD, 1 << 6), // VK_OEM_MINUS
+        (0x6D, 1 << 7), // VK_SUBTRACT
+        (0x30, 1 << 8), // '0'
+        (0x60, 1 << 9), // VK_NUMPAD0
+    ];
+    let chord_bit = |vk: u8| -> u16 {
+        for &(c_vk, bit) in &F9_CHORD_KEYS {
+            if c_vk == vk {
+                return bit;
+            }
+        }
+        0
+    };
+
+    let f9_down = keys.iter().any(|k| k.virtual_key == VK_F9);
+    let f10_down = keys.iter().any(|k| k.virtual_key == VK_F10);
+    let any_combo_btn = pads.iter().flatten().any(|p| p.buttons & MENU_COMBO != 0);
+    let mut chords_now = 0u16;
+    for k in &keys {
+        chords_now |= chord_bit(k.virtual_key);
+    }
+
+    if boot_active {
+        // Update latches on every observed state so shortcuts pressed AND released
+        // during boot clear before exit, while shortcuts still held at exit remain
+        // swallowed until released. Always strip VIEW and MENU during boot so a
+        // staggered VIEW -> MENU chord press can never dismiss Ready on poll 1.
+        // Any F9 chord partner pressed while F9 is held stays suppressed through
+        // its own release (even if F9 is released first) so F9+Right / F9+Plus
+        // cannot dismiss Ready.
+        let mut held_chords = HELD_F9_CHORDS.load(Ordering::Relaxed);
+        if f9_down {
+            held_chords |= chords_now;
+        }
+        held_chords &= chords_now;
+        HELD_F9_CHORDS.store(held_chords, Ordering::Relaxed);
+        HELD_F9.store(f9_down, Ordering::Relaxed);
+        HELD_F10.store(f10_down, Ordering::Relaxed);
+        HELD_COMBO.store(any_combo_btn, Ordering::Relaxed);
+        keys.retain(|k| {
+            k.virtual_key != VK_F9
+                && k.virtual_key != VK_F10
+                && (held_chords & chord_bit(k.virtual_key)) == 0
+        });
+        if any_combo_btn {
+            for p in pads.iter_mut().flatten() {
+                p.buttons &= !MENU_COMBO;
+            }
+        }
+        return (pads, keys);
+    }
+
+    let swallow_f9 = if HELD_F9.load(Ordering::Relaxed) {
+        if !f9_down {
+            HELD_F9.store(false, Ordering::Relaxed);
+            false
+        } else {
+            true
+        }
+    } else {
+        false
+    };
+    let swallow_f10 = if HELD_F10.load(Ordering::Relaxed) {
+        if !f10_down {
+            HELD_F10.store(false, Ordering::Relaxed);
+            false
+        } else {
+            true
+        }
+    } else {
+        false
+    };
+    let mut held_chords = HELD_F9_CHORDS.load(Ordering::Relaxed);
+    if swallow_f9 {
+        held_chords |= chords_now;
+    }
+    held_chords &= chords_now;
+    HELD_F9_CHORDS.store(held_chords, Ordering::Relaxed);
+    if swallow_f9 || swallow_f10 || held_chords != 0 {
+        keys.retain(|k| {
+            (!swallow_f9 || k.virtual_key != VK_F9)
+                && (!swallow_f10 || k.virtual_key != VK_F10)
+                && (held_chords & chord_bit(k.virtual_key)) == 0
+        });
+    }
+    if HELD_COMBO.load(Ordering::Relaxed) {
+        if !any_combo_btn {
+            HELD_COMBO.store(false, Ordering::Relaxed);
+        } else {
+            for p in pads.iter_mut().flatten() {
+                p.buttons &= !MENU_COMBO;
+            }
+        }
+    }
+    (pads, keys)
+}
+
 /// While the layer makes the title's pipelines the title gets pads at
 /// rest and no keys (`larp_gpu::pipeline::holding_input`): it stands at
 /// its menu, and its world starts with a press made after the last
@@ -946,7 +1068,16 @@ impl Hub {
         arbiter::update_connected_pads(has_xbox, has_ps);
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
-        let (pads, keys, suppressed) = menu_input(pads, perf_key(keys));
+        // Boot screen is exclusive: suppress F9 HUD & F10/View+Menu shortcuts
+        // during boot and through release after boot exits, while still letting
+        // normal continue presses dismiss Ready boot.
+        let boot_active = larp_gpu::overlay::boot::active();
+        let (pads, keys) = consume_boot_shortcuts(pads, keys, boot_active);
+        let (pads, keys, suppressed) = if boot_active {
+            (pads, keys, false)
+        } else {
+            menu_input(pads, perf_key(keys))
+        };
         // The layer's menu has had the input; what the title does not take
         // reaches nothing after it (the boot screen's continue press
         // included).
@@ -1849,7 +1980,16 @@ mod tests {
         let out = perf_key(vec![key(RIGHT)]);
         assert_eq!(out.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), vec![RIGHT]);
 
+        // Configure 8-slot cycle explicitly so this test is independent of the
+        // fresh-install 3-slot default, and verify all 8 views + Off.
+        perf::cycle_count(8);
+        perf::select(0);
         // Move Down -> BottomRight, Left -> BottomLeft; mode remains Standard.
+        let _ = perf_key(vec![key(F9)]);
+        let _ = perf_key(vec![]);
+        let _ = perf_key(vec![key(F9)]);
+        let _ = perf_key(vec![]);
+        assert_eq!(perf::mode(), perf::Mode::Standard);
         let _ = perf_key(vec![key(F9), key(DOWN)]);
         assert_eq!(perf::corner(), Corner::BottomRight);
         let _ = perf_key(vec![key(F9), key(LEFT)]);
@@ -1864,6 +2004,92 @@ mod tests {
             assert_eq!(perf::view(), view);
         }
         assert_eq!(perf::mode(), perf::Mode::Off);
+        // Fresh 3-slot default cycles Minimal (1) -> Graph (2) -> Full (3) -> Off (0).
+        perf::cycle_count(3);
+        for view in [1, 2, 3, 0] {
+            let _ = perf_key(vec![key(F9)]);
+            let _ = perf_key(vec![]);
+            assert_eq!(perf::view(), view);
+        }
+    }
+
+    #[test]
+    fn boot_shortcuts_swallowed_during_boot_and_through_release() {
+        let key = |vk: u8| KeyState { virtual_key: vk, ..Default::default() };
+        let view_only = PadState { buttons: VIEW, ..Default::default() };
+        let combo_pad = PadState { buttons: VIEW | MENU | A, ..Default::default() };
+
+        // Staggered press during boot: pressing VIEW before MENU must NOT leak
+        // VIEW as a continue press before the chord completes.
+        let (pads, _) = consume_boot_shortcuts([Some(view_only), None, None, None], vec![], true);
+        assert_eq!(pads[0].unwrap().buttons, 0);
+
+        // Keyboard F9 tapped and released during boot clears its latch during boot.
+        let (_, keys) = consume_boot_shortcuts([None; PADS], vec![key(0x78)], true);
+        assert!(keys.is_empty());
+        let (_, _) = consume_boot_shortcuts([None; PADS], vec![], true);
+        let (_, keys) = consume_boot_shortcuts([None; PADS], vec![key(0x78)], false);
+        assert_eq!(keys.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), vec![0x78]);
+
+        // While boot is active, F9/F10 and View+Menu are stripped; normal keys/buttons remain.
+        let (pads, keys) = consume_boot_shortcuts(
+            [Some(combo_pad), None, None, None],
+            vec![key(0x78), key(0x79), key(b'E')],
+            true,
+        );
+        assert_eq!(pads[0].unwrap().buttons, A);
+        assert_eq!(keys.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), vec![b'E']);
+
+        // Staggered release while keeping F9/F10 held across boot exit:
+        // releasing MENU while still holding VIEW keeps VIEW swallowed until both release.
+        let (pads, _) = consume_boot_shortcuts(
+            [Some(view_only), None, None, None],
+            vec![key(0x78), key(0x79)],
+            true,
+        );
+        assert_eq!(pads[0].unwrap().buttons, 0);
+
+        // Immediately after boot exits, shortcuts still held across exit remain swallowed.
+        let (pads, keys) = consume_boot_shortcuts(
+            [Some(view_only), None, None, None],
+            vec![key(0x78), key(0x79), key(b'E')],
+            false,
+        );
+        assert_eq!(pads[0].unwrap().buttons, 0);
+        assert_eq!(keys.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), vec![b'E']);
+
+        // Once both buttons and F9/F10 are released, latches clear and subsequent presses pass through.
+        let _ = consume_boot_shortcuts([Some(PadState::default()), None, None, None], vec![], false);
+        let (pads, keys) = consume_boot_shortcuts(
+            [Some(combo_pad), None, None, None],
+            vec![key(0x78), key(0x79)],
+            false,
+        );
+        assert_eq!(pads[0].unwrap().buttons, VIEW | MENU | A);
+        assert_eq!(keys.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), vec![0x78, 0x79]);
+
+        // Staggered F9 + Right / F9 + Plus chord during boot: neither chord key
+        // reaches `held_at_menu` even when F9 is released before its chord partner.
+        const VK_RIGHT: u8 = 0x27;
+        const VK_PLUS: u8 = 0xBB;
+        let (_, keys) = consume_boot_shortcuts([None; PADS], vec![key(0x78)], true);
+        assert!(keys.is_empty());
+        let (_, keys) = consume_boot_shortcuts([None; PADS], vec![key(0x78), key(VK_RIGHT)], true);
+        assert!(keys.is_empty(), "F9+Right during boot must not leak Right");
+        let (_, keys) = consume_boot_shortcuts([None; PADS], vec![key(VK_RIGHT)], true);
+        assert!(keys.is_empty(), "Right still held after F9 release must stay suppressed");
+        let (_, _) = consume_boot_shortcuts([None; PADS], vec![], true);
+        // Standalone Right without F9 during boot passes through as a normal continue key.
+        let (_, keys) = consume_boot_shortcuts([None; PADS], vec![key(VK_RIGHT)], true);
+        assert_eq!(keys.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), vec![VK_RIGHT]);
+        // F9 + Plus held across boot exit stays suppressed until released.
+        let (_, keys) = consume_boot_shortcuts([None; PADS], vec![key(0x78), key(VK_PLUS)], true);
+        assert!(keys.is_empty());
+        let (_, keys) = consume_boot_shortcuts([None; PADS], vec![key(VK_PLUS)], false);
+        assert!(keys.is_empty(), "Plus held from F9+Plus across boot exit stays suppressed");
+        let (_, _) = consume_boot_shortcuts([None; PADS], vec![], false);
+        let (_, keys) = consume_boot_shortcuts([None; PADS], vec![key(VK_PLUS)], false);
+        assert_eq!(keys.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), vec![VK_PLUS]);
     }
 }
 

@@ -175,6 +175,9 @@ static const uint TRANSFER_SCRGB = 1;
 static const uint TRANSFER_PQ2020 = 2;
 static const uint TRANSFER_G22 = 3;
 static const uint TRANSFER_SRGB_SW = 4;
+static const uint TRANSFER_KNOWN_CANVAS = 0x100u;
+/// Exact linear BT.709 RGB of After Sunset `Canvas` (`#110A22`) for zero-scratch boot compositing.
+static const float3 CANVAS_LIN = float3(0.005605392f, 0.003035270f, 0.015996293f);
 
 static const float3x3 BT709_TO_BT2020 = float3x3(
     0.6274039f, 0.3292830f, 0.0433131f,
@@ -218,15 +221,32 @@ float4 over_ps(float4 pos : SV_Position) : SV_Target {
     int2 local = clamp(int2(pos.xy) - int2(dst_origin), int2(0, 0), int2(extent) - int2(1, 1));
     // `ui_cache` is viewed as `R8G8B8A8_UNORM_SRGB`, so `Load` yields premultiplied linear BT.709 RGB + linear alpha.
     float4 ui = ui_cache.Load(int3(local, 0));
+    uint mode = transfer_mode & 0xFFu;
+    bool known_canvas = (transfer_mode & TRANSFER_KNOWN_CANVAS) != 0u;
 
-    if (transfer_mode == TRANSFER_LINEAR_SDR) {
+    if (mode == TRANSFER_LINEAR_SDR) {
         // Hardware blend ONE / INV_SRC_ALPHA with RGB-only write mask.
         return ui;
     }
-    if (transfer_mode == TRANSFER_SCRGB) {
+    if (mode == TRANSFER_SCRGB) {
         // Linear BT.709 scRGB: 1.0 = 80 nits. Preserves scene negatives & extended highlights via HW blend.
         float scale = ui_white_nits / 80.0f;
         return float4(ui.rgb * scale, ui.a);
+    }
+
+    // Boot known-Canvas composite (design §2.3): blend directly over analytic `CANVAS_LIN`
+    // in linear light without any scene scratch copy or `scene_scratch` read.
+    if (known_canvas) {
+        float3 out_lin = ui.rgb + CANVAS_LIN * (1.0f - ui.a);
+        if (mode == TRANSFER_PQ2020) {
+            float3 out_nits = mul(BT709_TO_BT2020, out_lin) * ui_white_nits;
+            return float4(NitsToPq(out_nits), 1.0f);
+        }
+        if (mode == TRANSFER_G22) {
+            float g = max(sdr_gamma, 1.0f);
+            return float4(pow(saturate(out_lin), 1.0f / g), 1.0f);
+        }
+        return float4(LinearToSrgb3(out_lin), 1.0f);
     }
 
     // Nonlinear output modes (PQ2020, G22, software sRGB): fixed-function blending is disabled
@@ -237,7 +257,7 @@ float4 over_ps(float4 pos : SV_Position) : SV_Target {
         return scene_scratch.Load(int3(sc_pos, 0));
     }
 
-    if (transfer_mode == TRANSFER_PQ2020) {
+    if (mode == TRANSFER_PQ2020) {
         float3 ui_nits = mul(BT709_TO_BT2020, ui.rgb) * ui_white_nits;
         float3 out_nits = ui_nits;
         if (ui.a < 0.9999f) {
@@ -247,7 +267,7 @@ float4 over_ps(float4 pos : SV_Position) : SV_Target {
         return float4(NitsToPq(out_nits), 1.0f);
     }
 
-    if (transfer_mode == TRANSFER_G22) {
+    if (mode == TRANSFER_G22) {
         float g = max(sdr_gamma, 1.0f);
         float3 out_lin = ui.rgb;
         if (ui.a < 0.9999f) {

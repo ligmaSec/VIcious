@@ -876,6 +876,11 @@ pub(crate) fn panel_look() -> u32 {
     if back_is_pq() { look().ui_white.to_bits() } else { 0 }
 }
 
+/// Configured UI paper white in nits for both HDR10 PQ2020 and scRGB overlays.
+pub(crate) fn ui_white_nits() -> f32 {
+    look().ui_white
+}
+
 /// Whether the back buffer holds PQ: the layer's panels are encoded so.
 pub(crate) fn back_is_pq() -> bool {
     active() && HDR10.load(Ordering::Relaxed)

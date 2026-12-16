@@ -2,8 +2,8 @@
 //! Inter + brand mark/icon shelf atlas, 4-slot fence-protected upload ring,
 //! bounded per-surface `DEFAULT` UI caches, and SDR/HDR10/scRGB compositing.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
@@ -42,10 +42,51 @@ pub(crate) fn retained_ready() -> bool {
     shaders_available() && RENDERER_READY.load(Ordering::Acquire) == RENDERER_READY_OK
 }
 
-/// Permanently mark retained GPU UI rendering unavailable for this process so
-/// callers fall back cleanly to the legacy overlay painter.
-pub(crate) fn mark_renderer_failed() {
+static FALLBACK_NOTIFY_PENDING: AtomicBool = AtomicBool::new(false);
+static FALLBACK_COORD: OnceLock<Arc<PrepCoordinator>> = OnceLock::new();
+/// Registry of pre-started `PrepCoordinator` instances (touched ONLY off-Present
+/// during `Host::new` and `boot-ui` teardown) so post-boot cleanup strips Boot
+/// resources from any unpolled `PrepQueue.completed` slot in every presenter.
+static PREP_COORDS: Mutex<Vec<Weak<PrepCoordinator>>> = Mutex::new(Vec::new());
+
+/// Off-Present post-boot cleanup (called when `boot-ui` exits on `PHASE_DONE`):
+/// strips `Surface::Boot` caches and upload rings from any completed-but-unpolled
+/// `PreparedOutput` across every presenter coordinator (including hidden or
+/// inactive secondary presenters).
+pub(crate) fn reclaim_queued_boot_resources_off_present() {
+    let mut reg = PREP_COORDS.lock().unwrap_or_else(|e| e.into_inner());
+    reg.retain(|w| {
+        if let Some(coord) = w.upgrade() {
+            coord.release_queued_boot();
+            true
+        } else {
+            false
+        }
+    });
+}
+
+/// True when retained GPU UI initialization permanently failed for this process.
+#[inline]
+pub(crate) fn renderer_failed() -> bool {
+    RENDERER_READY.load(Ordering::Acquire) == RENDERER_FAILED
+}
+
+/// Lock-free, zero-allocation Present-safe failure publication: atomically
+/// disables the retained renderer and unparks the pre-started off-Present
+/// `larp-ui-prep` worker via a sticky permit token (zero lost-wakeup race).
+pub(crate) fn mark_renderer_failed_atomic() {
     RENDERER_READY.store(RENDERER_FAILED, Ordering::Release);
+    FALLBACK_NOTIFY_PENDING.store(true, Ordering::Release);
+    if let Some(coord) = FALLBACK_COORD.get() {
+        coord.notify_fallback_nonblocking();
+    }
+}
+
+/// Off-Present fallback recovery (ONLY called from the `larp-ui-prep` worker
+/// thread, never from Present): wakes boot and HUD workers.
+fn notify_renderer_failed_off_present() {
+    super::boot::wake_worker();
+    super::perf::wake_on_fallback();
 }
 
 // ---------------------------------------------------------------------------
@@ -232,6 +273,7 @@ pub(crate) struct Region {
     pub(crate) clip: Rect,
     pub(crate) first: u32,
     pub(crate) count: u32,
+    #[allow(dead_code)]
     pub(crate) version: u64,
 }
 
@@ -248,6 +290,7 @@ pub(crate) const GLYPH_COUNT: usize = 4 * 95;
 pub(crate) enum Face {
     Label = 0,
     Value = 1,
+    #[allow(dead_code)] // Consumed by Child 2B F9 HUD large FPS figures.
     Figure = 2,
     Display = 3,
 }
@@ -299,6 +342,7 @@ pub(crate) struct AtlasData {
     pub(crate) pixels: Vec<u8>,
     pub(crate) glyphs: [GlyphMetric; GLYPH_COUNT],
     pub(crate) icons: [[f32; 4]; ICON_COUNT],
+    #[allow(dead_code)]
     pub(crate) glyph_rows_used: u32,
 }
 
@@ -585,6 +629,7 @@ pub(crate) struct SlotLease {
 }
 
 impl SlotLease {
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn slot_index(&self) -> usize {
         self.slot
@@ -794,6 +839,8 @@ pub(crate) struct Hold {
     pub(crate) composited: bool,
     pub(crate) legacy_boot: Option<ID3D12Resource>,
     pub(crate) legacy_panels: Option<Vec<super::Held>>,
+    #[cfg(test)]
+    pub(crate) test_drop_tx: Option<std::sync::mpsc::Sender<std::thread::ThreadId>>,
 }
 
 // SAFETY: Every field is `Send` (`ID3D12Resource` / `ID3D12DescriptorHeap` are free-threaded).
@@ -804,10 +851,34 @@ impl Drop for Hold {
         if self.atlas_init_pending {
             self.quarantine_uncertain();
         }
+        #[cfg(test)]
+        if let Some(tx) = self.test_drop_tx.take() {
+            let _ = tx.send(std::thread::current().id());
+        }
     }
 }
 
 impl Hold {
+    pub(crate) fn is_empty(&self) -> bool {
+        let base = self.epoch.is_none()
+            && self.srv_heaps.iter().all(Option::is_none)
+            && self.slots.iter().all(Option::is_none)
+            && self.caches.iter().all(Option::is_none)
+            && self.scratch.is_none()
+            && self.atlas_init_staging.is_none()
+            && !self.atlas_init_pending
+            && self.legacy_boot.is_none()
+            && self.legacy_panels.is_none();
+        #[cfg(test)]
+        {
+            base && self.test_drop_tx.is_none()
+        }
+        #[cfg(not(test))]
+        {
+            base
+        }
+    }
+
     pub(crate) fn empty() -> Self {
         Self {
             epoch: None,
@@ -820,6 +891,8 @@ impl Hold {
             composited: false,
             legacy_boot: None,
             legacy_panels: None,
+            #[cfg(test)]
+            test_drop_tx: None,
         }
     }
 
@@ -1052,7 +1125,8 @@ impl UiDevice {
         if let Some(ready) = Self::atlas_init_reuse(self.atlas_init_state.load(Ordering::Acquire), same_hold) {
             return ready;
         }
-        let mut guard = self.pending_atlas_init.lock().unwrap_or_else(|e| e.into_inner());
+        // Acquire exclusive ownership of the one-shot atlas upload via lock-free
+        // CAS BEFORE touching `pending_atlas_init` so Present never blocks on a mutex.
         match self.atlas_init_state.compare_exchange(
             ATLAS_INIT_PENDING,
             ATLAS_INIT_RECORDING,
@@ -1062,11 +1136,16 @@ impl UiDevice {
             Ok(_) => {}
             Err(cur) => return Self::atlas_init_reuse(cur, same_hold).unwrap_or(false),
         }
-        let Some(init) = guard.take() else {
-            self.atlas_init_state.store(ATLAS_INIT_QUARANTINED, Ordering::Release);
-            mark_renderer_failed();
+        let Ok(mut guard) = self.pending_atlas_init.try_lock() else {
+            self.atlas_init_state.store(ATLAS_INIT_PENDING, Ordering::Release);
             return false;
         };
+        let Some(init) = guard.take() else {
+            self.atlas_init_state.store(ATLAS_INIT_QUARANTINED, Ordering::Release);
+            mark_renderer_failed_atomic();
+            return false;
+        };
+        drop(guard);
         // SAFETY: `list` is an open direct graphics command list; `atlas_tex` and
         // `sunset_tex` start in `COPY_DEST`, and `init.staging_buf` stays pinned
         // in `hold` until the caller's existing graphics fence completes.
@@ -1137,7 +1216,7 @@ impl UiDevice {
             Ordering::AcqRel,
             Ordering::Acquire,
         );
-        mark_renderer_failed();
+        mark_renderer_failed_atomic();
     }
 }
 
@@ -1226,6 +1305,22 @@ struct PreparedOutput {
 // SAFETY: Every D3D12 handle inside `PreparedOutput` is free-threaded and transferred once.
 unsafe impl Send for PreparedOutput {}
 
+impl PreparedOutput {
+    /// Drop `Surface::Boot` cache and upload ring once boot has completed.
+    fn release_boot(&mut self) {
+        release_boot_slots(&mut self.caches, &mut self.upload_rings);
+    }
+}
+
+fn release_boot_slots(
+    caches: &mut [Option<Arc<SurfaceCache>>; SURFACE_COUNT],
+    upload_rings: &mut [Option<UploadRing>; SURFACE_COUNT],
+) {
+    let idx = Surface::Boot as usize;
+    caches[idx] = None;
+    upload_rings[idx] = None;
+}
+
 /// Desired off-Present preparation target & minimum surface/scratch extents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PrepSpec {
@@ -1274,133 +1369,717 @@ impl PrepSpec {
     }
 }
 
+enum PrepJob {
+    FallbackNotify,
+    Build(u64, PrepSpec),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubmitStatus {
+    /// New coalesced request published and worker notified.
+    Accepted,
+    /// Existing active/completed spec already satisfies the request (or shutdown/failed).
+    AlreadySatisfied,
+    /// Queue mutex was momentarily held; caller retains `pending_spec` for non-blocking retry.
+    Contended,
+}
+
+/// High bit of `PrepCoordinator::latest_gen` atomically latched by
+/// `finish_with_readiness` when a current (uncancelled) generation fails.
+const FAILED_LATCH: u64 = 1u64 << 63;
+const GEN_MASK: u64 = !FAILED_LATCH;
+
 struct PrepQueue {
-    /// Spec currently running or queued for `latest_gen` (prevents repeated
-    /// Present frames from cancelling an identical in-flight rebuild).
-    active_spec: Option<PrepSpec>,
+    /// Spec + generation currently running or queued for `latest_gen` (prevents
+    /// repeated Present frames from cancelling an identical in-flight rebuild,
+    /// while lock-free `latest_gen` bumps invalidate it immediately).
+    active_spec: Option<(u64, PrepSpec)>,
     /// Next coalesced request waiting for the single worker thread.
     pending: Option<(u64, PrepSpec)>,
     /// Completed output matching `latest_gen`.
     completed: Option<(u64, Option<PreparedOutput>)>,
+    /// Set to wake and terminate the pre-started worker cleanly.
+    shutdown: bool,
 }
 
-/// Bounded single-worker coalescing coordinator owned per [`UiOutput`].
-/// Enforces at most 1 active `larp-ui-prep` thread per presenter, coalesces
-/// rapid resizes/DPI changes, and discards obsolete results before touching
-/// `RENDERER_READY`.
-struct PrepCoordinator {
+/// Bit flag in `ui.hlsl`'s `transfer_mode` constant instructing `over_ps` to
+/// blend nonlinear Boot directly over analytic `Canvas` (`#110A22`) with zero
+/// `scene_scratch` copy or read (design §2.3).
+const TRANSFER_KNOWN_CANVAS: u32 = 0x100;
+
+#[inline]
+fn composite_mode_word(eff_transfer: Transfer, direct: bool, known_canvas: bool) -> u32 {
+    (eff_transfer as u32) | if known_canvas && !direct { TRANSFER_KNOWN_CANVAS } else { 0 }
+}
+
+/// Dedicated off-Present resource retirement worker (`larp-ui-retire`).
+///
+/// Decoupled from `larp-ui-prep` (D3D12 PSO/texture prep) and `host::sweep` /
+/// `SL_REAP` so slow shader compilation or Present-side fence sweeps can never
+/// stall or execute COM `Release` / `heaps::POOLS.lock()` on Present:
+/// - **Fast path (`0..64`):** Fixed 64-slot `try_lock` ring — zero heap
+///   allocations and zero blocking locks on steady-state visible UI frames.
+/// - **Unbounded fallback (`overflow_head`):** Lock-free MPSC intrusive stack
+///   (`AtomicPtr<RetireNode>`) drained via single-consumer `swap(null)` — zero
+///   blocking locks, zero ABA hazard, mathematically impossible to overflow or
+///   drop on Present under arbitrary saturation.
+/// - **Dead-worker fallback:** If thread spawn fails (`running == false`),
+///   releases directly so memory remains bounded.
+const RETIRE_FAST_CAP: usize = 64;
+
+/// Monotonic owner ID assigned to each `UiOutput` attached to a shared
+/// `PrepCoordinator` so deferred destruction of a retired presenter can never
+/// cancel or invalidate a replacement presenter's preparation.
+static NEXT_OWNER_ID: AtomicU64 = AtomicU64::new(1);
+
+struct RetireNode<T> {
+    item: T,
+    next: *mut RetireNode<T>,
+}
+
+struct RetireWorker<T: Send + 'static> {
+    slots: [Mutex<Option<T>>; RETIRE_FAST_CAP],
+    cursor: AtomicUsize,
+    overflow_head: AtomicPtr<RetireNode<T>>,
+    running: AtomicBool,
+    #[cfg(test)]
+    shutdown: AtomicBool,
+    worker_thread: OnceLock<std::thread::Thread>,
+    #[cfg(test)]
+    join: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+// SAFETY: `T: Send`; `slots` synchronizes via `Mutex`; `overflow_head` transfers
+// unique `Box<RetireNode<T>>` ownership atomically from producers to the sole consumer.
+unsafe impl<T: Send + 'static> Sync for RetireWorker<T> {}
+
+impl<T: Send + 'static> Drop for RetireWorker<T> {
+    fn drop(&mut self) {
+        self.drain_once();
+    }
+}
+
+impl<T: Send + 'static> RetireWorker<T> {
+    fn new_unstarted() -> Arc<Self> {
+        Arc::new(Self {
+            slots: std::array::from_fn(|_| Mutex::new(None)),
+            cursor: AtomicUsize::new(0),
+            overflow_head: AtomicPtr::new(std::ptr::null_mut()),
+            running: AtomicBool::new(false),
+            #[cfg(test)]
+            shutdown: AtomicBool::new(false),
+            worker_thread: OnceLock::new(),
+            #[cfg(test)]
+            join: Mutex::new(None),
+        })
+    }
+
+    fn prestart() -> Arc<Self> {
+        let w = Self::new_unstarted();
+        let worker = Arc::clone(&w);
+        let spawned = std::thread::Builder::new()
+            .name("larp-ui-retire".into())
+            .spawn(move || {
+                let _ = worker.worker_thread.set(std::thread::current());
+                loop {
+                    let drained = worker.drain_once();
+                    #[cfg(test)]
+                    if worker.shutdown.load(Ordering::Acquire) {
+                        worker.drain_once();
+                        worker.running.store(false, Ordering::Release);
+                        break;
+                    }
+                    if !drained {
+                        std::thread::park();
+                    }
+                }
+            });
+        match spawned {
+            Ok(handle) => {
+                let _ = w.worker_thread.set(handle.thread().clone());
+                #[cfg(test)]
+                {
+                    *w.join.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+                }
+                #[cfg(not(test))]
+                let _ = handle;
+                // Release-store `running` strictly AFTER `worker_thread` is set
+                // so any producer seeing `running == true` can unpark immediately.
+                w.running.store(true, Ordering::Release);
+                w.unpark();
+            }
+            Err(_) => {
+                w.running.store(false, Ordering::Release);
+            }
+        }
+        w
+    }
+
+    #[cfg(test)]
+    fn shutdown_and_join(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.unpark();
+        if let Some(h) = self.join.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = h.join();
+        }
+    }
+
+    #[inline]
+    fn unpark(&self) {
+        if let Some(t) = self.worker_thread.get() {
+            t.unpark();
+        }
+    }
+
+    fn push_overflow(&self, item: T) {
+        let node = Box::into_raw(Box::new(RetireNode {
+            item,
+            next: std::ptr::null_mut(),
+        }));
+        let mut head = self.overflow_head.load(Ordering::Acquire);
+        loop {
+            // SAFETY: `node` is uniquely owned by this thread until CAS publishes it.
+            unsafe { (*node).next = head };
+            match self
+                .overflow_head
+                .compare_exchange_weak(head, node, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break,
+                Err(actual) => head = actual,
+            }
+        }
+    }
+
+    /// Hand `item` to `larp-ui-retire` without blocking or dropping on Present.
+    /// Uses the 64-slot zero-allocation ring first, falling back to the
+    /// lock-free unbounded stack on saturation, or dropping directly only if
+    /// worker startup failed (`running == false`).
+    fn push(&self, item: T) {
+        if !self.running.load(Ordering::Acquire) {
+            drop(item);
+            return;
+        }
+        let start = self.cursor.fetch_add(1, Ordering::Relaxed) % RETIRE_FAST_CAP;
+        for offset in 0..RETIRE_FAST_CAP {
+            let idx = (start + offset) % RETIRE_FAST_CAP;
+            if let Ok(mut slot) = self.slots[idx].try_lock()
+                && slot.is_none()
+            {
+                *slot = Some(item);
+                drop(slot);
+                self.unpark();
+                return;
+            }
+        }
+        self.push_overflow(item);
+        self.unpark();
+    }
+
+    /// Sole-consumer drain (`larp-ui-retire` worker or `Drop`): pops and drops
+    /// every fast-ring and overflow-stack item outside all locks.
+    fn drain_once(&self) -> bool {
+        let mut drained = false;
+        for slot_mu in &self.slots {
+            let item = slot_mu.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(it) = item {
+                drop(it);
+                drained = true;
+            }
+        }
+        let mut cur = self.overflow_head.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        while !cur.is_null() {
+            // SAFETY: Each node came from `Box::into_raw` in `push_overflow` and
+            // is uniquely owned by this sole consumer after `swap(null)`.
+            let node = unsafe { Box::from_raw(cur) };
+            cur = node.next;
+            drop(node.item);
+            drained = true;
+        }
+        drained
+    }
+
+    #[cfg(test)]
+    fn pending_counts(&self) -> (usize, usize) {
+        let fast = self
+            .slots
+            .iter()
+            .filter(|m| m.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+            .count();
+        let mut overflow = 0usize;
+        let mut cur = self.overflow_head.load(Ordering::Acquire);
+        while !cur.is_null() {
+            overflow += 1;
+            // SAFETY: Single-threaded paused test inspection only.
+            cur = unsafe { (*cur).next };
+        }
+        (fast, overflow)
+    }
+}
+
+static RETIRE_WORKER: OnceLock<Arc<RetireWorker<RetiredUi>>> = OnceLock::new();
+
+/// Pre-start the process-wide `larp-ui-retire` off-Present drop worker during
+/// `Host::new` (completely off Present).
+pub(crate) fn prestart_retire_worker() {
+    let _ = RETIRE_WORKER.get_or_init(RetireWorker::prestart);
+}
+
+/// Retire a completed fence-backed [`Hold`] off-Present via the process-wide
+/// `larp-ui-retire` worker (used by detached/deferred teardown paths such as
+/// `dlssfg::reap()` so `host::sweep()` never drops UI holds on Present).
+pub(crate) fn retire_hold_global(hold: Hold) {
+    if hold.is_empty() {
+        return;
+    }
+    retire_global(RetiredUi::from_hold(hold));
+}
+
+fn retire_global(item: RetiredUi) {
+    if item.is_empty() {
+        return;
+    }
+    if let Some(w) = RETIRE_WORKER.get() {
+        w.push(item);
+    } else {
+        drop(item);
+    }
+}
+
+/// Retired D3D12 UI resources transferred off-Present so COM destructors and
+/// `heaps::POOLS.lock()` never execute on the presenting thread.
+struct RetiredUi {
+    device: Option<Arc<UiDevice>>,
+    srv_heap: Option<Arc<ID3D12DescriptorHeap>>,
+    rtv_heap: Option<ID3D12DescriptorHeap>,
+    caches: [Option<Arc<SurfaceCache>>; SURFACE_COUNT],
+    scratch: Option<Arc<ScratchTex>>,
+    upload_rings: [Option<UploadRing>; SURFACE_COUNT],
+    cached_comp_pso: Option<(i32, bool, ID3D12PipelineState)>,
+    legacy_boot: Option<ID3D12Resource>,
+    hold: Option<Hold>,
+    #[cfg(test)]
+    test_drop_tx: Option<std::sync::mpsc::Sender<std::thread::ThreadId>>,
+}
+
+#[cfg(test)]
+impl Drop for RetiredUi {
+    fn drop(&mut self) {
+        if let Some(tx) = self.test_drop_tx.take() {
+            let _ = tx.send(std::thread::current().id());
+        }
+    }
+}
+
+// SAFETY: Every D3D12 handle inside `RetiredUi` is free-threaded.
+unsafe impl Send for RetiredUi {}
+
+impl RetiredUi {
+    fn empty() -> Self {
+        Self {
+            device: None,
+            srv_heap: None,
+            rtv_heap: None,
+            caches: [const { None }; SURFACE_COUNT],
+            scratch: None,
+            upload_rings: [const { None }; SURFACE_COUNT],
+            cached_comp_pso: None,
+            legacy_boot: None,
+            hold: None,
+            #[cfg(test)]
+            test_drop_tx: None,
+        }
+    }
+
+    fn from_hold(hold: Hold) -> Self {
+        let mut r = Self::empty();
+        if !hold.is_empty() {
+            r.hold = Some(hold);
+        }
+        r
+    }
+
+    fn is_empty(&self) -> bool {
+        let base = self.device.is_none()
+            && self.srv_heap.is_none()
+            && self.rtv_heap.is_none()
+            && self.scratch.is_none()
+            && self.cached_comp_pso.is_none()
+            && self.legacy_boot.is_none()
+            && self.hold.is_none()
+            && self.caches.iter().all(Option::is_none)
+            && self.upload_rings.iter().all(Option::is_none);
+        #[cfg(test)]
+        {
+            base && self.test_drop_tx.is_none()
+        }
+        #[cfg(not(test))]
+        {
+            base
+        }
+    }
+}
+
+/// Bounded single-worker coalescing coordinator pre-started at `Host::new`
+/// (completely off Present). Accepts non-blocking owner-scoped requests and
+/// lock-free owner-scoped invalidations (zero blocking locks, zero allocations,
+/// zero thread spawns, zero COM drops on Present), handles off-Present fallback
+/// notifications via sticky `Thread::unpark` permits, and discards obsolete
+/// results before touching `RENDERER_READY`.
+pub(crate) struct PrepCoordinator {
     latest_gen: AtomicU64,
+    active_owner: AtomicU64,
     ready: AtomicBool,
     running: AtomicBool,
+    fallback_pending: AtomicBool,
+    is_fallback_coord: bool,
     queue: Mutex<PrepQueue>,
+    worker_thread: OnceLock<std::thread::Thread>,
 }
 
 impl PrepCoordinator {
-    fn new() -> Arc<Self> {
+    fn new(is_fallback_coord: bool) -> Arc<Self> {
         Arc::new(Self {
             latest_gen: AtomicU64::new(0),
+            active_owner: AtomicU64::new(0),
             ready: AtomicBool::new(false),
             running: AtomicBool::new(false),
+            fallback_pending: AtomicBool::new(false),
+            is_fallback_coord,
             queue: Mutex::new(PrepQueue {
                 active_spec: None,
                 pending: None,
                 completed: None,
+                shutdown: false,
             }),
+            worker_thread: OnceLock::new(),
         })
     }
 
-    /// Coalesce a preparation request; returns `true` only if a new worker thread
-    /// must be spawned (at most 1 thread active at any time).
-    fn submit(&self, mut spec: PrepSpec) -> bool {
-        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(active) = q.active_spec
-            && active.satisfies(&spec)
-        {
+    /// Claim active ownership for a new `UiOutput` presenter instance, atomically
+    /// superseding any previous owner so its delayed destruction cannot cancel
+    /// this owner's pending or completed preparation.
+    fn claim_owner(&self, owner_id: u64) {
+        self.active_owner.store(owner_id, Ordering::Release);
+        let _ = self.advance_gen_if_unlatched();
+        self.ready.store(false, Ordering::Release);
+        self.unpark_worker();
+    }
+
+    #[inline]
+    fn unpark_worker(&self) {
+        if let Some(t) = self.worker_thread.get() {
+            t.unpark();
+        }
+    }
+
+    /// Lock-free, lost-wakeup-free fallback wake: sets a sticky atomic flag and
+    /// issues `Thread::unpark()`, whose permit survives even if the worker has
+    /// not yet entered `std::thread::park()`.
+    #[inline]
+    fn notify_fallback_nonblocking(&self) {
+        self.fallback_pending.store(true, Ordering::Release);
+        self.unpark_worker();
+    }
+
+    /// Pre-start a persistent off-Present `larp-ui-prep` coordinator during
+    /// `Host::new` (before any Present ever runs). Always starts the idle worker
+    /// even when shaders are absent or failed so off-Present `Hold` retirement
+    /// (`legacy_boot` / `legacy_panels`) remains active in legacy fallback mode.
+    pub(crate) fn prestart(register_fallback_waker: bool) -> Arc<Self> {
+        let coord = Self::new(register_fallback_waker);
+        PREP_COORDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::downgrade(&coord));
+        coord.running.store(true, Ordering::Release);
+        let worker_coord = Arc::clone(&coord);
+        let spawned = std::thread::Builder::new()
+            .name("larp-ui-prep".into())
+            .spawn(move || {
+                let _ = worker_coord.worker_thread.set(std::thread::current());
+                while let Some(job) = worker_coord.wait_next() {
+                    match job {
+                        PrepJob::FallbackNotify => notify_renderer_failed_off_present(),
+                        PrepJob::Build(epoch, req) => {
+                            if !shaders_available()
+                                || worker_coord.latest_gen.load(Ordering::Acquire) != epoch
+                            {
+                                continue;
+                            }
+                            let prepared = build_prepared_output(req);
+                            if let Some(ok) =
+                                worker_coord.finish_with_readiness(epoch, prepared, &RENDERER_READY)
+                            {
+                                if ok {
+                                    super::boot::ensure_worker();
+                                    super::perf::wake_on_fallback();
+                                } else {
+                                    notify_renderer_failed_off_present();
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        match spawned {
+            Ok(handle) => {
+                let _ = coord.worker_thread.set(handle.thread().clone());
+                if register_fallback_waker {
+                    let _ = FALLBACK_COORD.set(Arc::clone(&coord));
+                }
+                // Issue one initial unpark so any pre-registration notification
+                // (`FALLBACK_NOTIFY_PENDING`) is observed immediately.
+                coord.unpark_worker();
+            }
+            Err(_) => {
+                if register_fallback_waker {
+                    let _ = FALLBACK_COORD.set(Arc::clone(&coord));
+                }
+                coord.running.store(false, Ordering::Release);
+                coord.shutdown();
+                RENDERER_READY.store(RENDERER_FAILED, Ordering::Release);
+                notify_renderer_failed_off_present();
+            }
+        }
+        coord
+    }
+
+    fn advance_gen_if_unlatched(&self) -> Option<u64> {
+        let mut cur = self.latest_gen.load(Ordering::Acquire);
+        loop {
+            if (cur & FAILED_LATCH) != 0 {
+                return None;
+            }
+            let next = (cur + 1) & GEN_MASK;
+            match self
+                .latest_gen
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return Some(next),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn enqueue_locked(&self, q: &mut PrepQueue, mut spec: PrepSpec) -> bool {
+        if q.shutdown {
             return false;
         }
-        if let Some(active) = q.active_spec
-            && active.format == spec.format
-            && active.back_w == spec.back_w
-            && active.back_h == spec.back_h
-            && active.hdr_bits == spec.hdr_bits
+        let cur_gen = self.latest_gen.load(Ordering::Acquire);
+        if (cur_gen & FAILED_LATCH) != 0 {
+            return false;
+        }
+        if let Some((active_gen, active)) = q.active_spec
+            && active_gen == cur_gen
         {
-            spec.merge_mins(&active);
+            if active.satisfies(&spec) {
+                return false;
+            }
+            if active.format == spec.format
+                && active.back_w == spec.back_w
+                && active.back_h == spec.back_h
+                && active.hdr_bits == spec.hdr_bits
+            {
+                spec.merge_mins(&active);
+            }
         }
-        let epoch = self.latest_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let Some(epoch) = self.advance_gen_if_unlatched() else {
+            return false;
+        };
         self.ready.store(false, Ordering::Release);
-        q.active_spec = Some(spec);
+        q.active_spec = Some((epoch, spec));
         q.pending = Some((epoch, spec));
-        q.completed = None;
-        !self.running.swap(true, Ordering::AcqRel)
+        // Leave any previous-generation `q.completed` untouched here so Present
+        // never drops a `PreparedOutput` (COM Release / POOLS.lock); the worker
+        // reclaims obsolete `q.completed` off-Present in `wait_next()`.
+        true
     }
 
-    /// Pop next coalesced request or mark worker idle under the queue lock.
-    fn take_next_or_stop(&self) -> Option<(u64, PrepSpec)> {
-        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(req) = q.pending.take() {
-            Some(req)
+    /// Non-blocking owner-scoped Present-thread submit: never blocks on the
+    /// queue mutex, never allocates, and never spawns a thread. Ignores requests
+    /// from superseded presenter owners. Returns `SubmitStatus::Contended` if
+    /// the queue lock was busy so `UiOutput` retains the request for retry.
+    fn try_submit_nonblocking(&self, owner_id: u64, spec: PrepSpec) -> SubmitStatus {
+        if owner_id != 0 && self.active_owner.load(Ordering::Acquire) != owner_id {
+            return SubmitStatus::AlreadySatisfied;
+        }
+        let Ok(mut q) = self.queue.try_lock() else {
+            return SubmitStatus::Contended;
+        };
+        if owner_id != 0 && self.active_owner.load(Ordering::Acquire) != owner_id {
+            return SubmitStatus::AlreadySatisfied;
+        }
+        let enqueued = self.enqueue_locked(&mut q, spec);
+        drop(q);
+        if enqueued {
+            self.unpark_worker();
+            SubmitStatus::Accepted
         } else {
-            self.running.store(false, Ordering::Release);
-            None
+            SubmitStatus::AlreadySatisfied
         }
     }
 
-    /// Publish finished build AND commit `readiness` atomically inside the same
-    /// queue lock ONLY if `epoch` still matches `latest_gen`. Because `submit()`
-    /// and `cancel_all()` also mutate `latest_gen` under `self.queue`, no resize,
-    /// cancellation, or replacement can intervene between validation and failure
-    /// publication.
+    /// Persistent worker wait loop: reclaims obsolete completed outputs, then
+    /// parks via `std::thread::park()` until a pending request, sticky fallback
+    /// notification, or `shutdown` arrives. Sticky `Thread::unpark()` permits
+    /// make lock-free wakes race-free.
+    fn wait_next(&self) -> Option<PrepJob> {
+        loop {
+            let fallback = self.fallback_pending.swap(false, Ordering::AcqRel)
+                || (self.is_fallback_coord && FALLBACK_NOTIFY_PENDING.swap(false, Ordering::AcqRel));
+            if fallback {
+                return Some(PrepJob::FallbackNotify);
+            }
+            let mut obsolete_completed = None;
+            {
+                let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                let cur_gen = self.latest_gen.load(Ordering::Acquire);
+                if q.completed.as_ref().is_some_and(|(ep, _)| *ep != cur_gen) {
+                    obsolete_completed = q.completed.take();
+                }
+                if let Some((epoch, req)) = q.pending.take() {
+                    if epoch == cur_gen {
+                        drop(q);
+                        drop(obsolete_completed);
+                        return Some(PrepJob::Build(epoch, req));
+                    }
+                }
+                if q.shutdown {
+                    obsolete_completed = obsolete_completed.or_else(|| q.completed.take());
+                    self.running.store(false, Ordering::Release);
+                    drop(q);
+                    drop(obsolete_completed);
+                    return None;
+                }
+            }
+            drop(obsolete_completed);
+            std::thread::park();
+        }
+    }
+
+    /// Non-blocking pop helper used by deterministic unit tests.
+    #[cfg(test)]
+    fn try_take_next(&self) -> Option<(u64, PrepSpec)> {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let cur_gen = self.latest_gen.load(Ordering::Acquire);
+        q.pending.take().filter(|(ep, _)| *ep == cur_gen)
+    }
+
+    /// Publish finished build AND commit `readiness` with a single atomic
+    /// linearization point against lock-free `cancel_nonblocking()`. On failure,
+    /// `compare_exchange(epoch, epoch | FAILED_LATCH)` guarantees that a
+    /// concurrent cancellation either wins before this CAS (discarding the
+    /// obsolete failure cleanly with `readiness` untouched) or loses after it.
     fn finish_with_readiness(
         &self,
         epoch: u64,
-        out: Option<PreparedOutput>,
+        mut out: Option<PreparedOutput>,
         readiness: &AtomicU8,
     ) -> Option<bool> {
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if self.latest_gen.load(Ordering::Acquire) != epoch {
+        if q.shutdown {
             return None;
         }
-        let ok = out.is_some();
-        q.completed = Some((epoch, out));
-        self.ready.store(true, Ordering::Release);
-        if ok {
+        if let Some(ref mut prepared) = out {
+            if self.latest_gen.load(Ordering::Acquire) != epoch {
+                return None;
+            }
+            // If boot dismissed while `build_prepared_output` was in flight,
+            // strip Boot cache + upload ring before queuing `completed` so
+            // hidden or inactive presenters never retain post-boot memory.
+            if super::boot::is_done() {
+                prepared.release_boot();
+            }
+            q.completed = Some((epoch, out));
+            self.ready.store(true, Ordering::Release);
             let _ = readiness.compare_exchange(
                 RENDERER_UNKNOWN,
                 RENDERER_READY_OK,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             );
+            Some(true)
         } else {
+            // Atomic validation + terminal failure latch in one instruction.
+            if self
+                .latest_gen
+                .compare_exchange(epoch, epoch | FAILED_LATCH, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return None;
+            }
+            q.completed = Some((epoch, None));
+            self.ready.store(true, Ordering::Release);
             readiness.store(RENDERER_FAILED, Ordering::Release);
+            Some(false)
         }
-        Some(ok)
     }
 
-    /// Invalidate all in-flight and queued requests for this owner.
-    fn cancel_all(&self) {
+    /// Off-Present reclamation of `Surface::Boot` resources from any unpolled
+    /// `PreparedOutput` sitting inside `q.completed`.
+    fn release_queued_boot(&self) {
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        self.latest_gen.fetch_add(1, Ordering::AcqRel);
-        self.ready.store(false, Ordering::Release);
-        q.active_spec = None;
-        q.pending = None;
-        q.completed = None;
+        if let Some((_, Some(ref mut prepared))) = q.completed {
+            prepared.release_boot();
+        }
     }
 
-    /// Non-blocking take of a finished `PreparedOutput` matching `latest_gen`.
-    fn try_take_ready(&self) -> Option<Option<PreparedOutput>> {
+    /// Lock-free owner-scoped invalidation safe on Present (e.g., swapchain
+    /// resize): only invalidates when `owner_id` still owns this coordinator so
+    /// delayed destruction of a retired presenter (e.g., `SL_REAP`) can never
+    /// cancel a replacement presenter's preparation. Never drops `PreparedOutput`
+    /// on Present.
+    fn cancel_nonblocking(&self, owner_id: u64) {
+        if owner_id != 0 && self.active_owner.load(Ordering::Acquire) != owner_id {
+            return;
+        }
+        let _ = self.advance_gen_if_unlatched();
+        self.ready.store(false, Ordering::Release);
+        self.unpark_worker();
+    }
+
+    /// Permanently stop the persistent worker on explicit coordinator shutdown.
+    fn shutdown(&self) {
+        let obsolete = {
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = self.advance_gen_if_unlatched();
+            self.ready.store(false, Ordering::Release);
+            q.active_spec = None;
+            q.pending = None;
+            q.shutdown = true;
+            q.completed.take()
+        };
+        drop(obsolete);
+        self.unpark_worker();
+    }
+
+    /// Non-blocking owner-scoped take of a finished `PreparedOutput` matching
+    /// `latest_gen`. Leaves obsolete generations in `q.completed` (never dropping
+    /// them on Present) and wakes the worker to reclaim them off-Present.
+    fn try_take_ready(&self, owner_id: u64) -> Option<Option<PreparedOutput>> {
+        if owner_id != 0 && self.active_owner.load(Ordering::Acquire) != owner_id {
+            return None;
+        }
         if !self.ready.load(Ordering::Acquire) {
             return None;
         }
         let Ok(mut q) = self.queue.try_lock() else {
             return None;
         };
-        let (epoch, out) = q.completed.take()?;
-        self.ready.store(false, Ordering::Release);
-        if epoch == self.latest_gen.load(Ordering::Acquire) {
-            Some(out)
-        } else {
-            None
+        if owner_id != 0 && self.active_owner.load(Ordering::Acquire) != owner_id {
+            return None;
         }
+        let cur_gen = self.latest_gen.load(Ordering::Acquire);
+        let matches = q.completed.as_ref().is_some_and(|(ep, _)| *ep == cur_gen);
+        if !matches {
+            self.ready.store(false, Ordering::Release);
+            drop(q);
+            self.unpark_worker();
+            return None;
+        }
+        let (_, out) = q.completed.take()?;
+        self.ready.store(false, Ordering::Release);
+        Some(out)
     }
 }
 
@@ -1409,18 +2088,24 @@ fn build_prepared_output(spec: PrepSpec) -> Option<PreparedOutput> {
     let format = DXGI_FORMAT(spec.format);
     let mut tmp = UiOutput::new();
     let dev = tmp.prepare(host)?;
-    for surf in [Surface::Boot, Surface::Hud, Surface::Progress] {
+    let need_boot = !super::boot::is_done();
+    if need_boot {
+        tmp.upload_rings[Surface::Boot as usize] = Some(UploadRing::new_gpu(host)?);
+    }
+    for surf in [Surface::Hud, Surface::Progress] {
         tmp.upload_rings[surf as usize] = Some(UploadRing::new_gpu(host)?);
     }
     let (dpi, client_h) = crate::host::shown_dpi().unwrap_or((96, spec.back_h.max(1080)));
     let ext = prepared_surface_extents(spec.back_w, spec.back_h, dpi, client_h);
-    let boot_w = ext.boot.0.max(spec.min_surfaces[Surface::Boot as usize].0);
-    let boot_h = ext.boot.1.max(spec.min_surfaces[Surface::Boot as usize].1);
+    if need_boot {
+        let boot_w = ext.boot.0.max(spec.min_surfaces[Surface::Boot as usize].0);
+        let boot_h = ext.boot.1.max(spec.min_surfaces[Surface::Boot as usize].1);
+        let _ = tmp.ensure_surface_cache(host, &dev, Surface::Boot, boot_w, boot_h)?;
+    }
     let hud_w = ext.hud.0.max(spec.min_surfaces[Surface::Hud as usize].0);
     let hud_h = ext.hud.1.max(spec.min_surfaces[Surface::Hud as usize].1);
     let prog_w = ext.progress.0.max(spec.min_surfaces[Surface::Progress as usize].0);
     let prog_h = ext.progress.1.max(spec.min_surfaces[Surface::Progress as usize].1);
-    let _ = tmp.ensure_surface_cache(host, &dev, Surface::Boot, boot_w, boot_h)?;
     let _ = tmp.ensure_surface_cache(host, &dev, Surface::Hud, hud_w, hud_h)?;
     let _ = tmp.ensure_surface_cache(host, &dev, Surface::Progress, prog_w, prog_h)?;
     for surf in [Surface::Menu, Surface::Notice] {
@@ -1474,15 +2159,38 @@ pub(crate) struct UiOutput {
     caches: [Option<Arc<SurfaceCache>>; SURFACE_COUNT],
     scratch: Option<Arc<ScratchTex>>,
     /// Owner-local 4-slot upload rings pre-allocated off-Present on `larp-ui-prep`.
-    #[allow(dead_code)]
     upload_rings: [Option<UploadRing>; SURFACE_COUNT],
+    /// Last *submitted* packet version per surface (`0` = never drawn or invalidated).
+    drawn_ver: [u64; SURFACE_COUNT],
+    /// Last *submitted* chrome/numeric version per surface so 20 Hz chart-only
+    /// ticks rasterize only the chart clip rect when chrome is already current.
+    drawn_chrome_ver: [u64; SURFACE_COUNT],
+    /// Cached placement metadata `(width, height, placement, inset_px)` for each
+    /// surface's current `DEFAULT` cache so clean frames composite with zero locks.
+    drawn_meta: [Option<(u32, u32, super::after_sunset::Placement, u32)>; SURFACE_COUNT],
+    /// Pending rasterization metadata staged during command-list recording and
+    /// committed only after GPU submission succeeds (`commit_submitted`), or
+    /// invalidated cleanly on recording/submission failure (`rollback_unsubmitted`).
+    staged_ver: [Option<(u64, u64, (u32, u32, super::after_sunset::Placement, u32))>; SURFACE_COUNT],
     /// Owner-local cached composite PSO `(format, direct, pso)` so steady-state
     /// composite recording takes zero mutex locks.
     cached_comp_pso: Option<(i32, bool, ID3D12PipelineState)>,
     /// Last output target requested for background preparation.
     target_output: Option<(DXGI_FORMAT, u32, u32)>,
+    /// Coalesced preparation request retained whenever `try_submit_nonblocking`
+    /// encounters momentary lock contention, retried non-blockingly on subsequent
+    /// Present frames until accepted or superseded (never silently dropped).
+    pending_spec: Option<PrepSpec>,
+    /// Last validated legacy fallback boot snapshot cached per presenter so
+    /// momentary `LEGACY_READY.try_lock()` contention never flashes black.
+    legacy_boot_cache: Option<super::boot::LegacyBootCopy>,
+    /// Unique owner token matching `PrepCoordinator::active_owner` (`0` = detached).
+    owner_id: u64,
     /// Bounded single-worker coalescing coordinator (max 1 thread per presenter).
     prep: Option<Arc<PrepCoordinator>>,
+    /// Dedicated off-Present drop worker (`larp-ui-retire`; defaults to the
+    /// process-wide worker pre-started in `Host::new`, injectable in unit tests).
+    retire: Option<Arc<RetireWorker<RetiredUi>>>,
 }
 
 // SAFETY: Exclusively owned by one presenter thread; D3D12 heaps/resources are free-threaded.
@@ -1490,9 +2198,7 @@ unsafe impl Send for UiOutput {}
 
 impl Drop for UiOutput {
     fn drop(&mut self) {
-        if let Some(prep) = &self.prep {
-            prep.cancel_all();
-        }
+        self.detach_from_coordinator();
     }
 }
 
@@ -1507,65 +2213,240 @@ impl UiOutput {
             caches: [const { None }; SURFACE_COUNT],
             scratch: None,
             upload_rings: [const { None }; SURFACE_COUNT],
+            drawn_ver: [0; SURFACE_COUNT],
+            drawn_chrome_ver: [0; SURFACE_COUNT],
+            drawn_meta: [const { None }; SURFACE_COUNT],
+            staged_ver: [const { None }; SURFACE_COUNT],
             cached_comp_pso: None,
             target_output: None,
+            pending_spec: None,
+            legacy_boot_cache: None,
+            owner_id: 0,
             prep: None,
+            retire: None,
         }
     }
 
-    fn request_prep_spec(&mut self, spec: PrepSpec) {
+    /// Attach a `PrepCoordinator` pre-started in `Host::new` (zero allocation,
+    /// zero thread spawn, zero blocking lock during presenter creation) and claim
+    /// a fresh monotonic `owner_id` superseding any prior retired owner.
+    pub(crate) fn with_coordinator(prep: Arc<PrepCoordinator>) -> Self {
+        Self::with_coordinator_and_retire(prep, RETIRE_WORKER.get().cloned())
+    }
+
+    fn with_coordinator_and_retire(
+        prep: Arc<PrepCoordinator>,
+        retire: Option<Arc<RetireWorker<RetiredUi>>>,
+    ) -> Self {
+        let owner_id = NEXT_OWNER_ID.fetch_add(1, Ordering::Relaxed);
+        prep.claim_owner(owner_id);
+        let mut out = Self::new();
+        out.owner_id = owner_id;
+        out.prep = Some(prep);
+        out.retire = retire;
+        out
+    }
+
+    fn retire_ui(&self, item: RetiredUi) {
+        if item.is_empty() {
+            return;
+        }
+        if let Some(w) = &self.retire {
+            w.push(item);
+        } else {
+            retire_global(item);
+        }
+    }
+
+    /// Detach a retiring presenter from its shared coordinator (e.g., before
+    /// deferring into `SL_REAP` or on `Drop`): transfers all installed UI
+    /// resources to `larp-ui-retire` off-Present (never blocks, never overflows,
+    /// never drops on Present) and cancels ONLY if this owner is still active.
+    pub(crate) fn detach_from_coordinator(&mut self) {
+        let owner_id = self.owner_id;
+        self.owner_id = 0;
+        let retired = self.take_all_resources();
+        self.retire_ui(retired);
+        if let Some(prep) = self.prep.take()
+            && owner_id != 0
+        {
+            prep.cancel_nonblocking(owner_id);
+        }
+    }
+
+    /// Non-blocking Present-thread preparation request: never blocks on a mutex,
+    /// never allocates, and never spawns a thread. If the queue lock is momentarily
+    /// contended, retains `pending_spec` (merging minimum extents) and retries
+    /// non-blockingly on subsequent frames until accepted or superseded.
+    fn request_prep_spec_nonblocking(&mut self, mut spec: PrepSpec) {
         if !shaders_available() || RENDERER_READY.load(Ordering::Acquire) == RENDERER_FAILED {
+            self.pending_spec = None;
             return;
         }
         self.target_output = Some((DXGI_FORMAT(spec.format), spec.back_w, spec.back_h));
-        let coord = Arc::clone(self.prep.get_or_insert_with(PrepCoordinator::new));
-        if !coord.submit(spec) {
-            return;
+        if let Some(prev) = self.pending_spec
+            && prev.format == spec.format
+            && prev.back_w == spec.back_w
+            && prev.back_h == spec.back_h
+            && prev.hdr_bits == spec.hdr_bits
+        {
+            spec.merge_mins(&prev);
         }
-        let worker_coord = Arc::clone(&coord);
-        let spawned = std::thread::Builder::new()
-            .name("larp-ui-prep".into())
-            .spawn(move || {
-                while let Some((epoch, req)) = worker_coord.take_next_or_stop() {
-                    if worker_coord.latest_gen.load(Ordering::Acquire) != epoch {
-                        continue;
-                    }
-                    let prepared = build_prepared_output(req);
-                    let _ = worker_coord.finish_with_readiness(epoch, prepared, &RENDERER_READY);
-                }
-            });
-        if spawned.is_err() {
-            coord.running.store(false, Ordering::Release);
-            coord.cancel_all();
-            mark_renderer_failed();
+        if let Some(coord) = &self.prep {
+            match coord.try_submit_nonblocking(self.owner_id, spec) {
+                SubmitStatus::Accepted | SubmitStatus::AlreadySatisfied => self.pending_spec = None,
+                SubmitStatus::Contended => self.pending_spec = Some(spec),
+            }
         }
     }
 
-    /// Queue coalesced background D3D12 preparation completely OFF the Present
-    /// critical path (at most 1 worker thread per presenter): creates `UiDevice`
-    /// (atlas/sunset upload + fence), heaps, 4-slot upload rings, 200%-ceiling
-    /// Boot/Hud/Progress caches, nonlinear scratch (if needed), and composite PSO.
+    /// Retry any previously contended preparation request non-blockingly BEFORE
+    /// checking `retained_ready()`, guaranteeing initial preparation can never stall.
+    fn flush_pending_prep(&mut self) {
+        if let Some(spec) = self.pending_spec {
+            self.request_prep_spec_nonblocking(spec);
+        }
+    }
+
+    /// Non-blocking request to prepare or rebuild off-Present D3D12 UI state
+    /// for `(format, back_w, back_h)` on the pre-started `larp-ui-prep` worker.
     pub(crate) fn spawn_prepare(&mut self, format: DXGI_FORMAT, back_w: u32, back_h: u32) {
-        self.request_prep_spec(PrepSpec::for_output(format, back_w, back_h));
+        self.request_prep_spec_nonblocking(PrepSpec::for_output(format, back_w, back_h));
     }
 
-    #[allow(dead_code)]
     fn request_grow_surface(&mut self, surface: Surface, need_w: u32, need_h: u32) {
         let Some((format, back_w, back_h)) = self.target_output else {
             return;
         };
         let mut spec = PrepSpec::for_output(format, back_w, back_h);
         spec.min_surfaces[surface as usize] = (need_w, need_h);
-        self.request_prep_spec(spec);
+        self.request_prep_spec_nonblocking(spec);
     }
 
-    /// Non-blocking install of finished off-Present preparation (zero D3D12 work on Present).
-    #[allow(dead_code)]
-    pub(crate) fn poll_prepared(&mut self) -> bool {
+    fn take_all_resources(&mut self) -> RetiredUi {
+        RetiredUi {
+            device: self.device.take(),
+            srv_heap: self.srv_heap.take(),
+            rtv_heap: self.rtv_heap.take(),
+            caches: std::mem::replace(&mut self.caches, [const { None }; SURFACE_COUNT]),
+            scratch: self.scratch.take(),
+            upload_rings: std::mem::replace(&mut self.upload_rings, [const { None }; SURFACE_COUNT]),
+            cached_comp_pso: self.cached_comp_pso.take(),
+            legacy_boot: self.legacy_boot_cache.take().map(super::boot::LegacyBootCopy::into_resource),
+            hold: None,
+            #[cfg(test)]
+            test_drop_tx: None,
+        }
+    }
+
+    /// Retire a completed fence-backed [`Hold`] off-Present via `larp-ui-retire`.
+    /// Skips empty holds immediately; never blocks, never overflows, and never
+    /// drops GPU resources on Present while `larp-ui-retire` is running.
+    pub(crate) fn retire_hold(&self, hold: Hold) {
+        if hold.is_empty() {
+            return;
+        }
+        self.retire_ui(RetiredUi::from_hold(hold));
+    }
+
+    /// Resolve a validated legacy fallback boot copy for `(format, width, height)`
+    /// while preserving the presenter's last matching snapshot across momentary
+    /// `LEGACY_READY.try_lock()` contention (eliminates 1-frame black flashes)
+    /// and retiring replaced/cleared snapshots off-Present.
+    pub(crate) fn resolve_legacy_boot(
+        &mut self,
+        format: DXGI_FORMAT,
+        width: u32,
+        height: u32,
+        vis: super::Visible,
+    ) -> Option<super::boot::LegacyBootCopy> {
+        let hdr_bits = crate::hdr::panel_look();
+        match super::boot::peek_legacy_ready(format, width, height, vis) {
+            super::boot::LegacyPeek::Ready(fresh) => {
+                if let Some(old) = self.legacy_boot_cache.replace(fresh.clone()) {
+                    let mut r = RetiredUi::empty();
+                    r.legacy_boot = Some(old.into_resource());
+                    self.retire_ui(r);
+                }
+                Some(fresh)
+            }
+            super::boot::LegacyPeek::Contended => self
+                .legacy_boot_cache
+                .as_ref()
+                .filter(|c| c.matches(format, width, height, hdr_bits))
+                .cloned(),
+            super::boot::LegacyPeek::Unavailable => {
+                if let Some(old) = self.legacy_boot_cache.take() {
+                    let mut r = RetiredUi::empty();
+                    r.legacy_boot = Some(old.into_resource());
+                    self.retire_ui(r);
+                }
+                None
+            }
+        }
+    }
+
+    /// Fast local-field check (zero atomics) for whether post-boot retained or
+    /// cached legacy boot resources are still resident.
+    #[inline]
+    pub(crate) fn has_boot_resources(&self) -> bool {
+        let idx = Surface::Boot as usize;
+        self.caches[idx].is_some() || self.upload_rings[idx].is_some() || self.legacy_boot_cache.is_some()
+    }
+
+    /// Reclaim `Surface::Boot` GPU cache, 4-slot upload ring, and cached legacy
+    /// boot snapshot once boot has finished (`boot::is_done()`), handing them to
+    /// `larp-ui-retire` so COM `Release` / `heaps::POOLS.lock()` never run on Present.
+    pub(crate) fn release_boot_if_done(&mut self) {
+        self.release_boot_if_done_when(super::boot::is_done());
+    }
+
+    fn release_boot_if_done_when(&mut self, done: bool) {
+        if !done {
+            return;
+        }
+        let idx = Surface::Boot as usize;
+        if self.caches[idx].is_none() && self.upload_rings[idx].is_none() && self.legacy_boot_cache.is_none() {
+            return;
+        }
+        let mut retired = RetiredUi::empty();
+        retired.caches[idx] = self.caches[idx].take();
+        retired.upload_rings[idx] = self.upload_rings[idx].take();
+        retired.legacy_boot = self
+            .legacy_boot_cache
+            .take()
+            .map(super::boot::LegacyBootCopy::into_resource);
+        self.retire_ui(retired);
+        self.drawn_ver[idx] = 0;
+        self.drawn_chrome_ver[idx] = 0;
+        self.drawn_meta[idx] = None;
+        self.staged_ver[idx] = None;
+    }
+
+    /// Non-blocking install of finished off-Present preparation (zero D3D12
+    /// allocations and zero COM destructors on Present). When `keep_boot` is
+    /// true (active `draw_boot` frame), preserves installed Boot resources for
+    /// this frame so a concurrent `dismiss()` never strips them mid-draw.
+    fn poll_prepared_inner(&mut self, keep_boot: bool) -> bool {
+        self.flush_pending_prep();
         if let Some(coord) = &self.prep
-            && let Some(result) = coord.try_take_ready()
+            && let Some(result) = coord.try_take_ready(self.owner_id)
         {
             if let Some(p) = result {
+                let old = RetiredUi {
+                    device: self.device.take(),
+                    srv_heap: self.srv_heap.take(),
+                    rtv_heap: self.rtv_heap.take(),
+                    caches: std::mem::replace(&mut self.caches, [const { None }; SURFACE_COUNT]),
+                    scratch: self.scratch.take(),
+                    upload_rings: std::mem::replace(&mut self.upload_rings, [const { None }; SURFACE_COUNT]),
+                    cached_comp_pso: self.cached_comp_pso.take(),
+                    legacy_boot: None,
+                    hold: None,
+                    #[cfg(test)]
+                    test_drop_tx: None,
+                };
+                self.retire_ui(old);
                 self.device = Some(p.device);
                 self.srv_heap = Some(p.srv_heap);
                 self.rtv_heap = Some(p.rtv_heap);
@@ -1575,24 +2456,253 @@ impl UiOutput {
                 self.scratch = p.scratch;
                 self.upload_rings = p.upload_rings;
                 self.cached_comp_pso = p.cached_comp_pso;
+                self.drawn_ver = [0; SURFACE_COUNT];
+                self.drawn_chrome_ver = [0; SURFACE_COUNT];
+                self.drawn_meta = [const { None }; SURFACE_COUNT];
+                self.staged_ver = [const { None }; SURFACE_COUNT];
             } else {
                 return false;
             }
+        }
+        if !keep_boot {
+            self.release_boot_if_done();
         }
         self.device.is_some()
     }
 
     pub(crate) fn invalidate(&mut self) {
+        self.pending_spec = None;
+        let retired = RetiredUi {
+            device: None,
+            srv_heap: self.srv_heap.take(),
+            rtv_heap: None,
+            caches: std::mem::replace(&mut self.caches, [const { None }; SURFACE_COUNT]),
+            scratch: self.scratch.take(),
+            upload_rings: [const { None }; SURFACE_COUNT],
+            cached_comp_pso: self.cached_comp_pso.take(),
+            legacy_boot: self.legacy_boot_cache.take().map(super::boot::LegacyBootCopy::into_resource),
+            hold: None,
+            #[cfg(test)]
+            test_drop_tx: None,
+        };
+        self.retire_ui(retired);
         if let Some(prep) = &self.prep {
-            prep.cancel_all();
+            prep.cancel_nonblocking(self.owner_id);
         }
-        self.caches = [const { None }; SURFACE_COUNT];
-        self.scratch = None;
-        self.srv_heap = None;
         for ring in self.upload_rings.iter().flatten() {
             ring.set_floor(0);
         }
-        self.cached_comp_pso = None;
+        self.drawn_ver = [0; SURFACE_COUNT];
+        self.drawn_chrome_ver = [0; SURFACE_COUNT];
+        self.drawn_meta = [const { None }; SURFACE_COUNT];
+        self.staged_ver = [const { None }; SURFACE_COUNT];
+    }
+
+    /// Commit rasterized surface versions AFTER the command list is submitted.
+    pub(crate) fn commit_submitted(&mut self) {
+        for idx in 0..SURFACE_COUNT {
+            if let Some((ver, chrome_ver, meta)) = self.staged_ver[idx].take() {
+                self.drawn_ver[idx] = ver;
+                self.drawn_chrome_ver[idx] = chrome_ver;
+                self.drawn_meta[idx] = Some(meta);
+            }
+        }
+    }
+
+    /// Roll back any rasterized surface caches from a command list that failed
+    /// before submission (`Close` / `ExecuteCommandLists` error) so unsubmitted
+    /// pixels can never be treated as valid cache hits on subsequent frames.
+    pub(crate) fn rollback_unsubmitted(&mut self) {
+        for idx in 0..SURFACE_COUNT {
+            if self.staged_ver[idx].take().is_some() {
+                self.drawn_ver[idx] = 0;
+                self.drawn_chrome_ver[idx] = 0;
+                self.drawn_meta[idx] = None;
+                if let Some(ring) = self.upload_rings[idx].as_ref() {
+                    ring.set_floor(0);
+                }
+            }
+        }
+    }
+
+    /// Sync one retained surface's `DEFAULT` cache against the latest published
+    /// [`super::after_sunset::SurfacePacket`], rasterizing ONLY when the version
+    /// changed. Zero D3D12 allocations and zero blocking locks on Present.
+    fn sync_surface(
+        &mut self,
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        surface: Surface,
+        hold: &mut Hold,
+    ) -> Option<(u32, u32, super::after_sunset::Placement, u32)> {
+        let idx = surface as usize;
+        let pub_ver = super::after_sunset::published_version(surface);
+        if pub_ver == 0 {
+            return None;
+        }
+        if pub_ver == self.drawn_ver[idx]
+            && self.caches[idx].is_some()
+            && let Some(meta) = self.drawn_meta[idx]
+        {
+            return Some(meta);
+        }
+        let Some(packet) = super::after_sunset::try_snapshot_packet(surface) else {
+            return self.caches[idx].as_ref().and(self.drawn_meta[idx]);
+        };
+        if packet.width == 0 || packet.height == 0 || packet.full_region.clip.is_empty() {
+            return None;
+        }
+        // If the existing cache is missing or undersized (e.g. DPI increase on
+        // a monitor move), queue off-Present growth and preserve the previous
+        // valid composite instead of blanking the surface while rebuilding.
+        if !self.caches[idx]
+            .as_ref()
+            .is_some_and(|c| c.width >= packet.width && c.height >= packet.height)
+        {
+            self.request_grow_surface(surface, packet.width, packet.height);
+            return self.caches[idx].as_ref().and(self.drawn_meta[idx]);
+        }
+        let prev_ver = self.drawn_ver[idx];
+        let can_partial = self.caches[idx]
+            .as_ref()
+            .is_some_and(|c| c.width >= packet.width && c.height >= packet.height)
+            && self.drawn_meta[idx].is_some_and(|(mw, mh, _, _)| mw == packet.width && mh == packet.height)
+            && self.drawn_chrome_ver[idx] == packet.chrome_ver
+            && self.drawn_chrome_ver[idx] != 0
+            && packet.chart_region.is_some();
+
+        let (upload_slice, draw_region) = if can_partial
+            && let Some(cr) = packet.chart_region
+            && let Some(end) = cr.first.checked_add(cr.count)
+            && (end as usize) <= packet.instances.len()
+        {
+            (
+                &packet.instances[cr.first as usize..end as usize],
+                Region {
+                    clip: cr.clip,
+                    first: 0,
+                    count: cr.count,
+                    version: packet.version,
+                },
+            )
+        } else {
+            (&packet.instances[..], packet.full_region)
+        };
+
+        let taken = {
+            let ring = self.upload_rings[idx].as_ref()?;
+            ring.publish(packet.version, upload_slice)
+                .and_then(|_| ring.take_latest())
+        };
+        if let Some((ver, lease)) = taken {
+            if self.record_raster(host, list, surface, packet.width, packet.height, lease, &[draw_region], hold) {
+                let meta = (packet.width, packet.height, packet.placement, packet.inset_px);
+                self.staged_ver[idx] = Some((ver, packet.chrome_ver, meta));
+                return Some(meta);
+            }
+            if let Some(ring) = self.upload_rings[idx].as_ref() {
+                ring.set_floor(prev_ver);
+            }
+            return self.caches[idx].as_ref().and(self.drawn_meta[idx]);
+        }
+        if self.caches[idx].is_some() {
+            self.drawn_meta[idx]
+        } else {
+            None
+        }
+    }
+
+    /// Render the "After Sunset" Splash/Boot screen onto `Canvas` (`#110A22`)
+    /// using the retained GPU renderer. Returns `false` if retained rendering
+    /// is unready or awaiting an off-Present rebuild so the caller falls back
+    /// cleanly to legacy boot without leaving blank Canvas.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_boot(
+        &mut self,
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        back_state: &mut D3D12_RESOURCE_STATES,
+        format: DXGI_FORMAT,
+        back_w: u32,
+        back_h: u32,
+        hold: &mut Hold,
+    ) -> bool {
+        self.flush_pending_prep();
+        if !retained_ready() || !self.poll_prepared_inner(true) {
+            if self.device.is_none() && self.pending_spec.is_none() {
+                self.request_prep_spec_nonblocking(PrepSpec::for_output(format, back_w, back_h));
+            }
+            return false;
+        }
+        let hdr_active = crate::hdr::active();
+        let back_is_pq = crate::hdr::back_is_pq();
+        let transfer = Transfer::resolve(format, back_is_pq, hdr_active);
+        let ui_white = crate::hdr::ui_white_nits().max(80.0);
+
+        let (rtv_format, eff_transfer) = match (format, transfer) {
+            (DXGI_FORMAT_R8G8B8A8_UNORM, Transfer::LinearSdr) => (DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, Transfer::LinearSdr),
+            (DXGI_FORMAT_B8G8R8A8_UNORM, Transfer::LinearSdr) => (DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, Transfer::LinearSdr),
+            (DXGI_FORMAT_R16G16B16A16_FLOAT, t @ (Transfer::LinearSdr | Transfer::ScRgb)) => (format, t),
+            (_, t) => (format, t),
+        };
+        let direct = eff_transfer.is_direct();
+        // Pre-verify composite PSO and heap readiness BEFORE rasterizing or clearing `back`.
+        // Nonlinear Boot composites directly over analytic `Canvas` in `over_ps`
+        // (`TRANSFER_KNOWN_CANVAS`), requiring zero `scene_scratch` allocation or copy.
+        let pso_ok = self
+            .cached_comp_pso
+            .as_ref()
+            .is_some_and(|(f, d, _)| *f == rtv_format.0 && *d == direct);
+        if !pso_ok || self.srv_heap.is_none() || self.rtv_heap.is_none() {
+            self.request_prep_spec_nonblocking(PrepSpec::for_output(format, back_w, back_h));
+            return false;
+        }
+        let Some((w, h, placement, inset)) = self.sync_surface(host, list, Surface::Boot, hold) else {
+            return false;
+        };
+        let dst = super::after_sunset::place_rect(placement, w, h, inset, back_w, back_h);
+        if dst.is_empty() {
+            return false;
+        }
+        let clear_rgba = super::after_sunset::canvas_clear_color(transfer, ui_white);
+        let Some(rtv_heap) = &self.rtv_heap else {
+            return false;
+        };
+        // SAFETY: open direct command list; transient CPU RTV in fixed slot `SURFACE_COUNT`.
+        unsafe {
+            if *back_state != D3D12_RESOURCE_STATE_RENDER_TARGET {
+                resource_barrier(list, &[transition(back, *back_state, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                *back_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            }
+            let back_rtv = D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: rtv_heap.GetCPUDescriptorHandleForHeapStart().ptr + SURFACE_COUNT * self.rtv_inc as usize,
+            };
+            let rtv_desc = D3D12_RENDER_TARGET_VIEW_DESC {
+                Format: rtv_format,
+                ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_RTV::default(),
+                },
+            };
+            host.device.CreateRenderTargetView(back, Some(&rtv_desc), back_rtv);
+            list.ClearRenderTargetView(back_rtv, &clear_rgba, None);
+        }
+
+        self.record_composite(
+            host,
+            list,
+            back,
+            back_state,
+            format,
+            back_w,
+            back_h,
+            transfer,
+            ui_white,
+            &[(Surface::Boot, dst)],
+            true,
+            hold,
+        )
     }
 
     fn composite_pso_cached(
@@ -1940,6 +3050,7 @@ impl UiOutput {
         transfer: Transfer,
         ui_white_nits: f32,
         items: &[(Surface, Rect)],
+        known_canvas: bool,
         hold: &mut Hold,
     ) -> bool {
         if items.is_empty() || back_w == 0 || back_h == 0 {
@@ -1957,7 +3068,7 @@ impl UiOutput {
             self.srv_heap.as_ref().map(Arc::clone),
             self.rtv_heap.as_ref(),
         ) else {
-            self.spawn_prepare(format, back_w, back_h);
+            self.request_prep_spec_nonblocking(PrepSpec::for_output(format, back_w, back_h));
             return false;
         };
 
@@ -1974,7 +3085,7 @@ impl UiOutput {
             .as_ref()
             .and_then(|(f, d, p)| (*f == rtv_format.0 && *d == direct).then(|| p.clone()))
         else {
-            self.spawn_prepare(format, back_w, back_h);
+            self.request_prep_spec_nonblocking(PrepSpec::for_output(format, back_w, back_h));
             return false;
         };
 
@@ -2001,9 +3112,11 @@ impl UiOutput {
         }
 
         // Pack bounded scratch coordinates if nonlinear output requires a scene copy.
+        // Boot (`known_canvas == true`) blends directly over analytic `Canvas` in
+        // `over_ps` (`TRANSFER_KNOWN_CANVAS`), skipping scratch copy & barriers.
         let mut scratch_origins = [(0u32, 0u32); SURFACE_COUNT];
         let mut scratch_arc = None;
-        if !direct {
+        if !direct && !known_canvas {
             let mut sx = 0u32;
             let mut max_h = 0u32;
             for (i, &(_, dst)) in clamped[..count].iter().enumerate() {
@@ -2019,7 +3132,7 @@ impl UiOutput {
             else {
                 let mut spec = PrepSpec::for_output(format, back_w, back_h);
                 spec.min_scratch = (sx, max_h);
-                self.request_prep_spec(spec);
+                self.request_prep_spec_nonblocking(spec);
                 return false;
             };
             // SAFETY: copy ONLY the bounded visible UI rectangles from `back` into `scratch`
@@ -2123,7 +3236,7 @@ impl UiOutput {
                     oy,
                     dst.w,
                     dst.h,
-                    eff_transfer as u32,
+                    composite_mode_word(eff_transfer, direct, known_canvas),
                     ui_white_nits.to_bits(),
                     2.2f32.to_bits(),
                     0,
@@ -2503,47 +3616,71 @@ mod tests {
 
     #[test]
     fn prep_coordinator_coalesces_duplicates_and_discards_obsolete_generations() {
-        let coord = PrepCoordinator::new();
+        let coord = PrepCoordinator::new(false);
         let readiness = AtomicU8::new(RENDERER_UNKNOWN);
         let base = PrepSpec::for_output(DXGI_FORMAT_R8G8B8A8_UNORM, 1920, 1080);
 
-        // First submission spawns the single worker.
-        assert!(coord.submit(base));
-        let (g1, req1) = coord.take_next_or_stop().expect("gen 1");
+        // First non-blocking submission enqueues gen 1 without spawning a thread.
+        assert_eq!(coord.try_submit_nonblocking(0, base), SubmitStatus::Accepted);
+        let (g1, req1) = coord.try_take_next().expect("gen 1");
         assert_eq!(g1, 1);
         assert_eq!(req1, base);
 
         // Duplicate request while g1 is active must NOT bump generation or cancel g1.
-        assert!(!coord.submit(base));
+        assert_eq!(coord.try_submit_nonblocking(0, base), SubmitStatus::AlreadySatisfied);
         assert_eq!(coord.latest_gen.load(Ordering::Acquire), 1);
 
-        // Larger scratch request supersedes g1 without spawning a second worker.
+        // Larger scratch request supersedes g1 without blocking or spawning a second worker.
         let mut bigger = base;
         bigger.min_scratch = (2048, 800);
-        assert!(!coord.submit(bigger));
+        assert_eq!(coord.try_submit_nonblocking(0, bigger), SubmitStatus::Accepted);
         assert_eq!(coord.latest_gen.load(Ordering::Acquire), 2);
+
+        // Contended queue mutex must never block Present: `try_submit_nonblocking`
+        // reports `Contended`, `UiOutput` preserves the pending request, and retry succeeds.
+        let mut ui = UiOutput::with_coordinator(Arc::clone(&coord));
+        {
+            let _held = coord.queue.lock().unwrap();
+            let mut even_bigger = bigger;
+            even_bigger.min_scratch = (3000, 900);
+            assert_eq!(coord.try_submit_nonblocking(ui.owner_id, even_bigger), SubmitStatus::Contended);
+            ui.pending_spec = Some(even_bigger);
+        }
+        if shaders_available() {
+            ui.flush_pending_prep();
+            assert!(ui.pending_spec.is_none());
+        } else {
+            let pending = ui.pending_spec.take().unwrap();
+            assert_eq!(coord.try_submit_nonblocking(ui.owner_id, pending), SubmitStatus::Accepted);
+        }
+        let (g_retry, req_retry) = coord.try_take_next().expect("retried gen");
+        assert_eq!(req_retry.min_scratch, (3000, 900));
 
         // Obsolete g1 failing MUST return None and leave readiness untouched.
         assert!(coord.finish_with_readiness(g1, None, &readiness).is_none());
         assert_eq!(readiness.load(Ordering::Acquire), RENDERER_UNKNOWN);
-        assert!(coord.try_take_ready().is_none());
+        assert!(coord.try_take_ready(ui.owner_id).is_none());
 
-        // Worker drains g2 next; cancel_all between completion and publication
-        // prevents obsolete g2 failure from disabling readiness, then releases worker.
-        let (g2, req2) = coord.take_next_or_stop().expect("gen 2");
-        assert_eq!(g2, 2);
-        assert_eq!(req2.min_scratch, (2048, 800));
-        coord.cancel_all();
-        assert!(coord.finish_with_readiness(g2, None, &readiness).is_none());
+        // `cancel_nonblocking()` winning before failure CAS discards obsolete failure cleanly.
+        coord.cancel_nonblocking(ui.owner_id);
+        assert!(coord.finish_with_readiness(g_retry, None, &readiness).is_none());
         assert_eq!(readiness.load(Ordering::Acquire), RENDERER_UNKNOWN);
-        assert!(coord.take_next_or_stop().is_none());
-        assert!(!coord.running.load(Ordering::Acquire));
+        assert!(coord.try_take_next().is_none());
 
-        // Current generation failure commits RENDERER_FAILED atomically under the lock.
-        assert!(coord.submit(base));
-        let (g3, _) = coord.take_next_or_stop().expect("gen 3");
+        // Current generation failure atomically latches FAILED_LATCH + RENDERER_FAILED;
+        // subsequent `cancel_nonblocking()` cannot clear the latch.
+        assert_eq!(coord.try_submit_nonblocking(ui.owner_id, base), SubmitStatus::Accepted);
+        let (g3, _) = coord.try_take_next().expect("gen 3");
         assert_eq!(coord.finish_with_readiness(g3, None, &readiness), Some(false));
         assert_eq!(readiness.load(Ordering::Acquire), RENDERER_FAILED);
+        assert_ne!(coord.latest_gen.load(Ordering::Acquire) & FAILED_LATCH, 0);
+        coord.cancel_nonblocking(ui.owner_id);
+        assert_ne!(coord.latest_gen.load(Ordering::Acquire) & FAILED_LATCH, 0);
+
+        // Shutdown cleanly terminates the persistent worker loop.
+        coord.shutdown();
+        assert!(coord.wait_next().is_none());
+        assert!(!coord.running.load(Ordering::Acquire));
     }
 
     #[test]
@@ -2560,5 +3697,223 @@ mod tests {
         // Quarantined device always rejects further sampling.
         assert_eq!(UiDevice::atlas_init_reuse(ATLAS_INIT_QUARANTINED, false), Some(false));
         assert_eq!(UiDevice::atlas_init_reuse(ATLAS_INIT_QUARANTINED, true), Some(false));
+    }
+
+    #[test]
+    fn prep_coordinator_fallback_notify_never_loses_wakeup() {
+        // Test both pre-park notification (unpark permit survives until `park()`)
+        // and parked notification on a real background thread.
+        let coord = PrepCoordinator::new(false);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (job_tx, job_rx) = std::sync::mpsc::channel();
+        let wc = Arc::clone(&coord);
+        let handle = std::thread::spawn(move || {
+            let _ = wc.worker_thread.set(std::thread::current());
+            ready_tx.send(()).unwrap();
+            while let Some(job) = wc.wait_next() {
+                let is_fb = matches!(job, PrepJob::FallbackNotify);
+                job_tx.send(is_fb).unwrap();
+            }
+        });
+        ready_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        let _ = coord.worker_thread.set(handle.thread().clone());
+
+        // Trigger multiple rapid notifications; sticky `unpark` must deliver every wake.
+        coord.notify_fallback_nonblocking();
+        assert_eq!(job_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(), true);
+
+        // Give worker time to enter `std::thread::park()`, then notify again.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        coord.notify_fallback_nonblocking();
+        assert_eq!(job_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(), true);
+
+        coord.shutdown();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn known_canvas_transfer_encoding_sets_flag_only_for_nonlinear_modes() {
+        assert_eq!(composite_mode_word(Transfer::LinearSdr, true, true), Transfer::LinearSdr as u32);
+        assert_eq!(composite_mode_word(Transfer::ScRgb, true, true), Transfer::ScRgb as u32);
+        assert_eq!(
+            composite_mode_word(Transfer::Pq2020, false, true),
+            (Transfer::Pq2020 as u32) | TRANSFER_KNOWN_CANVAS
+        );
+        assert_eq!(
+            composite_mode_word(Transfer::G22, false, true),
+            (Transfer::G22 as u32) | TRANSFER_KNOWN_CANVAS
+        );
+        assert_eq!(
+            composite_mode_word(Transfer::SrgbSw, false, true),
+            (Transfer::SrgbSw as u32) | TRANSFER_KNOWN_CANVAS
+        );
+        assert_eq!(composite_mode_word(Transfer::Pq2020, false, false), Transfer::Pq2020 as u32);
+    }
+
+    #[test]
+    fn release_boot_if_done_reclaims_boot_upload_ring() {
+        let retire = RetireWorker::<RetiredUi>::new_unstarted();
+        retire.running.store(true, Ordering::Release);
+        let coord = PrepCoordinator::new(false);
+        coord.running.store(true, Ordering::Release);
+        let mut ui = UiOutput::with_coordinator_and_retire(Arc::clone(&coord), Some(Arc::clone(&retire)));
+        ui.upload_rings[Surface::Boot as usize] = Some(UploadRing::new_mock());
+        assert!(ui.has_boot_resources());
+        // While boot is still active, Boot resources remain resident.
+        ui.release_boot_if_done_when(false);
+        assert!(ui.has_boot_resources());
+        assert_eq!(retire.pending_counts(), (0, 0));
+        // Once boot completes, Boot resources move to `RetireWorker` off-Present
+        // instead of dropping synchronously on Present.
+        ui.release_boot_if_done_when(true);
+        assert!(!ui.has_boot_resources());
+        assert!(ui.upload_rings[Surface::Boot as usize].is_none());
+        assert_eq!(retire.pending_counts(), (1, 0), "Boot upload ring must retire off-Present");
+        retire.drain_once();
+        assert_eq!(retire.pending_counts(), (0, 0));
+
+        // Off-Present registry sweep prunes dropped coordinators and visits live ones cleanly.
+        PREP_COORDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::downgrade(&coord));
+        reclaim_queued_boot_resources_off_present();
+        drop(ui);
+        drop(coord);
+        reclaim_queued_boot_resources_off_present();
+    }
+
+    #[test]
+    fn retire_worker_drops_fast_and_overflow_items_off_present_never_present() {
+        let present_tid = std::thread::current().id();
+        // Paused worker (`running = true`, no background thread yet) lets us
+        // deterministically saturate all 64 fast slots AND overflow into the
+        // lock-free unbounded stack before draining on a separate thread.
+        let retire = RetireWorker::<RetiredUi>::new_unstarted();
+        retire.running.store(true, Ordering::Release);
+        let coord = PrepCoordinator::new(false);
+        let mut ui = UiOutput::with_coordinator_and_retire(Arc::clone(&coord), Some(Arc::clone(&retire)));
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        // Empty holds must skip the worker completely (zero slots touched).
+        ui.retire_hold(Hold::empty());
+        assert_eq!(retire.pending_counts(), (0, 0));
+
+        // Push 100 holds (`64` fast ring + `36` unbounded overflow stack): ZERO
+        // drops permitted on Present even far beyond fast-ring capacity!
+        let ring = UploadRing::new_mock();
+        let sample = [Instance::rect(0.0, 0.0, 10.0, 10.0, style::INK, 0.0)];
+        assert!(ring.publish(1, &sample).is_some());
+        let (_, lease) = ring.take_latest().expect("lease");
+        let slot_idx = lease.slot;
+        let mut lease = Some(lease);
+
+        for i in 0..100usize {
+            let mut h = Hold::empty();
+            if i == RETIRE_FAST_CAP {
+                h.slots[Surface::Boot as usize] = lease.take();
+            }
+            h.test_drop_tx = Some(tx.clone());
+            ui.retire_hold(h);
+        }
+        assert!(lease.is_none());
+        assert_eq!(
+            ring.inner.states[slot_idx].load(Ordering::Acquire),
+            SLOT_IN_FLIGHT,
+            "overflow Hold must not drop on Present"
+        );
+        assert_eq!(retire.pending_counts(), (RETIRE_FAST_CAP, 100 - RETIRE_FAST_CAP));
+        assert!(rx.try_recv().is_err(), "ZERO drops permitted on Present across 100 holds");
+
+        // Teardown (`UiOutput::drop`) while fast ring AND overflow stack are
+        // already saturated must ALSO retire installed resources off-Present!
+        ui.upload_rings[Surface::Boot as usize] = Some(UploadRing::new_mock());
+        drop(ui);
+        assert_eq!(retire.pending_counts(), (RETIRE_FAST_CAP, 100 - RETIRE_FAST_CAP + 1));
+        assert!(rx.try_recv().is_err(), "ZERO drops permitted on Present during saturated UiOutput::drop");
+
+        // Drain on a separate worker thread and prove EVERY SINGLE drop ran off-Present.
+        let rw = Arc::clone(&retire);
+        let worker_tid = std::thread::spawn(move || {
+            let tid = std::thread::current().id();
+            assert!(rw.drain_once());
+            tid
+        })
+        .join()
+        .unwrap();
+        assert_ne!(worker_tid, present_tid);
+        assert_eq!(retire.pending_counts(), (0, 0));
+        assert_eq!(ring.inner.states[slot_idx].load(Ordering::Acquire), SLOT_FREE);
+
+        for _ in 0..100 {
+            let dropped_on = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+            assert_eq!(dropped_on, worker_tid);
+        }
+
+        // Verify live `RetireWorker::prestart()` drains asynchronously on its own thread.
+        let live = RetireWorker::<RetiredUi>::prestart();
+        assert!(live.running.load(Ordering::Acquire));
+        let (ltx, lrx) = std::sync::mpsc::channel();
+        for _ in 0..80 {
+            let mut h = Hold::empty();
+            h.test_drop_tx = Some(ltx.clone());
+            live.push(RetiredUi::from_hold(h));
+        }
+        for _ in 0..80 {
+            let dropped_on = lrx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+            assert_ne!(dropped_on, present_tid, "live larp-ui-retire must drop off-Present");
+        }
+        live.shutdown_and_join();
+    }
+
+    #[test]
+    fn retire_hold_with_dead_worker_does_not_leak_unbounded() {
+        // Simulate worker spawn failure (`running == false`): sustained legacy
+        // retirements MUST release directly so memory stays bounded.
+        let dead_retire = RetireWorker::<RetiredUi>::new_unstarted();
+        assert!(!dead_retire.running.load(Ordering::Acquire));
+        let coord = PrepCoordinator::new(false);
+        let ui = UiOutput::with_coordinator_and_retire(Arc::clone(&coord), Some(Arc::clone(&dead_retire)));
+        let ring = UploadRing::new_mock();
+        let sample = [Instance::rect(0.0, 0.0, 10.0, 10.0, style::INK, 0.0)];
+
+        for v in 1..=32u64 {
+            assert!(ring.publish(v, &sample).is_some(), "upload ring must never exhaust on step {v}");
+            let (_, lease) = ring.take_latest().expect("lease");
+            let mut hold = Hold::empty();
+            hold.slots[Surface::Boot as usize] = Some(lease);
+            ui.retire_hold(hold);
+        }
+        assert_eq!(dead_retire.pending_counts(), (0, 0));
+    }
+
+    #[test]
+    fn delayed_old_owner_drop_does_not_cancel_replacement_preparation() {
+        let retire = RetireWorker::<RetiredUi>::new_unstarted();
+        retire.running.store(true, Ordering::Release);
+        let coord = PrepCoordinator::new(false);
+        coord.running.store(true, Ordering::Release);
+        let base = PrepSpec::for_output(DXGI_FORMAT_R8G8B8A8_UNORM, 3840, 2160);
+
+        // Old FG presenter attaches, then a replacement FG presenter claims the
+        // same shared coordinator BEFORE the old presenter is dropped (e.g. `SL_REAP`).
+        let mut ui_old = UiOutput::with_coordinator_and_retire(Arc::clone(&coord), Some(Arc::clone(&retire)));
+        ui_old.upload_rings[Surface::Boot as usize] = Some(UploadRing::new_mock());
+        let ui_new = UiOutput::with_coordinator_and_retire(Arc::clone(&coord), Some(Arc::clone(&retire)));
+
+        assert_eq!(coord.try_submit_nonblocking(ui_new.owner_id, base), SubmitStatus::Accepted);
+        let gen_before_old_drop = coord.latest_gen.load(Ordering::Acquire);
+
+        // Delayed destruction of the old presenter MUST NOT bump `latest_gen` or
+        // cancel the replacement's pending preparation, and MUST hand its
+        // resources off-Present to `larp-ui-retire`.
+        drop(ui_old);
+        assert_eq!(coord.latest_gen.load(Ordering::Acquire), gen_before_old_drop);
+        let (g_taken, req) = coord.try_take_next().expect("replacement request must remain pending");
+        assert_eq!(g_taken, gen_before_old_drop);
+        assert_eq!(req, base);
+        assert_eq!(retire.pending_counts(), (1, 0), "old owner resources must retire through RetireWorker");
+        retire.drain_once();
+        drop(ui_new);
     }
 }

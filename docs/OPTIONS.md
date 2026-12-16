@@ -253,7 +253,7 @@ Game, Render and Submit show each sampled thread's CPU time per rendered frame. 
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `LARP_BOOT_SCREEN` | auto (on with `-skipToIIS`, off with `INTRO=1`) | Full-screen OLED Event Horizon boot/pipeline-progress screen (`1` forces on, `0` disables and shows the compact top progress bar). |
+| `LARP_BOOT_SCREEN` | auto (on with `-skipToIIS`, off with `INTRO=1`) | Full-screen After Sunset boot/pipeline-progress splash screen on `Canvas` (`#110A22`), displaying `Preparing graphics`, `Building pipelines`, `Finishing`, and `Ready` stages (`1` forces on, `0` disables and uses the compact top progress strip). Dismisses immediately on the first fresh continue button/key press. While active, `F9`, `F10`, and `View+Menu` shortcuts (including staggered presses and releases) are suppressed through release so they never dismiss `Ready` or leak into gameplay. |
 | `LARP_PERF_OVERLAY` (ini: `perf_overlay`) | `0` | Accepts `0`, `1` (compact), `compact`, `standard` or `full`. Overrides the HUD startup preference. |
 | `LARP_PERF_OVERLAY_SCALE` | `1` | Scale multiplier or percentage, such as `1.25` or `125%`. |
 | `LARP_PERF_LOWS` (ini: `LARP_PERF_LOWS`) | `1` | Set `0` to hide the `F9` panel's 1% low, 0.1% low and longest rows. |

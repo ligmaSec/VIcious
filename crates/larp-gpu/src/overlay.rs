@@ -13,6 +13,7 @@
 //! shown, the present reads one flag and nothing else is done; nothing runs
 //! on the recording threads.
 
+pub(crate) mod after_sunset;
 #[allow(dead_code)] // Phase 1 retained GPU UI foundation; consumed across Phases 1-3.
 pub(crate) mod batch;
 mod blend;

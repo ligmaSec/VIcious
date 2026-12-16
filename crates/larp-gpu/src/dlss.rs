@@ -290,6 +290,26 @@ pub(crate) fn active_upscaler() -> (UpscalerKind, Option<String>, Option<f32>) {
     }
 }
 
+/// Confirmed active upscaler backend and optional runtime version string.
+/// Returns `UpscalerKind::BuiltIn` when upscaling is unavailable (`NOT_USED`)
+/// or before the title has taken a provider (`TAKEN == NOT_TAKEN`) so pre-init
+/// UI never advertises a dormant upscaler.
+pub(crate) fn confirmed_active_upscaler() -> (UpscalerKind, Option<String>) {
+    if NOT_USED.get().is_some() {
+        return (UpscalerKind::BuiltIn, None);
+    }
+    let packed = TAKEN.load(Relaxed);
+    if packed == NOT_TAKEN {
+        return (UpscalerKind::BuiltIn, None);
+    }
+    match upscaler_of(packed) {
+        DLSS => (UpscalerKind::Dlss, None),
+        FSR => (UpscalerKind::Fsr, crate::fsr::version()),
+        XESS => (UpscalerKind::Xess, crate::xess::version()),
+        _ => (UpscalerKind::BuiltIn, None),
+    }
+}
+
 /// DLSS or FSR answers as the title was last told, or as asked before it
 /// was told anything (for the settings menu).
 pub(crate) fn on() -> bool {

@@ -1528,10 +1528,13 @@ impl Presenting {
     ) -> Option<Presenting> {
         // SAFETY: plain object creation.
         let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
-        let mut ui = crate::overlay::batch::UiOutput::new();
-        if prepare_ui {
+        let ui = if prepare_ui {
+            let mut ui = crate::overlay::batch::UiOutput::with_coordinator(Arc::clone(&host.ui_prep_fg));
             ui.spawn_prepare(window.1, window.0[0], window.0[1]);
-        }
+            ui
+        } else {
+            crate::overlay::batch::UiOutput::new()
+        };
         Some(Presenting {
             swap_chain: swap_chain.clone(),
             window,
@@ -1638,13 +1641,17 @@ impl Presenting {
     /// not run, or `record` said (false) that what it recorded must not
     /// run: that list is then thrown away unclosed.
     fn run(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList) -> bool) -> bool {
-        self.run_with_hold(host, |list, _| record(list))
+        self.run_with_hold(host, |list, _, _| record(list))
     }
 
     fn run_with_hold(
         &mut self,
         host: &Host,
-        record: impl FnOnce(&ID3D12GraphicsCommandList, &mut Option<crate::overlay::batch::Hold>) -> bool,
+        record: impl FnOnce(
+            &ID3D12GraphicsCommandList,
+            &mut Option<crate::overlay::batch::Hold>,
+            &mut crate::overlay::batch::UiOutput,
+        ) -> bool,
     ) -> bool {
         let (finished, gone) = self.reap_retiring();
         drop(gone);
@@ -1654,8 +1661,10 @@ impl Presenting {
             return false;
         }
         for l in &mut self.lists {
-            if Self::list_reusable(l.sent, finished) {
-                l.ui_hold = None;
+            if Self::list_reusable(l.sent, finished)
+                && let Some(h) = l.ui_hold.take()
+            {
+                self.ui.retire_hold(h);
             }
         }
         let mut index = match self.lists.iter().position(|l| Self::list_reusable(l.sent, finished)) {
@@ -1700,14 +1709,16 @@ impl Presenting {
         });
         index -= gone_before;
         let own = &mut self.lists[index];
-        own.ui_hold = None;
+        if let Some(h) = own.ui_hold.take() {
+            self.ui.retire_hold(h);
+        }
         // SAFETY: the list's last run has finished; `record` records into
         // an open list; the list is closed before it runs.
         let ran = unsafe {
             (|| -> windows::core::Result<bool> {
                 own.allocator.Reset()?;
                 own.list.Reset(&own.allocator, None)?;
-                if !record(&own.list, &mut own.ui_hold) {
+                if !record(&own.list, &mut own.ui_hold, &mut self.ui) {
                     return Ok(false);
                 }
                 own.list.Close()?;
@@ -1718,6 +1729,7 @@ impl Presenting {
             Ok(true) => {
                 if let Some(h) = own.ui_hold.as_mut() {
                     h.confirm_submitted();
+                    self.ui.commit_submitted();
                 }
                 self.sent += 1;
                 own.sent = self.sent;
@@ -1738,13 +1750,20 @@ impl Presenting {
             }
             Ok(false) => {
                 // A provider may have recorded commands before it failed:
-                // never sent, never reused.
-                self.lists.swap_remove(index);
+                // never sent, never reused. Roll back staged UI versions only if UI ran.
+                if own.ui_hold.is_some() {
+                    self.ui.rollback_unsubmitted();
+                }
+                let removed = self.lists.swap_remove(index);
+                if let Some(h) = removed.ui_hold {
+                    self.ui.retire_hold(h);
+                }
                 false
             }
             Err(e) => {
                 if let Some(h) = own.ui_hold.as_mut() {
                     h.quarantine_uncertain();
+                    self.ui.rollback_unsubmitted();
                 }
                 tracing::warn!(error = %e, "frame generation: a list of ours did not run");
                 // The queue may have taken the list before its signal failed:
@@ -1794,12 +1813,13 @@ impl Presenting {
         let spaces = self.spaces.clone();
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size && !hdr;
-        let (booting, overlay_shown) = if vis.empty() {
+        let (booting, mut overlay_shown) = if vis.empty() {
             (false, false)
         } else {
-            (vis.boot(), vis.has_panels())
+            let b = vis.boot() && !crate::overlay::boot::check_dismissed();
+            (b, !b && vis.has_panels())
         };
-        let ran = self.run_with_hold(host, |list, ui_hold| {
+        let ran = self.run_with_hold(host, |list, ui_hold, ui| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 if *state != next {
@@ -1812,15 +1832,58 @@ impl Presenting {
             // SAFETY: an open list of ours, the swap chain's current buffer
             // and textures of ours in their states of rest.
             unsafe {
+                if !booting && ui.has_boot_resources() {
+                    ui.release_boot_if_done();
+                }
+                let mut boot_drawn = false;
                 if booting {
+                    let retained_ok = {
+                        let hold = ui_hold.get_or_insert_with(crate::overlay::batch::Hold::empty);
+                        ui.draw_boot(host, list, &back, &mut state, format, size[0], size[1], hold)
+                    };
+                    if retained_ok {
+                        boot_drawn = true;
+                    } else {
+                        match crate::overlay::boot::resolve_boot_fallback(
+                            crate::overlay::boot::check_dismissed(),
+                            crate::overlay::batch::shaders_available(),
+                            crate::overlay::batch::renderer_failed(),
+                        ) {
+                            crate::overlay::boot::BootFallbackAction::RenderScene => {
+                                ui.rollback_unsubmitted();
+                                overlay_shown = vis.has_panels();
+                            }
+                            crate::overlay::boot::BootFallbackAction::ClearCanvas => {
+                                to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                                crate::overlay::boot::clear_canvas(host, list, &back, format, 1);
+                                boot_drawn = true;
+                            }
+                            crate::overlay::boot::BootFallbackAction::LegacyFallback => {
+                                if let Some(copy_src) = ui.resolve_legacy_boot(format, size[0], size[1], vis) {
+                                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                                    crate::overlay::boot::clear_black(host, list, &back, 1);
+                                    to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                                    let buf =
+                                        crate::overlay::boot::copy_legacy_ready(list, &back, size[0], size[1], copy_src);
+                                    ui_hold
+                                        .get_or_insert_with(crate::overlay::batch::Hold::empty)
+                                        .legacy_boot = Some(buf);
+                                    boot_drawn = true;
+                                } else if crate::overlay::boot::check_dismissed() {
+                                    ui.rollback_unsubmitted();
+                                    overlay_shown = vis.has_panels();
+                                } else {
+                                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                                    crate::overlay::boot::clear_black(host, list, &back, 1);
+                                    boot_drawn = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if boot_drawn {
                     if crate::fsrfg::proxy() && running() == Some(Generator::Fsr) {
                         crate::fsrfg::set_interface(None);
-                    }
-                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                    crate::overlay::boot::clear_black(host, list, &back);
-                    to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                    if let Some(buf) = crate::overlay::boot::record(host, list, &back, format, size[0], size[1], vis) {
-                        ui_hold.get_or_insert_with(crate::overlay::batch::Hold::empty).legacy_boot = Some(buf);
                     }
                 } else {
                     if whole {
@@ -2094,10 +2157,17 @@ fn switch(
             // The last frame's own picture before the caller presents this
             // one; then nothing of ours runs when all of it is released.
             p.catch_up(host, vis);
-            if !p.wait() {
+            if p.wait() {
+                for l in &mut p.lists {
+                    if let Some(h) = l.ui_hold.take() {
+                        p.ui.retire_hold(h);
+                    }
+                }
+            } else {
                 tracing::warn!(
                     "frame generation: off; its present lists had not run after 2 s, their memory goes once they have"
                 );
+                p.ui.detach_from_coordinator();
                 held(&SL_REAP).push((p, None));
             }
         }
@@ -2210,10 +2280,23 @@ pub(crate) fn present(
     }
     let generator = target.0;
     let Some(p) = presenting.as_mut() else { return false };
-    // Collect completed retirements on every active present so early returns
-    // (`plain`, `NO_INPUTS`, `NO_CAMERA`, failures) can never strand the ring.
-    let (_, gone) = p.reap_retiring();
+    // Collect completed retirements, inline UI holds, and dismissed boot
+    // resources on every active present so early returns (`plain`, `NO_INPUTS`,
+    // `NO_CAMERA`, failures) can never strand the ring, holds, or boot caches.
+    let (finished, gone) = p.reap_retiring();
     drop(gone);
+    if finished != u64::MAX {
+        for l in &mut p.lists {
+            if Presenting::list_reusable(l.sent, finished)
+                && let Some(h) = l.ui_hold.take()
+            {
+                p.ui.retire_hold(h);
+            }
+        }
+    }
+    if !vis.boot() && p.ui.has_boot_resources() {
+        p.ui.release_boot_if_done();
+    }
     if p.swap_chain != *swap_chain {
         p.swap_chain = swap_chain.clone();
     }
@@ -2705,8 +2788,19 @@ pub(crate) fn reap() {
     if reap.is_empty() {
         return;
     }
-    let gone: Vec<_> = reap.extract_if(.., |(p, _)| p.done()).collect();
+    let mut gone: Vec<_> = reap.extract_if(.., |(p, _)| p.done()).collect();
     drop(reap);
+    // `reap()` can run inside `host::sweep()` on Present: transfer every
+    // completed UI hold and any remaining UI resources off-Present to
+    // `larp-ui-retire` before dropping `p`.
+    for (p, _) in &mut gone {
+        for l in &mut p.lists {
+            if let Some(h) = l.ui_hold.take() {
+                crate::overlay::batch::retire_hold_global(h);
+            }
+        }
+        p.ui.detach_from_coordinator();
+    }
     drop(gone);
 }
 
@@ -3146,7 +3240,9 @@ pub(crate) fn before_resize() {
     p.earlier = None;
     if p.wait() {
         for l in &mut p.lists {
-            l.ui_hold = None;
+            if let Some(h) = l.ui_hold.take() {
+                p.ui.retire_hold(h);
+            }
         }
     }
     p.ui.invalidate();

@@ -389,15 +389,45 @@ pub fn move_corner(dir: Direction) -> bool {
 /// Current output back-buffer dimensions packed as `(width << 32) | height`.
 static OUTPUT_SIZE: AtomicU64 = AtomicU64::new(0);
 
-/// Records the current output swap-chain size for the pipeline/resolution slot.
+/// Records the current output swap-chain size for the pipeline/resolution slot
+/// without blocking Present.
 pub(crate) fn set_output_size(width: u32, height: u32) {
-    OUTPUT_SIZE.store((u64::from(width) << 32) | u64::from(height), Ordering::Relaxed);
+    let packed = (u64::from(width) << 32) | u64::from(height);
+    if OUTPUT_SIZE.swap(packed, Ordering::Relaxed) != packed {
+        super::boot::notify_output_changed();
+        sampler::wake_if_running_nonblocking(true);
+    }
 }
 
 fn output_size() -> Option<(u32, u32)> {
     let packed = OUTPUT_SIZE.load(Ordering::Relaxed);
     let (w, h) = ((packed >> 32) as u32, packed as u32);
     (w > 0 && h > 0).then_some((w, h))
+}
+
+pub(super) fn output_size_public() -> Option<(u32, u32)> {
+    output_size()
+}
+
+/// Concise GPU name for the Splash/Boot hardware pill without triggering lazy `Host` init.
+pub(super) fn boot_gpu_name() -> String {
+    crate::host::host_if_initialized()
+        .and_then(|h| h.adapter_info())
+        .map(|a| specs::clean_gpu_name(&a.name))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "GPU".to_owned())
+}
+
+/// Wake the HUD worker when retained GPU UI readiness transitions.
+pub(crate) fn wake_on_fallback() {
+    sampler::wake_if_running(true);
+}
+
+/// Lock-free timing generation bump when the boot screen exits so post-boot
+/// telemetry never includes boot-wait gaps (safe to call from Present).
+#[inline]
+pub(crate) fn mark_boot_reset() {
+    GENERATION.fetch_add(1, Ordering::AcqRel);
 }
 
 /// Swap chain presents so far, on either path (the title's frames, and
@@ -1203,6 +1233,25 @@ mod sampler {
             let mut st = pair.0.lock().unwrap_or_else(|e| e.into_inner());
             st.seq = st.seq.wrapping_add(1);
             st.force_bar |= force_bar;
+            pair.1.notify_one();
+        }
+    }
+
+    pub(super) fn wake_if_running_nonblocking(force_bar: bool) {
+        if !WORKER_READY.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(guard) = WORKER.try_lock() else {
+            return;
+        };
+        let Some(pair) = guard.clone() else {
+            return;
+        };
+        drop(guard);
+        if let Ok(mut st) = pair.0.try_lock() {
+            st.seq = st.seq.wrapping_add(1);
+            st.force_bar |= force_bar;
+            drop(st);
             pair.1.notify_one();
         }
     }
