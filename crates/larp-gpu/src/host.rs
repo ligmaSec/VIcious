@@ -1826,9 +1826,10 @@ static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::at
 static CARD_CLOCK_SAMPLES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static CARD_CLOCK_WAS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Whether the card's clock has any consumer (the F9 overlay or `debug` logging).
+/// Whether the card's clock has any consumer (`debug` logging only; the F9 HUD
+/// no longer triggers extra GPU queue signals/fences on the presentation path).
 fn card_clock_active() -> bool {
-    crate::overlay::perf::is_shown() || tracing::enabled!(tracing::Level::DEBUG)
+    tracing::enabled!(tracing::Level::DEBUG)
 }
 
 /// Whether cross-queue wait timing (`CARD_CLOCK_US[3..6]`) has a consumer:
@@ -15142,9 +15143,12 @@ struct Presenter {
     buffers: u32,
     copy: HostList,
     /// With presents sent ahead ([`late`]): a list for each
-    /// present in the air, and the submission it last flew as (it is used
-    /// again once that one has finished).
-    ahead: Vec<(HostList, u64)>,
+    /// present in the air, the submission it last flew as (it is used
+    /// again once that one has finished), and any inline fence-protected
+    /// overlay hold pinned for that submission.
+    ahead: Vec<(HostList, u64, Option<crate::overlay::batch::Hold>)>,
+    /// Retained GPU overlay output state exclusively owned by this presenter.
+    ui: crate::overlay::batch::UiOutput,
     hwnd: HWND,
     meter: Meter,
 }
@@ -15360,7 +15364,7 @@ impl Meter {
     }
 
     /// Counts a presented frame.
-    fn frame(&mut self, hwnd: HWND, frame: u64) {
+    fn frame(&mut self, hwnd: HWND, frame: u64, vis: crate::overlay::Visible) {
         let now = std::time::Instant::now();
         let interval = self.presented.replace(now).map(|before| now - before);
         if let Some(dt) = interval {
@@ -15376,7 +15380,9 @@ impl Meter {
             self.copy_stats_frames += 1;
         }
         self.plots.frame(frame, now, interval);
-        crate::overlay::perf::frame();
+        if vis.has_hud() {
+            crate::overlay::perf::frame();
+        }
         crate::cardzones::frame();
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
@@ -15483,16 +15489,20 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
         let copy_queue_mb = copy_line(frames);
-        crate::overlay::perf::second(
-            card_clock_line(frames, ms),
-            cpu_usage_percent(),
-            fps,
-            copy_mb + copy_queue_mb,
-            copy_ms,
-            back_mb,
-            back_ms,
-            draws,
-        );
+        if vis.has_hud() {
+            crate::overlay::perf::second(
+                card_clock_line(frames, ms),
+                None,
+                fps,
+                copy_mb + copy_queue_mb,
+                copy_ms,
+                back_mb,
+                back_ms,
+                draws,
+            );
+        } else if tracing::enabled!(tracing::Level::DEBUG) {
+            let _ = card_clock_line(frames, ms);
+        }
         crate::hostmem::second();
         crate::heapfeed::line(frames);
         presents_ahead_line();
@@ -15858,9 +15868,15 @@ impl Host {
             match resized {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
+                    for entry in &mut p.ahead {
+                        entry.2 = None;
+                    }
+                    p.ui.invalidate();
+                    crate::overlay::perf::set_output_size(width, height);
                     if hdr {
                         crate::hdr::prepare(&p.swap_chain);
                     }
+                    p.ui.spawn_prepare(format, width, height);
                     tracing::info!(
                         width,
                         height,
@@ -15894,7 +15910,9 @@ impl Host {
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         // The colour spaces of what is laid: the picture's, then the planes'.
         let laid_in: Vec<u32> = std::iter::once(space_of(0)).chain(over.iter().map(|plane| plane.4)).collect();
-        crate::overlay::perf::set_output_size(width, height);
+        // Single Acquire visibility load for the entire Present path: when empty,
+        // zero overlay, boot, or HUD telemetry work runs.
+        let vis = crate::overlay::visible();
         // XeSS's swap chain shows its frames itself (`crate::xefg`).
         if p.xefg.is_none() && crate::dlssfg::present(
             self,
@@ -15907,8 +15925,9 @@ impl Host {
             picture_format,
             format,
             read_now,
+            vis,
         ) {
-            p.meter.frame(p.hwnd, frame);
+            p.meter.frame(p.hwnd, frame, vis);
             return Some(false);
         }
         // SAFETY: our swap chain, list and a live source texture.
@@ -15923,23 +15942,25 @@ impl Host {
             let mut air = 0;
             let slot = if late() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
-                air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
-                let chosen = p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
+                air = p.ahead.iter().filter(|(_, flown, _)| *flown > finished).count() as u64;
+                let chosen = p.ahead.iter().position(|(_, flown, _)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;
                     list.close();
-                    p.ahead.push((list, 0));
+                    p.ahead.push((list, 0, None));
                     Some(p.ahead.len() - 1)
                 });
-                // Release finished idle entries' allocator leases and drop
-                // excess spike entries beyond a small steady-state pool.
+                // Release finished idle entries' allocator leases and inline UI
+                // holds, and drop excess spike entries beyond a steady-state pool.
                 const AHEAD_KEEP: usize = 4;
                 if let Some(mut new_chosen) = chosen {
+                    p.ahead[new_chosen].2 = None;
                     let mut idle_kept = 0usize;
                     let mut i = 0;
                     while i < p.ahead.len() {
                         if i != new_chosen && p.ahead[i].1 <= finished {
                             if idle_kept < AHEAD_KEEP {
                                 p.ahead[i].0.release();
+                                p.ahead[i].2 = None;
                                 idle_kept += 1;
                                 i += 1;
                             } else {
@@ -15984,7 +16005,11 @@ impl Host {
                 crate::barriers::resource_barrier(list, &[transition(&back, *state, next)]);
                 *state = next;
             };
-            let booting = crate::overlay::boot::active();
+            let (booting, overlay_shown) = if vis.empty() {
+                (false, false)
+            } else {
+                (vis.boot(), vis.has_panels())
+            };
             // XeSS frame generation (`crate::xefg`) is given the frame's
             // inputs once the scene is in the back buffer, before the title's
             // planes over it are drawn: the back buffer then is the scene
@@ -15999,19 +16024,20 @@ impl Host {
             let mut xess = p.xefg.as_mut().map(|x| (x, plain));
             // An interface plane is laid over the picture: a frame tagged
             // without the scene before it gets no generated frame.
-            let overlay_shown = crate::overlay::shown();
             let hud = !over.is_empty() || overlay_shown;
             let mut tag = |hudless: Option<crate::dlssfg::Hudless<'_>>| {
                 if let Some((x, plain)) = xess.take() {
                     crate::dlssfg::tag_xess(self, x, copy, frame, [width, height], plain, hud, hudless);
                 }
             };
-            let mut boot_buf = None;
+            let mut ui_hold: Option<crate::overlay::batch::Hold> = None;
             let capture = if booting {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 crate::overlay::boot::clear_black(self, list, &back);
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                boot_buf = crate::overlay::boot::record(self, list, &back, format, width, height);
+                if let Some(buf) = crate::overlay::boot::record(self, list, &back, format, width, height, vis) {
+                    ui_hold.get_or_insert_with(crate::overlay::batch::Hold::empty).legacy_boot = Some(buf);
+                }
                 tag(None);
                 None
             } else {
@@ -16066,14 +16092,14 @@ impl Host {
             };
             // The layer's panel over the frame, if one shows (only transition
             // `back` to COPY_DEST when the overlay actually draws).
-            let overlay = if overlay_shown {
+            if overlay_shown {
                 if state != D3D12_RESOURCE_STATE_COPY_DEST {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                 }
-                crate::overlay::record(self, list, &back, format, width, height)
-            } else {
-                None
-            };
+                if let Some(panels) = crate::overlay::record(self, list, &back, format, width, height) {
+                    ui_hold.get_or_insert_with(crate::overlay::batch::Hold::empty).legacy_panels = Some(panels);
+                }
+            }
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
             // Diagnostics: rows for the pass recorder's flash detector.
@@ -16089,10 +16115,22 @@ impl Host {
                 Some(i) => {
                     let flown = self.execute_own(copy);
                     p.ahead[i].1 = flown;
+                    // `execute_own` either submitted and fence-signaled (`flown != 0`)
+                    // or executed synchronously to completion (`flown == 0`); confirm
+                    // any recorded first-draw atlas init before storing or dropping.
+                    if let Some(h) = ui_hold.as_mut() {
+                        h.confirm_submitted();
+                    }
+                    p.ahead[i].2 = if flown != 0 { ui_hold } else { None };
                     flown
                 }
                 None => {
                     self.execute(&[copy]);
+                    // Synchronous execute completed on the GPU; confirm then drop `ui_hold`.
+                    if let Some(h) = ui_hold.as_mut() {
+                        h.confirm_submitted();
+                    }
+                    drop(ui_hold);
                     0
                 }
             };
@@ -16103,13 +16141,6 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
-            if let Some(buf) = boot_buf {
-                retire(buf);
-            }
-            if let Some(panel) = overlay {
-                // Until the list that copies from it has run.
-                retire(panel);
-            }
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
@@ -16129,20 +16160,24 @@ impl Host {
                             xefg.no_tearing = result.is_ok();
                         }
                         let generated = xefg.presented(result == windows::Win32::Foundation::S_OK);
-                        crate::overlay::perf::presented_more(u64::from(generated));
-                        presented(result);
+                        if vis.has_hud() {
+                            crate::overlay::perf::presented_more(u64::from(generated));
+                        }
+                        presented_with_vis(result, vis);
                     }
                     None => {
                         let result = p.swap_chain.Present(0, present_flags());
-                        crate::dlssfg::sample_present(result, called.elapsed());
-                        presented(result);
+                        if vis.has_hud_detailed() {
+                            crate::dlssfg::sample_present_with_vis(result, called.elapsed(), vis);
+                        }
+                        presented_with_vis(result, vis);
                     }
                 }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                 }
             }
-            p.meter.frame(p.hwnd, frame);
+            p.meter.frame(p.hwnd, frame, vis);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
@@ -16277,6 +16312,13 @@ impl Host {
                 "swap chain: presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");
+            // Initialize one-time overlay visibility & output size before the first Present,
+            // and kick off asynchronous off-Present GPU UI preparation (zero D3D12 work on Present).
+            crate::overlay::perf::set_output_size(width, height);
+            let _ = crate::overlay::boot::enabled();
+            let mut ui = crate::overlay::batch::UiOutput::new();
+            ui.spawn_prepare(format, width, height);
+            crate::overlay::perf::ensure_worker_if_active();
             Ok(Presenter {
                 swap_chain,
                 xefg,
@@ -16286,6 +16328,7 @@ impl Host {
                 buffers,
                 copy,
                 ahead: Vec::new(),
+                ui,
                 hwnd,
                 meter: Meter::new(),
             })
@@ -16362,9 +16405,11 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
 /// The result of a swap chain's Present: one other than plain success is
 /// said once for each result, since a swap chain that shows nothing says
 /// why only there.
-pub(crate) fn presented(result: windows::core::HRESULT) {
+pub(crate) fn presented_with_vis(result: windows::core::HRESULT, vis: crate::overlay::Visible) {
     if result.0 == 0 {
-        crate::overlay::perf::presented();
+        if vis.has_hud() {
+            crate::overlay::perf::presented();
+        }
         return;
     }
     static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());

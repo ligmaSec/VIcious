@@ -541,12 +541,17 @@ fn wanted() -> (Generator, u32) {
 
 /// Count successful local Present returns, including ordinary frames when
 /// generation steps aside. A proxy only exposes its input submission cadence.
-pub(crate) fn sample_present(result: windows::core::HRESULT, wait: std::time::Duration) {
+pub(crate) fn sample_present_with_vis(
+    result: windows::core::HRESULT,
+    wait: std::time::Duration,
+    vis: crate::overlay::Visible,
+) {
     if result == windows::Win32::Foundation::S_OK
+        && vis.has_hud_detailed()
         && SL_EACH.load(Relaxed) == 0
         && !(crate::fsrfg::proxy() && running() == Some(Generator::Fsr))
     {
-        crate::overlay::perf::samples::returned(wait, LATE.load(Relaxed), DROPPED.load(Relaxed));
+        crate::overlay::perf::samples::returned_with_vis(vis, wait, LATE.load(Relaxed), DROPPED.load(Relaxed));
     }
 }
 
@@ -1297,12 +1302,13 @@ pub(crate) fn tag_xess(
     list.hold(Box::new(inputs.copies));
 }
 
-/// A list of ours and its allocator, and our fence's value behind its
-/// last run.
+/// A list of ours and its allocator, our fence's value behind its last run,
+/// and any inline fence-protected overlay hold pinned for that run.
 struct OwnList {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     sent: u64,
+    ui_hold: Option<crate::overlay::batch::Hold>,
 }
 
 /// The pictures of ours a frame goes through: the title's own, kept until
@@ -1473,6 +1479,11 @@ struct Presenting {
     /// not signalled): `sent` does not tell when everything has run.
     unsure: bool,
     lists: Vec<OwnList>,
+    /// Retained GPU overlay output state exclusively owned by this presenter.
+    ui: crate::overlay::batch::UiOutput,
+    /// Set by `clear_presenting_for_resize` so resize re-prepares UI without
+    /// polling any UI atomics on unchanged-size hidden frames.
+    ui_invalidated: bool,
     pictures: Option<Arc<Pictures>>,
     feature: Option<Arc<Feature>>,
     /// What a feature that could not be made was asked for: not asked again.
@@ -1509,9 +1520,18 @@ static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
 static WAITING: Condvar = Condvar::new();
 
 impl Presenting {
-    fn new(host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) -> Option<Presenting> {
+    fn new(
+        host: &Host,
+        swap_chain: &IDXGISwapChain3,
+        window: ([u32; 2], DXGI_FORMAT),
+        prepare_ui: bool,
+    ) -> Option<Presenting> {
         // SAFETY: plain object creation.
         let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+        let mut ui = crate::overlay::batch::UiOutput::new();
+        if prepare_ui {
+            ui.spawn_prepare(window.1, window.0[0], window.0[1]);
+        }
         Some(Presenting {
             swap_chain: swap_chain.clone(),
             window,
@@ -1520,6 +1540,8 @@ impl Presenting {
             sent: 0,
             unsure: false,
             lists: Vec::new(),
+            ui,
+            ui_invalidated: false,
             pictures: None,
             feature: None,
             refused: None,
@@ -1616,12 +1638,25 @@ impl Presenting {
     /// not run, or `record` said (false) that what it recorded must not
     /// run: that list is then thrown away unclosed.
     fn run(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList) -> bool) -> bool {
+        self.run_with_hold(host, |list, _| record(list))
+    }
+
+    fn run_with_hold(
+        &mut self,
+        host: &Host,
+        record: impl FnOnce(&ID3D12GraphicsCommandList, &mut Option<crate::overlay::batch::Hold>) -> bool,
+    ) -> bool {
         let (finished, gone) = self.reap_retiring();
         drop(gone);
         // `u64::MAX` is the D3D12 device-removal sentinel: never reset
         // allocators or submit further command lists onto a removed device.
         if finished == u64::MAX {
             return false;
+        }
+        for l in &mut self.lists {
+            if Self::list_reusable(l.sent, finished) {
+                l.ui_hold = None;
+            }
         }
         let mut index = match self.lists.iter().position(|l| Self::list_reusable(l.sent, finished)) {
             Some(i) => i,
@@ -1633,7 +1668,7 @@ impl Presenting {
                         let list: ID3D12GraphicsCommandList =
                             host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
                         list.Close()?;
-                        Ok(OwnList { allocator, list, sent: 0 })
+                        Ok(OwnList { allocator, list, sent: 0, ui_hold: None })
                     })()
                 };
                 match made {
@@ -1665,13 +1700,14 @@ impl Presenting {
         });
         index -= gone_before;
         let own = &mut self.lists[index];
+        own.ui_hold = None;
         // SAFETY: the list's last run has finished; `record` records into
         // an open list; the list is closed before it runs.
         let ran = unsafe {
             (|| -> windows::core::Result<bool> {
                 own.allocator.Reset()?;
                 own.list.Reset(&own.allocator, None)?;
-                if !record(&own.list) {
+                if !record(&own.list, &mut own.ui_hold) {
                     return Ok(false);
                 }
                 own.list.Close()?;
@@ -1680,6 +1716,9 @@ impl Presenting {
         };
         match ran {
             Ok(true) => {
+                if let Some(h) = own.ui_hold.as_mut() {
+                    h.confirm_submitted();
+                }
                 self.sent += 1;
                 own.sent = self.sent;
                 if self.unsure {
@@ -1704,6 +1743,9 @@ impl Presenting {
                 false
             }
             Err(e) => {
+                if let Some(h) = own.ui_hold.as_mut() {
+                    h.quarantine_uncertain();
+                }
                 tracing::warn!(error = %e, "frame generation: a list of ours did not run");
                 // The queue may have taken the list before its signal failed:
                 // quarantine both this command list and subsequent retirements
@@ -1731,7 +1773,9 @@ impl Presenting {
 
     /// Shows one of our pictures: put into the swap chain's buffer on a
     /// list of ours, with the planes over it, then presented.
-    fn show(&mut self, host: &Host, shown: Shown) -> Option<pacing::Call> {
+    /// Takes the caller's single [`crate::overlay::Visible`] snapshot so hidden
+    /// presentations never perform redundant visibility loads.
+    fn show(&mut self, host: &Host, shown: Shown, vis: crate::overlay::Visible) -> Option<pacing::Call> {
         let pictures = self.pictures.clone()?;
         let source = match shown {
             Shown::Kept => &pictures.kept,
@@ -1750,11 +1794,12 @@ impl Presenting {
         let spaces = self.spaces.clone();
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size && !hdr;
-        // The layer's panel over the picture, if one shows: its buffers.
-        let mut boot_buf: Option<ID3D12Resource> = None;
-        let mut panel: Vec<crate::overlay::Held> = Vec::new();
-        let booting = crate::overlay::boot::active();
-        let ran = self.run(host, |list| {
+        let (booting, overlay_shown) = if vis.empty() {
+            (false, false)
+        } else {
+            (vis.boot(), vis.has_panels())
+        };
+        let ran = self.run_with_hold(host, |list, ui_hold| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 if *state != next {
@@ -1774,8 +1819,8 @@ impl Presenting {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     crate::overlay::boot::clear_black(host, list, &back);
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                    if let Some(buf) = crate::overlay::boot::record(host, list, &back, format, size[0], size[1]) {
-                        boot_buf = Some(buf);
+                    if let Some(buf) = crate::overlay::boot::record(host, list, &back, format, size[0], size[1], vis) {
+                        ui_hold.get_or_insert_with(crate::overlay::batch::Hold::empty).legacy_boot = Some(buf);
                     }
                 } else {
                     if whole {
@@ -1817,39 +1862,34 @@ impl Presenting {
                         }
                     }
                 }
-                if crate::overlay::shown() {
+                if overlay_shown {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     if let Some(bufs) = crate::overlay::record(host, list, &back, format, size[0], size[1]) {
-                        panel.extend(bufs);
+                        ui_hold.get_or_insert_with(crate::overlay::batch::Hold::empty).legacy_panels = Some(bufs);
                     }
                 }
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
             true
         });
-        if let Some(buf) = boot_buf {
-            self.retire(Box::new(buf));
-        }
-        if !panel.is_empty() {
-            // Both the copy and the fade pass read directly from the upload.
-            self.retire(Box::new(panel));
-        }
-        let call = if ran { self.present() } else { None };
+        let call = if ran { self.present(vis) } else { None };
         if shown == Shown::Kept {
             self.fsr_pacing.kept(call);
         }
         call
     }
 
-    fn present(&self) -> Option<pacing::Call> {
+    fn present(&self, vis: crate::overlay::Visible) -> Option<pacing::Call> {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
         let before = Instant::now();
         let result = unsafe { self.swap_chain.Present(0, crate::host::present_flags()) };
         let returned = Instant::now();
         let wait = returned.duration_since(before);
-        sample_present(result, wait);
-        crate::host::presented(result);
+        if vis.has_hud_detailed() {
+            sample_present_with_vis(result, wait, vis);
+        }
+        crate::host::presented_with_vis(result, vis);
         held(&WAITS).present.push(micros(wait));
         PRESENTED.fetch_add(1, Relaxed);
         shown_pacing();
@@ -1858,7 +1898,7 @@ impl Presenting {
 
     /// The title's next frame is here: of what still waits, the generated
     /// pictures are let go and the title's own picture is shown now.
-    fn catch_up(&mut self, host: &Host) {
+    fn catch_up(&mut self, host: &Host, vis: crate::overlay::Visible) {
         let waiting = std::mem::take(&mut self.waiting);
         for (_, shown) in waiting {
             match shown {
@@ -1867,7 +1907,7 @@ impl Presenting {
                 }
                 Shown::Kept => {
                     LATE.fetch_add(1, Relaxed);
-                    self.show(host, Shown::Kept);
+                    self.show(host, Shown::Kept, vis);
                 }
             }
         }
@@ -2043,6 +2083,7 @@ fn switch(
     swap_chain: &IDXGISwapChain3,
     window: ([u32; 2], DXGI_FORMAT),
     (generator, wanted): (Generator, u32),
+    vis: crate::overlay::Visible,
 ) -> u32 {
     let current = generated_each();
     if wanted == current && (wanted == 0 || running() == Some(generator)) {
@@ -2052,7 +2093,7 @@ fn switch(
         if let Some(mut p) = presenting.take() {
             // The last frame's own picture before the caller presents this
             // one; then nothing of ours runs when all of it is released.
-            p.catch_up(host);
+            p.catch_up(host, vis);
             if !p.wait() {
                 tracing::warn!(
                     "frame generation: off; its present lists had not run after 2 s, their memory goes once they have"
@@ -2063,7 +2104,7 @@ fn switch(
         forget_inputs();
         GENERATED_EACH.store(0, Relaxed);
         RUNNING.store(0, Relaxed);
-        crate::overlay::perf::reset_timing();
+        crate::overlay::perf::reset_timing(Some(vis));
         tracing::info!("frame generation: off; the title's frames are presented as they are");
         return 0;
     }
@@ -2082,7 +2123,7 @@ fn switch(
         None => {
             // Of frames before it was on, and maybe of one long before.
             forget_inputs();
-            let Some(made) = Presenting::new(host, swap_chain, window) else {
+            let Some(made) = Presenting::new(host, swap_chain, window, true) else {
                 give_up(generator, format_args!("no fence"));
                 return 0;
             };
@@ -2095,7 +2136,7 @@ fn switch(
     }
     GENERATED_EACH.store(wanted, Relaxed);
     RUNNING.store(generator.index() as u32 + 1, Relaxed);
-    crate::overlay::perf::reset_timing();
+    crate::overlay::perf::reset_timing(Some(vis));
     tracing::info!(
         generated_each = wanted,
         "{} frame generation: on, {wanted} generated to each frame of the title ({}x)",
@@ -2125,6 +2166,7 @@ pub(crate) fn present(
     format: DXGI_FORMAT,
     back: DXGI_FORMAT,
     plain: bool,
+    vis: crate::overlay::Visible,
 ) -> bool {
     let mut target = wanted();
     // DLSS: Streamline generates, presents and paces.
@@ -2133,14 +2175,14 @@ pub(crate) fn present(
             // The layer's own generation (FSR's) goes off first.
             let mut presenting = held(&PRESENTING);
             if presenting.is_some() {
-                switch(&mut presenting, host, swap_chain, (window, back), (Generator::Fsr, 0));
+                switch(&mut presenting, host, swap_chain, (window, back), (Generator::Fsr, 0), vis);
             }
         }
-        return streamline_frame(host, swap_chain, shown, over, spaces, size, window, format, back, plain, target.1);
+        return streamline_frame(host, swap_chain, shown, over, spaces, size, window, format, back, plain, target.1, vis);
     }
     // FSR or ANR, shown by the layer; Streamline's goes off first.
     if SL_EACH.load(Relaxed) != 0 {
-        streamline_off();
+        streamline_off(vis);
     }
     // ANR's provider is loaded and initialised on the host's device at the
     // first present it is on for, once, and the count held to the cap it
@@ -2162,7 +2204,7 @@ pub(crate) fn present(
     let arrival = Instant::now();
     let mut presenting = held(&PRESENTING);
     let _zone = larp_tracy::zone!("frame generation: present");
-    let each = switch(&mut presenting, host, swap_chain, (window, back), target);
+    let each = switch(&mut presenting, host, swap_chain, (window, back), target, vis);
     if each == 0 {
         return false;
     }
@@ -2176,8 +2218,12 @@ pub(crate) fn present(
         p.swap_chain = swap_chain.clone();
     }
     // What still waits is shown in the window as it was when it was made.
-    p.catch_up(host);
-    p.window = (window, back);
+    p.catch_up(host, vis);
+    if p.window != (window, back) || p.ui_invalidated {
+        p.window = (window, back);
+        p.ui_invalidated = false;
+        p.ui.spawn_prepare(back, window[0], window[1]);
+    }
     if crate::hdr::active() && p.spaces.first() != spaces.first() {
         // Nothing is generated between pictures of two encodings (the
         // planes over them are not generated from).
@@ -2435,7 +2481,7 @@ pub(crate) fn present(
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
-        p.show(host, Shown::Kept);
+        p.show(host, Shown::Kept, vis);
         return true;
     }
     p.failures = 0;
@@ -2451,12 +2497,12 @@ pub(crate) fn present(
     // frame of ANR's only gave it history (Apex's host reads no generated
     // picture of one): the title's own picture now, too.
     if (generator == Generator::Fsr && crate::fsrfg::proxy()) || (anr && reset) {
-        p.show(host, Shown::Kept);
+        p.show(host, Shown::Kept, vis);
         return true;
     }
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
-    let first = p.show(host, Shown::Generated(0));
+    let first = p.show(host, Shown::Generated(0), vis);
     let step = p.interval / (each + 1);
     for k in 1..each {
         p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
@@ -2666,12 +2712,12 @@ pub(crate) fn reap() {
 
 /// Streamline's frame generation off; waits for our helper side lists on
 /// `Presenting::fence` before dropping `SL_SIDE` and `SL_STRETCHED`.
-fn streamline_off() {
+fn streamline_off(vis: crate::overlay::Visible) {
     crate::streamline::dlssg(false, 1);
     SL_EACH.store(0, Relaxed);
     GENERATED_EACH.store(0, Relaxed);
     RUNNING.store(0, Relaxed);
-    crate::overlay::perf::reset_timing();
+    crate::overlay::perf::reset_timing(Some(vis));
     forget_inputs();
     *held(&SL_EARLIER) = None;
     let mut side = held(&SL_SIDE);
@@ -2789,17 +2835,18 @@ fn streamline_frame(
     back: DXGI_FORMAT,
     plain: bool,
     count: u32,
+    vis: crate::overlay::Visible,
 ) -> bool {
     let _zone = larp_tracy::zone!("frame generation: Streamline's inputs");
     if count != SL_EACH.load(Relaxed) {
         if count == 0 {
-            streamline_off();
+            streamline_off(vis);
             return false;
         }
         SL_EACH.store(count, Relaxed);
         GENERATED_EACH.store(count, Relaxed);
         RUNNING.store(Generator::Dlss.index() as u32 + 1, Relaxed);
-        crate::overlay::perf::reset_timing();
+        crate::overlay::perf::reset_timing(Some(vis));
         tracing::info!(
             generated_each = count,
             "DLSS frame generation: on, {count} generated to each frame of the title ({}x); Streamline presents \
@@ -2886,7 +2933,9 @@ fn streamline_frame(
     }
     let mut side = held(&SL_SIDE);
     if side.is_none() {
-        *side = Presenting::new(host, swap_chain, (window, back));
+        // `SL_SIDE` records Streamline tag helper lists only; `Host::Presenter`
+        // owns overlay compositing so skip retained UI allocation here.
+        *side = Presenting::new(host, swap_chain, (window, back), false);
     }
     let Some(p) = side.as_mut() else { return off(&mut earlier, &FAILED[Generator::Dlss.index()]) };
     // The HUD-less colour, at the back buffer's size and format: the title's
@@ -3026,7 +3075,9 @@ fn streamline_frame(
     // next frame), at most SL_STUCK_TRIES times until it shows more again.
     if let Some((status, presented, most)) = crate::streamline::dlssg_state() {
         // The panel's shown rate (F9) counts the frames Streamline added to the last present.
-        crate::overlay::perf::presented_more(u64::from(presented.saturating_sub(1)));
+        if vis.has_hud() {
+            crate::overlay::perf::presented_more(u64::from(presented.saturating_sub(1)));
+        }
         // What the menu offers and a count asked for is held to.
         DLSS_MOST.store(most, Relaxed);
         static STATUS: AtomicU32 = AtomicU32::new(0);
@@ -3093,7 +3144,13 @@ pub(crate) fn before_resize() {
     p.waiting.clear();
     p.anew = true;
     p.earlier = None;
-    p.wait();
+    if p.wait() {
+        for l in &mut p.lists {
+            l.ui_hold = None;
+        }
+    }
+    p.ui.invalidate();
+    p.ui_invalidated = true;
 }
 
 /// Runs `f` while none of our presents runs: for what the caller does to
@@ -3192,11 +3249,14 @@ fn pacer() {
                     if let Some(p) = presenting.as_mut()
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
                     {
-                        crate::overlay::perf::samples::woke(now.duration_since(at));
+                        let vis = crate::overlay::visible();
+                        if vis.has_hud_detailed() {
+                            crate::overlay::perf::samples::woke_with_vis(vis, now.duration_since(at));
+                        }
                         held(&WAITS).pacer.push(micros(now.duration_since(at)));
                         if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
-                        p.show(host, shown);
+                        p.show(host, shown, vis);
                     }
                     presenting
                 }

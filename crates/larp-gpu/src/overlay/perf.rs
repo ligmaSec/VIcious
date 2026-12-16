@@ -51,6 +51,8 @@ impl Mode {
 }
 
 mod hardware;
+#[allow(dead_code)] // Phase 1 SPSC ring; expanded across Phases 2-3.
+pub(crate) mod ring;
 pub(crate) mod samples;
 
 static LAYOUT: AtomicU8 = AtomicU8::new(0);
@@ -132,8 +134,14 @@ pub(super) fn fade() -> u8 {
 }
 
 /// Clear intervals which straddle a render-size or provider change.
-pub(crate) fn reset_timing() {
+/// Callers on a presentation path pass their already-captured `vis` snapshot
+/// so hidden frames never issue a redundant visibility load.
+pub(crate) fn reset_timing(vis: Option<super::Visible>) {
     GENERATION.fetch_add(1, Ordering::Relaxed);
+    let has_hud = vis.map_or_else(|| super::visible().has_hud(), super::Visible::has_hud);
+    if has_hud {
+        sampler::wake_if_running(false);
+    }
 }
 
 /// Sentinel before `LARP_PERF_OVERLAY` has been inspected.
@@ -166,6 +174,15 @@ fn session_elapsed_secs() -> u64 {
     SESSION_START.get_or_init(Instant::now).elapsed().as_secs()
 }
 
+fn sync_visible(m: Mode) {
+    let (set, clear) = match m {
+        Mode::Off => (0, super::VIS_HUD_ACTIVE | super::VIS_HUD_DETAILED),
+        Mode::Bar => (super::VIS_HUD_ACTIVE, super::VIS_HUD_DETAILED),
+        Mode::Standard | Mode::Full => (super::VIS_HUD_ACTIVE | super::VIS_HUD_DETAILED, 0),
+    };
+    super::update_visible(set, clear);
+}
+
 /// Current mode, reading `LARP_PERF_OVERLAY` on first call.
 pub fn mode() -> Mode {
     let cur = MODE.load(Ordering::Acquire);
@@ -181,8 +198,31 @@ pub fn mode() -> Mode {
     let initial = std::env::var("LARP_PERF_OVERLAY")
         .ok()
         .map_or(Mode::Off, |v| Mode::from_env(&v));
-    let _ = MODE.compare_exchange(UNREAD, initial as u8, Ordering::AcqRel, Ordering::Acquire);
-    Mode::from_u8(MODE.load(Ordering::Acquire))
+    let active = {
+        // Serialize first-time MODE initialization and visibility sync with
+        // `switch()` so an initial Bar/Full read can never overwrite a newer Off.
+        let _pub_guard = PUBLISH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = MODE.load(Ordering::Acquire);
+        if cur == UNREAD {
+            MODE.store(initial as u8, Ordering::Release);
+            sync_visible(initial);
+            initial
+        } else {
+            Mode::from_u8(cur)
+        }
+    };
+    if active != Mode::Off && crate::host::host_if_initialized().is_some() {
+        sampler::wake_worker(true);
+    }
+    active
+}
+
+/// Ensures the off-thread HUD worker is running after D3D12 host initialization
+/// if a startup overlay mode was configured before `Host` existed.
+pub(crate) fn ensure_worker_if_active() {
+    if mode() != Mode::Off {
+        sampler::wake_worker(true);
+    }
 }
 
 pub fn parse_scale_env(raw: &str) -> Option<u32> {
@@ -207,8 +247,7 @@ pub fn is_shown() -> bool {
 /// Cycle through the visible slots and Off, preserving the startup choice.
 pub fn cycle() {
     start_session();
-    let mut held = sampler::lock();
-    let cur = mode();
+    let _ = mode();
     let next = {
         let mut cycle = CYCLE.lock().unwrap_or_else(|e| e.into_inner());
         let next = cycle.advance(view());
@@ -217,41 +256,49 @@ pub fn cycle() {
         }
         Mode::from_u8(next.min(FIRST_FULL))
     };
-    switch(&mut held, cur, next, true);
+    switch(next, true);
 }
 
 /// Apply a persisted preference without walking F9 through intermediate modes.
 pub fn select(value: u8) {
-    let mut held = sampler::lock();
     // Startup and the F10 menu can own the settings lock. Leave host queries
-    // and the next rasterization to the presentation path.
+    // and the next rasterization to the off-thread telemetry worker.
+    let _ = mode();
     let next = Mode::from_u8(value);
     {
         let mut cycle = CYCLE.lock().unwrap_or_else(|e| e.into_inner());
         cycle.cursor = None;
         LAYOUT.store(cycle.startup_layout, Ordering::Release);
     }
-    switch(&mut held, mode(), next, false);
+    switch(next, true);
 }
 
-fn switch(held: &mut Option<sampler::Sampler>, cur: Mode, next: Mode, redraw: bool) {
-    if cur == Mode::Off && next != Mode::Off {
-        reset_timing();
-        *held = None;
-    } else if cur == Mode::Bar && matches!(next, Mode::Standard | Mode::Full) {
-        // Compact samples render frames but not Present returns. Keep the
-        // render history without joining two disjoint Present intervals.
-        samples::break_interval();
+static PUBLISH_LOCK: Mutex<()> = Mutex::new(());
+
+fn switch(next: Mode, redraw: bool) {
+    {
+        let _pub_guard = PUBLISH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = Mode::from_u8(MODE.load(Ordering::Acquire));
+        if cur == Mode::Off && next != Mode::Off {
+            GENERATION.fetch_add(1, Ordering::Relaxed);
+        } else if cur == Mode::Bar && matches!(next, Mode::Standard | Mode::Full) {
+            // Compact samples render frames but not Present returns. Keep the
+            // render history without joining two disjoint Present intervals.
+            samples::break_interval();
+        }
+        MODE.store(next as u8, Ordering::Release);
+        sync_visible(next);
+        if next == Mode::Off {
+            super::hide_bar();
+        }
+        if matches!(next, Mode::Off | Mode::Bar) {
+            super::hide_corner();
+        }
     }
-    MODE.store(next as u8, Ordering::Release);
-    if next == Mode::Off {
-        super::hide_bar();
-    }
-    if matches!(next, Mode::Off | Mode::Bar) {
-        super::hide_corner();
-    }
-    if redraw && next != Mode::Off && let Some(s) = held.as_mut() {
-        s.force_redraw(next);
+    if next != Mode::Off && crate::host::host_if_initialized().is_some() {
+        sampler::wake_worker(redraw);
+    } else if next == Mode::Off {
+        sampler::wake_if_running(false);
     }
 }
 
@@ -387,7 +434,9 @@ pub(crate) fn second(
 ) {
     DRAW_CALLS.store((draws_per_frame as f32).to_bits(), Ordering::Relaxed);
     GPU_BUSY.store((gpu_busy_percent as f32).to_bits(), Ordering::Relaxed);
-    CPU_BUSY.store(cpu_busy_percent.unwrap_or(f32::NAN).to_bits(), Ordering::Relaxed);
+    if let Some(cpu) = cpu_busy_percent {
+        CPU_BUSY.store(cpu.to_bits(), Ordering::Relaxed);
+    }
     COPY_MB.store((copy_mb as f32).to_bits(), Ordering::Relaxed);
     let sustained = ((copy_mb * fps) / 1000.0).max(0.0) as f32;
     BUS_GB_S.store(sustained.to_bits(), Ordering::Relaxed);
@@ -1008,10 +1057,12 @@ mod specs {
 
 mod sampler {
     use std::collections::VecDeque;
-    use std::sync::{Mutex, MutexGuard};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
     use super::super::{Band, CONSOLE_BG, HudGroup, HudToken, Panel, Row, SAM_BG, Span, Tone, WARN_BG};
+    use super::ring::{EventKind, FrameEvent, SpscRing};
     use super::specs::{self, RebarState};
     use super::{
         BACK_MB, BURST_GB_S, BUS_GB_S, COPY_MB, CPU_BUSY, DRAW_CALLS, GENERATION, GPU_BUSY, Mode, Ordering, PRESENTS, lows_shown,
@@ -1023,6 +1074,11 @@ mod sampler {
 
     const GRAPH: usize = 4096;
     const REFRESH: Duration = Duration::from_millis(250);
+    const REFRESH_BAR: Duration = REFRESH;
+    /// Keep 4 Hz publication while the legacy CPU panel rasterizer is active in Phase 1
+    /// (raised to 20 Hz retained GPU graph damage updates in Phase 2).
+    const REFRESH_DETAILED: Duration = REFRESH;
+    const CPU_POLL_INTERVAL: Duration = Duration::from_secs(1);
     const RATE_OVER_MS: f32 = 500.0;
     const LOWS_OVER_MS: f32 = 60_000.0;
     const LOWS_LEAST: usize = 100;
@@ -1042,78 +1098,219 @@ mod sampler {
 
     pub(super) struct Sampler {
         generation: u32,
-        last: Instant,
+        last: Option<Instant>,
         times: VecDeque<f32>,
         minute: VecDeque<f32>,
         lanes: VecDeque<(Instant, [u8; 4])>,
         minute_ms: f32,
-        refreshed: Option<Instant>,
         presents: VecDeque<(Instant, u64)>,
         /// For Stages 2 & 3: cache `(mode, session_sec, pipeline_sig)` so the
         /// static top bar only re-rasterizes at 1 Hz instead of 4 Hz.
         last_static_bar: Option<(Mode, u64, String)>,
     }
 
-    static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
-
-    pub(super) fn lock() -> MutexGuard<'static, Option<Sampler>> {
-        SAMPLER.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    pub(crate) fn frame() {
-        let m = mode();
-        if m == Mode::Off {
-            return;
-        }
-        let mut held = lock();
-        let m = mode();
-        if m == Mode::Off {
-            return;
-        }
-        super::samples::FRAMES.fetch_add(1, Ordering::Relaxed);
-        let generation = GENERATION.load(Ordering::Acquire);
-        let now = Instant::now();
-        if held.as_ref().is_none_or(|s| s.generation != generation) {
-            *held = Some(Sampler {
+    impl Sampler {
+        fn new(generation: u32) -> Self {
+            Self {
                 generation,
-                last: now,
+                last: None,
                 times: VecDeque::with_capacity(GRAPH + 1),
                 minute: VecDeque::new(),
                 lanes: VecDeque::new(),
                 minute_ms: 0.0,
-                refreshed: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
                 last_static_bar: None,
-            });
-        }
-        let s = held.as_mut().expect("made above");
-        if s.refreshed.is_some() {
-            let ms = now.duration_since(s.last).as_secs_f32() * 1000.0;
-            if ms > 1000.0 {
-                s.times.clear();
-                s.presents.clear();
-            } else {
-                s.times.push_back(ms);
-            }
-            if s.times.len() > GRAPH {
-                s.times.pop_front();
-            }
-            s.minute.push_back(ms);
-            s.minute_ms += ms;
-            while s.minute.len() > 1 && s.minute_ms - s.minute[0] >= LOWS_OVER_MS {
-                s.minute_ms -= s.minute.pop_front().unwrap_or(0.0);
             }
         }
-        s.last = now;
-        if s.refreshed.is_some_and(|at| now.duration_since(at) < REFRESH) {
+
+        fn ingest(&mut self, ev: FrameEvent, discontinuous: bool) {
+            // Discard obsolete events from prior generations rather than rolling back.
+            if ev.generation != self.generation {
+                return;
+            }
+            if discontinuous {
+                // Exact post-loss boundary: break interval without fabricating a hitch.
+                self.last = Some(ev.at);
+                return;
+            }
+            if let Some(prev) = self.last {
+                let ms = ev.at.saturating_duration_since(prev).as_secs_f32() * 1000.0;
+                if ms > 1000.0 {
+                    self.times.clear();
+                    self.presents.clear();
+                } else {
+                    self.times.push_back(ms);
+                    if self.times.len() > GRAPH {
+                        self.times.pop_front();
+                    }
+                }
+                // Always retain real stalls (> 1 s) in minute lows.
+                self.minute.push_back(ms);
+                self.minute_ms += ms;
+                while self.minute.len() > 1 && self.minute_ms - self.minute[0] >= LOWS_OVER_MS {
+                    self.minute_ms -= self.minute.pop_front().unwrap_or(0.0);
+                }
+            }
+            self.last = Some(ev.at);
+        }
+    }
+
+    /// Lock-free frame timestamp ring fed by the Present thread when HUD is visible
+    /// and drained exclusively by the off-thread `perf-hud` worker.
+    static FRAME_RING: SpscRing<FrameEvent, 4096> = SpscRing::new();
+
+    struct WakeState {
+        seq: u64,
+        force_bar: bool,
+    }
+
+    static WORKER: Mutex<Option<Arc<(Mutex<WakeState>, Condvar)>>> = Mutex::new(None);
+    static WORKER_READY: AtomicBool = AtomicBool::new(false);
+    static WORKER_SPAWN_ATTEMPTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    const MAX_WORKER_SPAWN_ATTEMPTS: u32 = 3;
+
+    fn worker_signal() -> Option<Arc<(Mutex<WakeState>, Condvar)>> {
+        let mut guard = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pair) = guard.as_ref() {
+            return Some(Arc::clone(pair));
+        }
+        let attempt = WORKER_SPAWN_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+        if attempt >= MAX_WORKER_SPAWN_ATTEMPTS {
+            return None;
+        }
+        let pair = Arc::new((Mutex::new(WakeState { seq: 0, force_bar: false }), Condvar::new()));
+        let worker_pair = Arc::clone(&pair);
+        match std::thread::Builder::new()
+            .name("perf-hud".into())
+            .spawn(move || worker_loop(worker_pair))
+        {
+            Ok(_) => {
+                *guard = Some(Arc::clone(&pair));
+                WORKER_READY.store(true, Ordering::Release);
+                Some(pair)
+            }
+            Err(e) => {
+                if attempt == 0 {
+                    tracing::warn!(error = %e, "overlay: failed to spawn perf-hud worker");
+                }
+                None
+            }
+        }
+    }
+
+    pub(super) fn wake_worker(force_bar: bool) {
+        if let Some(pair) = worker_signal() {
+            let mut st = pair.0.lock().unwrap_or_else(|e| e.into_inner());
+            st.seq = st.seq.wrapping_add(1);
+            st.force_bar |= force_bar;
+            pair.1.notify_one();
+        }
+    }
+
+    pub(super) fn wake_if_running(force_bar: bool) {
+        if !WORKER_READY.load(Ordering::Acquire) {
             return;
         }
-        s.refreshed = Some(now);
-        s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
-        if s.presents.len() > PRESENT_SAMPLES {
-            s.presents.pop_front();
+        let pair = WORKER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(pair) = pair {
+            let mut st = pair.0.lock().unwrap_or_else(|e| e.into_inner());
+            st.seq = st.seq.wrapping_add(1);
+            st.force_bar |= force_bar;
+            pair.1.notify_one();
         }
-        s.publish(m, false);
+    }
+
+    fn worker_loop(pair: Arc<(Mutex<WakeState>, Condvar)>) {
+        let mut sampler: Option<Sampler> = None;
+        let mut last_cpu_poll: Option<Instant> = None;
+        loop {
+            let m = mode();
+            if m == Mode::Off {
+                FRAME_RING.clear();
+                sampler = None;
+                last_cpu_poll = None;
+                let mut st = pair.0.lock().unwrap_or_else(|e| e.into_inner());
+                while mode() == Mode::Off {
+                    st = pair.1.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+                continue;
+            }
+
+            let generation = GENERATION.load(Ordering::Acquire);
+            let s = sampler.get_or_insert_with(|| Sampler::new(generation));
+            if s.generation != generation {
+                *s = Sampler::new(generation);
+            }
+            let _ = FRAME_RING.drain(|ev, gap| s.ingest(ev, gap));
+            let now = Instant::now();
+            if last_cpu_poll.is_none_or(|t| now.saturating_duration_since(t) >= CPU_POLL_INTERVAL) {
+                last_cpu_poll = Some(now);
+                let cpu = crate::host::cpu_usage_percent().unwrap_or(f32::NAN);
+                CPU_BUSY.store(cpu.to_bits(), Ordering::Relaxed);
+            }
+            s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
+            if s.presents.len() > PRESENT_SAMPLES {
+                s.presents.pop_front();
+            }
+
+            let (seen_seq, force_bar) = {
+                let mut st = pair.0.lock().unwrap_or_else(|e| e.into_inner());
+                let f = st.force_bar;
+                st.force_bar = false;
+                (st.seq, f)
+            };
+
+            // Build panels OUTSIDE `PUBLISH_LOCK` so DXGI/memory/process queries
+            // never block F9/F10 toggles, then publish under a short lock only if
+            // both mode and generation still match the sampler's generation.
+            let sampler_gen = s.generation;
+            let built = s.build_panels(m, force_bar);
+            let m_now = {
+                let _pub_guard = super::PUBLISH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let m_now = mode();
+                if m_now == m && sampler_gen == generation && GENERATION.load(Ordering::Acquire) == generation {
+                    match built {
+                        BuiltPanels::None => {}
+                        BuiltPanels::Bar(bar) => {
+                            super::super::hide_corner();
+                            super::super::show_bar(bar);
+                        }
+                        BuiltPanels::Detailed { bar, corner } => {
+                            if let Some(bar) = bar {
+                                super::super::show_bar(bar);
+                            }
+                            super::super::show_in_corner(corner);
+                        }
+                    }
+                }
+                m_now
+            };
+
+            let cadence = match m_now {
+                Mode::Bar => REFRESH_BAR,
+                Mode::Standard | Mode::Full => REFRESH_DETAILED,
+                Mode::Off => continue,
+            };
+            let st = pair.0.lock().unwrap_or_else(|e| e.into_inner());
+            if st.seq == seen_seq && mode() != Mode::Off {
+                let _ = pair.1.wait_timeout(st, cadence).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+
+    /// Lock-free Present-thread hook: only called when `vis.has_hud()` is true.
+    /// Pushes one timestamp into `FRAME_RING` with zero locks, allocations, or
+    /// thread creation on the Present thread (worker startup lives in `switch` /
+    /// `ensure_worker_if_active`).
+    pub(crate) fn frame() {
+        super::samples::FRAMES.fetch_add(1, Ordering::Relaxed);
+        let _ = FRAME_RING.try_push(FrameEvent {
+            at: Instant::now(),
+            generation: GENERATION.load(Ordering::Relaxed),
+            kind: EventKind::Real,
+            us: 0,
+            extra: 0,
+        });
     }
 
     fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
@@ -1482,23 +1679,17 @@ mod sampler {
     const UNNAMED_COL: [u8; 3] = [63, 63, 70];
     const ROW_LEAST: u64 = 64 << 20;
 
-    impl Sampler {
-        pub(super) fn force_redraw(&mut self, m: Mode) {
-            self.refreshed = Some(Instant::now());
-            self.last_static_bar = None;
-            self.publish(m, true);
-        }
+    enum BuiltPanels {
+        None,
+        Bar(Panel),
+        Detailed { bar: Option<Panel>, corner: Panel },
+    }
 
-        fn publish(&mut self, m: Mode, force_bar: bool) {
+    impl Sampler {
+        fn build_panels(&mut self, m: Mode, force_bar: bool) -> BuiltPanels {
             match m {
-                Mode::Off => {
-                    super::super::hide_bar();
-                    super::super::hide_corner();
-                }
-                Mode::Bar => {
-                    super::super::hide_corner();
-                    super::super::show_bar(self.stage1_bar());
-                }
+                Mode::Off => BuiltPanels::None,
+                Mode::Bar => BuiltPanels::Bar(self.stage1_bar()),
                 Mode::Standard | Mode::Full => {
                     let sec = session_elapsed_secs();
                     let (pipe_toks, pipe_sig) = pipeline_tokens(true);
@@ -1507,12 +1698,16 @@ mod sampler {
                             .last_static_bar
                             .as_ref()
                             .is_none_or(|(pm, ps, psig)| *pm != m || *ps != sec || *psig != pipe_sig);
-                    if bar_stale {
+                    let bar = if bar_stale {
                         self.last_static_bar = Some((m, sec, pipe_sig));
-                        super::super::show_bar(self.specs_bar(pipe_toks, sec));
-                    }
+                        Some(self.specs_bar(pipe_toks, sec))
+                    } else {
+                        None
+                    };
                     self.sample_lanes();
-                    super::super::show_in_corner(self.telemetry_card(m == Mode::Full));
+                    super::samples::drain_delivery();
+                    let corner = self.telemetry_card(m == Mode::Full);
+                    BuiltPanels::Detailed { bar, corner }
                 }
             }
         }

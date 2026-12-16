@@ -13,11 +13,15 @@
 //! shown, the present reads one flag and nothing else is done; nothing runs
 //! on the recording threads.
 
+#[allow(dead_code)] // Phase 1 retained GPU UI foundation; consumed across Phases 1-3.
+pub(crate) mod batch;
 mod blend;
 pub mod boot;
 mod font;
 mod hud;
 pub mod perf;
+#[allow(dead_code)] // Phase 1 After Sunset color/transfer contract; consumed across Phases 2-3.
+pub(crate) mod style;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -292,29 +296,120 @@ static USER_SCALE_EIGHTHS: AtomicU32 = AtomicU32::new(8);
 /// Last rendered pixel height of `Place::Bar` (0 while hidden), so corner
 /// cards never overlap the bar.
 static BAR_PIXEL_H: AtomicU32 = AtomicU32::new(0);
-/// Whether any panel shows: the one thing the present reads while none does.
-static SHOWN: AtomicBool = AtomicBool::new(false);
-/// Held while a place's flag and [`SHOWN`] change together, so that one
-/// place hiding does not clear [`SHOWN`] while the other is being shown.
-static CHANGING: Mutex<()> = Mutex::new(());
+/// Visibility bitmask packed into a single `AtomicU32` so Present reads ONE
+/// acquire atomic and skips all overlay/HUD/telemetry work when zero.
+pub(crate) const VIS_BOOT: u32 = 1 << 0;
+pub(crate) const VIS_MENU: u32 = 1 << 1;
+pub(crate) const VIS_HUD_BAR: u32 = 1 << 2;
+pub(crate) const VIS_HUD_CORNER: u32 = 1 << 3;
+pub(crate) const VIS_PROGRESS: u32 = 1 << 4;
+pub(crate) const VIS_NOTICE: u32 = 1 << 5;
+/// Set whenever `perf::mode() != Mode::Off` (even before the first panel publishes).
+pub(crate) const VIS_HUD_ACTIVE: u32 = 1 << 6;
+/// Set whenever `perf::mode()` is `Standard` or `Full` (enables delivery/thread timing).
+pub(crate) const VIS_HUD_DETAILED: u32 = 1 << 7;
+
+const VIS_PANELS_MASK: u32 = VIS_MENU | VIS_HUD_BAR | VIS_HUD_CORNER | VIS_PROGRESS | VIS_NOTICE;
+
+/// Snapshot of [`VISIBLE`] taken once at Present entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Visible(u32);
+
+impl Visible {
+    #[inline]
+    pub(crate) const fn empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub(crate) const fn boot(self) -> bool {
+        self.0 & VIS_BOOT != 0
+    }
+
+    #[inline]
+    pub(crate) const fn has_panels(self) -> bool {
+        self.0 & VIS_PANELS_MASK != 0
+    }
+
+    #[inline]
+    pub(crate) const fn has_hud(self) -> bool {
+        self.0 & VIS_HUD_ACTIVE != 0
+    }
+
+    #[inline]
+    pub(crate) const fn has_hud_detailed(self) -> bool {
+        self.0 & VIS_HUD_DETAILED != 0
+    }
+}
+
+struct VisibleMask(AtomicU32);
+
+impl VisibleMask {
+    const fn new() -> Self {
+        Self(AtomicU32::new(0))
+    }
+
+    fn update(&self, set: u32, clear: u32) {
+        let mut cur = self.0.load(Ordering::Acquire);
+        loop {
+            let next = (cur & !clear) | set;
+            if next == cur {
+                return;
+            }
+            match self.0.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    #[inline]
+    fn load(&self) -> Visible {
+        Visible(self.0.load(Ordering::Acquire))
+    }
+}
+
+/// Single acquire-read visibility mask for the Present hot path.
+static VISIBLE: VisibleMask = VisibleMask::new();
 static NUMBER: AtomicU64 = AtomicU64::new(0);
+
+/// Atomically sets bits in `set` and clears bits in `clear` on [`VISIBLE`].
+pub(crate) fn update_visible(set: u32, clear: u32) {
+    VISIBLE.update(set, clear);
+}
+
+/// Single Acquire load of all active overlay/boot/HUD visibility bits.
+#[inline]
+pub(crate) fn visible() -> Visible {
+    VISIBLE.load()
+}
+
+const fn place_bit(place: Place) -> u32 {
+    match place {
+        Place::Middle => VIS_MENU,
+        Place::Corner => VIS_HUD_CORNER,
+        Place::Top => VIS_PROGRESS,
+        Place::Bar => VIS_HUD_BAR,
+    }
+}
 
 fn put(place: Place, panel: Panel) {
     let slot = &SLOTS[place as usize];
     let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
-    *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, panel));
-    let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = slot.panel.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some((number, panel));
     slot.shown.store(true, Ordering::Release);
-    SHOWN.store(true, Ordering::Release);
+    update_visible(place_bit(place), 0);
 }
 
 fn take_away(place: Place) {
-    let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
-    SLOTS[place as usize].shown.store(false, Ordering::Release);
+    let slot = &SLOTS[place as usize];
+    let _guard = slot.panel.lock().unwrap_or_else(|e| e.into_inner());
+    slot.shown.store(false, Ordering::Release);
     if place == Place::Bar {
         BAR_PIXEL_H.store(0, Ordering::Release);
     }
-    SHOWN.store(SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)), Ordering::Release);
+    update_visible(0, place_bit(place));
 }
 
 /// Shows `panel` in the middle from the next present on, in place of the
@@ -414,11 +509,6 @@ pub(crate) fn show_at_top(panel: Panel) {
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
     take_away(Place::Top);
-}
-
-/// Whether a panel is to be drawn.
-pub(crate) fn shown() -> bool {
-    SHOWN.load(Ordering::Acquire)
 }
 
 /// A cell of the grid before scaling: the smoothed glyph (10 x 18) and a
@@ -1255,7 +1345,6 @@ mod copy {
         width: u32,
         height: u32,
     ) -> Option<Vec<Held>> {
-        super::perf::set_output_size(width, height);
         let texel = texel(format)?;
         // Draw Bar before Corner so `BAR_PIXEL_H` is fresh for corner clearance.
         let order = [Place::Top, Place::Bar, Place::Corner, Place::Middle];
@@ -1523,5 +1612,29 @@ mod upload_pool_tests {
         let reused = pop_reusable_slot(&mut pool, large, |s| s.capacity);
         assert!(reused.is_some());
         assert_eq!(reused.unwrap().capacity, large);
+    }
+
+    #[test]
+    fn visible_bitmask_tracks_surfaces_independently() {
+        use super::{VIS_BOOT, VIS_HUD_ACTIVE, VIS_HUD_DETAILED, VIS_MENU, VisibleMask};
+        let mask = VisibleMask::new();
+        assert!(mask.load().empty());
+        assert!(!mask.load().boot());
+        assert!(!mask.load().has_panels());
+        assert!(!mask.load().has_hud());
+
+        mask.update(VIS_BOOT, 0);
+        assert!(!mask.load().empty());
+        assert!(mask.load().boot());
+        assert!(!mask.load().has_panels());
+
+        mask.update(VIS_MENU | VIS_HUD_ACTIVE | VIS_HUD_DETAILED, VIS_BOOT);
+        assert!(!mask.load().boot());
+        assert!(mask.load().has_panels());
+        assert!(mask.load().has_hud());
+        assert!(mask.load().has_hud_detailed());
+
+        mask.update(0, VIS_MENU | VIS_HUD_ACTIVE | VIS_HUD_DETAILED);
+        assert!(mask.load().empty());
     }
 }

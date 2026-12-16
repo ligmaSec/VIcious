@@ -1,10 +1,13 @@
 //! CPU time belongs to a thread, not to the wall interval between frame tokens.
 //! Keep the sampling independent of the low latency provider and its counters.
-use super::{GENERATION, MODE, Mode};
+use super::ring::SpscRing;
+use super::GENERATION;
+#[cfg(test)]
+use super::Mode;
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 pub(crate) enum Role {
@@ -16,10 +19,7 @@ pub(super) static FRAMES: AtomicU64 = AtomicU64::new(0);
 static BUSY: Mutex<[Option<(Instant, f32, u32)>; 3]> = Mutex::new([None; 3]);
 
 fn detailed() -> bool {
-    matches!(
-        Mode::from_u8(MODE.load(Relaxed)),
-        Mode::Standard | Mode::Full
-    )
+    super::super::visible().has_hud_detailed()
 }
 
 pub(crate) fn thread(role: Role) {
@@ -81,69 +81,76 @@ pub(super) fn busy() -> [Option<f32>; 3] {
     })
 }
 
+#[derive(Clone, Copy)]
+struct ReturnSample {
+    at: Instant,
+    generation: u32,
+    break_seq: u64,
+    wait_ms: f32,
+    late: u64,
+    dropped: u64,
+}
+
+#[derive(Clone, Copy)]
+struct WakeSample {
+    at: Instant,
+    generation: u32,
+    delay_ms: f32,
+}
+
+// Single-producer serialization invariant: `RETURN_RING` is pushed exclusively
+// by the active presenter (`Host::present` when local FG is off, or under the
+// `PRESENTING` lock after `switch()` transfers ownership when local FG is on);
+// `WAKE_RING` is pushed exclusively by the single `larp-frame-pacer` thread.
+static RETURN_RING: SpscRing<ReturnSample, 2048> = SpscRing::new();
+static WAKE_RING: SpscRing<WakeSample, 2048> = SpscRing::new();
+// Monotonic discontinuity counter so mode transitions never fabricate a false gap.
+static BREAK_SEQ: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Default)]
 struct Stream {
     generation: u32,
+    break_seq: u64,
     last: Option<Instant>,
     gaps: VecDeque<(Instant, f32, f32, u64, u64)>,
     wakes: VecDeque<(Instant, f32)>,
 }
 static OUTPUT: Mutex<Option<Stream>> = Mutex::new(None);
 
-// Do not turn a missed callback into a fabricated double-length interval.
-static MISSED: AtomicBool = AtomicBool::new(false);
-
 pub(super) fn break_interval() {
-    MISSED.store(true, Relaxed);
+    BREAK_SEQ.fetch_add(1, Relaxed);
 }
 
-fn append(f: impl FnOnce(&mut Stream, Instant)) {
-    if !detailed() {
+/// Lock-free, allocation-free Present return recorder using caller's visibility snapshot.
+pub(crate) fn returned_with_vis(vis: super::super::Visible, wait: Duration, late: u64, dropped: u64) {
+    if !vis.has_hud_detailed() {
         return;
     }
-    // Never wait behind a reader on the pacing thread.
-    if let Ok(mut held) = OUTPUT.try_lock() {
-        let g = GENERATION.load(Relaxed);
-        let data = held.get_or_insert_with(Default::default);
-        if data.generation != g {
-            *data = Stream {
-                generation: g,
-                ..Default::default()
-            }
-        }
-        if MISSED.swap(false, Relaxed) {
-            data.last = None;
-        }
-        f(data, Instant::now())
-    } else {
-        break_interval();
-    }
+    let _ = RETURN_RING.try_push(ReturnSample {
+        at: Instant::now(),
+        generation: GENERATION.load(Relaxed),
+        break_seq: BREAK_SEQ.load(Relaxed),
+        wait_ms: wait.as_secs_f32() * 1000.0,
+        late,
+        dropped,
+    });
 }
 
-pub(crate) fn returned(wait: Duration, late: u64, dropped: u64) {
-    append(|s, now| {
-        if let Some(at) = s.last.replace(now) {
-            let dt = now.duration_since(at).as_secs_f32();
-            if dt > 1.0 {
-                s.gaps.clear();
-                s.wakes.clear();
-                return;
-            }
-            if s.gaps.len() == 4096 {
-                s.gaps.pop_front();
-            }
-            s.gaps
-                .push_back((now, dt * 1000., wait.as_secs_f32() * 1000., late, dropped));
-        }
-    })
+/// Lock-free, allocation-free pacer wake recorder using caller's visibility snapshot.
+pub(crate) fn woke_with_vis(vis: super::super::Visible, delay: Duration) {
+    if !vis.has_hud_detailed() {
+        return;
+    }
+    let _ = WAKE_RING.try_push(WakeSample {
+        at: Instant::now(),
+        generation: GENERATION.load(Relaxed),
+        delay_ms: delay.as_secs_f32() * 1000.0,
+    });
 }
-pub(crate) fn woke(delay: Duration) {
-    append(|s, now| {
-        if s.wakes.len() == 4096 {
-            s.wakes.pop_front();
-        }
-        s.wakes.push_back((now, delay.as_secs_f32() * 1000.));
-    })
+
+#[cfg(test)]
+pub(crate) fn returned(wait: Duration, late: u64, dropped: u64) {
+    returned_with_vis(super::super::visible(), wait, late, dropped);
 }
 
 #[derive(Default)]
@@ -155,27 +162,84 @@ pub(super) struct Delivery {
     pub dropped: u64,
 }
 
-pub(super) fn delivery() -> Delivery {
-    let mut d = Delivery::default();
-    let mut held = OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(s) = held
-        .as_mut()
-        .filter(|s| s.generation == GENERATION.load(Relaxed))
-    else {
-        return d;
-    };
-    let now = Instant::now();
-    if s.last
-        .is_none_or(|t| now.duration_since(t) > Duration::from_secs(1))
-    {
-        return d;
+fn drain_into_stream(s: &mut Stream, cur_gen: u32) -> Instant {
+    if s.generation != cur_gen {
+        *s = Stream {
+            generation: cur_gen,
+            break_seq: BREAK_SEQ.load(Relaxed),
+            ..Default::default()
+        };
     }
-    let old = |t| now.duration_since(t) > Duration::from_secs(6);
+    let _ = RETURN_RING.drain(|ev, discontinuous| {
+        if ev.generation != cur_gen {
+            return;
+        }
+        if discontinuous || ev.break_seq != s.break_seq {
+            s.break_seq = ev.break_seq;
+            s.last = Some(ev.at);
+            return;
+        }
+        if let Some(at) = s.last.replace(ev.at) {
+            let dt = ev.at.saturating_duration_since(at).as_secs_f32();
+            if dt > 1.0 {
+                s.gaps.clear();
+                s.wakes.clear();
+                return;
+            }
+            if s.gaps.len() == 4096 {
+                s.gaps.pop_front();
+            }
+            s.gaps.push_back((ev.at, dt * 1000.0, ev.wait_ms, ev.late, ev.dropped));
+        }
+    });
+    let _ = WAKE_RING.drain(|ev, _| {
+        if ev.generation != cur_gen {
+            return;
+        }
+        if s.wakes.len() == 4096 {
+            s.wakes.pop_front();
+        }
+        s.wakes.push_back((ev.at, ev.delay_ms));
+    });
+    let now = Instant::now();
+    let old = |t| now.saturating_duration_since(t) > Duration::from_secs(6);
     while s.gaps.front().is_some_and(|v| old(v.0)) {
         s.gaps.pop_front();
     }
     while s.wakes.front().is_some_and(|v| old(v.0)) {
         s.wakes.pop_front();
+    }
+    now
+}
+
+/// Drain and prune both delivery/wake rings on every detailed HUD worker tick
+/// (Standard, Full, Slim, Pacing, Threads, Ribbon, Combined) so `RETURN_RING`
+/// never fills silently while non-Pacing detailed views are displayed.
+pub(super) fn drain_delivery() {
+    let cur_gen = GENERATION.load(Relaxed);
+    let mut held = OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
+    let s = held.get_or_insert_with(|| Stream {
+        generation: cur_gen,
+        ..Default::default()
+    });
+    let _ = drain_into_stream(s, cur_gen);
+}
+
+/// Drains lock-free delivery/wake rings on the off-thread HUD worker and returns
+/// the active 6-second pacing window.
+pub(super) fn delivery() -> Delivery {
+    let mut d = Delivery::default();
+    let cur_gen = GENERATION.load(Relaxed);
+    let mut held = OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
+    let s = held.get_or_insert_with(|| Stream {
+        generation: cur_gen,
+        ..Default::default()
+    });
+    let now = drain_into_stream(s, cur_gen);
+    if s.last
+        .is_none_or(|t| now.saturating_duration_since(t) > Duration::from_secs(1))
+    {
+        return d;
     }
     for &(_, ms, w, _, _) in &s.gaps {
         d.gaps.push(ms);

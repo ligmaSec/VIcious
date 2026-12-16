@@ -307,7 +307,7 @@ pub fn resetting() {
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
-        crate::overlay::perf::reset_timing();
+        crate::overlay::perf::reset_timing(None);
         if was != NOT_TAKEN && upscaler_of(was) == DLSS {
             // Lists already recorded retain their guide textures and descriptor heaps.
             crate::rr::reset_guides(false);

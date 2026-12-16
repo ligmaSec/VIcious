@@ -106,14 +106,22 @@ fn unfit(dxc: &Path, out: &Path) -> Option<String> {
     }
 }
 
-/// `hdr_vs.dxil` and `hdr_ps.dxil` in `OUT_DIR`.
+/// `hdr_vs.dxil`, `hdr_ps.dxil`, and retained overlay shaders (`ui_*.dxil`) in `OUT_DIR`.
 fn hdr() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/hdr");
+    println!("cargo:rerun-if-changed=src/overlay/ui.hlsl");
     println!("cargo:rerun-if-env-changed=DXC");
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
     let (tried, named) = compilers();
-    let outputs = [("hdr_vs.dxil", "vs_6_0", "corner"), ("hdr_ps.dxil", "ps_6_0", "composite")];
+    let shaders = [
+        ("src/hdr/composite.hlsl", "hdr_vs.dxil", "vs_6_0", "corner"),
+        ("src/hdr/composite.hlsl", "hdr_ps.dxil", "ps_6_0", "composite"),
+        ("src/overlay/ui.hlsl", "ui_vs.dxil", "vs_6_0", "ui_vs"),
+        ("src/overlay/ui.hlsl", "ui_ps.dxil", "ps_6_0", "ui_ps"),
+        ("src/overlay/ui.hlsl", "ui_corner_vs.dxil", "vs_6_0", "corner_vs"),
+        ("src/overlay/ui.hlsl", "ui_over_ps.dxil", "ps_6_0", "over_ps"),
+    ];
     // The first that can compile the pass; why each before it cannot.
     let mut unfits = Vec::new();
     let fit = tried.into_iter().find(|dxc| unfit(dxc, &out).map(|why| unfits.push(why)).is_none());
@@ -123,7 +131,7 @@ fn hdr() {
             // The compiler was chosen for this build: its fault is the build's.
             panic!("{why}");
         }
-        for (name, _, _) in outputs {
+        for (_, name, _, _) in shaders {
             let to = out.join(name);
             std::fs::write(&to, []).unwrap_or_else(|e| panic!("{}: {e}", to.display()));
         }
@@ -134,8 +142,8 @@ fn hdr() {
         );
         return;
     };
-    let source = Path::new("src/hdr/composite.hlsl");
-    for (name, profile, entry) in outputs {
+    for (src_rel, name, profile, entry) in shaders {
+        let source = Path::new(src_rel);
         let run = Command::new(&dxc)
             .args(FLAGS)
             .args(["-T", profile, "-E", entry])
@@ -146,7 +154,7 @@ fn hdr() {
             .unwrap_or_else(|e| panic!("dxc ({}) did not start: {e}", dxc.display()));
         if !run.status.success() {
             // A source that a fit compiler refuses is a fault of ours, not of the host.
-            panic!("{}:\n{}", source.display(), String::from_utf8_lossy(&run.stderr));
+            panic!("{} ({entry}):\n{}", source.display(), String::from_utf8_lossy(&run.stderr));
         }
     }
 }

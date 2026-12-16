@@ -75,6 +75,9 @@ fn resolve_enabled(default_on: bool) -> bool {
     if !on {
         PHASE.store(PHASE_DONE, Ordering::Release);
         ACTIVE.store(false, Ordering::Release);
+        super::update_visible(0, super::VIS_BOOT);
+    } else if PHASE.load(Ordering::Acquire) != PHASE_DONE {
+        super::update_visible(super::VIS_BOOT, 0);
     }
     on
 }
@@ -94,7 +97,10 @@ pub fn enabled() -> bool {
 /// Fast lock-free check for the present path.
 #[inline]
 pub fn active() -> bool {
-    ACTIVE.load(Ordering::Acquire) && enabled()
+    if ENABLED.get().is_none() {
+        let _ = enabled();
+    }
+    super::visible().boot()
 }
 
 /// True once initial pipeline compilation has finished and the boot screen is
@@ -162,8 +168,9 @@ pub(crate) fn record(
     format: DXGI_FORMAT,
     width: u32,
     height: u32,
+    vis: super::Visible,
 ) -> Option<ID3D12Resource> {
-    if !active() {
+    if !vis.boot() {
         return None;
     }
     let texel = texel(format)?;
@@ -197,6 +204,7 @@ pub(crate) fn record(
         if elapsed >= FADE_HOLD + FADE_DURATION {
             PHASE.store(PHASE_DONE, Ordering::Release);
             ACTIVE.store(false, Ordering::Release);
+            super::update_visible(0, super::VIS_BOOT);
             *guard = None;
             return None;
         }
@@ -209,6 +217,7 @@ pub(crate) fn record(
         }
     } else if phase == PHASE_DONE {
         ACTIVE.store(false, Ordering::Release);
+        super::update_visible(0, super::VIS_BOOT);
         *guard = None;
         return None;
     } else {

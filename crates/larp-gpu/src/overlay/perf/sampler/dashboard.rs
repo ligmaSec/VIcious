@@ -502,12 +502,11 @@ mod tests {
             .collect();
         let sampler = Sampler {
             generation: 0,
-            last: now,
+            last: Some(now),
             minute: times.clone(),
             lanes: VecDeque::new(),
             minute_ms: times.iter().sum(),
             times,
-            refreshed: Some(now),
             presents: Default::default(),
             last_static_bar: None,
         };
