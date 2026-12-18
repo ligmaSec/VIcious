@@ -1,390 +1,508 @@
-//! Watches `OMSetRenderTargets` bindings to track the title's G-buffer pass at render
-//! size (or any pass named by `LARP_RR_GBUFFER`), plus optional `LARP_RR_PROBE=<n>`
-//! binding dump to inspect target formats on unknown scenes/builds.
+//! The title's G-buffer pass, seen where its targets are set
+//! (`crate::draw`): six targets and depth, of the view formats [`PASS`].
 //!
-//! Adapted from `skuza-oss/vodka` (GPL-3.0-or-later).
+//! What is kept of a pass is which textures it drew (their host copies,
+//! held), their size and the render frame it was seen in
+//! ([`super::frame`]). The guide pass reads the textures where the upscaler
+//! dispatch stands: on the card that is after the frame's G-buffer pass,
+//! whichever thread recorded which first, so only which textures they are
+//! must be right. A dispatch takes the pass seen in its own frame; or, where
+//! its frame's pass is not recorded yet, the last frame's, if the same
+//! textures were seen two frames running (a G-buffer that changes from
+//! frame to frame would then be a frame old: refused).
+//!
+//! Only a pass that wrote the dispatch's own motion vectors and depth is
+//! taken ([`pairs`]): the same textures, or ones the dispatch names placed
+//! over them in the title's memory ([`crate::resource::alias_of`]). A pass
+//! of the right size that did not (a mirror's, a probe's, another view's)
+//! is never taken: its camera may not be the dispatch's, so Super
+//! Resolution upscales that frame instead.
 
-use std::collections::BTreeMap;
-use std::fmt::Write as _;
-use std::io::Write as _;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering::*};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
-use super::Map;
+use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Slot {
-    resource: usize,
-    generation: u64,
+use crate::host::HostList;
+use crate::resource::HostTexture;
+
+/// The pass's view formats, by target: sRGB RGBA8 albedo, RGBA8 smoothness
+/// and normal, RGBA8 specular, RGBA8 cavity, RG16F motion vectors, RGBA8
+/// subsurface.
+pub(crate) const PASS: [u32; 6] = [29, 28, 28, 28, 34, 28];
+const ALBEDO: usize = 0;
+const NORMALS: usize = 1;
+const SPECULAR: usize = 2;
+
+/// How many passes are kept, each by its size, motion vectors and depth:
+/// the main pass, and others of the same formats (a mirror's, a probe's),
+/// which no dispatch takes but the one they wrote the vectors and depth of.
+const KEPT: usize = 4;
+/// The pass's motion vector target, which the upscaler dispatch hands over.
+const VECTORS: usize = 4;
+
+/// A target of the pass: the title's texture, its host copy and the format
+/// the title viewed it in.
+#[derive(Clone)]
+struct Target {
+    address: usize,
+    copy: Arc<HostTexture>,
     view_format: u32,
-    format: u32,
-    width: u64,
-    height: u32,
-    compatible: bool,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct Bound {
-    pub frame: u64,
-    pub slots: Vec<(usize, u64)>,
-    pub size: [u32; 2],
+/// The G-buffer pass of one size, as last seen.
+#[derive(Clone)]
+pub(crate) struct Seen {
+    frame: u64,
+    generation: u64,
+    size: [u32; 2],
+    /// Frames running in which the same textures were seen.
+    stable: u32,
+    /// Its motion vector and depth textures (title addresses).
+    vectors: usize,
+    depth: usize,
+    targets: [Target; 3],
 }
 
-const MAX_CACHED_SIZES: usize = 8;
+static SEEN: Mutex<Vec<Seen>> = Mutex::new(Vec::new());
 
-#[derive(Default)]
-struct SizeCache {
-    entries: Vec<Bound>,
+/// What [`pick`] needs of a pass seen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Sighting {
+    frame: u64,
+    generation: u64,
+    size: [u32; 2],
+    stable: u32,
+    /// Its motion vector and depth textures (title addresses, for the log).
+    vectors: usize,
+    depth: usize,
+    /// It wrote the dispatch's motion vectors and depth ([`pairs`]): the
+    /// pass the dispatch's frame was drawn by.
+    own: bool,
 }
 
-impl SizeCache {
-    fn record(&mut self, bound: Bound) {
-        if let Some(existing) = self.entries.iter_mut().find(|e| e.size == bound.size) {
-            *existing = bound;
-            return;
-        }
-        if self.entries.len() >= MAX_CACHED_SIZES
-            && let Some((oldest, _)) = self.entries.iter().enumerate().min_by_key(|(_, e)| e.frame)
-        {
-            self.entries.swap_remove(oldest);
-        }
-        self.entries.push(bound);
+/// Whether a pass that wrote the motion vectors `seen_vectors` and the
+/// depth `seen_depth` drew the frame of a dispatch of `vectors` and `depth`
+/// (title addresses): the same textures, or the dispatch's are placed over
+/// them (`vectors_alias`, `depth_alias`: what [`crate::resource::alias_of`]
+/// says of the dispatch's, which are alive; the pass's may not be).
+fn pairs(
+    seen: (usize, usize),
+    dispatch: (usize, usize),
+    vectors_alias: Option<usize>,
+    depth_alias: Option<usize>,
+) -> bool {
+    let (seen_vectors, seen_depth) = seen;
+    let (vectors, depth) = dispatch;
+    let one = |seen: usize, named: usize, alias: Option<usize>| seen != 0 && (seen == named || alias == Some(seen));
+    one(seen_vectors, vectors, vectors_alias) && one(seen_depth, depth, depth_alias)
+}
+
+/// Of the passes seen, the one a dispatch of `render` in `frame` and
+/// `generation`, of motion vectors and depth `dispatch` (for the log),
+/// takes: one that wrote the dispatch's motion vectors and depth, of at
+/// least the render size, seen in this frame, or in the last one with the
+/// same textures two frames running. Prefer the current frame, then the
+/// smallest qualifying pass within that frame.
+fn pick(seen: &[Sighting], frame: u64, generation: u64, render: [u32; 2], dispatch: (usize, usize)) -> Result<usize, String> {
+    let fits = |s: &Sighting| s.size[0] >= render[0] && s.size[1] >= render[1];
+    let current = |s: &Sighting| s.generation == generation && (s.frame == frame || s.frame + 1 == frame && s.stable >= 2);
+    let best = seen
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.own && fits(s) && current(s))
+        .min_by_key(|(_, s)| (s.frame != frame, u64::from(s.size[0]) * u64::from(s.size[1])));
+    if let Some((at, _)) = best {
+        return Ok(at);
     }
-
-    fn latest_for(&self, render: [u32; 2]) -> Option<Bound> {
-        self.entries.iter().find(|b| b.size == render).cloned()
+    let size = |s: &Sighting| format!("{}x{}", s.size[0], s.size[1]);
+    if let Some(s) = seen.iter().find(|s| !s.own && fits(s) && current(s)) {
+        return Err(format!(
+            "the G-buffer pass of this frame ({}) wrote motion vectors {:#x} and depth {:#x}, not the dispatch's {:#x} \
+             and {:#x}: not taken (its camera may be another)",
+            size(s),
+            s.vectors,
+            s.depth,
+            dispatch.0,
+            dispatch.1
+        ));
     }
-
-    fn latest(&self) -> Option<Bound> {
-        self.entries.iter().max_by_key(|b| b.frame).cloned()
-    }
-}
-
-static LATEST: Mutex<SizeCache> = Mutex::new(SizeCache { entries: Vec::new() });
-
-pub(crate) fn latest() -> Option<Bound> {
-    LATEST.lock().unwrap_or_else(|e| e.into_inner()).latest()
-}
-
-pub(crate) fn latest_for(render: [u32; 2]) -> Option<Bound> {
-    LATEST.lock().unwrap_or_else(|e| e.into_inner()).latest_for(render)
-}
-
-pub(crate) fn clear() {
-    LATEST.lock().unwrap_or_else(|e| e.into_inner()).entries.clear();
-}
-
-pub(crate) fn pass_key(formats: &[u32]) -> String {
-    let formats: Vec<String> = formats.iter().map(|&f| if f == 0 { "_".to_owned() } else { f.to_string() }).collect();
-    format!("pass:{}", formats.join("/"))
-}
-
-/// Whether a binding's pass key is wanted: by the first match's log line
-/// (until `logged`) or by an active probe. A matched G-buffer pass is bound
-/// each frame, and its key otherwise goes nowhere.
-fn should_format_pass_key(logged: bool, probe_active: bool) -> bool {
-    !logged || probe_active
-}
-
-static PROBE_DONE: AtomicBool = AtomicBool::new(false);
-
-pub(crate) fn active() -> bool {
-    super::ready() || (probe_frames().is_some() && !PROBE_DONE.load(Relaxed))
-}
-
-fn probe_frames() -> Option<u64> {
-    static FRAMES: OnceLock<Option<u64>> = OnceLock::new();
-    *FRAMES.get_or_init(|| {
-        let val = std::env::var("LARP_RR_PROBE").ok()?;
-        match val.trim().parse::<u64>().ok()? {
-            0 => None,
-            1 => Some(120),
-            n => Some(n.min(10_000)),
+    Err(match seen.iter().find(|s| s.own && fits(s) && s.generation == generation) {
+        Some(s) if s.frame + 1 == frame => {
+            "the G-buffer of this frame is not recorded yet, and the last frame's textures are new".to_owned()
         }
+        Some(s) => format!("the G-buffer ({}) was last seen {} frames ago", size(s), frame.saturating_sub(s.frame)),
+        None if seen.is_empty() => "the G-buffer pass is not seen yet".to_owned(),
+        None => format!(
+            "no G-buffer seen of the render size {}x{} that wrote the dispatch's motion vectors and depth (seen: {})",
+            render[0],
+            render[1],
+            seen.iter().map(size).collect::<Vec<_>>().join(", ")
+        ),
     })
 }
 
-fn probe_dir() -> PathBuf {
-    std::env::var_os("LARP_RR_PROBE_DIR")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-}
-
-#[derive(Default)]
-struct Entry {
-    count: u64,
-    first_order: usize,
-    last_frame: u64,
-    depth_format: u32,
-    depth_resource: usize,
-    example: Vec<Slot>,
-}
-
-struct Probe {
-    frames: u64,
-    first_frame: Option<u64>,
-    finished: bool,
-    bindings: u64,
-    entries: BTreeMap<String, Entry>,
-}
-
-static PROBE: Mutex<Option<Probe>> = Mutex::new(None);
-const G_BUFFER_LIKE: (usize, u64, u32) = (3, 640, 360);
-
-fn looks_like_gbuffer(slots: &[Slot]) -> bool {
-    let live = slots.iter().filter(|s| s.resource != 0).collect::<Vec<_>>();
-    live.len() >= G_BUFFER_LIKE.0
-        && live.iter().all(|s| s.width >= G_BUFFER_LIKE.1 && s.height >= G_BUFFER_LIKE.2)
-}
-
-fn fits(slots: &[Slot], map: &Map, has_depth: bool) -> Option<[u32; 2]> {
-    if !has_depth || slots.len() != map.pass.len() {
-        return None;
-    }
-    if !slots.iter().zip(&map.pass).all(|(s, &f)| (s.resource == 0 && f == 0) || (s.resource != 0 && s.view_format == f)) {
-        return None;
-    }
-    let mut size: Option<[u32; 2]> = None;
-    for (_, slot) in map.slots() {
-        let s = slots.get(slot)?;
-        if s.resource == 0 || !s.compatible {
-            return None;
-        }
-        let target = [u32::try_from(s.width).ok()?, s.height];
-        if *size.get_or_insert(target) != target {
-            return None;
-        }
-    }
-    size
-}
-
-fn record_probe(frame: u64, slots: &[Slot], depth_resource: usize, depth_format: u32, key: &str, frames: u64) {
-    let report;
-    {
-        let mut guard = PROBE.lock().unwrap_or_else(|e| e.into_inner());
-        let probe = guard.get_or_insert_with(|| Probe {
-            frames,
-            first_frame: None,
-            finished: false,
-            bindings: 0,
-            entries: BTreeMap::new(),
-        });
-        if probe.finished {
-            return;
-        }
-        if probe.first_frame.is_none() {
-            if !looks_like_gbuffer(slots) {
-                return;
-            }
-            probe.first_frame = Some(frame);
-        }
-        let first = probe.first_frame.unwrap_or(frame);
-        if frame < first + probe.frames {
-            probe.bindings += 1;
-            let order = probe.entries.len() + 1;
-            let entry = probe.entries.entry(key.to_owned()).or_insert_with(|| Entry {
-                first_order: order,
-                ..Default::default()
-            });
-            entry.count += 1;
-            entry.last_frame = frame;
-            entry.depth_format = depth_format;
-            entry.depth_resource = depth_resource;
-            entry.example = slots.to_vec();
-            return;
-        }
-        probe.finished = true;
-        PROBE_DONE.store(true, Relaxed);
-        let mut rows: Vec<_> = probe.entries.iter().collect();
-        rows.sort_by_key(|(_, e)| (std::cmp::Reverse(e.count), e.first_order));
-        let mut out = String::new();
-        let _ = writeln!(
-            out,
-            "# Ray Reconstruction G-buffer probe: {} bindings across frames {first}..{}",
-            probe.bindings,
-            first + probe.frames
-        );
-        for (k, e) in rows {
-            let _ = writeln!(
-                out,
-                "{k}  (count={}, order={}, last_frame={}, depth={:#x} f{})",
-                e.count, e.first_order, e.last_frame, e.depth_resource, e.depth_format
-            );
-            for (i, s) in e.example.iter().enumerate() {
-                let _ = writeln!(
-                    out,
-                    "  slot {i}: res={:#x} view=f{} tex=f{} {}x{}",
-                    s.resource, s.view_format, s.format, s.width, s.height
-                );
-            }
-        }
-        report = Some((first, first + probe.frames - 1, out));
-    }
-    if let Some((start, end, body)) = report {
-        let dir = probe_dir();
-        if let Err(e) = larp_core::policy::ensure_outside_repo(&dir) {
-            tracing::warn!(path = %dir.display(), "LARP_RR_PROBE: refused write inside repo: {e}");
-            return;
-        }
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let mut written = None;
-        let mut last_err = None;
-        for attempt in 0..100u32 {
-            let name = if attempt == 0 {
-                format!("rr-gbuffer-{secs}.txt")
-            } else {
-                format!("rr-gbuffer-{secs}-{attempt}.txt")
-            };
-            let path = dir.join(name);
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(mut file) => match file.write_all(body.as_bytes()) {
-                    Ok(()) => {
-                        written = Some(path);
-                        break;
-                    }
-                    Err(e) => {
-                        last_err = Some((path, e));
-                        break;
-                    }
-                },
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    last_err = Some((path, e));
-                    continue;
-                }
-                Err(e) => {
-                    last_err = Some((path, e));
-                    break;
-                }
-            }
-        }
-        if let Some(path) = written {
-            tracing::info!(path = %path.display(), frames = format_args!("{start}..={end}"), "LARP_RR_PROBE: wrote G-buffer bindings");
-        } else if let Some((path, e)) = last_err {
-            tracing::warn!(path = %path.display(), "LARP_RR_PROBE: write failed: {e}");
-        }
-    }
-}
-
-/// Inspects an `OMSetRenderTargets` binding with `(resource_address, rtv_view_format, compatible_2d_mip0)` per slot.
-pub(crate) fn bound(slots: &[(usize, u32, bool)], depth_resource: usize, depth_format: u32) {
-    let map = if super::ready() && depth_resource != 0 {
-        super::map().and_then(Result::ok).filter(|map| {
-            slots.len() == map.pass.len()
-                && slots.iter().zip(&map.pass).all(|(&(resource, format, _), &expected)| {
-                    if resource == 0 {
-                        expected == 0
-                    } else {
-                        expected != 0 && (format == 0 || format == expected)
-                    }
-                })
-        })
+/// The frames running a pass's textures have been seen in, after a sighting
+/// in frame `now`: `was`, the count at the sighting before it, in frame
+/// `last`, of the same textures (`same`) or of others. Only the frame right
+/// after the last adds to the run; a sighting after a frame without one
+/// starts it again (the pass was not seen in between: nothing says the
+/// textures were the same there).
+fn stable_after(was: u32, last: u64, now: u64, same: bool) -> u32 {
+    if !same {
+        1
+    } else if last == now {
+        was
+    } else if last.checked_add(1) == Some(now) {
+        was.saturating_add(1)
     } else {
-        None
-    };
-    let want_probe = probe_frames().filter(|_| !PROBE_DONE.load(Relaxed));
-    if map.is_none() && want_probe.is_none() {
+        1
+    }
+}
+
+/// Drops what was seen ([`super::invalidate`]).
+pub(crate) fn forget() {
+    SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// The title set six targets and a depth texture (`crate::draw`): each
+/// target's address and the format its view names (0: none named), `depth`
+/// the depth texture's address (0: none). Kept if they are the G-buffer.
+pub(crate) fn bound(views: &[(usize, u32)], depth: usize) {
+    if depth == 0 || views.len() != PASS.len() {
         return;
     }
-    let resolved: Vec<Slot> = slots
-        .iter()
-        .map(|&(resource, view_format, view_compatible)| {
-            let Some((held, generation)) = crate::resource::held_texture(resource, None) else {
-                return Slot { resource: 0, generation: 0, view_format: 0, format: 0, width: 0, height: 0, compatible: false };
-            };
-            let Some(host_tex) = crate::resource::host_copy_made(held.get()) else {
-                return Slot { resource: 0, generation: 0, view_format: 0, format: 0, width: 0, height: 0, compatible: false };
-            };
-            // SAFETY: live host texture while `held` keeps the title resource referenced.
-            let desc = unsafe { host_tex.texture.GetDesc() };
-            let compatible = view_compatible && super::convert::can_sample(&desc);
-            Slot {
-                resource,
-                generation,
-                view_format: if view_format != 0 { view_format } else { desc.Format.0 as u32 },
-                format: desc.Format.0 as u32,
-                width: desc.Width,
-                height: desc.Height,
-                compatible,
+    // The view formats first, which cost nothing to compare.
+    if views.iter().zip(PASS).any(|(&(address, format), want)| address == 0 || format != 0 && format != want) {
+        return;
+    }
+    // The pass sets its targets again after each interruption: once a
+    // frame is enough.
+    let key = views.iter().fold(depth as u64, |key, &(address, format)| key.rotate_left(13) ^ address as u64 ^ u64::from(format) << 56);
+    static LAST: Mutex<(u64, u64, u64)> = Mutex::new((u64::MAX, u64::MAX, 0));
+    let frame = super::frame();
+    let generation = super::generation();
+    let now = (frame, generation, key);
+    if frame != 0 && *LAST.lock().unwrap_or_else(|e| e.into_inner()) == now {
+        return;
+    }
+    let mut copies: Vec<Arc<HostTexture>> = Vec::with_capacity(PASS.len());
+    let mut size: Option<[u32; 2]> = None;
+    for (slot, &(address, format)) in views.iter().enumerate() {
+        let Some(copy) = crate::resource::host_copy_made(address as crate::object::This) else { return };
+        // SAFETY: a plain query of a live texture.
+        let desc = unsafe { copy.texture.GetDesc() };
+        if desc.Dimension != windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1
+        {
+            return;
+        }
+        if format == 0 && desc.Format.0 as u32 != PASS[slot] && !super::convert::typeless_of(PASS[slot], desc.Format.0 as u32) {
+            return;
+        }
+        let Ok(width) = u32::try_from(desc.Width) else { return };
+        let this = [width, desc.Height];
+        if *size.get_or_insert(this) != this {
+            return;
+        }
+        copies.push(copy);
+    }
+    let Some(size) = size else { return };
+    let target = |slot: usize| Target {
+        address: views[slot].0,
+        copy: copies[slot].clone(),
+        view_format: if views[slot].1 != 0 { views[slot].1 } else { PASS[slot] },
+    };
+    let seen = Seen {
+        frame,
+        generation,
+        size,
+        stable: 1,
+        vectors: views[VECTORS].0,
+        depth,
+        targets: [target(ALBEDO), target(NORMALS), target(SPECULAR)],
+    };
+    let mut all = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    // Do not attribute textures inspected across a reset to a new frame.
+    if frame != super::frame() || generation != super::generation() {
+        return;
+    }
+    match all.iter_mut().find(|s| s.size == size && s.vectors == seen.vectors && s.depth == seen.depth) {
+        Some(old) => {
+            let same = old.generation == seen.generation
+                && old.targets.iter().zip(&seen.targets).all(|(a, b)| a.address == b.address && Arc::ptr_eq(&a.copy, &b.copy));
+            let stable = stable_after(old.stable, old.frame, seen.frame, same);
+            *old = Seen { stable, ..seen };
+        }
+        None => {
+            if all.is_empty() {
+                tracing::info!(
+                    size = format_args!("{}x{}", size[0], size[1]),
+                    "Ray Reconstruction: the title's G-buffer pass found (its guides come from it)"
+                );
             }
+            if all.len() >= KEPT
+                && let Some(oldest) = all.iter().enumerate().min_by_key(|(_, s)| s.frame).map(|(at, _)| at)
+            {
+                all.swap_remove(oldest);
+            }
+            all.push(seen);
+        }
+    }
+    // A failed host-copy lookup must leave a later bind free to try again.
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = now;
+}
+
+/// The G-buffer a dispatch of `render` in `frame` and `generation`, of
+/// motion vectors `vectors` and depth `depth` (title addresses), reads;
+/// Err: why none (Super Resolution upscales the frame).
+pub(crate) fn for_dispatch(frame: u64, generation: u64, render: [u32; 2], vectors: usize, depth: usize) -> Result<Seen, String> {
+    // The dispatch's textures are alive; asked before the lock.
+    let alias = |this: usize| crate::resource::alias_of(this as crate::object::This).map(|a| a as usize);
+    let (vectors_alias, depth_alias) = (alias(vectors), alias(depth));
+    let all = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let sightings: Vec<Sighting> = all
+        .iter()
+        .map(|s| Sighting {
+            frame: s.frame,
+            generation: s.generation,
+            size: s.size,
+            stable: s.stable,
+            vectors: s.vectors,
+            depth: s.depth,
+            own: pairs((s.vectors, s.depth), (vectors, depth), vectors_alias, depth_alias),
         })
         .collect();
-    let frame = crate::queue::presented() + 1;
-    static LOGGED: AtomicBool = AtomicBool::new(false);
-    let probing = want_probe.is_some();
-    let key = should_format_pass_key(LOGGED.load(Relaxed), probing).then(|| {
-        let formats: Vec<u32> =
-            resolved.iter().map(|s| if s.resource == 0 { 0 } else { s.view_format }).collect();
-        pass_key(&formats)
-    });
-    if let Some(map) = map
-        && let Some(size) = fits(&resolved, map, depth_resource != 0)
-    {
-        if !LOGGED.swap(true, Relaxed) {
-            let key = key.as_deref().unwrap_or_default();
-            let slot_desc: Vec<(usize, u32, u32)> =
-                resolved.iter().enumerate().map(|(i, s)| (i, s.view_format, s.format)).collect();
-            tracing::info!(pass = %key, ?size, slots = ?slot_desc, "Ray Reconstruction: G-buffer pass matched");
+    let at = pick(&sightings, frame, generation, render, (vectors, depth))?;
+    if all[at].vectors != vectors || all[at].depth != depth {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!(
+                "Ray Reconstruction: the dispatch's motion vectors or depth are placed over the G-buffer pass's; \
+                 that pass is taken (said once)"
+            );
         }
-        LATEST.lock().unwrap_or_else(|e| e.into_inner()).record(Bound {
-            frame,
-            slots: resolved.iter().map(|s| (s.resource, s.generation)).collect(),
-            size,
-        });
     }
-    if let Some(frames) = want_probe
-        && probing
-        && let Some(key) = &key
-    {
-        record_probe(frame, &resolved, depth_resource, depth_format, key, frames);
+    Ok(all[at].clone())
+}
+
+/// A target's host texture and the format to read it in.
+pub(crate) type Readable<'a> = (&'a ID3D12Resource, DXGI_FORMAT);
+
+/// Validated G-buffer targets plus any enhanced-barrier transitions needed to
+/// bracket the guide conversion pass on title-owned textures.
+pub(crate) struct Prepared<'a> {
+    pub albedo: Readable<'a>,
+    pub normals: Readable<'a>,
+    pub specular: Readable<'a>,
+    pub to_srv: Vec<crate::barriers::Texture>,
+    pub restore: Vec<crate::barriers::Texture>,
+    pub needs_sync: bool,
+}
+
+/// None rejects the guide. Some(None) needs no layout transition.
+fn guide_transition(recorded: Option<Option<u32>>) -> Option<Option<u32>> {
+    match recorded {
+        None => Some(None),
+        Some(None) => None, // Local split-BEGIN without END.
+        Some(Some(layout)) if crate::barriers::holds(layout, crate::barriers::ACCESS_SHADER_RESOURCE) => Some(None),
+        Some(Some(layout)) if crate::barriers::guide_can_transition(layout) => Some(Some(layout)),
+        Some(Some(_)) => None, // UNDEFINED, unrecognized, or incompatible with a direct list.
+    }
+}
+
+impl Seen {
+    /// Identity before any dispatch-side placement aliases.
+    pub(super) fn identity(&self) -> [usize; 2] {
+        [self.depth, self.vectors]
+    }
+
+    /// Albedo, normals and specular, as the guide pass reads them: each
+    /// still the title's texture it was (else Err), layout-validated for SRV
+    /// sampling (with transition/restore barriers when a title-owned target is
+    /// locally in a non-SRV layout), and named on `list` as read by a shader
+    /// outside the pixel stage.
+    pub(crate) fn readable<'a>(&'a self, list: &HostList) -> Result<Prepared<'a>, String> {
+        const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+        let names = ["albedo", "normals", "specular"];
+        let mut formats = Vec::with_capacity(3);
+        let mut seen_keys = Vec::with_capacity(3);
+        let mut to_srv = Vec::new();
+        let mut restore = Vec::new();
+        let mut needs_sync = false;
+
+        for (target, name) in self.targets.iter().zip(names) {
+            match crate::resource::host_copy_alive(target.address) {
+                Some(copy) if Arc::ptr_eq(&copy, &target.copy) => {}
+                _ => return Err(format!("the G-buffer's {name} texture was released or replaced")),
+            }
+            let format = super::convert::read_format(&target.copy.texture, target.view_format)
+                .map_err(|why| format!("the G-buffer's {name}: {why}"))?;
+            if target.copy.rest().is_none() {
+                match guide_transition(list.recorded_layout(&target.copy, 0)) {
+                    None => {
+                        return Err(format!(
+                            "the G-buffer's {name} texture is in an unsupported or pending split-barrier layout"
+                        ));
+                    }
+                    Some(Some(layout)) => {
+                        let key = Arc::as_ptr(&target.copy) as usize;
+                        if !seen_keys.contains(&key) {
+                            seen_keys.push(key);
+                            let [enter, leave] = crate::barriers::around(
+                                &target.copy.texture,
+                                [0; 6],
+                                layout,
+                                crate::barriers::ACCESS_SHADER_RESOURCE,
+                            );
+                            to_srv.push(enter);
+                            restore.push(leave);
+                        }
+                    }
+                    Some(None) => {
+                        needs_sync = true;
+                    }
+                }
+            }
+            formats.push(format);
+        }
+
+        for target in &self.targets {
+            list.uses(target.address as crate::object::This, &target.copy, NON_PIXEL_SHADER_RESOURCE);
+        }
+        Ok(Prepared {
+            albedo: (&self.targets[0].copy.texture, formats[0]),
+            normals: (&self.targets[1].copy.texture, formats[1]),
+            specular: (&self.targets[2].copy.texture, formats[2]),
+            to_srv,
+            restore,
+            needs_sync,
+        })
+    }
+
+    /// Keeps the textures alive until `list` has run.
+    pub(crate) fn hold(&self, list: &HostList) {
+        let copies: Vec<Arc<HostTexture>> = self.targets.iter().map(|t| t.copy.clone()).collect();
+        list.hold(Box::new(copies));
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Sighting, guide_transition, pairs, pick, stable_after};
 
     #[test]
-    fn auxiliary_pass_does_not_overwrite_main_render_size() {
-        let mut cache = SizeCache::default();
-        cache.record(Bound { frame: 100, slots: vec![(1, 1), (2, 2), (3, 3)], size: [2560, 1440] });
-        cache.record(Bound { frame: 100, slots: vec![(9, 9), (8, 8), (7, 7)], size: [1024, 1024] });
-        let main = cache.latest_for([2560, 1440]).expect("main render size must stay cached");
-        assert_eq!(main.slots, vec![(1, 1), (2, 2), (3, 3)]);
-        assert_eq!(main.frame, 100);
+    fn guide_inherits_srv_unless_a_local_barrier_covers_it() {
+        use crate::barriers::LAYOUT_UNDEFINED;
+        let read = crate::barriers::state_layout(0x40);
+        let target = crate::barriers::state_layout(0x4);
+        assert_eq!(guide_transition(None), Some(None));
+        assert_eq!(guide_transition(Some(None)), None);
+        assert_eq!(guide_transition(Some(Some(read))), Some(None));
+        assert_eq!(guide_transition(Some(Some(target))), Some(Some(target)));
+        assert_eq!(guide_transition(Some(Some(LAYOUT_UNDEFINED))), None);
+        assert_eq!(guide_transition(Some(Some(0xdead))), None);
+    }
+
+    const DISPATCH: (usize, usize) = (0x40, 0x80);
+
+    /// A pass that wrote the dispatch's motion vectors and depth.
+    fn at(frame: u64, size: [u32; 2], stable: u32) -> Sighting {
+        Sighting { frame, generation: 7, size, stable, vectors: DISPATCH.0, depth: DISPATCH.1, own: true }
+    }
+
+    /// One that did not (another view's).
+    fn other(frame: u64, size: [u32; 2], stable: u32) -> Sighting {
+        Sighting { vectors: 0x41, depth: 0x81, own: false, ..at(frame, size, stable) }
     }
 
     #[test]
-    fn latest_for_returns_none_when_only_other_size_exists() {
-        let mut cache = SizeCache::default();
-        cache.record(Bound { frame: 100, slots: vec![(9, 9), (8, 8), (7, 7)], size: [1024, 1024] });
-        assert!(cache.latest_for([2560, 1440]).is_none());
-        assert_eq!(cache.latest().map(|b| b.size), Some([1024, 1024]));
+    fn a_dispatch_takes_its_own_frames_pass_of_its_size() {
+        let seen = [at(10, [1024, 1024], 5), at(10, [2640, 1104], 1)];
+        assert_eq!(pick(&seen, 10, 7, [2640, 1104], DISPATCH), Ok(1));
+        // Of two that fit, the closer size.
+        let seen = [at(10, [3440, 1440], 5), at(10, [2640, 1104], 5)];
+        assert_eq!(pick(&seen, 10, 7, [2640, 1104], DISPATCH), Ok(1));
     }
 
     #[test]
-    fn same_size_new_frame_overwrites_old_frame_and_evicts_oldest_over_cap() {
-        let mut cache = SizeCache::default();
-        cache.record(Bound { frame: 10, slots: vec![(1, 1)], size: [2560, 1440] });
-        cache.record(Bound { frame: 11, slots: vec![(2, 2)], size: [2560, 1440] });
-        let updated = cache.latest_for([2560, 1440]).unwrap();
-        assert_eq!(updated.frame, 11);
-        assert_eq!(updated.slots, vec![(2, 2)]);
-
-        for i in 1..=MAX_CACHED_SIZES {
-            cache.record(Bound { frame: 20 + i as u64, slots: vec![(i, i as u64)], size: [640 + i as u32, 480] });
-        }
-        assert!(cache.latest_for([2560, 1440]).is_none(), "oldest size must be evicted when cap is exceeded");
+    fn a_pass_that_did_not_write_the_dispatchs_vectors_and_depth_is_never_taken() {
+        // Not even of the exact size, alone or beside a larger own pass.
+        let why = pick(&[other(10, [2640, 1104], 5)], 10, 7, [2640, 1104], DISPATCH).unwrap_err();
+        assert!(why.contains("not the dispatch's 0x40 and 0x80"), "{why}");
+        assert_eq!(pick(&[other(10, [2640, 1104], 5), at(10, [3440, 1440], 1)], 10, 7, [2640, 1104], DISPATCH), Ok(1));
+        // An own pass that does not fit or is not current is not taken
+        // either; the other one is still not.
+        let small = at(10, [1320, 552], 5);
+        assert!(pick(&[small, other(10, [2640, 1104], 1)], 10, 7, [2640, 1104], DISPATCH).is_err());
+        let stale = at(9, [2640, 1104], 1);
+        assert!(pick(&[stale, other(10, [3440, 1440], 1)], 10, 7, [2640, 1104], DISPATCH).is_err());
     }
 
     #[test]
-    fn pass_key_is_formatted_only_for_the_first_match_log_or_a_probe() {
-        assert!(should_format_pass_key(false, false), "the first match logs its key");
-        assert!(should_format_pass_key(false, true));
-        assert!(should_format_pass_key(true, true), "a probe records every key");
-        assert!(!should_format_pass_key(true, false), "logged and no probe: no key to format");
+    fn a_pass_pairs_by_its_textures_or_the_dispatchs_placed_over_them() {
+        assert!(pairs((0x40, 0x80), (0x40, 0x80), None, None));
+        assert!(!pairs((0x40, 0x81), (0x40, 0x80), None, None), "another depth");
+        assert!(!pairs((0x41, 0x80), (0x40, 0x80), None, None), "other vectors");
+        // The dispatch's vectors are a texture placed over the pass's.
+        assert!(pairs((0x41, 0x80), (0x40, 0x80), Some(0x41), None));
+        assert!(pairs((0x41, 0x81), (0x40, 0x80), Some(0x41), Some(0x81)));
+        assert!(!pairs((0x41, 0x81), (0x40, 0x80), Some(0x42), Some(0x81)), "placed over a third");
+        // Nothing pairs with a pass that named no texture.
+        assert!(!pairs((0, 0x80), (0, 0x80), None, None));
+    }
+
+    #[test]
+    fn a_current_matching_pass_beats_a_smaller_previous_pass() {
+        let render = [2640, 1104];
+        let older = at(9, render, 3);
+        let now = at(10, [3440, 1440], 1);
+        assert_eq!(pick(&[older, now], 10, 7, render, DISPATCH), Ok(1));
+        assert_eq!(pick(&[now, older], 10, 7, render, DISPATCH), Ok(0));
+        let wrong_camera = other(10, render, 4);
+        assert_eq!(pick(&[older, wrong_camera], 10, 7, render, DISPATCH), Ok(0));
+    }
+
+    #[test]
+    fn the_last_frames_pass_only_if_its_textures_are_stable() {
+        assert_eq!(pick(&[at(9, [2640, 1104], 2)], 10, 7, [2640, 1104], DISPATCH), Ok(0));
+        assert!(pick(&[at(9, [2640, 1104], 1)], 10, 7, [2640, 1104], DISPATCH).is_err());
+        assert!(pick(&[at(8, [2640, 1104], 9)], 10, 7, [2640, 1104], DISPATCH).is_err());
+    }
+
+    #[test]
+    fn textures_are_stable_only_over_frames_that_follow_one_another() {
+        // Seen again in the same frame: the run stands. In the next: one
+        // more.
+        assert_eq!(stable_after(1, 9, 9, true), 1);
+        assert_eq!(stable_after(1, 9, 10, true), 2);
+        assert_eq!(stable_after(5, 9, 10, true), 6);
+        // After a frame without a sighting the run starts again, however
+        // long it was: frames 5 and 9 are not two frames running.
+        assert_eq!(stable_after(1, 5, 9, true), 1);
+        assert_eq!(stable_after(7, 8, 10, true), 1);
+        // Other textures, whenever: a new run.
+        assert_eq!(stable_after(7, 9, 10, false), 1);
+        assert_eq!(stable_after(7, 9, 9, false), 1);
+        // The ends of the counters.
+        assert_eq!(stable_after(u32::MAX, 9, 10, true), u32::MAX);
+        assert_eq!(stable_after(3, u64::MAX, 0, true), 1);
+        // What it guards: a pass seen in frames 5 and 9 is not taken by
+        // frame 10's dispatch as the last frame's stable one; seen in 8
+        // and 9, it is.
+        let seen_5_then_9 = stable_after(1, 5, 9, true);
+        assert!(pick(&[at(9, [2640, 1104], seen_5_then_9)], 10, 7, [2640, 1104], DISPATCH).is_err());
+        let seen_8_then_9 = stable_after(1, 8, 9, true);
+        assert_eq!(pick(&[at(9, [2640, 1104], seen_8_then_9)], 10, 7, [2640, 1104], DISPATCH), Ok(0));
+    }
+
+    #[test]
+    fn an_older_generation_or_a_smaller_pass_is_never_taken() {
+        let mut old = at(10, [2640, 1104], 9);
+        old.generation = 6;
+        assert!(pick(&[old], 10, 7, [2640, 1104], DISPATCH).is_err());
+        let why = pick(&[at(10, [1320, 552], 9)], 10, 7, [2640, 1104], DISPATCH).unwrap_err();
+        assert!(why.contains("1320x552"), "{why}");
+        assert!(pick(&[], 10, 7, [2640, 1104], DISPATCH).unwrap_err().contains("not seen yet"));
     }
 }

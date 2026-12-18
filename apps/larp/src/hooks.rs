@@ -2658,6 +2658,94 @@ extern "system" fn rr_reflection_constants_uploading() {
     original();
 }
 
+/// Ray-tracing quality rows in the retail build (`0x100` bytes per tier 0..=3,
+/// stochastic reflection resolution shifts at `+0x20`), active tier (`i32`),
+/// reflection resolve mode (`u8`: 0 direct, 1 via 2x upscaler), and reflection
+/// sequence counter. Adapted from `808squigg/Fidelity` (`048cf7d7`,
+/// GPL-3.0-or-later) / `larp-rt-ultra` (`sov87`).
+const RT_QUALITY_ROWS: usize = 0x06B4_D760;
+const RT_ROW: usize = 0x100;
+const RT_ROW_SHIFTS: usize = 0x20;
+const RT_ACTIVE_TIER: usize = 0x06B4_DEF4;
+const RT_RESOLVE: usize = 0x06B4_DF58;
+const RR_TRACE_ENABLED: usize = 0x0876_E10C;
+const RR_REFLECT_ENABLED: usize = 0x0876_E1C0;
+const RR_REFLECT_SEQUENCE: usize = 0x0876_E1F0;
+
+static REFLECTIONS_BASE: AtomicUsize = AtomicUsize::new(0);
+
+fn rr_reflection_sequence() -> Option<u32> {
+    let base = REFLECTIONS_BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: fixed aligned `.data`/`.bss` locations in the hash-checked
+    // retail build; reject any observed concurrent update mid-read.
+    unsafe {
+        let counter = (base + RR_REFLECT_SEQUENCE) as *const u32;
+        let seq = counter.read_volatile();
+        if seq <= 0xffff
+            && ((base + RR_TRACE_ENABLED) as *const u8).read_volatile() == 1
+            && ((base + RR_REFLECT_ENABLED) as *const u8).read_volatile() == 1
+            && counter.read_volatile() == seq
+        {
+            Some(seq)
+        } else {
+            None
+        }
+    }
+}
+
+fn rr_reflections() -> Option<larp_hle::rr::Reflections> {
+    let base = REFLECTIONS_BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: writable `.data` globals of the hash-checked retail build.
+    unsafe {
+        let tier = ((base + RT_ACTIVE_TIER) as *const i32).read_volatile();
+        if !(0..4).contains(&tier) {
+            return Some(larp_hle::rr::Reflections { tier, shifts: [-1; 3] });
+        }
+        let shifts = match larp_hle::settings::rt_reflection_active_shift() {
+            Some(shift) => [shift as i32; 3],
+            None => {
+                let row = base + RT_QUALITY_ROWS + tier as usize * RT_ROW;
+                ((row + RT_ROW_SHIFTS) as *const [i32; 3]).read_volatile()
+            }
+        };
+        Some(larp_hle::rr::Reflections { tier, shifts })
+    }
+}
+
+fn rr_reflections_direct() -> Option<bool> {
+    let base = REFLECTIONS_BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: writable `.data` byte in the hash-checked retail build.
+    let resolve = unsafe { ((base + RT_RESOLVE) as *const u8).read_volatile() };
+    match resolve {
+        0 => Some(true),
+        1 => Some(false),
+        _ => None,
+    }
+}
+
+/// Gives DLSS Ray Reconstruction (`LARP_RR`) the reflections' resolution
+/// shifts, phase sequence counter, and direct-resolve flag for the verified
+/// retail build. Call before title threads start.
+pub fn reflection_source(blake3_hex: &str, base: usize) -> bool {
+    if blake3_hex != RETAIL_BUILD {
+        return false;
+    }
+    REFLECTIONS_BASE.store(base, Ordering::Relaxed);
+    larp_hle::rr::set_reflection_source(rr_reflections);
+    larp_hle::rr::set_sequence_source(rr_reflection_sequence);
+    larp_hle::rr::set_direct_source(rr_reflections_direct);
+    true
+}
+
 /// Detours `larp_reflection_constants_upload` (`0x358df90`) after verifying all
 /// three code byte guards (`0x358df90`, `0x358e54a`, `0x52d22f0`) and the
 /// initial `option_38` global value (`4`), enabling live opaque bilateral-blur

@@ -710,7 +710,12 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::RayReconstruction | Target::RrDenoiserBypass => match text.trim().to_ascii_lowercase().as_str() {
+        Target::RayReconstruction => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => Some(0.0),
+            "1" | "on" | "true" | "yes" | "nohit" => Some(1.0),
+            _ => None,
+        },
+        Target::RrDenoiserBypass => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
@@ -2063,6 +2068,9 @@ mod tests {
             assert_eq!(from_env(Target::RayReconstruction, text).map(|(_, v)| v), value, "RR {text:?}");
             assert_eq!(from_env(Target::RrDenoiserBypass, text).map(|(_, v)| v), value, "RR bypass {text:?}");
         }
+        assert_eq!(from_env(Target::RayReconstruction, "nohit").map(|(_, v)| v), Some(1.0));
+        assert_eq!(from_env(Target::RayReconstruction, " NoHit ").map(|(_, v)| v), Some(1.0));
+        assert_eq!(from_env(Target::RrDenoiserBypass, "nohit"), None);
         // FSR 3.1's tuning, in the same test for the same reason.
         for (text, value) in [("off", Some(0.0)), ("stability", Some(1.0)), (" Motion ", Some(2.0)), ("0", Some(0.0)), ("2", Some(2.0)), ("3", None), ("custom", None)] {
             assert_eq!(from_env(Target::Fsr3Tuning, text).map(|(_, v)| v), value, "tuning {text:?}");

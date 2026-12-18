@@ -748,7 +748,7 @@ mod tests {
             code[at..at + 4].copy_from_slice(&0x4500u32.to_le_bytes());
         }
         let base: Vec<_> = code_rules_for(&code, key, false).collect();
-        assert_eq!(base.len(), 10);
+        assert_eq!(base.len(), 12);
         // None of the base Ultra GI cache rules overlap the five weight literals.
         for r in &base {
             for at in offsets {

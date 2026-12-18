@@ -2230,39 +2230,15 @@ pub(crate) fn host_copy_made(this: This) -> Option<std::sync::Arc<HostTexture>> 
     hosted(this, false).map(|made| made.0)
 }
 
-/// Keeps a title texture referenced until dropped.
-pub(crate) struct Held(This);
-
-// SAFETY: `This` is a synchronized refcounted title resource address.
-unsafe impl Send for Held {}
-
-impl Held {
-    pub(crate) fn get(&self) -> This {
-        self.0
-    }
-}
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        resource_release(self.0);
-    }
-}
-
-/// Pins a live title texture at `address` if it is still registered in [`TEXTURES`]
-/// (and matches `expected_gen` when provided), returning the pin and its generation.
-pub(crate) fn held_texture(address: usize, expected_gen: Option<u64>) -> Option<(Held, u64)> {
-    if address == 0 {
-        return None;
-    }
+/// A title texture's host copy if the title texture is still alive and its
+/// host copy is made, without making it (safe for an address remembered
+/// without holding a title reference; checked under `TEXTURES`).
+pub(crate) fn host_copy_alive(address: usize) -> Option<std::sync::Arc<HostTexture>> {
     let all = textures();
-    let &generation = all.get(&address)?;
-    if expected_gen.is_some_and(|want| want != generation) {
+    if !all.contains_key(&address) {
         return None;
     }
-    let this = address as This;
-    // SAFETY: `resource_release` removes `address` from `TEXTURES` before constructing the
-    // final `Box<Resource>`, so `this` stays allocated with no `&mut self` while `all` is held.
-    (unsafe { object::add_ref_alive(this) }).then(|| (Held(this), generation))
+    hosted(address as This, false).map(|made| made.0)
 }
 
 /// Whether `this` is one of our resources (a pointer the title hands back).

@@ -175,6 +175,7 @@ pub fn run(
     crate::hooks::ultra_plus_structures(&hash, image.base());
     crate::hooks::rt_reflection_resolution(&hash, image.base());
     crate::ultra_reflections::install(&hash, image.base());
+    crate::hooks::reflection_source(&hash, image.base());
     crate::hooks::rr_bilateral_bypass(&hash, image.base());
     crate::hooks::heat_haze(&hash, image.base());
     crate::hooks::first_person::install(&hash, image.base());

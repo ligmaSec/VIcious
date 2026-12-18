@@ -834,6 +834,201 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0xBF82_F240, // 376c s_branch 0x70 (s_endpgm)
         ],
     },
+    // Raw reflections: the same two filters and the opaque temporal resolve
+    // (CS_TemporalResolve2_Opaque_FrameStatistics, 71883e40620a567a, above) while DLSS Ray
+    // Reconstruction takes the frames. Adapted from 808squigg/Fidelity (048cf7d7,
+    // GPL-3.0-or-later).
+    //
+    // The layer writes user-data dword 6 itself for these three programs (`larp_gpu`'s
+    // `rr::raw`): 31 while the last upscaler dispatch was Ray Reconstruction's (and for the
+    // resolve, only when full-resolution reflections reach lighting directly), 0 otherwise.
+    // Each program keeps it in `s97` (unused by any build) from `s6` at entry and shifts
+    // its neighbour sample count or temporal weight right by it (by 0: title's value; by 31: 0).
+    //
+    // These entries overlap the padding of the tiles' rule of the head, and so stay after it.
+    //
+    // 63381c3250b287fa.
+    Code {
+        len: 5504,
+        fnv: 0x5760_82ff_a6c8_171c,
+        from: 0x1c,
+        to: 0x20,
+        every_host: true,
+        words: &[
+            0xBEE1_0306, // 1c s_mov_b32 s97, s6: the word (s_nop, the tiles' rule's)
+        ],
+    },
+    Code {
+        len: 5504,
+        fnv: 0x5760_82ff_a6c8_171c,
+        from: 0x728,
+        to: 0x738,
+        every_host: true,
+        words: &[
+            0x2C40_4061, // 728 v_lshrrev_b32 v32, s97, v32: no neighbour's sample
+            0xBE98_047E, // 72c s_mov_b64 s[24:25], exec (the title's 0x728)
+            0x7DA4_4080, // 730 v_cmpx_eq_u32 exec, 0, v32 (0x72c)
+            0xBF88_0009, // 734 s_cbranch_execz 0x75c (0x730; s_waitcnt lgkmcnt(0))
+        ],
+    },
+    // ff6fdf23ce0b9048: the same.
+    Code {
+        len: 14336,
+        fnv: 0x0af3_8db4_05c5_9ec3,
+        from: 0x1c,
+        to: 0x20,
+        every_host: true,
+        words: &[
+            0xBEE1_0306, // 1c s_mov_b32 s97, s6: the word (s_nop, the tiles' rule's)
+        ],
+    },
+    Code {
+        len: 14336,
+        fnv: 0x0af3_8db4_05c5_9ec3,
+        from: 0x2864,
+        to: 0x2874,
+        every_host: true,
+        words: &[
+            0x2C22_2261, // 2864 v_lshrrev_b32 v17, s97, v17: no neighbour's sample
+            0xBEAA_047E, // 2868 s_mov_b64 s[42:43], exec (the title's 0x2864)
+            0x7DA4_2280, // 286c v_cmpx_eq_u32 exec, 0, v17 (0x2868)
+            0xBF88_0009, // 2870 s_cbranch_execz 0x2898 (0x286c; s_waitcnt lgkmcnt(0))
+        ],
+    },
+    // Raw reflections, the same two filters: while the word is 31, the stored hit-distance
+    // sign is negative only where the distance is the pixel's own ray's (positive if filled
+    // from neighbours or missed), so `rr/convert.hlsl` distinguishes own-ray hit distances.
+    //
+    // 63381c3250b287fa.
+    Code {
+        len: 5504,
+        fnv: 0x5760_82ff_a6c8_171c,
+        from: 0x20,
+        to: 0x28,
+        every_host: true,
+        words: &[
+            0xBF06_8006, // 20 s_cmp_eq_u32 s6, 0: the word (s_nop, the tiles' rule's)
+            0x85E4_80C1, // 24 s_cselect_b64 s[100:101], -1, 0 (s_nop)
+        ],
+    },
+    Code {
+        len: 5504,
+        fnv: 0x5760_82ff_a6c8_171c,
+        from: 0x694,
+        to: 0x698,
+        every_host: true,
+        words: &[
+            0x7E70_0264, // 694 v_mov_b32 v56, s100: the mark (v_nop)
+        ],
+    },
+    Code {
+        len: 5504,
+        fnv: 0x5760_82ff_a6c8_171c,
+        from: 0x738,
+        to: 0x73c,
+        every_host: true,
+        words: &[
+            0x7E70_02C1, // 738 v_mov_b32 v56, -1: a ray of its own (s_nop)
+        ],
+    },
+    Code {
+        len: 5504,
+        fnv: 0x5760_82ff_a6c8_171c,
+        from: 0x10fc,
+        to: 0x1100,
+        every_host: true,
+        words: &[
+            0x7E0E_0338, // 10fc v_mov_b32 v7, v56 (v_mov_b32 v7, 1)
+        ],
+    },
+    Code {
+        len: 5504,
+        fnv: 0x5760_82ff_a6c8_171c,
+        from: 0x1294,
+        to: 0x1298,
+        every_host: true,
+        words: &[
+            0x360E_0E64, // 1294 v_and_b32 v7, s100, v7: a neighbour's distance (s_nop)
+        ],
+    },
+    // ff6fdf23ce0b9048: the same.
+    Code {
+        len: 14336,
+        fnv: 0x0af3_8db4_05c5_9ec3,
+        from: 0x20,
+        to: 0x28,
+        every_host: true,
+        words: &[
+            0xBF06_8006, // 20 s_cmp_eq_u32 s6, 0: the word (s_nop, the tiles' rule's)
+            0x85E4_80C1, // 24 s_cselect_b64 s[100:101], -1, 0 (s_nop)
+        ],
+    },
+    Code {
+        len: 14336,
+        fnv: 0x0af3_8db4_05c5_9ec3,
+        from: 0x2810,
+        to: 0x2814,
+        every_host: true,
+        words: &[
+            0x7E84_0264, // 2810 v_mov_b32 v66, s100: the mark (v_nop)
+        ],
+    },
+    Code {
+        len: 14336,
+        fnv: 0x0af3_8db4_05c5_9ec3,
+        from: 0x2874,
+        to: 0x2878,
+        every_host: true,
+        words: &[
+            0x7E84_02C1, // 2874 v_mov_b32 v66, -1: a ray of its own (s_nop)
+        ],
+    },
+    Code {
+        len: 14336,
+        fnv: 0x0af3_8db4_05c5_9ec3,
+        from: 0x338c,
+        to: 0x3390,
+        every_host: true,
+        words: &[
+            0x7E14_0342, // 338c v_mov_b32 v10, v66 (v_mov_b32 v10, 1)
+        ],
+    },
+    Code {
+        len: 14336,
+        fnv: 0x0af3_8db4_05c5_9ec3,
+        from: 0x3524,
+        to: 0x3528,
+        every_host: true,
+        words: &[
+            0x3614_1464, // 3524 v_and_b32 v10, s100, v10: a neighbour's distance (s_nop)
+        ],
+    },
+    // The resolve (71883e40620a567a): shifts its temporal blend weight `w` (`v7`, >= 0.25)
+    // right by `s97` (0 -> title's blend; 31 -> 0.0, keeping this frame's ray alone when
+    // reflections are full-resolution and direct).
+    Code {
+        len: 8512,
+        fnv: 0x425f_4f8e_ab8c_7578,
+        from: 0x0,
+        to: 0xc,
+        every_host: true,
+        words: &[
+            0xBEE1_0306, // 0 s_mov_b32 s97, s6: the word (v_nop, three words)
+            0xBEE2_03FF, // 4 s_mov_b32 s98, 0.25
+            0x3E80_0000,
+        ],
+    },
+    Code {
+        len: 8512,
+        fnv: 0x425f_4f8e_ab8c_7578,
+        from: 0x1c84,
+        to: 0x1c8c,
+        every_host: true,
+        words: &[
+            0x200E_2A62, // 1c84 v_max_f32 v7, s98, v21 (v_max_f32 v7, lit(0x3e800000), v21)
+            0x2C0E_0E61, // 1c88 v_lshrrev_b32 v7, s97, v7: no earlier frame mixed in
+        ],
+    },
     // CS_DefragHeap_ComputeRelocations: thread groups of 128, two console waves, LDS.
     //
     // What the program does, between its `s_barrier`s (LDS offsets in bytes):

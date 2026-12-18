@@ -1153,6 +1153,12 @@ impl View {
     /// one and at right angles, and its projection the one the dispatch
     /// names.
     fn of(camera: &Camera, inputs: &Inputs) -> Option<View> {
+        View::of_dispatch(camera, inputs.planes, inputs.fov, inputs.depth_inverted)
+    }
+
+    /// [`View::of`], from what it reads of the dispatch: its two planes, its
+    /// field of view in radians and whether its depth is inverted.
+    fn of_dispatch(camera: &Camera, planes: [f32; 2], dispatch_fov: f32, depth_inverted: bool) -> Option<View> {
         let m = camera.matrix;
         let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
         let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
@@ -1175,9 +1181,9 @@ impl View {
             return None;
         }
         // The dispatch's planes and field of view come from this record.
-        let (least, most) = (f64::from(inputs.planes[0].min(inputs.planes[1])), f64::from(inputs.planes[0].max(inputs.planes[1])));
+        let (least, most) = (f64::from(planes[0].min(planes[1])), f64::from(planes[0].max(planes[1])));
         let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
-        if !(close(near, least) && close(far, most) && close(fov, f64::from(inputs.fov))) {
+        if !(close(near, least) && close(far, most) && close(fov, f64::from(dispatch_fov))) {
             return None;
         }
         let to_world = [
@@ -1196,7 +1202,7 @@ impl View {
         // The camera looks down its negative third axis; depth runs from 0
         // at the near plane to 1 at the far one, or the other way round.
         let (sx, sy) = (1.0 / ((fov / 2.0).tan() * aspect), 1.0 / (fov / 2.0).tan());
-        let (a, b) = if inputs.depth_inverted {
+        let (a, b) = if depth_inverted {
             (near / (far - near), near * far / (far - near))
         } else {
             (far / (near - far), near * far / (near - far))
@@ -1216,6 +1222,122 @@ impl View {
     fn axes(&self) -> [[f32; 3]; 4] {
         let row = |i: usize, sign: f64| [0, 1, 2].map(|j| (self.to_world[i][j] * sign) as f32);
         [row(0, 1.0), row(1, 1.0), row(2, -1.0), row(3, 1.0)]
+    }
+}
+
+/// The camera matrices Ray Reconstruction asks for (`crate::rr`), row-major
+/// with row vectors on the left (NVIDIA's DLSS-RR guide, 3.4.9), plus the
+/// world-space basis, half-FOV tangents, and near/far planes (near first).
+/// Adapted from `808squigg/Fidelity` (`048cf7d7`, GPL-3.0-or-later).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RrCamera {
+    pub eye: [f64; 3],
+    pub world_to_view: [[f32; 4]; 4],
+    pub view_to_clip: [[f32; 4]; 4],
+    pub right: [f32; 3],
+    pub up: [f32; 3],
+    pub back: [f32; 3],
+    pub tan_half: [f32; 2],
+    pub planes: [f32; 2],
+}
+
+/// The camera of the upscaler dispatch being recorded on this thread, if
+/// the camera source has one and it fits the dispatch's planes (either way
+/// round) and field of view (radians), as frame generation checks it
+/// ([`View::of_dispatch`]); `depth_inverted`: the dispatch's depth runs from
+/// 1 at the near plane to 0 at the far one.
+pub(crate) fn rr_camera(planes: [f32; 2], fov: f32, depth_inverted: bool) -> Option<RrCamera> {
+    let camera = CAMERA_SOURCE.get().and_then(|read| read())?;
+    let view = View::of_dispatch(&camera, planes, fov, depth_inverted)?;
+    Some(RrCamera::of(&view))
+}
+
+impl RrCamera {
+    fn of(view: &View) -> RrCamera {
+        let axis = |i: usize| [0, 1, 2].map(|j| view.to_world[i][j] as f32);
+        let tan_y = (f64::from(view.fov) / 2.0).tan();
+        RrCamera {
+            eye: [0, 1, 2].map(|j| f64::from(view.to_world[3][j])),
+            world_to_view: single(&view.from_world),
+            view_to_clip: single(&view.to_clip),
+            right: axis(0),
+            up: axis(1),
+            back: axis(2),
+            tan_half: [(tan_y * f64::from(view.aspect)) as f32, tan_y as f32],
+            planes: [view.near, view.far],
+        }
+    }
+}
+
+#[cfg(test)]
+mod rr_camera_tests {
+    use super::{Camera, RrCamera, View};
+
+    fn camera() -> Camera {
+        Camera {
+            matrix: [
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [10.0, 20.0, 30.0, 1.0],
+            ],
+            near: 0.1,
+            far: 1000.0,
+            fov_degrees: 60.0,
+            aspect: 16.0 / 9.0,
+        }
+    }
+
+    fn times(p: [f32; 4], m: &[[f32; 4]; 4]) -> [f32; 4] {
+        std::array::from_fn(|j| (0..4).map(|i| p[i] * m[i][j]).sum())
+    }
+
+    #[test]
+    fn the_eye_is_the_view_origin_and_a_point_ahead_is_on_negative_z() {
+        let fov = 60f32.to_radians();
+        let view = View::of_dispatch(&camera(), [0.1, 1000.0], fov, true).expect("a camera that fits");
+        let rr = RrCamera::of(&view);
+        assert_eq!(rr.eye, [10.0, 20.0, 30.0]);
+        let eye = times([10.0, 20.0, 30.0, 1.0], &rr.world_to_view);
+        for (got, want) in eye.iter().zip([0.0, 0.0, 0.0, 1.0]) {
+            assert!((got - want).abs() < 1e-4, "{eye:?}");
+        }
+        let ahead = times([5.0, 20.0, 30.0, 1.0], &rr.world_to_view);
+        assert!((ahead[2] + 5.0).abs() < 1e-4 && ahead[0].abs() < 1e-4 && ahead[1].abs() < 1e-4, "{ahead:?}");
+        assert!((rr.tan_half[1] - (fov / 2.0).tan()).abs() < 1e-6);
+        assert!((rr.tan_half[0] - (fov / 2.0).tan() * 16.0 / 9.0).abs() < 1e-5);
+        assert_eq!(rr.planes, [0.1, 1000.0]);
+    }
+
+    #[test]
+    fn the_planes_come_near_first_whichever_way_the_dispatch_has_them() {
+        let fov = 60f32.to_radians();
+        let view = View::of_dispatch(&camera(), [1000.0, 0.1], fov, true).expect("a camera that fits");
+        assert_eq!(RrCamera::of(&view).planes, [0.1, 1000.0]);
+    }
+
+    #[test]
+    fn inverted_depth_puts_the_near_plane_at_one_and_the_far_at_zero_whichever_way_the_planes_come() {
+        let fov = 60f32.to_radians();
+        for planes in [[0.1, 1000.0], [1000.0, 0.1]] {
+            let view = View::of_dispatch(&camera(), planes, fov, true).expect("a camera that fits");
+            let clip = RrCamera::of(&view).view_to_clip;
+            let depth = |z: f32| {
+                let c = times([0.0, 0.0, -z, 1.0], &clip);
+                c[2] / c[3]
+            };
+            assert!((depth(0.1) - 1.0).abs() < 1e-4, "{planes:?}: near {}", depth(0.1));
+            assert!(depth(1000.0).abs() < 1e-4, "{planes:?}: far {}", depth(1000.0));
+        }
+        let view = View::of_dispatch(&camera(), [0.1, 1000.0], fov, false).expect("a camera that fits");
+        let clip = RrCamera::of(&view).view_to_clip;
+        let c = times([0.0, 0.0, -0.1, 1.0], &clip);
+        assert!((c[2] / c[3]).abs() < 1e-4, "near at 0 without inversion");
+    }
+
+    #[test]
+    fn a_camera_that_does_not_fit_the_dispatch_gives_none() {
+        assert!(View::of_dispatch(&camera(), [0.1, 1000.0], 0.5, true).is_none());
     }
 }
 

@@ -42,18 +42,19 @@ fn reflection_rules_match_only_the_stored_code_and_key_their_lds() {
         );
     }
     for (fnv, count, allocation) in [
-        (OPAQUE, 10, Some(4608)),
+        (OPAQUE, 12, Some(4608)),
         (ALPHA, 15, Some(4608)),
-        (STD, 10, None),
-        (FULL, 10, None),
+        (STD, 17, None),
+        (FULL, 17, None),
     ] {
         let len = length(fnv);
         assert_eq!(lds_rule(len, fnv), allocation);
         let mut occupied = vec![false; len];
         let mut expected = Feed(blake3::Hasher::new());
         assert_eq!(base_code_rules(len, fnv).count(), count);
-        // The head and the loop have unused words padded with s_nop. Every
-        // other replacement must fit exactly, without erasing the next instruction.
+        // The head and the loop have unused words padded with s_nop. The raw-reflections
+        // word (`0x1c..0x20`) and hit-sign mask (`0x20..0x28`) deliberately sit inside
+        // the head's 3-word s_nop padding; every other replacement is disjoint and exact.
         for r in base_code_rules(len, fnv) {
             assert!(r.every_host);
             assert_eq!((r.from % 4, r.to % 4), (0, 0));
@@ -63,7 +64,10 @@ fn reflection_rules_match_only_the_stored_code_and_key_their_lds() {
                 _ => 0,
             };
             assert_eq!(r.to, r.from + 4 * (r.words.len() + padding));
-            assert!(!occupied[r.from..r.to].contains(&true));
+            let in_head_padding = matches!((fnv, r.from, r.to), (STD | FULL, 0x1c, 0x20) | (STD | FULL, 0x20, 0x28));
+            if !in_head_padding {
+                assert!(!occupied[r.from..r.to].contains(&true));
+            }
             occupied[r.from..r.to].fill(true);
             for v in [
                 1,
@@ -101,6 +105,7 @@ fn reflection_rules_match_only_the_stored_code_and_key_their_lds() {
 
 fn resolve_words(fnv: u64) -> Vec<u32> {
     base_code_rules(length(fnv), fnv)
+        .filter(|r| !of_the_raw_reflections(r.words))
         .flat_map(|r| r.words.iter().copied())
         .collect()
 }
@@ -124,6 +129,7 @@ fn the_cache_has_sixteen_entries_a_column() {
     ] {
         assert!(
             base_code_rules(length(fnv), fnv)
+                .filter(|r| !of_the_raw_reflections(r.words))
                 .map(|r| r.from)
                 .eq(at.iter().copied())
         );
@@ -211,6 +217,18 @@ fn of_the_stores(words: &[u32]) -> bool {
     text(words).iter().any(|t| t.contains("s90"))
 }
 
+/// Whether a rule is one of the raw reflections': it names `s97`.
+fn of_the_raw_reflections(words: &[u32]) -> bool {
+    text(words).iter().any(|t| t.contains("s97"))
+}
+
+/// Whether a rule is one of the hit-distance sign rules: it names `s[100:101]`, `s100`, `v56`, or `v66`.
+fn of_the_hit_sign(words: &[u32]) -> bool {
+    text(words)
+        .iter()
+        .any(|t| ["s[100:101]", "s100", "v56", "v66"].iter().any(|r| t.contains(r)))
+}
+
 /// The words of the rules of the stores (`s90`), in table order.
 fn rule_words(fnv: u64) -> Vec<u32> {
     base_code_rules(length(fnv), fnv)
@@ -222,7 +240,7 @@ fn rule_words(fnv: u64) -> Vec<u32> {
 /// The rules of the tiles: where each starts, and its instructions ([`text_at`]).
 fn tile_rules(fnv: u64) -> Vec<(usize, Vec<String>)> {
     base_code_rules(length(fnv), fnv)
-        .filter(|r| !of_the_stores(r.words))
+        .filter(|r| !of_the_stores(r.words) && !of_the_raw_reflections(r.words) && !of_the_hit_sign(r.words))
         .map(|r| (r.from, text_at(r.from, r.words)))
         .collect()
 }
@@ -237,7 +255,7 @@ fn text(words: &[u32]) -> Vec<String> {
 /// the distance in words from the instruction after it.
 fn text_at(at: usize, words: &[u32]) -> Vec<String> {
     const S_NOP: u32 = 0xBF80_0000;
-    let own = |w: u32| matches!(w >> 16, 0xBF81 | 0xBF82 | 0xBF84 | 0xBF85);
+    let own = |w: u32| matches!(w >> 16, 0xBF81 | 0xBF82 | 0xBF84 | 0xBF85 | 0xBF88);
     // None of these rules' words is an instruction's second: each is decoded alone.
     let plain: Vec<u32> = words
         .iter()
@@ -265,7 +283,8 @@ fn text_at(at: usize, words: &[u32]) -> Vec<String> {
                 0xBF81 => "s_endpgm".to_owned(),
                 0xBF82 => format!("s_branch {to:#x}"),
                 0xBF84 => format!("s_cbranch_scc0 {to:#x}"),
-                _ => format!("s_cbranch_scc1 {to:#x}"),
+                0xBF85 => format!("s_cbranch_scc1 {to:#x}"),
+                _ => format!("s_cbranch_execz {to:#x}"),
             };
         }
     }

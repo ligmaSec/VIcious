@@ -243,6 +243,8 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
             D = (N == 0u) ? d_pos : min(10000.0f, d_pos);
         }
 
+        bool own_hit = valid && (D < 10000.0f);
+
         if (D == 10000.0f)
         {
             for (uint k = 0u; k < 8u; ++k)
@@ -266,6 +268,8 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
             V = rr_unpack_signed_vec(asuint(t394.Load(int3(int2(p), 0)).x));
         }
 
-        u32[p] = float4(valid ? -D : D, V);
+        // Negative sign marks this pixel's own traced hit distance for `rr/convert.hlsl`;
+        // neighbour-repaired or missed distances stay positive (`TemporalResolve2` takes abs).
+        u32[p] = float4(own_hit ? -D : D, V);
     }
 }

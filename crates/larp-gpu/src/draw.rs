@@ -3336,13 +3336,8 @@ impl State {
         self.targets.clear();
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
-        let collect_rr = crate::rr::gbuffer::active();
-        let mut gb_slots = if collect_rr { Vec::with_capacity(self.target_views.len()) } else { Vec::new() };
         for record in &self.target_views {
             let Some(texture) = crate::resource::host_resource(record.resource) else {
-                if collect_rr {
-                    gb_slots.push((0, 0, true));
-                }
                 // A typed null view (or a target without a host copy) still
                 // takes its slot: left out, the next live target would move
                 // into it and the pixel shader's outputs reach the wrong
@@ -3357,22 +3352,6 @@ impl State {
                 }
                 continue;
             };
-            if collect_rr {
-                let desc = record.desc();
-                let fmt = desc.map_or(0, |d| d.Format.0 as u32);
-                // RR's converter reads mip 0, slice 0 of a non-MSAA 2D texture.
-                // Reject RTVs bound to another mip, array slice, plane, or dimension.
-                let compatible = match desc {
-                    None => true,
-                    Some(d) if d.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2D => {
-                        // SAFETY: `ViewDimension` selects the `Texture2D` union variant.
-                        let t = unsafe { d.Anonymous.Texture2D };
-                        t.MipSlice == 0 && t.PlaneSlice == 0
-                    }
-                    Some(_) => false,
-                };
-                gb_slots.push((record.resource as usize, fmt, compatible));
-            }
             self.targets.push(record.resource as usize);
             // A drawn target of a kind copied back goes to title memory as
             // one a shader writes through unordered access does
@@ -3385,21 +3364,25 @@ impl State {
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
-        let mut gb_depth_fmt = 0u32;
         let dsv = self.depth_view.and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
             let dd = record.depth_desc();
-            gb_depth_fmt = dd.as_ref().map_or(0, |d| d.Format.0 as u32);
             self.depth_state = depth_state(&texture, dd.as_ref());
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
             Some(host.dsv(&texture, dd.as_ref()))
         });
-        if collect_rr {
-            crate::rr::gbuffer::bound(&gb_slots, self.depth, gb_depth_fmt);
-        }
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
+        // DLSS Ray Reconstruction's guides come from the title's G-buffer
+        // pass, found by its six targets (`crate::rr::gbuffer`).
+        if self.target_views.len() == crate::rr::gbuffer::PASS.len() && crate::rr::capturing() {
+            let views: [(usize, u32); 6] = std::array::from_fn(|i| {
+                let record = &self.target_views[i];
+                (record.resource as usize, record.desc().map_or(0, |d| d.Format.0 as u32))
+            });
+            crate::rr::gbuffer::bound(&views, self.depth);
+        }
         // SAFETY: an open list; the views were just made.
         unsafe {
             list.list.OMSetRenderTargets(
@@ -4011,7 +3994,16 @@ impl State {
                 let mut values = std::mem::take(&mut self.scratch.values);
                 values.clear();
                 values.resize(dwords as usize, 0);
+                // The reflections' filters and resolve read a word of the layer's where the title
+                // has root constants none of them reads (`crate::rr::raw`).
+                let raw = if compute { crate::rr::raw::word(&stage.shader.hash, &t.host.user_data) } else { None };
                 for u in &t.host.user_data {
+                    if let Some(word) = raw
+                        && u.index == crate::rr::raw::DWORD
+                    {
+                        values[u.index as usize] = word;
+                        continue;
+                    }
                     if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
                         let roots = if compute { &self.compute } else { &self.graphics };
                         values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
@@ -4910,7 +4902,6 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        self.observe_rr_dispatch(p);
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
@@ -4938,6 +4929,7 @@ impl State {
             unsafe { list.list.SetComputeRoot32BitConstant(param, 0, dword) };
             self.sent.forget(true, param);
         }
+        self.after_resolve(list, p);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -5807,82 +5799,31 @@ impl State {
         }
     }
 
-    fn probe_view_words(
-        &self,
-        compute: bool,
-        slot: u8,
-        table_offset_dwords: u32,
-        byte_offset: u64,
-        count: usize,
-    ) -> Vec<u32> {
-        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
-            return Vec::new();
-        };
-        let Some(view) = crate::descriptor::view(table + u64::from(table_offset_dwords) * 4) else {
-            return Vec::new();
-        };
-        let want = (count * 4) as u64;
-        let addr = match view {
-            View::Constant(addr, size) => {
-                if byte_offset + want > u64::from(size) {
-                    return Vec::new();
-                }
-                addr
-            }
-            View::Placed(_, resource, desc) => {
-                const BUFFER: u32 = 1;
-                let size = u64::from(resource[4]) | (u64::from(resource[5]) << 32);
-                if resource[0] != BUFFER || byte_offset + want > size {
-                    return Vec::new();
-                }
-                u64::from(desc[10]) | (u64::from(desc[11]) << 32)
-            }
-            _ => match crate::descriptor::host::buffer_range(&view) {
-                Some((addr, size)) if byte_offset + want <= size => addr,
-                _ => return Vec::new(),
-            },
-        };
-        let mut bytes = vec![0u8; count * 4];
-        if !addr.checked_add(byte_offset).is_some_and(|at| crate::host::read_into(at as *const u8, &mut bytes)) {
-            return Vec::new();
-        }
-        bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect()
-    }
-
-    fn resolve_table_resource(&self, compute: bool, slot: u8, offset_dwords: u32) -> Option<usize> {
-        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
-            return None;
-        };
-        let view = crate::descriptor::view(table + u64::from(offset_dwords) * 4)?;
-        let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
-        match view {
-            View::Shader(r, _) | View::Unordered(r, ..) => Some(r),
-            _ => None,
-        }
-    }
-
-    fn observe_rr_dispatch(&self, p: &HostPipeline) {
-        if !crate::rr::ready() {
+    /// After a dispatch of `p`: if it was the reflections' resolve, DLSS Ray
+    /// Reconstruction copies the hit distance it read (`crate::rr::hit`),
+    /// with the depth and motion vectors it read to pair the copy with the
+    /// upscaler's dispatch. Copies and barriers only: the list's bindings
+    /// stay as they are.
+    fn after_resolve(&self, list: &HostList, p: &HostPipeline) {
+        if !crate::rr::capturing() || !p.stages.first().is_some_and(|s| s.shader.hash == crate::rr::hit::RESOLVE) {
             return;
         }
-        if p.stages.iter().any(|s| s.shader.hash == "71883e40620a567a") {
-            let words = self.probe_view_words(true, 1, 152, 0, 120);
-            if !words.is_empty() {
-                crate::rr::note_view(&words);
+        // The shader view `dwords` into the table root parameter `slot` names.
+        let srv = |(slot, dwords): (usize, u64)| -> usize {
+            match self.roots_ref(true).get(slot) {
+                Some(&Root::Table(base)) => match crate::descriptor::view(base + dwords * 4) {
+                    Some(View::Shader(resource, _)) => resource,
+                    _ => 0,
+                },
+                _ => 0,
             }
-        }
-        // Table 1 entry 2 (t388.x, R16G16_FLOAT) holds reflection hit distance for both
-        // SpatialFilter_Std (63381c3250b287fa) and general SpatialFilter (ff6fdf23ce0b9048).
-        if p.stages
-            .iter()
-            .any(|s| matches!(s.shader.hash.as_str(), "63381c3250b287fa" | "ff6fdf23ce0b9048"))
-            && let Some(resource) = self.resolve_table_resource(true, 1, 16)
-        {
-            crate::rr::note_hit_distance(resource);
-        }
+        };
+        crate::rr::hit::captured(
+            list,
+            srv(crate::rr::hit::HIT_VIEW),
+            srv(crate::rr::hit::DEPTH_VIEW),
+            srv(crate::rr::hit::VECTORS_VIEW),
+        );
     }
 
     /// The host slot of the title's slot that the table entry `u` names,
@@ -7793,9 +7734,6 @@ impl State {
             why("prepare failed");
             return false;
         }
-        if kind == DISPATCH {
-            self.observe_rr_dispatch(p);
-        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
@@ -7864,6 +7802,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
+            self.after_resolve(list, p);
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
