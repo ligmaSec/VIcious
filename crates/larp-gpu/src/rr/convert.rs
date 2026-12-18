@@ -50,6 +50,7 @@ const HISTORY: u32 = 256;
 const RESPONSIVITY: u32 = 512;
 const PHASE: u32 = 1024;
 const PREV_DEPTH: u32 = 2048;
+const HIT_INCLUDES_VIEW_DEPTH: u32 = 4096;
 
 /// The state our outputs rest in: read by NGX's evaluation, a compute
 /// shader's read.
@@ -491,6 +492,7 @@ pub(crate) struct HitCopy<'a> {
     pub index: u32,
     pub ticket: u32,
     pub shift: u32,
+    pub includes_view_depth: bool,
 }
 
 /// What the pass reads: the G-buffer's three targets in their read
@@ -532,8 +534,8 @@ struct Present {
     /// The depth, inverted or not.
     depth: Option<bool>,
     albedo_decode: bool,
-    /// The hit distance copy's shift and ticket.
-    hit: Option<(u32, u32)>,
+    /// The hit distance copy's shift, ticket, and whether values include linear view depth.
+    hit: Option<(u32, u32, bool)>,
     /// The motion vectors' scale to render pixels, and a render pixel's
     /// position to their texel's ([`vector_mapping`]).
     vectors: Option<([f32; 2], [f32; 2])>,
@@ -555,8 +557,11 @@ fn constants(s: &Settings, p: &Present) -> [u32; CONSTANTS as usize] {
     let mut words = [0u32; CONSTANTS as usize];
     words[0] = s.render[0];
     words[1] = s.render[1];
-    if let Some((shift, ticket)) = p.hit {
+    if let Some((shift, ticket, includes_view_depth)) = p.hit {
         flags |= HIT;
+        if includes_view_depth {
+            flags |= HIT_INCLUDES_VIEW_DEPTH;
+        }
         words[3] = shift;
         words[24] = ticket;
     }
@@ -579,7 +584,7 @@ fn constants(s: &Settings, p: &Present) -> [u32; CONSTANTS as usize] {
         words[22] = texel[0].to_bits();
         words[23] = texel[1].to_bits();
     }
-    if matches!(p.hit, Some((1, _))) && (p.phase || p.probe_seed.is_some()) {
+    if matches!(p.hit, Some((1, _, _))) && (p.phase || p.probe_seed.is_some()) {
         // An audit may observe the sequence without enabling rejection.
         if p.phase {
             flags |= PHASE;
@@ -725,7 +730,7 @@ pub(crate) fn record(
         probe_seed: probe.as_ref().map(|_| settings.frame as u8),
         depth: depth.map(|(_, _, inverted)| inverted),
         albedo_decode,
-        hit: inputs.hit.as_ref().map(|h| (h.shift, h.ticket)),
+        hit: inputs.hit.as_ref().map(|h| (h.shift, h.ticket, h.includes_view_depth)),
         vectors: vectors.map(|(v, _)| vector_mapping(v.scale, v.at_output, settings.render, settings.upscale)),
         history: read.is_some(),
     };
@@ -853,7 +858,7 @@ mod tests {
         let present = Present {
             depth: Some(true),
             albedo_decode: false,
-            hit: Some((1, 0xABCD)),
+            hit: Some((1, 0xABCD, false)),
             vectors: Some(([0.5, -0.25], [1.5, 2.0])),
             history: true,
             alignment: Alignment::default(),
@@ -896,6 +901,7 @@ mod tests {
             ("RESPONSIVITY", RESPONSIVITY),
             ("PHASE", PHASE),
             ("PREV_DEPTH", PREV_DEPTH),
+            ("HIT_INCLUDES_VIEW_DEPTH", HIT_INCLUDES_VIEW_DEPTH),
         ] {
             assert!(SOURCE.contains(&format!("#define {name} {value}u")), "{name}");
         }
@@ -931,7 +937,7 @@ mod tests {
         let present = Present {
             depth: Some(true),
             albedo_decode: false,
-            hit: Some((1, 0xFEDC_BA98)),
+            hit: Some((1, 0xFEDC_BA98, false)),
             vectors: Some(([1.0; 2], [1.0; 2])),
             history: true,
             phase: true,
@@ -954,9 +960,10 @@ mod tests {
         let observe = Present { phase: false, ..present };
         let w = constants(&s, &observe);
         assert_eq!((w[2] & PHASE, w[25]), (0, 65536));
-        let full = Present { hit: Some((0, 7)), phase: true, ..observe };
+        let full = Present { hit: Some((0, 7, true)), phase: true, ..observe };
         let w = constants(&s, &full);
         assert_eq!((w[2] & PHASE, w[25]), (0, 0));
+        assert_eq!(w[2] & HIT_INCLUDES_VIEW_DEPTH, HIT_INCLUDES_VIEW_DEPTH);
     }
 
     #[test]
@@ -1309,7 +1316,7 @@ mod tests {
         let present = Present {
             depth: Some(true),
             albedo_decode: true,
-            hit: Some((u32::from(expected != 0), TICKET)),
+            hit: Some((u32::from(expected != 0), TICKET, false)),
             vectors: Some(([1.0, 1.0], [1.0, 1.0])),
             history: true,
             alignment: aligned,

@@ -3994,12 +3994,13 @@ impl State {
                 let mut values = std::mem::take(&mut self.scratch.values);
                 values.clear();
                 values.resize(dwords as usize, 0);
-                // The reflections' filters and resolve read a word of the layer's where the title
-                // has root constants none of them reads (`crate::rr::raw`).
-                let raw = if compute { crate::rr::raw::word(&stage.shader.hash, &t.host.user_data) } else { None };
+                // The reflections' filters (both compute `CS_SpatialFilter*` and pixel
+                // `PS_TiledUpscale*`) and opaque resolves read a raw-reflection shift
+                // word in an unused root-constant user-data dword (`crate::rr::raw`).
+                let raw = crate::rr::raw::word(&stage.shader.hash, &t.host.user_data);
                 for u in &t.host.user_data {
-                    if let Some(word) = raw
-                        && u.index == crate::rr::raw::DWORD
+                    if let Some((dword, word)) = raw
+                        && u.index == dword
                     {
                         values[u.index as usize] = word;
                         continue;
@@ -5805,9 +5806,12 @@ impl State {
     /// upscaler's dispatch. Copies and barriers only: the list's bindings
     /// stay as they are.
     fn after_resolve(&self, list: &HostList, p: &HostPipeline) {
-        if !crate::rr::capturing() || !p.stages.first().is_some_and(|s| s.shader.hash == crate::rr::hit::RESOLVE) {
+        if !crate::rr::capturing() {
             return;
         }
+        let Some(spec) = p.stages.first().and_then(|s| crate::rr::hit::resolve_spec(&s.shader.hash)) else {
+            return;
+        };
         // The shader view `dwords` into the table root parameter `slot` names.
         let srv = |(slot, dwords): (usize, u64)| -> usize {
             match self.roots_ref(true).get(slot) {
@@ -5820,9 +5824,10 @@ impl State {
         };
         crate::rr::hit::captured(
             list,
-            srv(crate::rr::hit::HIT_VIEW),
-            srv(crate::rr::hit::DEPTH_VIEW),
-            srv(crate::rr::hit::VECTORS_VIEW),
+            srv(spec.hit_view),
+            srv(spec.depth_view),
+            srv(spec.vectors_view),
+            spec.includes_view_depth,
         );
     }
 

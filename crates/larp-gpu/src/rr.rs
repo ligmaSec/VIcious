@@ -906,6 +906,7 @@ pub(crate) fn gather(list: &HostList, asked: &Asked) -> Result<Guides, String> {
                 index: b.slot.index,
                 ticket: b.ticket,
                 shift: *shift,
+                includes_view_depth: b.includes_view_depth,
             }),
         },
         &convert::Settings {

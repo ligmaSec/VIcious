@@ -57,12 +57,39 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 use crate::host::{HostList, transition};
 
-/// `CS_TemporalResolve2_Opaque_FrameStatistics`.
-pub(crate) const RESOLVE: &str = "71883e40620a567a";
-/// Where the resolve's views are: (root slot, dwords into its table).
-pub(crate) const HIT_VIEW: (usize, u64) = (1, 16);
-pub(crate) const DEPTH_VIEW: (usize, u64) = (0, 448);
-pub(crate) const VECTORS_VIEW: (usize, u64) = (0, 528);
+/// Opaque temporal-resolve hit-distance capture contract: descriptor table
+/// `(root_slot, dwords)` for the hit distance, depth, and motion-vector SRVs,
+/// and whether the hit distance texel includes camera-to-surface linear view
+/// depth (`PS_TiledUpscale*` on direct full-res `route_byte == 0` adds view
+/// depth before storing `±(ray_hit + view_depth)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ResolveSpec {
+    pub hit_view: (usize, u64),
+    pub depth_view: (usize, u64),
+    pub vectors_view: (usize, u64),
+    pub includes_view_depth: bool,
+}
+
+/// Returns the hit-distance capture contract for an opaque reflection temporal
+/// resolve shader (`71883e40620a567a` on `route_byte == 1`; `4031c6c05fa7ec48`
+/// and `81c535cf85fd9fd5` on direct full-res `route_byte == 0`).
+pub(crate) fn resolve_spec(hash: &str) -> Option<ResolveSpec> {
+    match hash {
+        "71883e40620a567a" => Some(ResolveSpec {
+            hit_view: (1, 16),
+            depth_view: (0, 448),
+            vectors_view: (0, 528),
+            includes_view_depth: false,
+        }),
+        "4031c6c05fa7ec48" | "81c535cf85fd9fd5" => Some(ResolveSpec {
+            hit_view: (1, 40),
+            depth_view: (0, 448),
+            vectors_view: (0, 528),
+            includes_view_depth: true,
+        }),
+        _ => None,
+    }
+}
 
 /// The copies kept at most: frames in flight, each with a copy held by two
 /// lists, and a reservation.
@@ -163,15 +190,16 @@ struct Entry<S> {
     key: Key,
     slot: S,
     ticket: u32,
+    includes_view_depth: bool,
 }
 
-/// The copies made and the reservations, and the last copy's key and size:
-/// what a dispatch and a copy find of each other. Of the frame now only:
-/// a copy pairs only with its own frame's dispatch.
+/// The copies made and the reservations, and the last copy's key, size, and
+/// view-depth encoding: what a dispatch and a copy find of each other. Of the
+/// frame now only: a copy pairs only with its own frame's dispatch.
 struct Book<S> {
     made: Vec<Entry<S>>,
     reserved: Vec<Entry<S>>,
-    last: Option<(Key, [u32; 2])>,
+    last: Option<(Key, [u32; 2], bool)>,
 }
 
 impl<S> Book<S> {
@@ -190,12 +218,21 @@ impl<S> Book<S> {
         (made - self.made.len(), reserved - self.reserved.len())
     }
 
-    /// A copy of `key` and `size` is recorded: the reservation it fills, if
-    /// a dispatch made one, else `None` (the caller makes it a copy of its
-    /// own and [`Book::made`] it).
-    fn fill(&mut self, key: &Key, size: [u32; 2], size_of: impl Fn(&S) -> [u32; 2]) -> Option<Entry<S>> {
-        self.last = Some((*key, size));
-        let at = self.reserved.iter().position(|r| r.key.pairs(key) && size_of(&r.slot) == size)?;
+    /// A copy of `key`, `size`, and `includes_view_depth` is recorded: the
+    /// reservation it fills, if a dispatch made one with the same encoding,
+    /// else `None` (the caller makes it a copy of its own and [`Book::made`] it).
+    fn fill(
+        &mut self,
+        key: &Key,
+        size: [u32; 2],
+        includes_view_depth: bool,
+        size_of: impl Fn(&S) -> [u32; 2],
+    ) -> Option<Entry<S>> {
+        self.last = Some((*key, size, includes_view_depth));
+        let at = self
+            .reserved
+            .iter()
+            .position(|r| r.key.pairs(key) && r.includes_view_depth == includes_view_depth && size_of(&r.slot) == size)?;
         Some(self.reserved.swap_remove(at))
     }
 
@@ -230,7 +267,7 @@ impl<S> Book<S> {
         if self.reserved.iter().any(|r| r.key == named || r.key == original) {
             return Err("a dispatch is already waiting for this hit distance copy".to_owned());
         }
-        if self.last.is_some_and(|(last, _)| last.leads(&original)) {
+        if self.last.is_some_and(|(last, _, _)| last.leads(&original)) {
             Ok(original)
         } else {
             // `expected` still checks the named pair and explains a mismatch.
@@ -238,13 +275,13 @@ impl<S> Book<S> {
         }
     }
 
-    /// Whether a dispatch of `key` may expect a copy, and of what size: the
-    /// last copy was of this frame or the last, with the same depth, motion
-    /// vectors, shift and generation.
-    fn expected(&self, key: &Key) -> Result<[u32; 2], String> {
+    /// Whether a dispatch of `key` may expect a copy, of what size and
+    /// view-depth encoding: the last copy was of this frame or the last, with
+    /// the same depth, motion vectors, shift and generation.
+    fn expected(&self, key: &Key) -> Result<([u32; 2], bool), String> {
         match self.last {
-            Some((last, size)) if last.leads(key) => Ok(size),
-            Some((last, _)) if last.generation == key.generation && last.frame + 1 >= key.frame => Err(format!(
+            Some((last, size, includes_view_depth)) if last.leads(key) => Ok((size, includes_view_depth)),
+            Some((last, _, _)) if last.generation == key.generation && last.frame + 1 >= key.frame => Err(format!(
                 "the resolve's depth, motion vectors or shift ({:#x}, {:#x}, {}) are not the dispatch's ({:#x}, \
                  {:#x}, {})",
                 last.depth, last.vectors, last.shift, key.depth, key.vectors, key.shift
@@ -361,7 +398,13 @@ fn slot(s: &mut State, size: [u32; 2]) -> Result<Arc<Slot>, String> {
 /// the copy's size ([`super::convert`]), at either allocation (the texture
 /// of the screen's size with the half-resolution reflections in its
 /// top-left quarter, as Frontier reads it, or one of their own size).
-pub(crate) fn captured(list: &HostList, hit: usize, depth: usize, vectors: usize) {
+pub(crate) fn captured(
+    list: &HostList,
+    hit: usize,
+    depth: usize,
+    vectors: usize,
+    includes_view_depth: bool,
+) {
     if super::mode() != super::Mode::On {
         return;
     }
@@ -421,13 +464,15 @@ pub(crate) fn captured(list: &HostList, hit: usize, depth: usize, vectors: usize
             return;
         }
         expired(s.book.expire(key.frame, key.generation));
-        let new_shift = s.book.last.is_none_or(|(last, _)| last.shift != shift || last.generation != key.generation);
-        match s.book.fill(&key, size, |slot| slot.size) {
+        let new_shift = s.book.last.is_none_or(|(last, _, prev_vd)| {
+            last.shift != shift || last.generation != key.generation || prev_vd != includes_view_depth
+        });
+        match s.book.fill(&key, size, includes_view_depth, |slot| slot.size) {
             Some(reservation) => (reservation.slot, reservation.ticket, true, new_shift),
             None => match slot(&mut s, size) {
                 Ok(slot) => {
                     let ticket = ticket();
-                    if s.book.made(Entry { key, slot: slot.clone(), ticket }).is_some() {
+                    if s.book.made(Entry { key, slot: slot.clone(), ticket, includes_view_depth }).is_some() {
                         UNUSED.fetch_add(1, Relaxed);
                     }
                     (slot, ticket, false, new_shift)
@@ -494,6 +539,7 @@ pub(crate) fn captured(list: &HostList, hit: usize, depth: usize, vectors: usize
         tracing::info!(
             hit_texture = format_args!("{}x{}", size[0], size[1]),
             shift,
+            includes_view_depth,
             generation = key.generation,
             count,
             "Ray Reconstruction: the reflections' hit distance copied at their resolve"
@@ -506,6 +552,7 @@ pub(crate) fn captured(list: &HostList, hit: usize, depth: usize, vectors: usize
 pub(crate) struct Bound {
     pub(crate) slot: Arc<Slot>,
     pub(crate) ticket: u32,
+    pub(crate) includes_view_depth: bool,
 }
 
 /// Match the title's allocation and the guide shader, including a partial
@@ -562,24 +609,26 @@ pub(super) fn bind(
             return Err(too_small(made.slot.size, render, shift));
         }
         super::HIT_NOW.fetch_add(1, Relaxed);
+        let vd = if made.includes_view_depth { ", view-depth adjusted" } else { "" };
         return Ok((
-            Bound { slot: made.slot, ticket: made.ticket },
-            format!("bound (shift {shift}, copied before the dispatch{via})"),
+            Bound { slot: made.slot, ticket: made.ticket, includes_view_depth: made.includes_view_depth },
+            format!("bound (shift {shift}, copied before the dispatch{vd}{via})"),
         ));
     }
-    let size = s.book.expected(&key)?;
+    let (size, includes_view_depth) = s.book.expected(&key)?;
     if !holds(size, render, shift) {
         return Err(too_small(size, render, shift));
     }
     let slot = slot(&mut s, size)?;
     let ticket = ticket();
-    if s.book.reserve(Entry { key, slot: slot.clone(), ticket }).is_some() {
+    if s.book.reserve(Entry { key, slot: slot.clone(), ticket, includes_view_depth }).is_some() {
         FAILED.fetch_add(1, Relaxed);
     }
     super::HIT_RESERVED.fetch_add(1, Relaxed);
+    let vd = if includes_view_depth { ", view-depth adjusted" } else { "" };
     Ok((
-        Bound { slot, ticket },
-        format!("bound (shift {shift}, reserved: copied after the dispatch is recorded{via})"),
+        Bound { slot, ticket, includes_view_depth },
+        format!("bound (shift {shift}, reserved: copied after the dispatch is recorded{vd}{via})"),
     ))
 }
 
@@ -592,7 +641,7 @@ mod tests {
     }
 
     fn entry(frame: u64, slot: u32) -> Entry<u32> {
-        Entry { key: key(frame), slot, ticket: slot + 100 }
+        Entry { key: key(frame), slot, ticket: slot + 100, includes_view_depth: false }
     }
 
     const SIZE: [u32; 2] = [1720, 720];
@@ -631,7 +680,7 @@ mod tests {
             key(3),
         ] {
             let mut book = Book::<u32>::new();
-            book.last = Some((other, SIZE));
+            book.last = Some((other, SIZE, false));
             assert!(book.made(Entry { key: other, ..entry(5, 1) }).is_none());
             let selected = book.dispatch_key(named(5), ORIGINAL).unwrap();
             assert!(book.take(&selected).is_none());
@@ -644,16 +693,17 @@ mod tests {
     fn an_early_dispatch_reserves_once_under_the_last_resolves_pair() {
         for (last, wanted, wrong) in [(key(4), key(5), named(5)), (named(4), named(5), key(5))] {
             let mut book = Book::<u32>::new();
-            book.last = Some((last, SIZE));
+            book.last = Some((last, SIZE, false));
             let selected = book.dispatch_key(named(5), ORIGINAL).unwrap();
             assert_eq!(selected, wanted);
-            assert_eq!(book.expected(&selected), Ok(SIZE));
+            assert_eq!(book.expected(&selected), Ok((SIZE, false)));
             assert!(book.reserve(Entry { key: selected, ..entry(5, 2) }).is_none());
             assert!(book.dispatch_key(named(5), ORIGINAL).is_err(), "a retry would replace its ticket");
             assert!(book.dispatch_key(wanted, ORIGINAL).is_err());
-            assert!(book.fill(&wrong, SIZE, |_| SIZE).is_none());
-            assert!(book.fill(&wanted, [860, 360], |_| SIZE).is_none());
-            let filled = book.fill(&wanted, SIZE, |_| SIZE).unwrap();
+            assert!(book.fill(&wrong, SIZE, false, |_| SIZE).is_none());
+            assert!(book.fill(&wanted, [860, 360], false, |_| SIZE).is_none());
+            assert!(book.fill(&wanted, SIZE, true, |_| SIZE).is_none(), "encoding mismatch");
+            let filled = book.fill(&wanted, SIZE, false, |_| SIZE).unwrap();
             assert_eq!((filled.slot, filled.ticket), (2, 102));
             assert!(book.reserved.is_empty());
         }
@@ -680,7 +730,7 @@ mod tests {
     #[test]
     fn a_copy_made_before_its_dispatch_is_taken_by_it_and_by_nothing_later() {
         let mut book = Book::<u32>::new();
-        assert!(book.fill(&key(5), SIZE, |_| SIZE).is_none(), "no reservation");
+        assert!(book.fill(&key(5), SIZE, false, |_| SIZE).is_none(), "no reservation");
         assert!(book.made(entry(5, 1)).is_none());
         assert!(book.take(&key(6)).is_none(), "the next frame's dispatch");
         let taken = book.take(&key(5)).expect("its own frame's");
@@ -691,12 +741,13 @@ mod tests {
     #[test]
     fn a_reservation_is_filled_by_its_frames_copy_of_its_size_only() {
         let mut book = Book::<u32>::new();
-        book.last = Some((key(4), SIZE));
-        assert_eq!(book.expected(&key(5)), Ok(SIZE), "the last frame had a copy");
-        assert!(book.reserve(entry(5, 2)).is_none());
-        assert!(book.fill(&key(5), [860, 360], |_| SIZE).is_none(), "a copy of another size");
-        let filled = book.fill(&key(5), SIZE, |_| SIZE).expect("its copy");
-        assert_eq!((filled.slot, filled.ticket), (2, 102));
+        book.last = Some((key(4), SIZE, true));
+        assert_eq!(book.expected(&key(5)), Ok((SIZE, true)), "the last frame had a copy");
+        assert!(book.reserve(Entry { includes_view_depth: true, ..entry(5, 2) }).is_none());
+        assert!(book.fill(&key(5), [860, 360], true, |_| SIZE).is_none(), "a copy of another size");
+        assert!(book.fill(&key(5), SIZE, false, |_| SIZE).is_none(), "a copy with another view-depth encoding");
+        let filled = book.fill(&key(5), SIZE, true, |_| SIZE).expect("its copy");
+        assert_eq!((filled.slot, filled.ticket, filled.includes_view_depth), (2, 102, true));
         assert!(book.reserved.is_empty());
     }
 
@@ -727,12 +778,30 @@ mod tests {
     fn no_copy_is_expected_after_a_frame_without_one_or_from_another_resolve() {
         let mut book = Book::<u32>::new();
         assert!(book.expected(&key(5)).is_err(), "none yet");
-        book.last = Some((key(3), SIZE));
+        book.last = Some((key(3), SIZE, false));
         assert!(book.expected(&key(5)).unwrap_err().contains("did not run"));
-        book.last = Some((Key { depth: 0x11, ..key(4) }, SIZE));
+        book.last = Some((Key { depth: 0x11, ..key(4) }, SIZE, false));
         assert!(book.expected(&key(5)).unwrap_err().contains("are not the dispatch's"));
-        book.last = Some((key(5), SIZE));
-        assert_eq!(book.expected(&key(5)), Ok(SIZE));
+        book.last = Some((key(5), SIZE, true));
+        assert_eq!(book.expected(&key(5)), Ok((SIZE, true)));
+    }
+
+    #[test]
+    fn resolve_spec_covers_both_upscaled_and_direct_opaque_resolves() {
+        let upscaled = super::resolve_spec("71883e40620a567a").unwrap();
+        assert_eq!(upscaled.hit_view, (1, 16));
+        assert_eq!(upscaled.depth_view, (0, 448));
+        assert_eq!(upscaled.vectors_view, (0, 528));
+        assert!(!upscaled.includes_view_depth);
+
+        for direct_hash in ["4031c6c05fa7ec48", "81c535cf85fd9fd5"] {
+            let direct = super::resolve_spec(direct_hash).unwrap();
+            assert_eq!(direct.hit_view, (1, 40), "{direct_hash}");
+            assert_eq!(direct.depth_view, (0, 448), "{direct_hash}");
+            assert_eq!(direct.vectors_view, (0, 528), "{direct_hash}");
+            assert!(direct.includes_view_depth, "{direct_hash}");
+        }
+        assert!(super::resolve_spec("34992f2b65a789a5").is_none());
     }
 
     #[test]

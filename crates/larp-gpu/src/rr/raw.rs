@@ -73,33 +73,38 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use larp_shader::emit::UserData;
 
-/// The programs, sorted: `SpatialFilter_Std`, the opaque temporal resolve
-/// ([`super::hit::RESOLVE`]) and `SpatialFilter`.
-pub(crate) const PROGRAMS: [&str; 3] = ["63381c3250b287fa", "71883e40620a567a", "ff6fdf23ce0b9048"];
-/// What the log calls them.
-const NAMES: [&str; 3] = ["SpatialFilter_Std", "TemporalResolve2_Opaque_FrameStatistics", "SpatialFilter"];
-/// Whether each of [`PROGRAMS`] runs without the title's denoising while Ray
-/// Reconstruction takes the frames, where each pixel's reflection is a texel
-/// of its own ([`super::reflections_per_pixel`]): all three.
-const RUNS_RAW_PER_PIXEL: [bool; 3] = [true, true, true];
-/// The same where a texel stands for a block of pixels (half resolution, or
-/// the title's 2x upscaler): the two filters. The resolve is given 0 and
-/// keeps the title's blend with the earlier frames (the module's notes); its
-/// rule reads the dword, which then holds 0 and not the title's argument.
-const RUNS_RAW_SHARED: [bool; 3] = [true, false, true];
-
-/// Whether program `program` of [`PROGRAMS`] runs raw while Ray
-/// Reconstruction takes the frames, with each pixel's reflection its own
-/// (`per_pixel`) or not.
-fn runs_raw(program: usize, per_pixel: bool) -> bool {
-    if per_pixel { RUNS_RAW_PER_PIXEL[program] } else { RUNS_RAW_SHARED[program] }
+/// Metadata for a reflection filter or temporal-resolve program carrying a
+/// raw-reflection shift word in an unused user-data dword.
+struct Program {
+    hash: &'static str,
+    name: &'static str,
+    dword: u32,
+    resolve: bool,
 }
 
-/// The user-data dword the word is written at. The three programs' root
-/// signature has four root constants there (root parameter 2, dwords 6 to 9)
-/// that no build of them reads; their rules read the first, from the register
-/// the console has it in as a program is entered (`s6`).
-pub(crate) const DWORD: u32 = 6;
+/// All reflection spatial-filter and opaque temporal-resolve programs across
+/// both `route_byte == 1` (`CS_SpatialFilter*` + `CS_TemporalResolve2_Opaque_FrameStatistics`)
+/// and direct full-res `route_byte == 0` (`PS_TiledUpscale*` + `CS_TemporalResolveOpaque*`),
+/// kept sorted by `hash` for `binary_search_by_key`.
+const PROGRAMS: [Program; 9] = [
+    Program { hash: "2d688b3b582b8352", name: "PS_TiledUpscale_PBR_MATERIAL_COUNT", dword: 11, resolve: false },
+    Program { hash: "4031c6c05fa7ec48", name: "CS_TemporalResolveOpaque_FrameStatistics", dword: 7, resolve: true },
+    Program { hash: "63381c3250b287fa", name: "SpatialFilter_Std", dword: 6, resolve: false },
+    Program { hash: "71883e40620a567a", name: "TemporalResolve2_Opaque_FrameStatistics", dword: 6, resolve: true },
+    Program { hash: "791a92afb55bdaf6", name: "PS_TiledUpscale_FrameStats_PBR_MATERIAL_STANDARD", dword: 11, resolve: false },
+    Program { hash: "81c535cf85fd9fd5", name: "CS_TemporalResolveOpaque", dword: 7, resolve: true },
+    Program { hash: "b0b1393933688a5a", name: "PS_TiledUpscale_FrameStats_PBR_MATERIAL_COUNT", dword: 11, resolve: false },
+    Program { hash: "cd813f092d2867fa", name: "PS_TiledUpscale_PBR_MATERIAL_STANDARD", dword: 11, resolve: false },
+    Program { hash: "ff6fdf23ce0b9048", name: "SpatialFilter", dword: 6, resolve: false },
+];
+
+/// Whether program `program` of [`PROGRAMS`] runs without the title's denoising
+/// while Ray Reconstruction takes the frames, with each pixel's reflection its
+/// own (`per_pixel`) or not. Spatial filters always run raw; opaque temporal
+/// resolves run raw only when reflections are full-resolution and direct.
+fn runs_raw(program: usize, per_pixel: bool) -> bool {
+    per_pixel || !PROGRAMS[program].resolve
+}
 
 /// The word while Ray Reconstruction takes the frames. The rules shift by it:
 /// a sample count or a weight shifted right by 31 is 0, and by 0 is itself.
@@ -133,9 +138,10 @@ fn given(program: usize, watching: bool, takes: bool, per_pixel: bool) -> u32 {
     if runs_raw(program, per_pixel) { value(watching, takes) } else { 0 }
 }
 
-/// Whether a translation reads the word: its rules are in it.
-fn reads(user_data: &[UserData]) -> bool {
-    user_data.iter().any(|u| u.index == DWORD)
+/// Whether a translation reads the program's designated user-data dword: its
+/// raw-reflection rules are in it.
+fn reads(user_data: &[UserData], dword: u32) -> bool {
+    user_data.iter().any(|u| u.index == dword)
 }
 
 /// What [`word`] gives program `program` of [`PROGRAMS`], whose translation
@@ -145,29 +151,30 @@ fn word_at(program: usize, reads: bool, watching: bool, takes: bool, per_pixel: 
     reads.then(|| given(program, watching, takes, per_pixel))
 }
 
-/// For an execution of the compute program `hash`, whose translation reads
-/// the user data `user_data`: the word to write at [`DWORD`], if it is one of
-/// the three and reads it. Always one for them, 0 too: their rules read the
-/// dword, and what the title's root argument holds there is not theirs to
-/// shift by.
-pub(crate) fn word(hash: &str, user_data: &[UserData]) -> Option<u32> {
-    let program = PROGRAMS.binary_search(&hash).ok()?;
+/// For an execution of compute or pixel program `hash`, whose translation reads
+/// the user data `user_data`: the `(dword_index, word)` to write, if it is one
+/// of [`PROGRAMS`] and reads its designated dword. Always returns a pair for
+/// matching patched translations, including `word = 0`, because the rules shift
+/// by that dword and must not read whatever stale root constant the title left.
+pub(crate) fn word(hash: &str, user_data: &[UserData]) -> Option<(u32, u32)> {
+    let program = PROGRAMS.binary_search_by_key(&hash, |p| p.hash).ok()?;
+    let info = &PROGRAMS[program];
     let watching = super::watching();
     let takes = TAKES.load(Relaxed);
     // Read only while it can matter: it reads the title's tables.
     let per_pixel = watching && takes && super::reflections_per_pixel();
-    let Some(word) = word_at(program, reads(user_data), watching, takes, per_pixel) else {
+    let Some(word) = word_at(program, reads(user_data, info.dword), watching, takes, per_pixel) else {
         // A translation made without the rules: another build's code (the rules go by the
         // code's length and FNV), or a translation cache that was not made again. The resolve
         // then keeps the title's blend, as it does where a texel stands for a block of pixels.
         if watching && runs_raw(program, per_pixel) {
             UNREAD.fetch_add(1, Relaxed);
-            static SAID: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+            static SAID: [AtomicBool; PROGRAMS.len()] = [const { AtomicBool::new(false) }; PROGRAMS.len()];
             if !SAID[program].swap(true, Relaxed) {
                 tracing::warn!(
                     "Ray Reconstruction: raw reflections: {} ({hash}) is translated without its rule, so its \
                      part of the title's denoising stays",
-                    NAMES[program]
+                    info.name
                 );
             }
         }
@@ -175,29 +182,29 @@ pub(crate) fn word(hash: &str, user_data: &[UserData]) -> Option<u32> {
     };
     if word == ON {
         RAW.fetch_add(1, Relaxed);
-        static SAID: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+        static SAID: [AtomicBool; PROGRAMS.len()] = [const { AtomicBool::new(false) }; PROGRAMS.len()];
         if !SAID[program].swap(true, Relaxed) {
             tracing::info!(
                 "Ray Reconstruction: raw reflections: {} ({hash}) runs without the title's denoising while Ray \
                  Reconstruction takes the frames",
-                NAMES[program]
+                info.name
             );
         }
     } else if watching {
         FILTERED.fetch_add(1, Relaxed);
         if takes && !runs_raw(program, per_pixel) {
-            static SAID: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+            static SAID: [AtomicBool; PROGRAMS.len()] = [const { AtomicBool::new(false) }; PROGRAMS.len()];
             if !SAID[program].swap(true, Relaxed) {
                 tracing::info!(
                     "Ray Reconstruction: raw reflections: {} ({hash}) keeps the title's blend with the earlier \
                      frames while Ray Reconstruction takes the frames: a reflection texel stands for a block of \
                      pixels (half resolution, or the title's 2x upscaler)",
-                    NAMES[program]
+                    info.name
                 );
             }
         }
     }
-    Some(word)
+    Some((info.dword, word))
 }
 
 #[cfg(test)]
@@ -205,13 +212,12 @@ mod tests {
     use super::*;
     use larp_shader::RootType;
 
-    /// The user data the three programs' translations read, as the translator lists it with their rules:
-    /// two tables, the word and the first group's number.
-    fn with_the_rules() -> Vec<UserData> {
+    /// The user data a program's translation reads when its rule is active.
+    fn with_the_rules(dword: u32) -> Vec<UserData> {
         vec![
             UserData { index: 4, slot: 0, root: RootType::Table, dword: 0 },
             UserData { index: 5, slot: 1, root: RootType::Table, dword: 0 },
-            UserData { index: DWORD, slot: 2, root: RootType::Constants, dword: 0 },
+            UserData { index: dword, slot: 2, root: RootType::Constants, dword: u32::from(dword != 6) },
             UserData { index: 10, slot: 0, root: RootType::Other(larp_shader::emit::USER_GROUP_BASE), dword: 0 },
         ]
     }
@@ -219,25 +225,26 @@ mod tests {
     #[test]
     fn the_programs_are_sorted_and_each_is_there_once() {
         // `word` finds a program by binary search.
-        assert!(PROGRAMS.windows(2).all(|w| w[0] < w[1]));
+        assert!(PROGRAMS.windows(2).all(|w| w[0].hash < w[1].hash));
         assert!(
             PROGRAMS
                 .iter()
-                .all(|p| p.len() == 16 && p.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+                .all(|p| p.hash.len() == 16 && p.hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
         );
-        // The resolve is the one the hit distance is taken at.
-        assert_eq!(PROGRAMS[1], crate::rr::hit::RESOLVE);
-        assert_eq!(NAMES.len(), PROGRAMS.len());
+        // Every resolve entry matches `hit::resolve_spec`, and no filter entry does.
+        for p in &PROGRAMS {
+            assert_eq!(p.resolve, crate::rr::hit::resolve_spec(p.hash).is_some(), "{}", p.hash);
+        }
     }
 
     #[test]
-    fn only_the_three_programs_are_given_a_word() {
-        let user_data = with_the_rules();
-        for p in PROGRAMS {
-            assert!(word(p, &user_data).is_some(), "{p}");
+    fn only_the_known_programs_are_given_a_word() {
+        for p in &PROGRAMS {
+            let user_data = with_the_rules(p.dword);
+            assert_eq!(word(p.hash, &user_data), Some((p.dword, 0)), "{}", p.hash);
         }
-        // The glass and water reflections' resolve, a hash between two of the list's, one before and one after
-        // them all.
+        let user_data = with_the_rules(6);
+        // The glass and water reflections' resolve, a hash between entries, one before and one after.
         for other in ["34992f2b65a789a5", "63381c3250b287fb", "0000000000000000", "ffffffffffffffff", ""] {
             assert_eq!(word(other, &user_data), None, "{other}");
         }
@@ -248,11 +255,11 @@ mod tests {
         // No test asks for Ray Reconstruction (`super::super::prepared` is not called): the programs find 0 and
         // compute what they did before, whatever the last dispatch was.
         assert!(!crate::rr::watching());
-        let user_data = with_the_rules();
         for takes in [false, true] {
             upscaled(takes);
-            for p in PROGRAMS {
-                assert_eq!(word(p, &user_data), Some(0), "{p}");
+            for p in &PROGRAMS {
+                let user_data = with_the_rules(p.dword);
+                assert_eq!(word(p.hash, &user_data), Some((p.dword, 0)), "{}", p.hash);
             }
         }
         upscaled(false);
@@ -264,26 +271,28 @@ mod tests {
 
     #[test]
     fn a_translation_without_the_rules_is_given_none() {
-        // It reads no dword 6, so nothing is written there for it (the title's root constants are as they
-        // were), and with Ray Reconstruction watched for the log says so.
-        let mut user_data = with_the_rules();
-        user_data.retain(|u| u.index != DWORD);
-        assert!(!reads(&user_data));
-        assert!(reads(&with_the_rules()));
-        for p in PROGRAMS {
-            assert_eq!(word(p, &user_data), None, "{p}");
+        for p in &PROGRAMS {
+            let mut user_data = with_the_rules(p.dword);
+            assert!(reads(&user_data, p.dword), "{}", p.hash);
+            user_data.retain(|u| u.index != p.dword);
+            assert!(!reads(&user_data, p.dword), "{}", p.hash);
+            assert_eq!(word(p.hash, &user_data), None, "{}", p.hash);
         }
-        assert_eq!(word(PROGRAMS[0], &[]), None);
+        assert_eq!(word(PROGRAMS[0].hash, &[]), None);
     }
 
     #[test]
     fn the_rules_read_the_dword_the_word_is_written_at() {
-        // `s_mov_b32 s97, s<n>` is 0xBEE1_03<n>, and `s<n>` is user-data dword n as a program is entered:
-        // each program's rules take the word from the dword it is written at, once.
+        // `s_mov_b32 s97, s<n>` is `0xBEE1_03<n>` (CS: `s6` x3, `s7` x2);
+        // `s_mov_b32 s100, s<n>` is `0xBEE4_03<n>` (PS: `s11` x4).
         let rules = include_str!("../../../larp-shader/src/emit/by_hash/code.rs");
-        let read = format!("0xBEE1_03{DWORD:02X}, //");
-        assert_eq!(rules.matches(&read).count(), PROGRAMS.len());
-        assert_eq!(rules.matches("0xBEE1_03").count(), PROGRAMS.len());
+        assert_eq!(rules.matches("0xBEE1_0306, //").count(), 3);
+        assert_eq!(rules.matches("0xBEE1_0307, //").count(), 2);
+        assert_eq!(rules.matches("0xBEE4_030B, //").count(), 4);
+        assert_eq!(
+            rules.matches("0xBEE1_03").count() + rules.matches("0xBEE4_030B").count(),
+            PROGRAMS.len()
+        );
     }
 
     #[test]
@@ -297,27 +306,28 @@ mod tests {
     #[test]
     fn the_filters_run_raw_and_the_resolve_only_where_each_pixel_has_a_reflection_of_its_own() {
         // Where a texel stands for a block of pixels (half resolution, or the title's 2x upscaler), the resolve
-        // keeps the title's blend: given ON there, puddles shimmered in 2x2-pixel blocks as the view moved (a run
-        // of December 15). Where each pixel's reflection is its own, it runs raw with the filters.
-        for (program, hash) in PROGRAMS.iter().enumerate() {
-            let resolve = *hash == crate::rr::hit::RESOLVE;
-            assert!(runs_raw(program, true), "{hash}");
-            assert_eq!(runs_raw(program, false), !resolve, "{hash}");
+        // keeps the title's blend. Where each pixel's reflection is its own, it runs raw with the filters.
+        for (program, info) in PROGRAMS.iter().enumerate() {
+            assert!(runs_raw(program, true), "{}", info.hash);
+            assert_eq!(runs_raw(program, false), !info.resolve, "{}", info.hash);
             for per_pixel in [false, true] {
                 for (watching, takes) in [(false, false), (false, true), (true, false), (true, true)] {
-                    let want = if resolve && !per_pixel { 0 } else { value(watching, takes) };
-                    assert_eq!(given(program, watching, takes, per_pixel), want, "{hash} {watching} {takes} {per_pixel}");
+                    let want = if info.resolve && !per_pixel { 0 } else { value(watching, takes) };
+                    assert_eq!(
+                        given(program, watching, takes, per_pixel),
+                        want,
+                        "{} {watching} {takes} {per_pixel}",
+                        info.hash
+                    );
                 }
             }
         }
-        // While Ray Reconstruction takes the frames: the filters ON, the resolve ON only per pixel.
-        let at = |p: &str| PROGRAMS.binary_search(&p).unwrap();
-        assert_eq!(PROGRAMS.map(|p| given(at(p), true, true, false)), [ON, 0, ON]);
-        assert_eq!(PROGRAMS.map(|p| given(at(p), true, true, true)), [ON, ON, ON]);
         // Without Ray Reconstruction taking the frames nothing changes, per pixel or not.
         for per_pixel in [false, true] {
             for (watching, takes) in [(false, false), (false, true), (true, false)] {
-                assert_eq!(PROGRAMS.map(|p| given(at(p), watching, takes, per_pixel)), [0, 0, 0]);
+                for program in 0..PROGRAMS.len() {
+                    assert_eq!(given(program, watching, takes, per_pixel), 0);
+                }
             }
         }
     }
@@ -335,36 +345,32 @@ mod tests {
                 }
             }
         }
-        assert_eq!([0, 1, 2].map(|program| word_at(program, true, true, true, false)), [Some(ON), Some(0), Some(ON)]);
-        assert_eq!([0, 1, 2].map(|program| word_at(program, true, true, true, true)), [Some(ON), Some(ON), Some(ON)]);
     }
 
     #[test]
     fn the_resolves_weight_is_the_titles_unless_each_pixel_has_a_reflection_of_its_own() {
-        // Its rule shifts its weight `w` (0.25 to 0.98, a float) right by the word, and it stores
-        // `current + (history - current) * w`. Where a texel stands for a block of pixels `w` is unchanged
-        // whoever takes the frames; per pixel it is 0.0 while Ray Reconstruction takes them (this frame's ray
-        // alone), and unchanged otherwise.
-        let resolve = PROGRAMS.binary_search(&crate::rr::hit::RESOLVE).unwrap();
-        for per_pixel in [false, true] {
-            for (watching, takes) in [(false, false), (false, true), (true, false), (true, true)] {
-                let word = given(resolve, watching, takes, per_pixel);
-                let raw = per_pixel && watching && takes;
-                for weight in [0.25f32, 0.5, 0.75, 0.9375, 0.98] {
-                    let want = if raw { 0.0 } else { weight };
-                    assert_eq!(
-                        f32::from_bits(weight.to_bits() >> (word & 31)),
-                        want,
-                        "{watching} {takes} {per_pixel}"
-                    );
+        for (program, info) in PROGRAMS.iter().enumerate() {
+            if info.resolve {
+                for per_pixel in [false, true] {
+                    for (watching, takes) in [(false, false), (false, true), (true, false), (true, true)] {
+                        let word = given(program, watching, takes, per_pixel);
+                        let raw = per_pixel && watching && takes;
+                        for weight in [0.25f32, 0.5, 0.75, 0.9, 0.9375, 0.98] {
+                            let want = if raw { 0.0 } else { weight };
+                            assert_eq!(
+                                f32::from_bits(weight.to_bits() >> (word & 31)),
+                                want,
+                                "{} {watching} {takes} {per_pixel}",
+                                info.hash
+                            );
+                        }
+                    }
                 }
-            }
-        }
-        // And the filters' sample count is emptied while Ray Reconstruction takes the frames, either way.
-        for filter in [0, 2] {
-            for per_pixel in [false, true] {
-                assert_eq!(16u32 >> (given(filter, true, true, per_pixel) & 31), 0);
-                assert_eq!(16u32 >> (given(filter, true, false, per_pixel) & 31), 16);
+            } else {
+                for per_pixel in [false, true] {
+                    assert_eq!(16u32 >> (given(program, true, true, per_pixel) & 31), 0);
+                    assert_eq!(16u32 >> (given(program, true, false, per_pixel) & 31), 16);
+                }
             }
         }
     }

@@ -83,6 +83,7 @@ cbuffer Constants : register(b0)
 #define RESPONSIVITY 512u // write the responsivity mask
 #define PHASE 1024u       // compare capture and dispatch sequences for 2x2 samples
 #define PREV_DEPTH 2048u  // predict previous view depth on static surfaces
+#define HIT_INCLUDES_VIEW_DEPTH 4096u // direct full-res resolve adds camera-to-surface view depth to hit_in.x
 
 Texture2D<float4> albedo_in : register(t0);
 Texture2D<float4> normals_in : register(t1);
@@ -274,6 +275,16 @@ float texel(int2 t, int2 valid, out bool own)
     return d;
 }
 
+// Direct full-resolution resolves (`route_byte == 0`) store `ray_hit + view_depth`
+// in `hit_in.x` for parallax reprojection; subtract the surface's linear view depth
+// so DLSS-RR always receives surface-to-hit distance.
+float adjust_hit(float d, float surface_distance)
+{
+    if ((flags & HIT_INCLUDES_VIEW_DEPTH) != 0u && d > 0.0 && d < FAR && surface_distance > 0.0)
+        return max(d - surface_distance, 1e-3);
+    return d;
+}
+
 // Half-rate RaytraceVBuffer, e.g. 41d9434155880e8a and 6d7fe7745ab9c6d8.
 // The frame selects a rotation of each cell's own starting offset. Use
 // unsigned 32-bit wrap throughout. A filtered texel can have other
@@ -337,7 +348,7 @@ float from_neighbour(int2 p, int2 t, int2 valid, Surface c, bool phased, int2 ph
             if (weight > best_weight)
             {
                 best_weight = weight;
-                best = d;
+                best = adjust_hit(d, o.distance);
             }
         }
     }
@@ -626,7 +637,7 @@ void guide(int2 p, bool copy_found, uint captured_sequence)
         int2 valid = int2(min((size + (1u << shift) - 1u) >> shift, dims));
         int2 t = min(p >> (int)shift, valid - 1);
         bool own;
-        hit = texel(t, valid, own);
+        hit = adjust_hit(texel(t, valid, own), c.distance);
         if (!own)
         {
             fill = hit;

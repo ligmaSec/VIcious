@@ -1029,6 +1029,198 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x2C0E_0E61, // 1c88 v_lshrrev_b32 v7, s97, v7: no earlier frame mixed in
         ],
     },
+    // Direct full-resolution (`route_byte == 0`) opaque reflection shaders for DLSS
+    // Ray Reconstruction (`crates/larp-gpu/src/rr/raw.rs`).
+    //
+    // Opaque temporal resolves (`4031c6c05fa7ec48` FrameStatistics, `81c535cf85fd9fd5`
+    // fallback): both read live-in `s6` as pass index, so the shift word enters in
+    // unused `s7` (`user_data: 7`, slot 2 dword 1) -> `s97`, with `0.9f` in `s98`
+    // freeing one word before the temporal blend to shift the blend weight right by `s97`.
+    Code {
+        len: 8768,
+        fnv: 0xe827_beb1_db4e_c962,
+        from: 0x0,
+        to: 0xc,
+        every_host: true,
+        words: &[
+            0xBEE1_0307, // 0000 s_mov_b32 s97, s7: raw-reflection shift word (0 or 31)
+            0xBEE2_03FF, // 0004 s_mov_b32 s98, 0.9f (0x3f666666)
+            0x3F66_6666,
+        ],
+    },
+    Code {
+        len: 8768,
+        fnv: 0xe827_beb1_db4e_c962,
+        from: 0x1e70,
+        to: 0x1ea4,
+        every_host: true,
+        words: &[
+            0xD501_0004, 0x0010_C4F2, // 1e70 v_cndmask_b32 v4, 1.0, s98, s[4:5]
+            0x0E12_1909,              // 1e78 v_mul_legacy_f32 v9, v9, v12
+            0x0818_0F10,              // 1e7c v_sub_f32 v12, v16, v7
+            0x2012_12F2,              // 1e80 v_max_f32 v9, 1.0, v9
+            0x7E12_1109,              // 1e84 v_cvt_i32_f32 v9, v9
+            0x7E16_0B09,              // 1e88 v_cvt_f32_i32 v11, v9
+            0x7E16_570B,              // 1e8c v_rcp_iflag_f32 v11, v11
+            0x0816_16F2,              // 1e90 v_sub_f32 v11, 1.0, v11
+            0xD501_000D, 0x0052_1704, // 1e94 v_cndmask_b32 v13, v4, v11, s[20:21]
+            0x0816_0111,              // 1e9c v_sub_f32 v11, v17, v0
+            0x2C1A_1A61,              // 1ea0 v_lshrrev_b32 v13, s97, v13
+        ],
+    },
+    Code {
+        len: 6144,
+        fnv: 0xc995_f295_c839_d71f,
+        from: 0x0,
+        to: 0xc,
+        every_host: true,
+        words: &[
+            0xBEE1_0307, // 0000 s_mov_b32 s97, s7: raw-reflection shift word (0 or 31)
+            0xBEE2_03FF, // 0004 s_mov_b32 s98, 0.9f (0x3f666666)
+            0x3F66_6666,
+        ],
+    },
+    Code {
+        len: 6144,
+        fnv: 0xc995_f295_c839_d71f,
+        from: 0x1600,
+        to: 0x162c,
+        every_host: true,
+        words: &[
+            0xD501_0004, 0x0010_C4F2, // 1600 v_cndmask_b32 v4, 1.0, s98, s[4:5]
+            0x0E02_1501,              // 1608 v_mul_legacy_f32 v1, v1, v10
+            0x2002_02F2,              // 160c v_max_f32 v1, 1.0, v1
+            0x7E02_1101,              // 1610 v_cvt_i32_f32 v1, v1
+            0x7E02_0B01,              // 1614 v_cvt_f32_i32 v1, v1
+            0x7E02_5701,              // 1618 v_rcp_iflag_f32 v1, v1
+            0x0802_02F2,              // 161c v_sub_f32 v1, 1.0, v1
+            0xD501_0001, 0x000A_0304, // 1620 v_cndmask_b32 v1, v4, v1, s[2:3]
+            0x2C02_0261,              // 1628 v_lshrrev_b32 v1, s97, v1
+        ],
+    },
+    // Tiled upscale pixel shaders (`route_byte == 0` spatial filters): the shift word
+    // enters in unused `s11` (`user_data: 11`, slot 2 dword 1) -> `s100` (avoiding
+    // `s[96:99]` used by `791a92afb55bdaf6`), shifting the neighbour sample count right
+    // by `s100` so traced own-ray pixels take the single-ray fast path without spatial blur.
+    //
+    // `b0b1393933688a5a` (PS_TiledUpscale_FrameStats_PBR_MATERIAL_COUNT).
+    Code {
+        len: 15168,
+        fnv: 0x846a_2fdd_0403_95a9,
+        from: 0x0,
+        to: 0xc,
+        every_host: true,
+        words: &[
+            0xBEE4_030B, // 0000 s_mov_b32 s100, s11: raw-reflection shift word (0 or 31)
+            0xBEE5_03FF, // 0004 s_mov_b32 s101, 10000.0f (0x461c4000)
+            0x461C_4000,
+        ],
+    },
+    Code {
+        len: 15168,
+        fnv: 0x846a_2fdd_0403_95a9,
+        from: 0x297c,
+        to: 0x29b4,
+        every_host: true,
+        words: &[
+            0x2C18_1864,                           // 297c v_lshrrev_b32 v12, s100, v12
+            0xBE96_047E,                           // 2980 s_mov_b64 s[22:23], exec
+            0x7DA4_1880,                           // 2984 v_cmpx_eq_u32 exec, 0, v12
+            0xBF88_000A,                           // 2988 s_cbranch_execz label_29B4 (+10)
+            0xF40C_0024, 0xFA00_0020,              // 298c s_load_dwordx8 s[0:7], s[72:73], 0x20
+            0x7E0E_02F2,                           // 2994 v_mov_b32 v7, 1.0
+            0xBF8C_C07F,                           // 2998 s_waitcnt lgkmcnt(0)
+            0xF000_110A, 0x0000_0623, 0x0000_0024, // 299c image_load v6, [v35,v36], s[0:7]
+            0xBF8C_3F70,                           // 29a8 s_waitcnt vmcnt(0)
+            0x7C06_0C80,                           // 29ac v_cmp_le_f32 vcc, 0, v6
+            0x020C_0C65,                           // 29b0 v_cndmask_b32 v6, s101, v6, vcc
+        ],
+    },
+    // `791a92afb55bdaf6` (PS_TiledUpscale_FrameStats_PBR_MATERIAL_STANDARD).
+    Code {
+        len: 6336,
+        fnv: 0xd086_84dd_f352_d0c1,
+        from: 0x0,
+        to: 0xc,
+        every_host: true,
+        words: &[
+            0xBEE4_030B, // 0000 s_mov_b32 s100, s11: raw-reflection shift word (0 or 31)
+            0xBF80_0000, // 0004 s_nop 0
+            0xBF80_0000, // 0008 s_nop 0
+        ],
+    },
+    Code {
+        len: 6336,
+        fnv: 0xd086_84dd_f352_d0c1,
+        from: 0x083c,
+        to: 0x084c,
+        every_host: true,
+        words: &[
+            0x2C26_2664, // 083c v_lshrrev_b32 v19, s100, v19
+            0xBE82_047E, // 0840 s_mov_b64 s[2:3], exec
+            0x7DA4_2680, // 0844 v_cmpx_eq_u32 exec, 0, v19
+            0xBF88_000A, // 0848 s_cbranch_execz label_0874 (+10)
+        ],
+    },
+    // `2d688b3b582b8352` (PS_TiledUpscale_PBR_MATERIAL_COUNT).
+    Code {
+        len: 14656,
+        fnv: 0x324b_41aa_97ea_2a52,
+        from: 0x0,
+        to: 0xc,
+        every_host: true,
+        words: &[
+            0xBEE4_030B, // 0000 s_mov_b32 s100, s11: raw-reflection shift word (0 or 31)
+            0xBEE5_03FF, // 0004 s_mov_b32 s101, 10000.0f (0x461c4000)
+            0x461C_4000,
+        ],
+    },
+    Code {
+        len: 14656,
+        fnv: 0x324b_41aa_97ea_2a52,
+        from: 0x27bc,
+        to: 0x27f4,
+        every_host: true,
+        words: &[
+            0x2C14_1464,                           // 27bc v_lshrrev_b32 v10, s100, v10
+            0xBE96_047E,                           // 27c0 s_mov_b64 s[22:23], exec
+            0x7DA4_1480,                           // 27c4 v_cmpx_eq_u32 exec, 0, v10
+            0xBF88_000A,                           // 27c8 s_cbranch_execz label_27F4 (+10)
+            0xF40C_0028, 0xFA00_0020,              // 27cc s_load_dwordx8 s[0:7], s[80:81], 0x20
+            0x7E0E_02F2,                           // 27d4 v_mov_b32 v7, 1.0
+            0xBF8C_C07F,                           // 27d8 s_waitcnt lgkmcnt(0)
+            0xF000_110A, 0x0000_0620, 0x0000_0023, // 27dc image_load v6, [v32,v35], s[0:7]
+            0xBF8C_3F70,                           // 27e8 s_waitcnt vmcnt(0)
+            0x7C06_0C80,                           // 27ec v_cmp_le_f32 vcc, 0, v6
+            0x020C_0C65,                           // 27f0 v_cndmask_b32 v6, s101, v6, vcc
+        ],
+    },
+    // `cd813f092d2867fa` (PS_TiledUpscale_PBR_MATERIAL_STANDARD).
+    Code {
+        len: 5504,
+        fnv: 0x1c92_7ae3_2b93_a29b,
+        from: 0x0,
+        to: 0xc,
+        every_host: true,
+        words: &[
+            0xBEE4_030B, // 0000 s_mov_b32 s100, s11: raw-reflection shift word (0 or 31)
+            0xBF80_0000, // 0004 s_nop 0
+            0xBF80_0000, // 0008 s_nop 0
+        ],
+    },
+    Code {
+        len: 5504,
+        fnv: 0x1c92_7ae3_2b93_a29b,
+        from: 0x0614,
+        to: 0x0624,
+        every_host: true,
+        words: &[
+            0x2C34_3464, // 0614 v_lshrrev_b32 v26, s100, v26
+            0xBE82_047E, // 0618 s_mov_b64 s[2:3], exec
+            0x7DA4_3480, // 061c v_cmpx_eq_u32 exec, 0, v26
+            0xBF88_000A, // 0620 s_cbranch_execz label_064C (+10)
+        ],
+    },
     // CS_DefragHeap_ComputeRelocations: thread groups of 128, two console waves, LDS.
     //
     // What the program does, between its `s_barrier`s (LDS offsets in bytes):

@@ -268,3 +268,45 @@ fn a_shift_by_the_word_is_the_titles_value_or_none() {
         }
     }
 }
+
+#[test]
+fn route0_direct_reflection_rules_keep_word_and_shift_cleanly() {
+    // Opaque temporal resolves (`route_byte == 0`): read live-safe `s7` -> `s97`,
+    // `0.9f` -> `s98`, and shift the temporal weight right by `s97`.
+    for (fnv, shift_from, shift_to, dst_reg) in [
+        ("0xe827_beb1_db4e_c962", 0x1e70, 0x1ea4, "v13"), // 4031c6c05fa7ec48
+        ("0xc995_f295_c839_d71f", 0x1600, 0x162c, "v1"),  // 81c535cf85fd9fd5
+    ] {
+        let all = rules(fnv);
+        assert_eq!(all.len(), 2, "{fnv}");
+        let [keep, shift] = all.try_into().unwrap_or_else(|_| unreachable!());
+        assert_eq!((keep.from, keep.to), (0x0, 0xc), "{fnv}");
+        assert_eq!(keep.words[0], 0xBEE1_0307, "{fnv}");
+        assert_eq!(keep.text(), ["s_mov_b32 s97, s7", "s_mov_b32 s98, lit(0x3f666666)"], "{fnv}");
+        assert_eq!(f32::from_bits(0x3f66_6666), 0.9f32);
+        assert_eq!((shift.from, shift.to), (shift_from, shift_to), "{fnv}");
+        assert_eq!(shift.to - shift.from, 4 * shift.words.len(), "{fnv}");
+        assert_eq!(shift.text().last().unwrap(), &format!("v_lshrrev_b32 {dst_reg}, s97, {dst_reg}"), "{fnv}");
+    }
+
+    // Tiled upscale pixel shaders (`route_byte == 0` spatial filters): read `s11` -> `s100`
+    // (avoiding `s[96:99]`) and shift the neighbour sample count right by `s100`.
+    for (fnv, shift_from, shift_to, dst_reg, target) in [
+        ("0x846a_2fdd_0403_95a9", 0x297c, 0x29b4, "v12", 0x29b4), // b0b1393933688a5a
+        ("0xd086_84dd_f352_d0c1", 0x083c, 0x084c, "v19", 0x0874), // 791a92afb55bdaf6
+        ("0x324b_41aa_97ea_2a52", 0x27bc, 0x27f4, "v10", 0x27f4), // 2d688b3b582b8352
+        ("0x1c92_7ae3_2b93_a29b", 0x0614, 0x0624, "v26", 0x064c), // cd813f092d2867fa
+    ] {
+        let all = rules(fnv);
+        assert_eq!(all.len(), 2, "{fnv}");
+        let [keep, shift] = all.try_into().unwrap_or_else(|_| unreachable!());
+        assert_eq!((keep.from, keep.to), (0x0, 0xc), "{fnv}");
+        assert_eq!(keep.words[0], 0xBEE4_030B, "{fnv}");
+        assert_eq!((shift.from, shift.to), (shift_from, shift_to), "{fnv}");
+        assert_eq!(shift.to - shift.from, 4 * shift.words.len(), "{fnv}");
+        // Decode without mixed-width branch assertion: verify first four 1-word instructions directly.
+        let head = text_at(shift.from, &shift.words[..4]);
+        assert_eq!(head[0], format!("v_lshrrev_b32 {dst_reg}, s100, {dst_reg}"), "{fnv}");
+        assert_eq!(head[3], format!("s_cbranch_execz {target:#x}"), "{fnv}");
+    }
+}
