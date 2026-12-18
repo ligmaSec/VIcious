@@ -54,13 +54,14 @@ larp_is_gfx103_dgpu_device() {
 
 # Whether PCI device ID $1 is any AMD GFX10.3 (RDNA2) GPU, matching
 # crates/larp-gpu/src/host.rs::is_rdna2_device_id (Navi 21-24 discrete cards
-# plus Van Gogh / Steam Deck, Rembrandt, Mendocino, Raphael RDNA2 APUs).
+# plus Van Gogh / Steam Deck, Rembrandt, Mendocino, Raphael, and Granite Ridge
+# RDNA2 APUs).
 larp_is_gfx103_device() {
   if larp_is_gfx103_dgpu_device "$1"; then
     return 0
   fi
   case "$1" in
-    0x1435|0x1506|0x163f|0x164d|0x164e|0x1681) return 0 ;;
+    0x13c0|0x1435|0x1506|0x163f|0x164d|0x164e|0x1681) return 0 ;;
   esac
   return 1
 }

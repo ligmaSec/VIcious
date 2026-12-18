@@ -311,14 +311,22 @@ class TestRadvRdna2(unittest.TestCase):
             r = self.run_bash('larp_rdna2_active_gpu "" && echo YES || echo NO', {"LARP_TEST_SYSFS": str(s4)})
             self.assertEqual(r.stdout.strip(), "YES")
 
-            # Ryzen Raphael RDNA2 iGPU (0x164e) beside an RDNA4 dGPU (0x7550) -> NO.
-            s5 = t / "s5/devices"
-            make_fake_sysfs(s5, [
-                ("0000:0c:00.0", "0x1002", "0x164e", "0x030000", "amdgpu", False),
-                ("0000:03:00.0", "0x1002", "0x7550", "0x030000", "amdgpu", True),
-            ])
-            r = self.run_bash('larp_rdna2_active_gpu "" && echo YES || echo NO', {"LARP_TEST_SYSFS": str(s5)})
-            self.assertEqual(r.stdout.strip(), "NO")
+            # Ryzen Raphael (0x164e) or Granite Ridge (0x13c0) RDNA2 iGPU beside an RDNA4 dGPU (0x7550) -> NO.
+            for igpu_id in ("0x164e", "0x13c0"):
+                s5 = t / f"s5-{igpu_id}/devices"
+                make_fake_sysfs(s5, [
+                    ("0000:0c:00.0", "0x1002", igpu_id, "0x030000", "amdgpu", False),
+                    ("0000:03:00.0", "0x1002", "0x7550", "0x030000", "amdgpu", True),
+                ])
+                r = self.run_bash('larp_rdna2_active_gpu "" && echo YES || echo NO', {"LARP_TEST_SYSFS": str(s5)})
+                self.assertEqual(r.stdout.strip(), "NO", igpu_id)
+                # Explicitly selecting the RDNA2 iGPU via strict MESA_VK_DEVICE_SELECT -> YES.
+                sel = f"1002:{igpu_id[2:]}!"
+                r = self.run_bash(
+                    f'larp_rdna2_active_gpu "{sel}" && echo YES || echo NO',
+                    {"LARP_TEST_SYSFS": str(s5)},
+                )
+                self.assertEqual(r.stdout.strip(), "YES", igpu_id)
 
     def test_non_amd_dgpu_and_explicit_driver_filters(self):
         with tempfile.TemporaryDirectory(dir=ROOT / "cache/build-work", prefix="radv-gpu-") as tmp:
@@ -394,12 +402,26 @@ class TestRadvRdna2(unittest.TestCase):
             r = self.run_bash('larp_rdna2_active_gpu "8086:56a0!" && echo YES || echo NO', {"LARP_TEST_SYSFS": str(arc_xe)})
             self.assertEqual(r.stdout.strip(), "NO")
 
-            # Standalone RDNA2 APUs (Raphael 0x164e, Rembrandt 0x1681) without any dGPU -> YES.
-            for name, dev_id in (("raphael", "0x164e"), ("rembrandt", "0x1681")):
+            # Standalone RDNA2 APUs (Granite Ridge 0x13c0, Raphael 0x164e, Rembrandt 0x1681) without any dGPU -> YES.
+            for name, dev_id in (("granite-ridge", "0x13c0"), ("raphael", "0x164e"), ("rembrandt", "0x1681")):
                 apu = t / f"apu-{name}/devices"
                 make_fake_sysfs(apu, [("0000:0c:00.0", "0x1002", dev_id, "0x030000", "amdgpu", False)])
                 r = self.run_bash('larp_rdna2_active_gpu "" && echo YES || echo NO', {"LARP_TEST_SYSFS": str(apu)})
                 self.assertEqual(r.stdout.strip(), "YES", name)
+
+            # Granite Ridge RDNA2 iGPU (1002:13c0) + NVIDIA dGPU -> NO by default; YES with strict selector.
+            gr_nv = t / "gr-nv/devices"
+            make_fake_sysfs(gr_nv, [
+                ("0000:79:00.0", "0x1002", "0x13c0", "0x030000", "amdgpu", False),
+                ("0000:01:00.0", "0x10de", "0x2b85", "0x030000", "nvidia", False),
+            ])
+            r = self.run_bash('larp_rdna2_active_gpu "" && echo YES || echo NO', {"LARP_TEST_SYSFS": str(gr_nv)})
+            self.assertEqual(r.stdout.strip(), "NO")
+            r = self.run_bash(
+                'larp_rdna2_active_gpu "1002:13c0!" && echo YES || echo NO',
+                {"LARP_TEST_SYSFS": str(gr_nv)},
+            )
+            self.assertEqual(r.stdout.strip(), "YES")
 
             # RX 6000 dGPU standalone and paired with Intel CPU iGPU (i915/xe, with and without board_info) -> YES.
             rx6800 = t / "rx6800/devices"

@@ -18681,7 +18681,7 @@ fn pump() {
 /// Whether PCI device ID `device_id` (under AMD vendor `0x1002`) is an AMD
 /// RDNA 2 (GFX10.3) GPU: Navi 21–24 discrete cards (RX 6000 / Radeon PRO W6000)
 /// and RDNA 2 APUs (Van Gogh / Steam Deck, Rembrandt, Mendocino, Raphael /
-/// Dragon Range). Excludes `0x73f0` (Navi 33, RDNA 3).
+/// Dragon Range, Granite Ridge). Excludes `0x73f0` (Navi 33, RDNA 3).
 fn is_rdna2_device_id(device_id: u32) -> bool {
     matches!(
         device_id,
@@ -18692,6 +18692,7 @@ fn is_rdna2_device_id(device_id: u32) -> bool {
             | 0x73ff
             | 0x7420..=0x7424
             | 0x743f
+            | 0x13c0
             | 0x1435
             | 0x1506
             | 0x163f
@@ -18749,7 +18750,7 @@ mod rdna2_id_tests {
 
     #[test]
     fn matches_rx_6000_and_rdna2_apus() {
-        for id in [0x73bf, 0x73df, 0x73ef, 0x73ff, 0x743f, 0x163f, 0x1681] {
+        for id in [0x73bf, 0x73df, 0x73ef, 0x73ff, 0x743f, 0x13c0, 0x163f, 0x164e, 0x1681] {
             assert!(is_rdna2_device_id(id), "{id:#06x} should match RDNA 2");
         }
     }
