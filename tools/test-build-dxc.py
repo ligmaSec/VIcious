@@ -132,6 +132,24 @@ command() { return 1; }
             sibling.unlink()
             os.utime(sources, (1600, 1600))
             check(True)
+            write(packed, 1700)
+            write(packed_2m, 1700)
+            check(False)
+
+            # Opt-in compute 4x sun-shadow supersample (.ss4x / .ss4x.2m) variants must also be current.
+            sun_ss = sources / 'abcdef1234567890.compute.hlsl'
+            sun_ss.write_text('#ifdef LARP_SUN_SUPERSAMPLE\n#endif\n')
+            os.utime(sun_ss, (1750, 1750))
+            os.utime(sources, (1750, 1750))
+            write(packed, 1800)
+            write(packed_2m, 1800)
+            write(out / 'abcdef1234567890.compute.dxil', 1800)
+            write(out / 'abcdef1234567890.compute.2m.dxil', 1800)
+            check(True)
+            write(out / 'abcdef1234567890.compute.ss4x.dxil', 1800)
+            check(True)
+            write(out / 'abcdef1234567890.compute.ss4x.2m.dxil', 1800)
+            check(False)
 
     def test_nested_and_packed_seeding_preserves_timestamps_and_rejects_dirty_stale_seed(self):
         script = (ROOT / 'build.sh').read_text()

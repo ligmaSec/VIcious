@@ -166,7 +166,7 @@ fn dxc() -> PathBuf {
     "dxc".into()
 }
 
-fn dxc_command(dxc: &Path, from: &Path, to: &Path, profile: &str, packed: bool, heap_2m: bool) -> Command {
+fn dxc_command(dxc: &Path, from: &Path, to: &Path, profile: &str, packed: bool, sun_ss: bool, heap_2m: bool) -> Command {
     let mut command = Command::new(dxc);
     // RenoDX declares half/uint16 helpers for SM 6.2+ (float32 path only),
     // and f8425d3c03df62a0 uses native fp16 math.
@@ -178,6 +178,9 @@ fn dxc_command(dxc: &Path, from: &Path, to: &Path, profile: &str, packed: bool, 
     }
     if packed {
         command.args(["-D", "LARP_PACKED_HALVES=1"]);
+    }
+    if sun_ss {
+        command.args(["-D", "LARP_SUN_SUPERSAMPLE=1"]);
     }
     if heap_2m {
         command.args([
@@ -199,9 +202,9 @@ fn dxc_command(dxc: &Path, from: &Path, to: &Path, profile: &str, packed: bool, 
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, packed: bool, heap_2m: bool) -> Result<(), String> {
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, packed: bool, sun_ss: bool, heap_2m: bool) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
-    let run = dxc_command(dxc, from, &part, profile, packed, heap_2m)
+    let run = dxc_command(dxc, from, &part, profile, packed, sun_ss, heap_2m)
         .output()
         .map_err(|e| format!("dxc ({}) did not start: {e}; name the compiler in DXC", dxc.display()))?;
     if !run.status.success() {
@@ -222,7 +225,7 @@ fn compile_for_digest(
     profile: &str,
     allow_missing_dxc: bool,
 ) -> Result<Option<Vec<u8>>, String> {
-    let run = match dxc_command(dxc, from, tmp, profile, false, false).output() {
+    let run = match dxc_command(dxc, from, tmp, profile, false, false, false).output() {
         Ok(run) => run,
         Err(e) if allow_missing_dxc && e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("dxc ({}) did not start: {e}; name the compiler in DXC", dxc.display())),
@@ -481,6 +484,7 @@ fn compile_dir(
         to: PathBuf,
         profile: &'static str,
         packed: bool,
+        sun_ss: bool,
         heap_2m: bool,
         rr_primary_name: Option<String>,
     }
@@ -555,17 +559,35 @@ fn compile_dir(
                 }
             }
         };
+        let sun_ss_source = if !compute_only && profile == "cs_6_6" {
+            match std::fs::read_to_string(path) {
+                Ok(text) => text.contains("LARP_SUN_SUPERSAMPLE").then(|| path.clone()),
+                Err(e) => {
+                    failed.push(format!("{}: {e}", path.display()));
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
         // Primary shaders produce both 1M portable (`.dxil`) and 2M uncapped
         // (`.2m.dxil`, AMD Radeon) variants; `rr_bypass` is NVIDIA 1M-only.
         let heap_variants: &[bool] = if compute_only { &[false] } else { &[false, true] };
-        for (src, packed) in [(Some(path), false), (packed_source.as_ref(), true)] {
+        for (src, packed, sun_ss) in [
+            (Some(path), false, false),
+            (packed_source.as_ref(), true, false),
+            (sun_ss_source.as_ref(), false, true),
+        ] {
             let Some(src) = src else { continue };
             for &heap_2m in heap_variants {
-                let suffix = match (packed, heap_2m) {
-                    (false, false) => "dxil",
-                    (false, true) => "2m.dxil",
-                    (true, false) => "packed.dxil",
-                    (true, true) => "packed.2m.dxil",
+                let suffix = match (packed, sun_ss, heap_2m) {
+                    (false, false, false) => "dxil",
+                    (false, false, true) => "2m.dxil",
+                    (true, false, false) => "packed.dxil",
+                    (true, false, true) => "packed.2m.dxil",
+                    (false, true, false) => "ss4x.dxil",
+                    (false, true, true) => "ss4x.2m.dxil",
+                    (true, true, _) => unreachable!(),
                 };
                 let to = out.join(format!("{name}.{suffix}"));
                 if !compute_only {
@@ -577,9 +599,9 @@ fn compile_dir(
                 if modified(&to).is_some_and(|made| Some(made) >= modified(src) && Some(made) >= newest) {
                     continue;
                 }
-                let rr_primary_name = (!compute_only && !packed && !heap_2m && RR_PRIMARY_DIGEST_NAMES.contains(&name))
+                let rr_primary_name = (!compute_only && !packed && !sun_ss && !heap_2m && RR_PRIMARY_DIGEST_NAMES.contains(&name))
                     .then(|| name.to_owned());
-                jobs.push(Job { src: src.clone(), to, profile, packed, heap_2m, rr_primary_name });
+                jobs.push(Job { src: src.clone(), to, profile, packed, sun_ss, heap_2m, rr_primary_name });
             }
         }
     }
@@ -602,7 +624,7 @@ fn compile_dir(
                     loop {
                         let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let Some(job) = jobs.get(i) else { break };
-                        let res = compile(&dxc_path, &job.src, &job.to, job.profile, job.packed, job.heap_2m)
+                        let res = compile(&dxc_path, &job.src, &job.to, job.profile, job.packed, job.sun_ss, job.heap_2m)
                             .map(|()| job.rr_primary_name.clone());
                         local.push((i, res));
                     }
@@ -716,6 +738,8 @@ fn compile_dir(
                 .and_then(|n| {
                     n.strip_suffix(".packed.2m.dxil")
                         .or_else(|| n.strip_suffix(".packed.dxil"))
+                        .or_else(|| n.strip_suffix(".ss4x.2m.dxil"))
+                        .or_else(|| n.strip_suffix(".ss4x.dxil"))
                         .or_else(|| n.strip_suffix(".2m.dxil"))
                         .or_else(|| n.strip_suffix(".dxil"))
                         .or_else(|| n.strip_suffix(".views"))
@@ -978,9 +1002,18 @@ printf '%s' "$args" > "$2"
         std::fs::write(&sibling, "// explicit").unwrap();
         std::fs::write(sources.join("1234567890abcdef.vertex.hlsl"), "// plain").unwrap();
         std::fs::write(sources.join("1234567890abcdef.compute.hlsl"), "// LARP_PACKED_HALVES").unwrap();
+        std::fs::write(sources.join("abcdef1234567890.compute.hlsl"), "#ifdef LARP_SUN_SUPERSAMPLE\n#endif\n").unwrap();
         assert_eq!(build(&dxc), Vec::<String>::new());
-        // 4 primary .dxil + 4 primary .2m.dxil + 2 packed .dxil + 2 packed .2m.dxil + .views + .interface = 14
-        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 14);
+        // 5 primary .dxil + 5 primary .2m.dxil + 2 packed .dxil + 2 packed .2m.dxil + 1 ss4x .dxil + 1 ss4x .2m.dxil + .views + .interface = 18
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 18);
+        let ss4x_base = out.join("abcdef1234567890.compute.dxil");
+        let ss4x_1m = std::fs::read_to_string(ss4x_base.with_extension("ss4x.dxil")).unwrap();
+        let ss4x_2m = std::fs::read_to_string(ss4x_base.with_extension("ss4x.2m.dxil")).unwrap();
+        assert!(ss4x_1m.contains("-D LARP_SUN_SUPERSAMPLE=1"));
+        assert!(!ss4x_1m.contains("LARP_HEAP_LIMIT=2097151u"));
+        assert!(ss4x_2m.contains("-D LARP_SUN_SUPERSAMPLE=1"));
+        assert!(ss4x_2m.contains("LARP_HEAP_LIMIT=2097151u"));
+        assert!(!std::fs::read_to_string(&ss4x_base).unwrap().contains("LARP_SUN_SUPERSAMPLE"));
         for (stage, profile, source) in [("pixel", "ps_6_6", &pixel), ("mesh", "ms_6_6", &sibling)] {
             let base = out.join(format!("1234567890abcdef.{stage}.dxil"));
             let plain = std::fs::read_to_string(&base).unwrap();
@@ -1003,8 +1036,8 @@ printf '%s' "$args" > "$2"
         assert!(build(&dxc).is_empty());
         std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(sources.join("packed_halves.hlsli"), "// changed").unwrap();
-        // 4 primary 1M + 4 primary 2M + 2 packed 1M + 2 packed 2M = 12 out-of-date outputs.
-        assert_eq!(build(&missing).len(), 12);
+        // 5 primary 1M + 5 primary 2M + 2 packed 1M + 2 packed 2M + 1 ss4x 1M + 1 ss4x 2M = 16 out-of-date outputs.
+        assert_eq!(build(&missing).len(), 16);
         assert!(build(&dxc).is_empty());
         std::thread::sleep(std::time::Duration::from_millis(20));
         let override_src = pixel.with_extension("packed.hlsl");
@@ -1019,9 +1052,12 @@ printf '%s' "$args" > "$2"
         assert!(!std::fs::read_to_string(&packed_2m).unwrap().contains(".packed.hlsl"));
         std::fs::write(&pixel, "// plain").unwrap();
         std::fs::remove_file(&sibling).unwrap();
+        std::fs::write(sources.join("abcdef1234567890.compute.hlsl"), "// plain compute").unwrap();
         assert!(build(&dxc).is_empty());
         assert!(!packed.exists());
         assert!(!packed_2m.exists());
+        assert!(!ss4x_base.with_extension("ss4x.dxil").exists());
+        assert!(!ss4x_base.with_extension("ss4x.2m.dxil").exists());
         assert!(!out.join("1234567890abcdef.mesh.packed.dxil").exists());
         assert!(!out.join("1234567890abcdef.mesh.packed.2m.dxil").exists());
         // Removing a primary HLSL source or sidecar (.views / .interface) must prune its outputs

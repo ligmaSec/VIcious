@@ -45,11 +45,15 @@
 // The rest is the translation as it came: every name is a number of the decompile; the stores (two of three
 // dwords, four texture stores, four atomics) are the translation's.
 //
-// Not established: the cross-lane code after X is the translation's, and its ballots, minimum and sums are
-// each host wave's over its 32 lanes where the console's are over the wave's 64; whether the tile's results
-// then stand for both halves. The translation's read at 0x1ef0 (_6363) runs in every lane, at the address
-// register's value in the lanes outside the console's exec there, past the group-shared array (in the
-// translation as here); only lane 0's code uses what it reads.
+// - the tile's reductions after X (0x1cd0-0x1ef0, adapted from 808squigg/Fidelity 048cf7d7,
+//   GPL-3.0-or-later; sov87 larp-rt-ultra; mr-zetra/hyperport 57ca6e5): the occluders' minimum,
+//   the ballot of the wave's lanes and the first lane's value, the ballot of the lanes whose
+//   value differs from it, and the two sums are computed over all 64 lanes of the console wave
+//   via group-shared dwords 2..13 behind two added barriers (the sums share the program's own
+//   barrier at 0x1ef0), fixing 8 x 4 blocky soft local-light shadow edges on 32-lane hosts.
+// - the translation's read at 0x1ef0 (_6363), which ran in every lane using `_6333 >> 2u`
+//   outside lane 0, is guarded to lane 0 (`_190 ? _65[0u] : 0u`) so non-lane-0 threads cannot
+//   read out of bounds or alias the reduction slots in `_65[2..13]`.
 
 static uint _1338;
 static bool _7550;
@@ -89,8 +93,11 @@ struct SPIRV_Cross_Input
 };
 
 // Dword 0: the program's own (console LDS dword 0: 0xc4, 0x1ef0, 0x2238, 0x2334); dword 1: the host waves'
-// counter (two host waves of 32 per console wave take their first console lane from it).
-groupshared uint _65[2];
+// counter (two host waves of 32 per console wave take their first console lane from it); dwords 2 to 13: the
+// tile's reductions, a pair for each, the host wave of console lanes 0-31's then that of lanes 32-63's (the
+// occluders' minimum 2, 3; the lanes' ballot 4, 5; the first lane's value 6, 7; the ballot of the lanes that
+// differ from it 8, 9; the two sums 10 to 13).
+groupshared uint _65[14];
 
 uint spvPackHalf2x16(float2 value)
 {
@@ -1759,7 +1766,15 @@ void comp_main()
     float _6200 = ((_6127 == 0.0f) || (_6194 == 0.0f)) ? 0.0f : _6196;
     float _6205 = ((asuint(_6200) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _6200);
     precise float _6206 = _6205 * _6195;
-    float _6215 = WaveActiveMin(asfloat((((-1000.0f) < _6094) || ((-1000.0f) > _6094)) ? asuint(((_6205 == 0.0f) || (_6195 == 0.0f)) ? 0.0f : _6206) : 1176256512u));
+    // The console wave's minimum: each host wave's, then the lesser of the two.
+    float _6215_wave = WaveActiveMin(asfloat((((-1000.0f) < _6094) || ((-1000.0f) > _6094)) ? asuint(((_6205 == 0.0f) || (_6195 == 0.0f)) ? 0.0f : _6206) : 1176256512u));
+    uint _host_wave = _204 >> 5u;
+    if (WaveIsFirstLane())
+    {
+        _65[2u + _host_wave] = asuint(_6215_wave);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    float _6215 = min(asfloat(_65[2u]), asfloat(_65[3u]));
     uint _6216 = _370 + 84u;
     uint _6217 = _6216 + _6113;
     uint _6268;
@@ -1787,31 +1802,48 @@ void comp_main()
     uint4 _6303 = WaveActiveBallot(true);
     uint _6304 = _6303.x;
     bool _6305 = _204 >= 32u;
-    uint _6306 = _6305 ? 0u : _6304;
-    uint _6307 = _6305 ? _6304 : 0u;
-    uint _6309 = firstbitlow(_6307);
     uint _6315 = uint(mad(_6294, _6301, 0.5f));
-    uint _6317 = WaveReadLaneAt(_6315, ((_6306 != 0u) ? firstbitlow(_6306) : ((_6307 == 0u) ? _6309 : (_6309 + 32u))) & 31u);
+    // The console wave's ballot (lanes 0-31 in _6306, 32-63 in _6307) and its first lane's value: the first
+    // active lane of console lanes 0-31's host wave, or of the other's where that has none.
+    uint _6317_wave = WaveReadLaneAt(_6315, firstbitlow(_6304));
+    if (WaveIsFirstLane())
+    {
+        _65[4u + _host_wave] = _6304;
+        _65[6u + _host_wave] = _6317_wave;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint _6306 = _65[4u];
+    uint _6307 = _65[5u];
+    uint _6317 = (_6306 != 0u) ? _65[6u] : _65[7u];
     uint4 _6320 = WaveActiveBallot(!(_6317 == _6315));
     uint _6321 = _6320.x;
-    float _6329 = WaveActiveSum(_6294);
+    float _6329_wave = WaveActiveSum(_6294);
     precise float _6330 = _6294 * _6294;
     float _6332 = (_6294 == 0.0f) ? 0.0f : _6330;
     uint _6333 = asuint(_6332);
-    float _6334 = WaveActiveSum(_6332);
+    float _6334_wave = WaveActiveSum(_6332);
+    // The rest of the console wave's reductions, taken behind the program's own barrier at 0x1ef0 below.
+    if (WaveIsFirstLane())
+    {
+        _65[8u + _host_wave] = _6321;
+        _65[10u + _host_wave] = asuint(_6329_wave);
+        _65[12u + _host_wave] = asuint(_6334_wave);
+    }
     uint _6343 = asuint(asfloat(table_lists.Load<uint>((min((((_102 + 64u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
     uint _6344 = min(_6343, LARP_HEAP_LIMIT);
     uint _6353 = asuint(asfloat(view_shifts.Load<uint>((min((min(_6343, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
     uint _6355 = (asuint(asfloat(heap_ByteAddressBuffer(_6104).Load<uint>((min(((_6217 < _6113) ? _6216 : _6217), 2147483584u) >> 2u) * 4 + 0))) & 511u) << 3u;
     uint _6360 = min((((_102 + 160u) >> 5u) << 2u), 2147483584u);
     GroupMemoryBarrierWithGroupSync();
-    uint _6363 = _65[(_190 ? 0u : _6333) >> 2u];
+    float _6329 = asfloat(_65[10u]) + asfloat(_65[11u]);
+    float _6334 = asfloat(_65[12u]) + asfloat(_65[13u]);
+    uint _6363 = _190 ? _65[0u] : 0u;
     uint _6365 = _6355 + _6353;
     uint _6373 = asuint(asfloat(heap_ByteAddressBuffer(_6344).Load<uint>((min(((_6365 < _6353) ? _6355 : _6365), 2147483584u) >> 2u) * 4 + 0)));
     uint _6374 = _6355 + 4u;
     uint _6375 = _6374 + _6353;
     uint _6383 = asuint(asfloat(heap_ByteAddressBuffer(_6344).Load<uint>((min(((_6375 < _6353) ? _6374 : _6375), 2147483584u) >> 2u) * 4 + 0)));
-    bool _6384 = (((countbits(_6305 ? 0u : _6321) + countbits(_6305 ? _6321 : 0u)) != 0u) ? 0u : 1u) == 0u;
+    bool _6384 = (_65[8u] | _65[9u]) != 0u;
     uint _6388 = min((((_102 + 192u) >> 5u) << 2u), 2147483584u);
     bool _6389 = 4294967295u == _6268;
     bool _6390 = 255u < (_190 ? _6363 : _6333);

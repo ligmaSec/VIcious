@@ -31,6 +31,14 @@
 #define LARP_SUN_LEAF_ALPHA_INCLUDED
 #include "heap_constants.hlsli"
 
+// Bit 4 (`16u` in console code) marks an 8x8 block whose shadow hits were all
+// leaves so the tile-classing pass (`9991e29feaa26e3e`) can throttle its ray
+// rate to 1/8 or 1/2 pixels/frame. With alpha-tested per-leaf shadows above,
+// throttling makes moving foliage shadows update sluggishly; writing `0u`
+// keeps leaf blocks at normal ray rate while leaving uniform-tile throttling
+// untouched. Adapted from `808squigg/Fidelity` (`048cf7d7`, GPL-3.0-or-later).
+static const uint SUN_LEAF_BLOCK_MARK = 0u;
+
 static const uint SUN_LEAF_TITLE_LIMIT = LARP_TITLE_LIMIT;
 
 ByteAddressBuffer sun_leaf_raw(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }

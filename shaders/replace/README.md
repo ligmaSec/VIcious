@@ -111,7 +111,9 @@ A dword not in the list is not filled. Constant numbers: `larp_shader::emit::USE
   `apps/larp/build.rs` compiles both the 1M portable variant (`.dxil` / `.packed.dxil`, NVIDIA and tier 1/2
   hosts) and the 2M uncapped variant (`.2m.dxil` / `.packed.2m.dxil`, AMD Radeon), and `shader_replace` selects
   the matching variant at runtime and checks `PSV0`/`SFI0` wave-size and native-16-bit requirements against the
-  host device automatically.
+  host device automatically. Compute replacements opting into `LARP_SUN_SUPERSAMPLE` also emit `.ss4x.dxil` and
+  `.ss4x.2m.dxil` variants (`-D LARP_SUN_SUPERSAMPLE=1`), loaded only when `LARP_SUN_SUPERSAMPLE=1` (`on`/`4x`)
+  is set at runtime (default off, zero cost).
 - **A sampler table** keeps the title's descriptor order: the descriptor at byte `o` of the table is at
   index `o / 16`, so `ud[...]` divided by 16, plus the descriptor's place in the table.
 - **An index the program computes** into the view heap (a descriptor index read from memory, root type

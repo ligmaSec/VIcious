@@ -146,6 +146,9 @@ float2 spvUnpackHalf2x16(uint value)
 }
 
 #include "sun_leaf_alpha.hlsli"
+#ifdef LARP_SUN_SUPERSAMPLE
+#include "sun_supersample.hlsli"
+#endif
 
 // The candidate body of site 0 (console C 0x2a70 .. J 0x2cb4): the walk's, as the translation has it,
 // with what it reads of the walk from the query (header). Arguments: a0 _142, a1 _2074, a2 _3829, a3 _2064, a4 _3830, a5 _2060, a6 _3828, a7 _68.
@@ -3992,6 +3995,53 @@ void comp_main()
                                     _7490 = _3368; // the walk's scratch: its value at E
                                     _89060 = false; // as at a walk left normally
                                     _85611 = true; // as at a walk left normally
+#ifdef LARP_SUN_SUPERSAMPLE
+                                    // 4x (sun_supersample.hlsli), an addition of ours: three more rays of this pixel from its origin, toward
+                                    // the directions the next three active lanes drew (three other points of the sun's disc), each traced
+                                    // as this group traces the pixel's (this site).
+                                    // The group's decision takes the mean of the four (sun_ss_mix).
+                                    {
+                                        uint4 ss_lanes = WaveActiveBallot(true);
+                                        float3 ss_d1 = sun_ss_direction(rq_direction, ss_lanes, 1u);
+                                        float3 ss_d2 = sun_ss_direction(rq_direction, ss_lanes, 2u);
+                                        float3 ss_d3 = sun_ss_direction(rq_direction, ss_lanes, 3u);
+                                        sun_ss_reset();
+                                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> ss_far;
+                                        [loop]
+                                        for (uint ss_k = 0u; ss_k < 3u; ss_k++)
+                                        {
+                                            float3 ss_d = (0u == ss_k) ? ss_d1 : ((1u == ss_k) ? ss_d2 : ss_d3);
+                                            bool ss_hit = false;
+                                            uint ss_count = 0u;
+                                            if ((rq_tmin < rq_tmax) && !isnan(_3939) && !any(isnan(rq_origin)) && !any(isnan(ss_d)))
+                                            {
+                                                RayDesc ss_ray = { rq_origin, rq_tmin, ss_d, rq_tmax };
+                                                ss_far.TraceRayInline(scene0, _3920, 0xA0u, ss_ray);
+                                                while (ss_far.Proceed())
+                                                {
+                                                    if (!(65535u > ss_count))
+                                                    {
+                                                        ss_far.Abort();
+                                                        break;
+                                                    }
+                                                    ss_count = ss_count + 1u;
+                                                    if ((ss_far.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site0_commits(ss_far.CandidateTriangleRayT(),
+                                                        ss_far.CandidateInstanceID(), ss_far.CandidateInstanceContributionToHitGroupIndex(), ss_far.CandidateGeometryIndex(), ss_far.CandidatePrimitiveIndex(), ss_far.CandidateTriangleBarycentrics(), ss_far.CandidateTriangleFrontFace(), _142, ss_d.y, asuint(rq_origin.y), ss_d.z, asuint(rq_origin.z), ss_d.x, asuint(rq_origin.x), _68))
+                                                    {
+                                                        ss_far.CommitNonOpaqueTriangleHit();
+                                                        break;
+                                                    }
+                                                }
+                                                ss_hit = ss_far.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+                                            }
+                                            // as the code after the group takes the pixel's ray: shadowed where it hit or its last walk stopped
+                                            if (!any(isnan(ss_d)))
+                                            {
+                                                sun_ss_add(!(ss_hit || (65534u < ss_count)));
+                                            }
+                                        }
+                                    }
+#endif
                                 }
                             }
                             else
@@ -4544,7 +4594,11 @@ void comp_main()
                                     _88740 = _7476;
                                     _88742 = _7770;
                                     _88744 = _7477;
+#ifdef LARP_SUN_SUPERSAMPLE
+                                    _88746 = asuint(sun_ss_mix(0.0f)); // 4x: the mean of the pixel's four rays (sun_supersample.hlsli)
+#else
                                     _88746 = 0u;
+#endif
                                     _88748 = _8393;
                                     _88750 = _8394;
                                     _88752 = _8405 ? 0u : _8395;
@@ -4570,7 +4624,11 @@ void comp_main()
                                     _88740 = _7476;
                                     _88742 = _7770;
                                     _88744 = _7477;
+#ifdef LARP_SUN_SUPERSAMPLE
+                                    _88746 = asuint(sun_ss_mix(1.0f)); // 4x: the mean of the pixel's four rays (sun_supersample.hlsli)
+#else
                                     _88746 = 1065353216u;
+#endif
                                     _88748 = _7772;
                                     _88750 = _7773;
                                     _88752 = 0u;
@@ -5018,6 +5076,53 @@ void comp_main()
                                             _12436 = rq_count; // v43 count
                                             _89064 = _89061; // as at a walk left normally
                                             _85624 = true; // as at a walk left normally
+#ifdef LARP_SUN_SUPERSAMPLE
+                                            // 4x (sun_supersample.hlsli), an addition of ours: three more rays of this pixel from its origin, toward
+                                            // the directions the next three active lanes drew (three other points of the sun's disc), each traced
+                                            // as this group traces the pixel's (this site).
+                                            // The group's decision takes the mean of the four (sun_ss_mix).
+                                            {
+                                                uint4 ss_lanes = WaveActiveBallot(true);
+                                                float3 ss_d1 = sun_ss_direction(rq_direction, ss_lanes, 1u);
+                                                float3 ss_d2 = sun_ss_direction(rq_direction, ss_lanes, 2u);
+                                                float3 ss_d3 = sun_ss_direction(rq_direction, ss_lanes, 3u);
+                                                sun_ss_reset();
+                                                RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> ss_far;
+                                                [loop]
+                                                for (uint ss_k = 0u; ss_k < 3u; ss_k++)
+                                                {
+                                                    float3 ss_d = (0u == ss_k) ? ss_d1 : ((1u == ss_k) ? ss_d2 : ss_d3);
+                                                    bool ss_hit = false;
+                                                    uint ss_count = 0u;
+                                                    if ((rq_tmin < rq_tmax) && !isnan(_8952) && !any(isnan(rq_origin)) && !any(isnan(ss_d)))
+                                                    {
+                                                        RayDesc ss_ray = { rq_origin, rq_tmin, ss_d, rq_tmax };
+                                                        ss_far.TraceRayInline(scene0, _8883, 0xA0u, ss_ray);
+                                                        while (ss_far.Proceed())
+                                                        {
+                                                            if (!(65535u > ss_count))
+                                                            {
+                                                                ss_far.Abort();
+                                                                break;
+                                                            }
+                                                            ss_count = ss_count + 1u;
+                                                            if ((ss_far.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site1_commits(ss_far.CandidateTriangleRayT(),
+                                                                ss_far.CandidateInstanceID(), ss_far.CandidateInstanceContributionToHitGroupIndex(), ss_far.CandidateGeometryIndex(), ss_far.CandidatePrimitiveIndex(), ss_far.CandidateTriangleBarycentrics(), ss_far.CandidateTriangleFrontFace(), _142, ss_d.y, asuint(rq_origin.y), ss_d.z, asuint(rq_origin.z), ss_d.x, asuint(rq_origin.x), _68))
+                                                            {
+                                                                ss_far.CommitNonOpaqueTriangleHit();
+                                                                break;
+                                                            }
+                                                        }
+                                                        ss_hit = ss_far.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+                                                    }
+                                                    // as the code after the group takes the pixel's ray: shadowed where it hit or its last walk stopped
+                                                    if (!any(isnan(ss_d)))
+                                                    {
+                                                        sun_ss_add(!(ss_hit || (65534u < ss_count)));
+                                                    }
+                                                }
+                                            }
+#endif
                                         }
                                     }
                                     else
@@ -5413,7 +5518,11 @@ void comp_main()
                                             _88610 = _12431;
                                             _88613 = _12713;
                                             _88616 = _12432;
+#ifdef LARP_SUN_SUPERSAMPLE
+                                            _88619 = asuint(sun_ss_mix(0.0f)); // 4x: the mean of the pixel's four rays (sun_supersample.hlsli)
+#else
                                             _88619 = 0u;
+#endif
                                             _88622 = _13315 ? 0u : _13313;
                                             _88625 = uint(_13315);
                                         }
@@ -5422,7 +5531,11 @@ void comp_main()
                                             _88610 = _12431;
                                             _88613 = _12713;
                                             _88616 = _12432;
+#ifdef LARP_SUN_SUPERSAMPLE
+                                            _88619 = asuint(sun_ss_mix(1.0f)); // 4x: the mean of the pixel's four rays (sun_supersample.hlsli)
+#else
                                             _88619 = 1065353216u;
+#endif
                                             _88622 = 0u;
                                             _88625 = 0u;
                                         }
@@ -7620,6 +7733,53 @@ void comp_main()
                                                 _19691 = _15734; // the walk's scratch: its value at E
                                                 _89069 = _89066; // as at a walk left normally
                                                 _85644 = true; // as at a walk left normally
+#ifdef LARP_SUN_SUPERSAMPLE
+                                                // 4x (sun_supersample.hlsli), an addition of ours: three more rays of this pixel from its origin, toward
+                                                // the directions the next three active lanes drew (three other points of the sun's disc), each traced
+                                                // as this group traces the pixel's (this site).
+                                                // The group's decision takes the mean of the four (sun_ss_mix).
+                                                {
+                                                    uint4 ss_lanes = WaveActiveBallot(true);
+                                                    float3 ss_d1 = sun_ss_direction(rq_direction, ss_lanes, 1u);
+                                                    float3 ss_d2 = sun_ss_direction(rq_direction, ss_lanes, 2u);
+                                                    float3 ss_d3 = sun_ss_direction(rq_direction, ss_lanes, 3u);
+                                                    sun_ss_reset();
+                                                    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> ss_far;
+                                                    [loop]
+                                                    for (uint ss_k = 0u; ss_k < 3u; ss_k++)
+                                                    {
+                                                        float3 ss_d = (0u == ss_k) ? ss_d1 : ((1u == ss_k) ? ss_d2 : ss_d3);
+                                                        bool ss_hit = false;
+                                                        uint ss_count = 0u;
+                                                        if ((rq_tmin < rq_tmax) && !isnan(_16202) && !any(isnan(rq_origin)) && !any(isnan(ss_d)))
+                                                        {
+                                                            RayDesc ss_ray = { rq_origin, rq_tmin, ss_d, rq_tmax };
+                                                            ss_far.TraceRayInline(scene0, _16181, 0xA0u, ss_ray);
+                                                            while (ss_far.Proceed())
+                                                            {
+                                                                if (!(65535u > ss_count))
+                                                                {
+                                                                    ss_far.Abort();
+                                                                    break;
+                                                                }
+                                                                ss_count = ss_count + 1u;
+                                                                if ((ss_far.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site2_commits(ss_far.CandidateTriangleRayT(),
+                                                                    ss_far.CandidateInstanceID(), ss_far.CandidateInstanceContributionToHitGroupIndex(), ss_far.CandidateGeometryIndex(), ss_far.CandidatePrimitiveIndex(), ss_far.CandidateTriangleBarycentrics(), ss_far.CandidateTriangleFrontFace(), _142, ss_d.y, asuint(rq_origin.y), ss_d.z, asuint(rq_origin.z), ss_d.x, asuint(rq_origin.x), _68))
+                                                                {
+                                                                    ss_far.CommitNonOpaqueTriangleHit();
+                                                                    break;
+                                                                }
+                                                            }
+                                                            ss_hit = ss_far.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+                                                        }
+                                                        // as the code after the group takes the pixel's ray: shadowed where it hit or its last walk stopped
+                                                        if (!any(isnan(ss_d)))
+                                                        {
+                                                            sun_ss_add(!(ss_hit || (65534u < ss_count)));
+                                                        }
+                                                    }
+                                                }
+#endif
                                             }
                                         }
                                         else
@@ -8266,7 +8426,11 @@ void comp_main()
                                                 _88267 = _20666;
                                                 _88269 = _16104;
                                                 _88271 = _16105;
+#ifdef LARP_SUN_SUPERSAMPLE
+                                                _88273 = asuint(sun_ss_mix(0.0f)); // 4x: the mean of the pixel's four rays (sun_supersample.hlsli)
+#else
                                                 _88273 = 0u;
+#endif
                                                 _88275 = (3u != _20667) ? _20652 : 0u;
                                                 _88277 = _19683;
                                                 _88279 = _19684;
@@ -8299,7 +8463,11 @@ void comp_main()
                                                 _88267 = _19682;
                                                 _88269 = _16104;
                                                 _88271 = _16105;
+#ifdef LARP_SUN_SUPERSAMPLE
+                                                _88273 = asuint(sun_ss_mix(1.0f)); // 4x: the mean of the pixel's four rays (sun_supersample.hlsli)
+#else
                                                 _88273 = 1065353216u;
+#endif
                                                 _88275 = 0u;
                                                 _88277 = _19683;
                                                 _88279 = _19684;
@@ -8763,6 +8931,53 @@ void comp_main()
                                                         _24515 = rq_hit ? 1u : 0u; // v44 Instance
                                                         _89073 = _89070; // as at a walk left normally
                                                         _85656 = true; // as at a walk left normally
+#ifdef LARP_SUN_SUPERSAMPLE
+                                                        // 4x (sun_supersample.hlsli), an addition of ours: three more rays of this pixel from its origin, toward
+                                                        // the directions the next three active lanes drew (three other points of the sun's disc), each traced
+                                                        // as this group traces the pixel's (this site).
+                                                        // The group's decision takes the mean of the four (sun_ss_mix).
+                                                        {
+                                                            uint4 ss_lanes = WaveActiveBallot(true);
+                                                            float3 ss_d1 = sun_ss_direction(rq_direction, ss_lanes, 1u);
+                                                            float3 ss_d2 = sun_ss_direction(rq_direction, ss_lanes, 2u);
+                                                            float3 ss_d3 = sun_ss_direction(rq_direction, ss_lanes, 3u);
+                                                            sun_ss_reset();
+                                                            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> ss_far;
+                                                            [loop]
+                                                            for (uint ss_k = 0u; ss_k < 3u; ss_k++)
+                                                            {
+                                                                float3 ss_d = (0u == ss_k) ? ss_d1 : ((1u == ss_k) ? ss_d2 : ss_d3);
+                                                                bool ss_hit = false;
+                                                                uint ss_count = 0u;
+                                                                if ((rq_tmin < rq_tmax) && !isnan(_21211) && !any(isnan(rq_origin)) && !any(isnan(ss_d)))
+                                                                {
+                                                                    RayDesc ss_ray = { rq_origin, rq_tmin, ss_d, rq_tmax };
+                                                                    ss_far.TraceRayInline(scene0, _21190, 0xA0u, ss_ray);
+                                                                    while (ss_far.Proceed())
+                                                                    {
+                                                                        if (!(65535u > ss_count))
+                                                                        {
+                                                                            ss_far.Abort();
+                                                                            break;
+                                                                        }
+                                                                        ss_count = ss_count + 1u;
+                                                                        if ((ss_far.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site3_commits(ss_far.CandidateTriangleRayT(),
+                                                                            ss_far.CandidateInstanceID(), ss_far.CandidateInstanceContributionToHitGroupIndex(), ss_far.CandidateGeometryIndex(), ss_far.CandidatePrimitiveIndex(), ss_far.CandidateTriangleBarycentrics(), ss_far.CandidateTriangleFrontFace(), _142, ss_d.y, asuint(rq_origin.y), ss_d.z, asuint(rq_origin.z), ss_d.x, asuint(rq_origin.x), _68))
+                                                                        {
+                                                                            ss_far.CommitNonOpaqueTriangleHit();
+                                                                            break;
+                                                                        }
+                                                                    }
+                                                                    ss_hit = ss_far.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+                                                                }
+                                                                // as the code after the group takes the pixel's ray: shadowed where it hit or its last walk stopped
+                                                                if (!any(isnan(ss_d)))
+                                                                {
+                                                                    sun_ss_add(!(ss_hit || (65534u < ss_count)));
+                                                                }
+                                                            }
+                                                        }
+#endif
                                                     }
                                                 }
                                                 else
@@ -9159,14 +9374,22 @@ void comp_main()
                                                         uint _25459 = 23u & asuint(asfloat(heap_ByteAddressBuffer(_24808).Load<uint>((min(((_24848 < _24817) ? _24837 : _24848), 2147483584u) >> 2u) * 4 + 0)));
                                                         _88111 = _25459;
                                                         _88114 = _24792;
+#ifdef LARP_SUN_SUPERSAMPLE
+                                                        _88117 = asuint(sun_ss_mix(0.0f)); // 4x: the mean of the pixel's four rays (sun_supersample.hlsli)
+#else
                                                         _88117 = 0u;
+#endif
                                                         _88120 = (3u != _25459) ? _25458 : 0u;
                                                     }
                                                     else
                                                     {
                                                         _88111 = _24510;
                                                         _88114 = _24792;
+#ifdef LARP_SUN_SUPERSAMPLE
+                                                        _88117 = asuint(sun_ss_mix(1.0f)); // 4x: the mean of the pixel's four rays (sun_supersample.hlsli)
+#else
                                                         _88117 = 1065353216u;
+#endif
                                                         _88120 = 0u;
                                                     }
                                                     _88112 = _88111;
@@ -10077,7 +10300,7 @@ void comp_main()
                                         uint _88091;
                                         if (countbits(WaveActiveBallot(_395 ? false : (_397 ? false : (_399 ? false : (_400 ? false : _27685)))).x) != 0u)
                                         {
-                                            _88091 = (_395 ? false : (_397 ? false : (_399 ? false : (_400 ? false : (((countbits(WaveActiveBallot(_395 ? false : (_397 ? false : (_399 ? false : (_400 ? false : (_13329 ? false : _27685))))).x) != 0u) ? 0u : 1u) != 0u))))) ? 16u : 0u;
+                                            _88091 = (_395 ? false : (_397 ? false : (_399 ? false : (_400 ? false : (((countbits(WaveActiveBallot(_395 ? false : (_397 ? false : (_399 ? false : (_400 ? false : (_13329 ? false : _27685))))).x) != 0u) ? 0u : 1u) != 0u))))) ? SUN_LEAF_BLOCK_MARK : 0u; // rate: a block of leaves is not marked for the lowest ray rate (sun_leaf_alpha.hlsli)
                                         }
                                         else
                                         {
@@ -12374,6 +12597,53 @@ void comp_main()
                                     _34483 = _30430; // the walk's scratch: its value at E
                                     _89084 = _89081; // as at a walk left normally
                                     _85670 = true; // as at a walk left normally
+#ifdef LARP_SUN_SUPERSAMPLE
+                                    // 4x (sun_supersample.hlsli), an addition of ours: three more rays of this pixel from its origin, toward
+                                    // the directions the next three active lanes drew (three other points of the sun's disc), each traced
+                                    // as this group traces the pixel's (this site).
+                                    // The group's decision takes the mean of the four (sun_ss_mix).
+                                    {
+                                        uint4 ss_lanes = WaveActiveBallot(true);
+                                        float3 ss_d1 = sun_ss_direction(rq_direction, ss_lanes, 1u);
+                                        float3 ss_d2 = sun_ss_direction(rq_direction, ss_lanes, 2u);
+                                        float3 ss_d3 = sun_ss_direction(rq_direction, ss_lanes, 3u);
+                                        sun_ss_reset();
+                                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> ss_far;
+                                        [loop]
+                                        for (uint ss_k = 0u; ss_k < 3u; ss_k++)
+                                        {
+                                            float3 ss_d = (0u == ss_k) ? ss_d1 : ((1u == ss_k) ? ss_d2 : ss_d3);
+                                            bool ss_hit = false;
+                                            uint ss_count = 0u;
+                                            if ((rq_tmin < rq_tmax) && !isnan(_30973) && !any(isnan(rq_origin)) && !any(isnan(ss_d)))
+                                            {
+                                                RayDesc ss_ray = { rq_origin, rq_tmin, ss_d, rq_tmax };
+                                                ss_far.TraceRayInline(scene0, _30958, 0xA0u, ss_ray);
+                                                while (ss_far.Proceed())
+                                                {
+                                                    if (!(65535u > ss_count))
+                                                    {
+                                                        ss_far.Abort();
+                                                        break;
+                                                    }
+                                                    ss_count = ss_count + 1u;
+                                                    if ((ss_far.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site4_commits(ss_far.CandidateTriangleRayT(),
+                                                        ss_far.CandidateInstanceID(), ss_far.CandidateInstanceContributionToHitGroupIndex(), ss_far.CandidateGeometryIndex(), ss_far.CandidatePrimitiveIndex(), ss_far.CandidateTriangleBarycentrics(), ss_far.CandidateTriangleFrontFace(), _142, ss_d.y, asuint(rq_origin.y), ss_d.z, asuint(rq_origin.z), ss_d.x, asuint(rq_origin.x), _68))
+                                                    {
+                                                        ss_far.CommitNonOpaqueTriangleHit();
+                                                        break;
+                                                    }
+                                                }
+                                                ss_hit = ss_far.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+                                            }
+                                            // as the code after the group takes the pixel's ray: shadowed where it hit or its last walk stopped
+                                            if (!any(isnan(ss_d)))
+                                            {
+                                                sun_ss_add(!(ss_hit || (65534u < ss_count)));
+                                            }
+                                        }
+                                    }
+#endif
                                 }
                             }
                             else
@@ -12929,7 +13199,11 @@ void comp_main()
                                     _87771 = _34469;
                                     _87773 = _34763;
                                     _87775 = _34470;
+#ifdef LARP_SUN_SUPERSAMPLE
+                                    _87777 = asuint(sun_ss_mix(0.0f)); // 4x: the mean of the pixel's four rays (sun_supersample.hlsli)
+#else
                                     _87777 = 0u;
+#endif
                                     _87779 = _35376;
                                     _87781 = _35377;
                                     _87783 = _35388 ? 0u : _35378;
@@ -12955,7 +13229,11 @@ void comp_main()
                                     _87771 = _34469;
                                     _87773 = _34763;
                                     _87775 = _34470;
+#ifdef LARP_SUN_SUPERSAMPLE
+                                    _87777 = asuint(sun_ss_mix(1.0f)); // 4x: the mean of the pixel's four rays (sun_supersample.hlsli)
+#else
                                     _87777 = 1065353216u;
+#endif
                                     _87779 = _34764;
                                     _87781 = _34765;
                                     _87783 = 0u;
@@ -13403,6 +13681,53 @@ void comp_main()
                                             _39415 = rq_count; // v43 count
                                             _89088 = _89085; // as at a walk left normally
                                             _85682 = true; // as at a walk left normally
+#ifdef LARP_SUN_SUPERSAMPLE
+                                            // 4x (sun_supersample.hlsli), an addition of ours: three more rays of this pixel from its origin, toward
+                                            // the directions the next three active lanes drew (three other points of the sun's disc), each traced
+                                            // as this group traces the pixel's (this site).
+                                            // The group's decision takes the mean of the four (sun_ss_mix).
+                                            {
+                                                uint4 ss_lanes = WaveActiveBallot(true);
+                                                float3 ss_d1 = sun_ss_direction(rq_direction, ss_lanes, 1u);
+                                                float3 ss_d2 = sun_ss_direction(rq_direction, ss_lanes, 2u);
+                                                float3 ss_d3 = sun_ss_direction(rq_direction, ss_lanes, 3u);
+                                                sun_ss_reset();
+                                                RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> ss_far;
+                                                [loop]
+                                                for (uint ss_k = 0u; ss_k < 3u; ss_k++)
+                                                {
+                                                    float3 ss_d = (0u == ss_k) ? ss_d1 : ((1u == ss_k) ? ss_d2 : ss_d3);
+                                                    bool ss_hit = false;
+                                                    uint ss_count = 0u;
+                                                    if ((rq_tmin < rq_tmax) && !isnan(_35935) && !any(isnan(rq_origin)) && !any(isnan(ss_d)))
+                                                    {
+                                                        RayDesc ss_ray = { rq_origin, rq_tmin, ss_d, rq_tmax };
+                                                        ss_far.TraceRayInline(scene0, _35866, 0xA0u, ss_ray);
+                                                        while (ss_far.Proceed())
+                                                        {
+                                                            if (!(65535u > ss_count))
+                                                            {
+                                                                ss_far.Abort();
+                                                                break;
+                                                            }
+                                                            ss_count = ss_count + 1u;
+                                                            if ((ss_far.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site5_commits(ss_far.CandidateTriangleRayT(),
+                                                                ss_far.CandidateInstanceID(), ss_far.CandidateInstanceContributionToHitGroupIndex(), ss_far.CandidateGeometryIndex(), ss_far.CandidatePrimitiveIndex(), ss_far.CandidateTriangleBarycentrics(), ss_far.CandidateTriangleFrontFace(), _142, ss_d.y, asuint(rq_origin.y), ss_d.z, asuint(rq_origin.z), ss_d.x, asuint(rq_origin.x), _68))
+                                                            {
+                                                                ss_far.CommitNonOpaqueTriangleHit();
+                                                                break;
+                                                            }
+                                                        }
+                                                        ss_hit = ss_far.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+                                                    }
+                                                    // as the code after the group takes the pixel's ray: shadowed where it hit or its last walk stopped
+                                                    if (!any(isnan(ss_d)))
+                                                    {
+                                                        sun_ss_add(!(ss_hit || (65534u < ss_count)));
+                                                    }
+                                                }
+                                            }
+#endif
                                         }
                                     }
                                     else
@@ -13798,7 +14123,11 @@ void comp_main()
                                             _87626 = _39410;
                                             _87629 = _39692;
                                             _87632 = _39411;
+#ifdef LARP_SUN_SUPERSAMPLE
+                                            _87635 = asuint(sun_ss_mix(0.0f)); // 4x: the mean of the pixel's four rays (sun_supersample.hlsli)
+#else
                                             _87635 = 0u;
+#endif
                                             _87638 = _40294 ? 0u : _40292;
                                             _87641 = uint(_40294);
                                         }
@@ -13807,7 +14136,11 @@ void comp_main()
                                             _87626 = _39410;
                                             _87629 = _39692;
                                             _87632 = _39411;
+#ifdef LARP_SUN_SUPERSAMPLE
+                                            _87635 = asuint(sun_ss_mix(1.0f)); // 4x: the mean of the pixel's four rays (sun_supersample.hlsli)
+#else
                                             _87635 = 1065353216u;
+#endif
                                             _87638 = 0u;
                                             _87641 = 0u;
                                         }
@@ -15991,6 +16324,53 @@ void comp_main()
                                                 _46661 = _42703; // the walk's scratch: its value at E
                                                 _89093 = _89090; // as at a walk left normally
                                                 _85696 = true; // as at a walk left normally
+#ifdef LARP_SUN_SUPERSAMPLE
+                                                // 4x (sun_supersample.hlsli), an addition of ours: three more rays of this pixel from its origin, toward
+                                                // the directions the next three active lanes drew (three other points of the sun's disc), each traced
+                                                // as this group traces the pixel's (this site).
+                                                // The group's decision takes the mean of the four (sun_ss_mix).
+                                                {
+                                                    uint4 ss_lanes = WaveActiveBallot(true);
+                                                    float3 ss_d1 = sun_ss_direction(rq_direction, ss_lanes, 1u);
+                                                    float3 ss_d2 = sun_ss_direction(rq_direction, ss_lanes, 2u);
+                                                    float3 ss_d3 = sun_ss_direction(rq_direction, ss_lanes, 3u);
+                                                    sun_ss_reset();
+                                                    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> ss_far;
+                                                    [loop]
+                                                    for (uint ss_k = 0u; ss_k < 3u; ss_k++)
+                                                    {
+                                                        float3 ss_d = (0u == ss_k) ? ss_d1 : ((1u == ss_k) ? ss_d2 : ss_d3);
+                                                        bool ss_hit = false;
+                                                        uint ss_count = 0u;
+                                                        if ((rq_tmin < rq_tmax) && !isnan(_43171) && !any(isnan(rq_origin)) && !any(isnan(ss_d)))
+                                                        {
+                                                            RayDesc ss_ray = { rq_origin, rq_tmin, ss_d, rq_tmax };
+                                                            ss_far.TraceRayInline(scene0, _43150, 0xA0u, ss_ray);
+                                                            while (ss_far.Proceed())
+                                                            {
+                                                                if (!(65535u > ss_count))
+                                                                {
+                                                                    ss_far.Abort();
+                                                                    break;
+                                                                }
+                                                                ss_count = ss_count + 1u;
+                                                                if ((ss_far.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site6_commits(ss_far.CandidateTriangleRayT(),
+                                                                    ss_far.CandidateInstanceID(), ss_far.CandidateInstanceContributionToHitGroupIndex(), ss_far.CandidateGeometryIndex(), ss_far.CandidatePrimitiveIndex(), ss_far.CandidateTriangleBarycentrics(), ss_far.CandidateTriangleFrontFace(), _142, ss_d.y, asuint(rq_origin.y), ss_d.z, asuint(rq_origin.z), ss_d.x, asuint(rq_origin.x), _68))
+                                                                {
+                                                                    ss_far.CommitNonOpaqueTriangleHit();
+                                                                    break;
+                                                                }
+                                                            }
+                                                            ss_hit = ss_far.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+                                                        }
+                                                        // as the code after the group takes the pixel's ray: shadowed where it hit or its last walk stopped
+                                                        if (!any(isnan(ss_d)))
+                                                        {
+                                                            sun_ss_add(!(ss_hit || (65534u < ss_count)));
+                                                        }
+                                                    }
+                                                }
+#endif
                                             }
                                         }
                                         else
@@ -16637,7 +17017,11 @@ void comp_main()
                                                 _87285 = _47636;
                                                 _87287 = _43073;
                                                 _87289 = _43074;
+#ifdef LARP_SUN_SUPERSAMPLE
+                                                _87291 = asuint(sun_ss_mix(0.0f)); // 4x: the mean of the pixel's four rays (sun_supersample.hlsli)
+#else
                                                 _87291 = 0u;
+#endif
                                                 _87293 = (3u != _47637) ? _47622 : 0u;
                                                 _87295 = _46653;
                                                 _87297 = _46654;
@@ -16670,7 +17054,11 @@ void comp_main()
                                                 _87285 = _46652;
                                                 _87287 = _43073;
                                                 _87289 = _43074;
+#ifdef LARP_SUN_SUPERSAMPLE
+                                                _87291 = asuint(sun_ss_mix(1.0f)); // 4x: the mean of the pixel's four rays (sun_supersample.hlsli)
+#else
                                                 _87291 = 1065353216u;
+#endif
                                                 _87293 = 0u;
                                                 _87295 = _46653;
                                                 _87297 = _46654;
@@ -17134,6 +17522,53 @@ void comp_main()
                                                         _51481 = rq_hit ? 1u : 0u; // v44 Instance
                                                         _89097 = _89094; // as at a walk left normally
                                                         _85708 = true; // as at a walk left normally
+#ifdef LARP_SUN_SUPERSAMPLE
+                                                        // 4x (sun_supersample.hlsli), an addition of ours: three more rays of this pixel from its origin, toward
+                                                        // the directions the next three active lanes drew (three other points of the sun's disc), each traced
+                                                        // as this group traces the pixel's (this site).
+                                                        // The group's decision takes the mean of the four (sun_ss_mix).
+                                                        {
+                                                            uint4 ss_lanes = WaveActiveBallot(true);
+                                                            float3 ss_d1 = sun_ss_direction(rq_direction, ss_lanes, 1u);
+                                                            float3 ss_d2 = sun_ss_direction(rq_direction, ss_lanes, 2u);
+                                                            float3 ss_d3 = sun_ss_direction(rq_direction, ss_lanes, 3u);
+                                                            sun_ss_reset();
+                                                            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> ss_far;
+                                                            [loop]
+                                                            for (uint ss_k = 0u; ss_k < 3u; ss_k++)
+                                                            {
+                                                                float3 ss_d = (0u == ss_k) ? ss_d1 : ((1u == ss_k) ? ss_d2 : ss_d3);
+                                                                bool ss_hit = false;
+                                                                uint ss_count = 0u;
+                                                                if ((rq_tmin < rq_tmax) && !isnan(_48181) && !any(isnan(rq_origin)) && !any(isnan(ss_d)))
+                                                                {
+                                                                    RayDesc ss_ray = { rq_origin, rq_tmin, ss_d, rq_tmax };
+                                                                    ss_far.TraceRayInline(scene0, _48160, 0xA0u, ss_ray);
+                                                                    while (ss_far.Proceed())
+                                                                    {
+                                                                        if (!(65535u > ss_count))
+                                                                        {
+                                                                            ss_far.Abort();
+                                                                            break;
+                                                                        }
+                                                                        ss_count = ss_count + 1u;
+                                                                        if ((ss_far.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site7_commits(ss_far.CandidateTriangleRayT(),
+                                                                            ss_far.CandidateInstanceID(), ss_far.CandidateInstanceContributionToHitGroupIndex(), ss_far.CandidateGeometryIndex(), ss_far.CandidatePrimitiveIndex(), ss_far.CandidateTriangleBarycentrics(), ss_far.CandidateTriangleFrontFace(), _142, ss_d.y, asuint(rq_origin.y), ss_d.z, asuint(rq_origin.z), ss_d.x, asuint(rq_origin.x), _68))
+                                                                        {
+                                                                            ss_far.CommitNonOpaqueTriangleHit();
+                                                                            break;
+                                                                        }
+                                                                    }
+                                                                    ss_hit = ss_far.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+                                                                }
+                                                                // as the code after the group takes the pixel's ray: shadowed where it hit or its last walk stopped
+                                                                if (!any(isnan(ss_d)))
+                                                                {
+                                                                    sun_ss_add(!(ss_hit || (65534u < ss_count)));
+                                                                }
+                                                            }
+                                                        }
+#endif
                                                     }
                                                 }
                                                 else
@@ -17530,14 +17965,22 @@ void comp_main()
                                                         uint _52425 = 23u & asuint(asfloat(heap_ByteAddressBuffer(_51774).Load<uint>((min(((_51814 < _51783) ? _51803 : _51814), 2147483584u) >> 2u) * 4 + 0)));
                                                         _87114 = _52425;
                                                         _87117 = _51758;
+#ifdef LARP_SUN_SUPERSAMPLE
+                                                        _87120 = asuint(sun_ss_mix(0.0f)); // 4x: the mean of the pixel's four rays (sun_supersample.hlsli)
+#else
                                                         _87120 = 0u;
+#endif
                                                         _87123 = (3u != _52425) ? _52424 : 0u;
                                                     }
                                                     else
                                                     {
                                                         _87114 = _51476;
                                                         _87117 = _51758;
+#ifdef LARP_SUN_SUPERSAMPLE
+                                                        _87120 = asuint(sun_ss_mix(1.0f)); // 4x: the mean of the pixel's four rays (sun_supersample.hlsli)
+#else
                                                         _87120 = 1065353216u;
+#endif
                                                         _87123 = 0u;
                                                     }
                                                     _87115 = _87114;
@@ -18438,7 +18881,7 @@ void comp_main()
                                         uint _87096;
                                         if (countbits(WaveActiveBallot(_395 ? false : (_397 ? false : (_399 ? false : (_400 ? false : _54630)))).x) != 0u)
                                         {
-                                            _87096 = (_395 ? false : (_397 ? false : (_399 ? false : (_400 ? false : (((countbits(WaveActiveBallot(_395 ? false : (_397 ? false : (_399 ? false : (_400 ? false : (_40308 ? false : _54630))))).x) != 0u) ? 0u : 1u) != 0u))))) ? 16u : 0u;
+                                            _87096 = (_395 ? false : (_397 ? false : (_399 ? false : (_400 ? false : (((countbits(WaveActiveBallot(_395 ? false : (_397 ? false : (_399 ? false : (_400 ? false : (_40308 ? false : _54630))))).x) != 0u) ? 0u : 1u) != 0u))))) ? SUN_LEAF_BLOCK_MARK : 0u; // rate: a block of leaves is not marked for the lowest ray rate (sun_leaf_alpha.hlsli)
                                         }
                                         else
                                         {
@@ -20739,6 +21182,53 @@ void comp_main()
                                 _61379 = _57326; // the walk's scratch: its value at E
                                 _89109 = _89106; // as at a walk left normally
                                 _85720 = true; // as at a walk left normally
+#ifdef LARP_SUN_SUPERSAMPLE
+                                // 4x (sun_supersample.hlsli), an addition of ours: three more rays of this pixel from its origin, toward
+                                // the directions the next three active lanes drew (three other points of the sun's disc), each traced
+                                // as this group traces the pixel's (this site).
+                                // The group's decision takes the mean of the four (sun_ss_mix).
+                                {
+                                    uint4 ss_lanes = WaveActiveBallot(true);
+                                    float3 ss_d1 = sun_ss_direction(rq_direction, ss_lanes, 1u);
+                                    float3 ss_d2 = sun_ss_direction(rq_direction, ss_lanes, 2u);
+                                    float3 ss_d3 = sun_ss_direction(rq_direction, ss_lanes, 3u);
+                                    sun_ss_reset();
+                                    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> ss_far;
+                                    [loop]
+                                    for (uint ss_k = 0u; ss_k < 3u; ss_k++)
+                                    {
+                                        float3 ss_d = (0u == ss_k) ? ss_d1 : ((1u == ss_k) ? ss_d2 : ss_d3);
+                                        bool ss_hit = false;
+                                        uint ss_count = 0u;
+                                        if ((rq_tmin < rq_tmax) && !isnan(_57869) && !any(isnan(rq_origin)) && !any(isnan(ss_d)))
+                                        {
+                                            RayDesc ss_ray = { rq_origin, rq_tmin, ss_d, rq_tmax };
+                                            ss_far.TraceRayInline(scene0, _57854, 0xA0u, ss_ray);
+                                            while (ss_far.Proceed())
+                                            {
+                                                if (!(65535u > ss_count))
+                                                {
+                                                    ss_far.Abort();
+                                                    break;
+                                                }
+                                                ss_count = ss_count + 1u;
+                                                if ((ss_far.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site8_commits(ss_far.CandidateTriangleRayT(),
+                                                    ss_far.CandidateInstanceID(), ss_far.CandidateInstanceContributionToHitGroupIndex(), ss_far.CandidateGeometryIndex(), ss_far.CandidatePrimitiveIndex(), ss_far.CandidateTriangleBarycentrics(), ss_far.CandidateTriangleFrontFace(), _142, ss_d.y, asuint(rq_origin.y), ss_d.z, asuint(rq_origin.z), ss_d.x, asuint(rq_origin.x), _68))
+                                                {
+                                                    ss_far.CommitNonOpaqueTriangleHit();
+                                                    break;
+                                                }
+                                            }
+                                            ss_hit = ss_far.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+                                        }
+                                        // as the code after the group takes the pixel's ray: shadowed where it hit or its last walk stopped
+                                        if (!any(isnan(ss_d)))
+                                        {
+                                            sun_ss_add(!(ss_hit || (65534u < ss_count)));
+                                        }
+                                    }
+                                }
+#endif
                             }
                         }
                         else
@@ -21313,7 +21803,11 @@ void comp_main()
                                 _86771 = _61365;
                                 _86773 = _61659;
                                 _86775 = _61366;
+#ifdef LARP_SUN_SUPERSAMPLE
+                                _86777 = asuint(sun_ss_mix(0.0f)); // 4x: the mean of the pixel's four rays (sun_supersample.hlsli)
+#else
                                 _86777 = 0u;
+#endif
                                 _86779 = _62273;
                                 _86781 = _62274;
                                 _86783 = _62287 ? 0u : _62275;
@@ -21339,7 +21833,11 @@ void comp_main()
                                 _86771 = _61365;
                                 _86773 = _61659;
                                 _86775 = _61366;
+#ifdef LARP_SUN_SUPERSAMPLE
+                                _86777 = asuint(sun_ss_mix(1.0f)); // 4x: the mean of the pixel's four rays (sun_supersample.hlsli)
+#else
                                 _86777 = 1065353216u;
+#endif
                                 _86779 = _61660;
                                 _86781 = _61661;
                                 _86783 = 0u;
@@ -21786,6 +22284,53 @@ void comp_main()
                                         _66316 = rq_count; // v32 count
                                         _89113 = _89110; // as at a walk left normally
                                         _85732 = true; // as at a walk left normally
+#ifdef LARP_SUN_SUPERSAMPLE
+                                        // 4x (sun_supersample.hlsli), an addition of ours: three more rays of this pixel from its origin, toward
+                                        // the directions the next three active lanes drew (three other points of the sun's disc), each traced
+                                        // as this group traces the pixel's (this site).
+                                        // The group's decision takes the mean of the four (sun_ss_mix).
+                                        {
+                                            uint4 ss_lanes = WaveActiveBallot(true);
+                                            float3 ss_d1 = sun_ss_direction(rq_direction, ss_lanes, 1u);
+                                            float3 ss_d2 = sun_ss_direction(rq_direction, ss_lanes, 2u);
+                                            float3 ss_d3 = sun_ss_direction(rq_direction, ss_lanes, 3u);
+                                            sun_ss_reset();
+                                            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> ss_far;
+                                            [loop]
+                                            for (uint ss_k = 0u; ss_k < 3u; ss_k++)
+                                            {
+                                                float3 ss_d = (0u == ss_k) ? ss_d1 : ((1u == ss_k) ? ss_d2 : ss_d3);
+                                                bool ss_hit = false;
+                                                uint ss_count = 0u;
+                                                if ((rq_tmin < rq_tmax) && !isnan(_62836) && !any(isnan(rq_origin)) && !any(isnan(ss_d)))
+                                                {
+                                                    RayDesc ss_ray = { rq_origin, rq_tmin, ss_d, rq_tmax };
+                                                    ss_far.TraceRayInline(scene0, _62767, 0xA0u, ss_ray);
+                                                    while (ss_far.Proceed())
+                                                    {
+                                                        if (!(65535u > ss_count))
+                                                        {
+                                                            ss_far.Abort();
+                                                            break;
+                                                        }
+                                                        ss_count = ss_count + 1u;
+                                                        if ((ss_far.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site9_commits(ss_far.CandidateTriangleRayT(),
+                                                            ss_far.CandidateInstanceID(), ss_far.CandidateInstanceContributionToHitGroupIndex(), ss_far.CandidateGeometryIndex(), ss_far.CandidatePrimitiveIndex(), ss_far.CandidateTriangleBarycentrics(), ss_far.CandidateTriangleFrontFace(), _142, ss_d.y, asuint(rq_origin.y), ss_d.z, asuint(rq_origin.z), ss_d.x, asuint(rq_origin.x), _68))
+                                                        {
+                                                            ss_far.CommitNonOpaqueTriangleHit();
+                                                            break;
+                                                        }
+                                                    }
+                                                    ss_hit = ss_far.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+                                                }
+                                                // as the code after the group takes the pixel's ray: shadowed where it hit or its last walk stopped
+                                                if (!any(isnan(ss_d)))
+                                                {
+                                                    sun_ss_add(!(ss_hit || (65534u < ss_count)));
+                                                }
+                                            }
+                                        }
+#endif
                                     }
                                 }
                                 else
@@ -22181,7 +22726,11 @@ void comp_main()
                                         _86626 = _66311;
                                         _86629 = _66593;
                                         _86632 = _66312;
+#ifdef LARP_SUN_SUPERSAMPLE
+                                        _86635 = asuint(sun_ss_mix(0.0f)); // 4x: the mean of the pixel's four rays (sun_supersample.hlsli)
+#else
                                         _86635 = 0u;
+#endif
                                         _86638 = _67195 ? 0u : _67193;
                                         _86641 = uint(_67195);
                                     }
@@ -22190,7 +22739,11 @@ void comp_main()
                                         _86626 = _66311;
                                         _86629 = _66593;
                                         _86632 = _66312;
+#ifdef LARP_SUN_SUPERSAMPLE
+                                        _86635 = asuint(sun_ss_mix(1.0f)); // 4x: the mean of the pixel's four rays (sun_supersample.hlsli)
+#else
                                         _86635 = 1065353216u;
+#endif
                                         _86638 = 0u;
                                         _86641 = 0u;
                                     }
@@ -24364,6 +24917,53 @@ void comp_main()
                                             _73560 = _69602; // the walk's scratch: its value at E
                                             _89118 = _89115; // as at a walk left normally
                                             _85746 = true; // as at a walk left normally
+#ifdef LARP_SUN_SUPERSAMPLE
+                                            // 4x (sun_supersample.hlsli), an addition of ours: three more rays of this pixel from its origin, toward
+                                            // the directions the next three active lanes drew (three other points of the sun's disc), each traced
+                                            // as this group traces the pixel's (this site).
+                                            // The group's decision takes the mean of the four (sun_ss_mix).
+                                            {
+                                                uint4 ss_lanes = WaveActiveBallot(true);
+                                                float3 ss_d1 = sun_ss_direction(rq_direction, ss_lanes, 1u);
+                                                float3 ss_d2 = sun_ss_direction(rq_direction, ss_lanes, 2u);
+                                                float3 ss_d3 = sun_ss_direction(rq_direction, ss_lanes, 3u);
+                                                sun_ss_reset();
+                                                RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> ss_far;
+                                                [loop]
+                                                for (uint ss_k = 0u; ss_k < 3u; ss_k++)
+                                                {
+                                                    float3 ss_d = (0u == ss_k) ? ss_d1 : ((1u == ss_k) ? ss_d2 : ss_d3);
+                                                    bool ss_hit = false;
+                                                    uint ss_count = 0u;
+                                                    if ((rq_tmin < rq_tmax) && !isnan(_70071) && !any(isnan(rq_origin)) && !any(isnan(ss_d)))
+                                                    {
+                                                        RayDesc ss_ray = { rq_origin, rq_tmin, ss_d, rq_tmax };
+                                                        ss_far.TraceRayInline(scene0, _70050, 0xA0u, ss_ray);
+                                                        while (ss_far.Proceed())
+                                                        {
+                                                            if (!(65535u > ss_count))
+                                                            {
+                                                                ss_far.Abort();
+                                                                break;
+                                                            }
+                                                            ss_count = ss_count + 1u;
+                                                            if ((ss_far.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site10_commits(ss_far.CandidateTriangleRayT(),
+                                                                ss_far.CandidateInstanceID(), ss_far.CandidateInstanceContributionToHitGroupIndex(), ss_far.CandidateGeometryIndex(), ss_far.CandidatePrimitiveIndex(), ss_far.CandidateTriangleBarycentrics(), ss_far.CandidateTriangleFrontFace(), _142, ss_d.y, asuint(rq_origin.y), ss_d.z, asuint(rq_origin.z), ss_d.x, asuint(rq_origin.x), _68))
+                                                            {
+                                                                ss_far.CommitNonOpaqueTriangleHit();
+                                                                break;
+                                                            }
+                                                        }
+                                                        ss_hit = ss_far.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+                                                    }
+                                                    // as the code after the group takes the pixel's ray: shadowed where it hit or its last walk stopped
+                                                    if (!any(isnan(ss_d)))
+                                                    {
+                                                        sun_ss_add(!(ss_hit || (65534u < ss_count)));
+                                                    }
+                                                }
+                                            }
+#endif
                                         }
                                     }
                                     else
@@ -25046,7 +25646,11 @@ void comp_main()
                                             _86284 = _74540;
                                             _86286 = _74541;
                                             _86288 = _74542;
+#ifdef LARP_SUN_SUPERSAMPLE
+                                            _86290 = asuint(sun_ss_mix(0.0f)); // 4x: the mean of the pixel's four rays (sun_supersample.hlsli)
+#else
                                             _86290 = 0u;
+#endif
                                             _86292 = (3u != _74543) ? _74526 : 0u;
                                             _86294 = _73553;
                                             _86296 = _73554;
@@ -25078,7 +25682,11 @@ void comp_main()
                                             _86284 = _73853;
                                             _86286 = _69973;
                                             _86288 = _69974;
+#ifdef LARP_SUN_SUPERSAMPLE
+                                            _86290 = asuint(sun_ss_mix(1.0f)); // 4x: the mean of the pixel's four rays (sun_supersample.hlsli)
+#else
                                             _86290 = 1065353216u;
+#endif
                                             _86292 = 0u;
                                             _86294 = _73553;
                                             _86296 = _73554;
@@ -25537,6 +26145,53 @@ void comp_main()
                                                     _78389 = rq_hit ? 1u : 0u; // v33 Instance
                                                     _89122 = _89119; // as at a walk left normally
                                                     _85758 = true; // as at a walk left normally
+#ifdef LARP_SUN_SUPERSAMPLE
+                                                    // 4x (sun_supersample.hlsli), an addition of ours: three more rays of this pixel from its origin, toward
+                                                    // the directions the next three active lanes drew (three other points of the sun's disc), each traced
+                                                    // as this group traces the pixel's (this site).
+                                                    // The group's decision takes the mean of the four (sun_ss_mix).
+                                                    {
+                                                        uint4 ss_lanes = WaveActiveBallot(true);
+                                                        float3 ss_d1 = sun_ss_direction(rq_direction, ss_lanes, 1u);
+                                                        float3 ss_d2 = sun_ss_direction(rq_direction, ss_lanes, 2u);
+                                                        float3 ss_d3 = sun_ss_direction(rq_direction, ss_lanes, 3u);
+                                                        sun_ss_reset();
+                                                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> ss_far;
+                                                        [loop]
+                                                        for (uint ss_k = 0u; ss_k < 3u; ss_k++)
+                                                        {
+                                                            float3 ss_d = (0u == ss_k) ? ss_d1 : ((1u == ss_k) ? ss_d2 : ss_d3);
+                                                            bool ss_hit = false;
+                                                            uint ss_count = 0u;
+                                                            if ((rq_tmin < rq_tmax) && !isnan(_75089) && !any(isnan(rq_origin)) && !any(isnan(ss_d)))
+                                                            {
+                                                                RayDesc ss_ray = { rq_origin, rq_tmin, ss_d, rq_tmax };
+                                                                ss_far.TraceRayInline(scene0, _75068, 0xA0u, ss_ray);
+                                                                while (ss_far.Proceed())
+                                                                {
+                                                                    if (!(65535u > ss_count))
+                                                                    {
+                                                                        ss_far.Abort();
+                                                                        break;
+                                                                    }
+                                                                    ss_count = ss_count + 1u;
+                                                                    if ((ss_far.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site11_commits(ss_far.CandidateTriangleRayT(),
+                                                                        ss_far.CandidateInstanceID(), ss_far.CandidateInstanceContributionToHitGroupIndex(), ss_far.CandidateGeometryIndex(), ss_far.CandidatePrimitiveIndex(), ss_far.CandidateTriangleBarycentrics(), ss_far.CandidateTriangleFrontFace(), _142, ss_d.y, asuint(rq_origin.y), ss_d.z, asuint(rq_origin.z), ss_d.x, asuint(rq_origin.x), _68))
+                                                                    {
+                                                                        ss_far.CommitNonOpaqueTriangleHit();
+                                                                        break;
+                                                                    }
+                                                                }
+                                                                ss_hit = ss_far.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+                                                            }
+                                                            // as the code after the group takes the pixel's ray: shadowed where it hit or its last walk stopped
+                                                            if (!any(isnan(ss_d)))
+                                                            {
+                                                                sun_ss_add(!(ss_hit || (65534u < ss_count)));
+                                                            }
+                                                        }
+                                                    }
+#endif
                                                 }
                                             }
                                             else
@@ -25934,14 +26589,22 @@ void comp_main()
                                                     uint _79332 = 23u & asuint(asfloat(heap_ByteAddressBuffer(_78682).Load<uint>((min(((_78722 < _78691) ? _78711 : _78722), 2147483584u) >> 2u) * 4 + 0)));
                                                     _86113 = _79332;
                                                     _86116 = _78666;
+#ifdef LARP_SUN_SUPERSAMPLE
+                                                    _86119 = asuint(sun_ss_mix(0.0f)); // 4x: the mean of the pixel's four rays (sun_supersample.hlsli)
+#else
                                                     _86119 = 0u;
+#endif
                                                     _86122 = (3u != _79332) ? _79331 : 0u;
                                                 }
                                                 else
                                                 {
                                                     _86113 = _78384;
                                                     _86116 = _78666;
+#ifdef LARP_SUN_SUPERSAMPLE
+                                                    _86119 = asuint(sun_ss_mix(1.0f)); // 4x: the mean of the pixel's four rays (sun_supersample.hlsli)
+#else
                                                     _86119 = 1065353216u;
+#endif
                                                     _86122 = 0u;
                                                 }
                                                 _86114 = _86113;
@@ -26840,7 +27503,7 @@ void comp_main()
                                     uint _86095;
                                     if (countbits(WaveActiveBallot(_395 ? false : (_397 ? false : (_399 ? false : (_400 ? false : _81538)))).x) != 0u)
                                     {
-                                        _86095 = (_395 ? false : (_397 ? false : (_399 ? false : (_400 ? false : (((countbits(WaveActiveBallot(_395 ? false : (_397 ? false : (_399 ? false : (_400 ? false : (_67209 ? false : _81538))))).x) != 0u) ? 0u : 1u) != 0u))))) ? 16u : 0u;
+                                        _86095 = (_395 ? false : (_397 ? false : (_399 ? false : (_400 ? false : (((countbits(WaveActiveBallot(_395 ? false : (_397 ? false : (_399 ? false : (_400 ? false : (_67209 ? false : _81538))))).x) != 0u) ? 0u : 1u) != 0u))))) ? SUN_LEAF_BLOCK_MARK : 0u; // rate: a block of leaves is not marked for the lowest ray rate (sun_leaf_alpha.hlsli)
                                     }
                                     else
                                     {

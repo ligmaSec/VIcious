@@ -923,6 +923,8 @@ prune_shader_orphans() {
       case "$base" in
         *.packed.2m.dxil) src_ok="$HERE/shaders/replace/${base%.packed.2m.dxil}.hlsl" ;;
         *.packed.dxil)    src_ok="$HERE/shaders/replace/${base%.packed.dxil}.hlsl" ;;
+        *.ss4x.2m.dxil)   src_ok="$HERE/shaders/replace/${base%.ss4x.2m.dxil}.hlsl" ;;
+        *.ss4x.dxil)      src_ok="$HERE/shaders/replace/${base%.ss4x.dxil}.hlsl" ;;
         *.2m.dxil)        src_ok="$HERE/shaders/replace/${base%.2m.dxil}.hlsl" ;;
         *.dxil)           src_ok="$HERE/shaders/replace/${base%.dxil}.hlsl" ;;
         *.views|*.interface) src_ok="$HERE/shaders/replace/$base" ;;
@@ -1209,6 +1211,16 @@ stale_replacement() {
         for variant in "packed" "packed.2m"; do
           out="$SHADER_OUT/${rel%.hlsl}.${variant}.dxil"
           if [ ! -s "$out" ] || [ "$packed_src" -nt "$out" ] || [ "$HERE/shaders/replace" -nt "$out" ] ||
+             { [ -n "$include" ] && [ "$include" -nt "$out" ]; }; then
+            printf '%s\n' "$rel ($variant)"
+            return 0
+          fi
+        done
+      fi
+      if [[ "$rel" =~ ^[0-9a-f]{16}\.compute\.hlsl$ ]] && grep -qF LARP_SUN_SUPERSAMPLE "$src"; then
+        for variant in "ss4x" "ss4x.2m"; do
+          out="$SHADER_OUT/${rel%.hlsl}.${variant}.dxil"
+          if [ ! -s "$out" ] || [ "$src" -nt "$out" ] ||
              { [ -n "$include" ] && [ "$include" -nt "$out" ]; }; then
             printf '%s\n' "$rel ($variant)"
             return 0

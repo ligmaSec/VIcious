@@ -305,6 +305,7 @@ Game, Render and Submit show each sampled thread's CPU time per rendered frame. 
 | `LARP_RT_WHOLE` | `0` | Set `1` (`true`/`yes`/`on`) to allocate whole (non-sparse) RT buffers (useful for captures/replays); `0`/`false`/`no`/`off` keep sparse enabled. |
 | `LARP_RT_KEEP_WHOLE` | on (NVIDIA under Wine) | Set `0` to compact ray-tracing structures that take updates, as on other hosts (NVIDIA Xid 109 workaround off). |
 | `LARP_RT_COPY_BARRIER` | on (NVIDIA under Wine) | Set `0` to drop the barrier between the positions copies and structure builds/copies (NVIDIA Xid 109 workaround off). |
+| `LARP_SUN_SUPERSAMPLE` | `0` | Opt-in 4x sun-shadow ray supersampling (`1`/`on`/`4x`) for the twenty `RTShadowTrace32*HQ` compute replacements (loads `.ss4x.dxil` / `.ss4x.2m.dxil` variants, trading ~4x sun shadow ray cost for cleaner penumbras; `0` default keeps zero runtime/VGPR overhead). |
 | `LARP_ALIAS_SHARE` | auto | Force `1` or `0` for host alias-pool resource sharing regardless of card VRAM. |
 | `LARP_ONE_QUEUE` | `0` | Set `1` to collapse async compute onto a single D3D12 queue (fault isolation). |
 | `LARP_HEAPS_EARLY` | `1` | Bind the title's descriptor heaps on the host command list immediately at `SetDescriptorHeaps` and `State::set_again` so `vkd3d-proton` meta clears/resolves/copies see heaps already bound instead of invalidating heaps. Set `0` (`off`/`false`/`no`) to defer binding until draw/dispatch. |

@@ -696,7 +696,25 @@ fn folder() -> Result<PathBuf, String> {
     })
 }
 
+fn parse_sun_supersample(val: &str) -> bool {
+    matches!(val.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes" | "4x")
+}
+
+/// Whether opt-in 4x sun-shadow supersampling (`LARP_SUN_SUPERSAMPLE=1`) is
+/// enabled for the twenty `RTShadowTrace32*HQ` compute replacements.
+/// Defaults to `false` (zero runtime or VGPR cost when off).
+pub(crate) fn sun_supersample_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("LARP_SUN_SUPERSAMPLE").ok().is_some_and(|v| parse_sun_supersample(&v))
+    })
+}
+
 fn read(dir: &Path) -> Result<Replacements, String> {
+    read_with_options(dir, sun_supersample_enabled())
+}
+
+fn read_with_options(dir: &Path, sun_supersample: bool) -> Result<Replacements, String> {
     let mut files = Replacements::new();
     let mut refused = 0u64;
     let entries = std::fs::read_dir(dir)
@@ -714,9 +732,13 @@ fn read(dir: &Path) -> Result<Replacements, String> {
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
     // Process primary `.dxil` containers before any `.2m.dxil`, `.packed.dxil`,
-    // or `.packed.2m.dxil` siblings (`.` + `2` sorts before `.` + `d` in ASCII).
+    // `.packed.2m.dxil`, `.ss4x.dxil`, or `.ss4x.2m.dxil` siblings.
     let is_variant_name = |name: &str| {
-        name.ends_with(".packed.2m.dxil") || name.ends_with(".packed.dxil") || name.ends_with(".2m.dxil")
+        name.ends_with(".packed.2m.dxil")
+            || name.ends_with(".packed.dxil")
+            || name.ends_with(".ss4x.2m.dxil")
+            || name.ends_with(".ss4x.dxil")
+            || name.ends_with(".2m.dxil")
     };
     let (variants, primaries): (Vec<PathBuf>, Vec<PathBuf>) = paths
         .into_iter()
@@ -724,7 +746,7 @@ fn read(dir: &Path) -> Result<Replacements, String> {
     for path in primaries {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
         let loaded = key(name, ".dxil")
-            .ok_or_else(|| "expected <16 lower-case hex digits>.<stage>[.packed][.2m].dxil".to_owned())
+            .ok_or_else(|| "expected <16 lower-case hex digits>.<stage>[.packed|.ss4x][.2m].dxil".to_owned())
             .and_then(|(hash, stage, kind)| {
                 files.insert((hash, stage), Replacement {
                     unpacked: load(&path, stage, kind)?,
@@ -742,34 +764,85 @@ fn read(dir: &Path) -> Result<Replacements, String> {
             tracing::warn!(file = %path.display(), "shader replacement refused: {why}; the translation is used");
         }
     }
+    let mut ss4x_overrides: HashMap<(String, &'static str), (Option<File>, Option<File>)> = HashMap::new();
     for path in variants {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        let (suffix, packed, heap_2m) = if name.ends_with(".packed.2m.dxil") {
-            (".packed.2m.dxil", true, true)
+        let (suffix, packed, sun_ss, heap_2m) = if name.ends_with(".packed.2m.dxil") {
+            (".packed.2m.dxil", true, false, true)
         } else if name.ends_with(".packed.dxil") {
-            (".packed.dxil", true, false)
+            (".packed.dxil", true, false, false)
+        } else if name.ends_with(".ss4x.2m.dxil") {
+            (".ss4x.2m.dxil", false, true, true)
+        } else if name.ends_with(".ss4x.dxil") {
+            (".ss4x.dxil", false, true, false)
         } else {
-            (".2m.dxil", false, true)
+            (".2m.dxil", false, false, true)
         };
+        if sun_ss && !sun_supersample {
+            continue;
+        }
         let loaded = key(name, suffix)
-            .ok_or_else(|| "expected <16 lower-case hex digits>.<stage>[.packed][.2m].dxil".to_owned())
+            .ok_or_else(|| "expected <16 lower-case hex digits>.<stage>[.packed|.ss4x][.2m].dxil".to_owned())
             .and_then(|(hash, stage, kind)| {
                 if packed && kind == ShaderKind::Compute {
                     return Err("only graphics stages have packed variants".to_owned());
                 }
-                let entry = files.get_mut(&(hash, stage)).ok_or("no usable primary .dxil beside the variant")?;
+                if sun_ss && kind != ShaderKind::Compute {
+                    return Err("only compute stages have ss4x variants".to_owned());
+                }
+                if !files.contains_key(&(hash.clone(), stage)) {
+                    return Err("no usable primary .dxil beside the variant".to_owned());
+                }
                 let file = load(&path, stage, kind)?;
-                match (packed, heap_2m) {
-                    (true, false) => entry.packed = Some(file),
-                    (false, true) => entry.unpacked_2m = Some(file),
-                    (true, true) => entry.packed_2m = Some(file),
-                    (false, false) => unreachable!(),
+                if sun_ss {
+                    let slot = ss4x_overrides.entry((hash, stage)).or_insert((None, None));
+                    if heap_2m {
+                        slot.1 = Some(file);
+                    } else {
+                        slot.0 = Some(file);
+                    }
+                } else {
+                    let entry = files.get_mut(&(hash, stage)).expect("checked above");
+                    match (packed, heap_2m) {
+                        (true, false) => entry.packed = Some(file),
+                        (false, true) => entry.unpacked_2m = Some(file),
+                        (true, true) => entry.packed_2m = Some(file),
+                        (false, false) => unreachable!(),
+                    }
                 }
                 Ok(())
             });
         if let Err(why) = loaded {
             refused += 1;
             tracing::warn!(file = %path.display(), "shader replacement refused: {why}; the translation is used");
+        }
+    }
+    if sun_supersample {
+        let (mut count_1m, mut count_2m) = (0usize, 0usize);
+        for (key, (s1, s2)) in ss4x_overrides {
+            if let Some(entry) = files.get_mut(&key) {
+                if let Some(f1) = s1 {
+                    entry.unpacked = f1;
+                    count_1m += 1;
+                    if let Some(f2) = s2 {
+                        entry.unpacked_2m = Some(f2);
+                        count_2m += 1;
+                    } else {
+                        // Do not silently mix a 1x 2M variant with a 4x 1M variant.
+                        entry.unpacked_2m = None;
+                    }
+                } else if let Some(f2) = s2 {
+                    entry.unpacked_2m = Some(f2);
+                    count_2m += 1;
+                }
+            }
+        }
+        if count_1m > 0 || count_2m > 0 {
+            tracing::info!(
+                "LARP_SUN_SUPERSAMPLE=1: activated 4x sun-shadow supersampling on {count_1m} 1M / {count_2m} 2M compute replacement(s)"
+            );
+        } else {
+            tracing::warn!("LARP_SUN_SUPERSAMPLE=1: no .ss4x.dxil sun-shadow variants found in {}", dir.display());
         }
     }
     for path in declarations {
@@ -2964,5 +3037,56 @@ pub(crate) mod tests {
         assert!(!(sy_nan < 0.5f32));
         assert!(sx_ok.max(sy_nan) > 3.0f32);
         assert!(!(ry_nan.max(sy_nan) > 3.0f32));
+    }
+
+    #[test]
+    fn sun_supersample_parse_defaults_off_and_accepts_opt_in_tokens() {
+        for off in ["", "0", "off", "false", "no", "2x", "junk"] {
+            assert!(!super::parse_sun_supersample(off), "{off:?}");
+        }
+        for on in ["1", "on", "ON", "true", "yes", "4x", " 4X "] {
+            assert!(super::parse_sun_supersample(on), "{on:?}");
+        }
+    }
+
+    #[test]
+    fn sun_supersample_variants_stay_inactive_when_off_and_override_when_on() {
+        use std::fs;
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-ss4x-{}-{nonce}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let hash = "1250dc0656b3c091";
+        let base_1m = make_dxbc(&[(FourCC::DXIL, &make_dxil_part(5)), (FourCC::PSV0, &make_psv_part(0, u32::MAX))]);
+        let base_2m = make_dxbc(&[(FourCC::DXIL, &make_dxil_part(5)), (FourCC::PSV0, &make_psv_part(0, 64))]);
+        let ss4x_1m = make_dxbc(&[(FourCC::DXIL, &make_dxil_part(5)), (FourCC::PSV0, &make_psv_part(32, 32))]);
+        let ss4x_2m = make_dxbc(&[(FourCC::DXIL, &make_dxil_part(5)), (FourCC::PSV0, &make_psv_part(32, 64))]);
+        let primary = dir.join(format!("{hash}.compute.dxil"));
+        let primary_2m = primary.with_extension("2m.dxil");
+        let opt_1m = primary.with_extension("ss4x.dxil");
+        let opt_2m = primary.with_extension("ss4x.2m.dxil");
+        fs::write(&primary, &base_1m).unwrap();
+        fs::write(&primary_2m, &base_2m).unwrap();
+        let fp_no_ss_files = super::fingerprint_of(&super::read_with_options(&dir, false).unwrap());
+
+        fs::write(&opt_1m, &ss4x_1m).unwrap();
+        fs::write(&opt_2m, &ss4x_2m).unwrap();
+        let off = super::read_with_options(&dir, false).unwrap();
+        let key = (hash.to_owned(), "compute");
+        assert_eq!(off[&key].unpacked.path, primary);
+        assert_eq!(off[&key].unpacked_2m.as_ref().unwrap().path, primary_2m);
+        assert_eq!(super::fingerprint_of(&off), fp_no_ss_files);
+
+        let on = super::read_with_options(&dir, true).unwrap();
+        assert_eq!(on[&key].unpacked.path, opt_1m);
+        assert_eq!(on[&key].unpacked_2m.as_ref().unwrap().path, opt_2m);
+        assert_ne!(super::fingerprint_of(&on), fp_no_ss_files);
+
+        // Missing `.ss4x.2m.dxil` does not silently fall back to the 1x `.2m.dxil`.
+        fs::remove_file(&opt_2m).unwrap();
+        let partial = super::read_with_options(&dir, true).unwrap();
+        assert_eq!(partial[&key].unpacked.path, opt_1m);
+        assert!(partial[&key].unpacked_2m.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
