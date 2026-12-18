@@ -12,6 +12,9 @@ Usage:
   ./launch-linux.sh --game-dir "/path/to/game"
   ./launch-linux.sh warm [--from-game] [--jobs N] [--limit N]   Prepare pipelines without loading the title
   ./launch-linux.sh --rebuild          Build larp.exe from the source first (build.sh), then run that build
+  ./launch-linux.sh --setup            Download/verify runtime DLLs (d3dcompiler_47, FSR, DLSS, Streamline, XeSS) and exit
+  ./launch-linux.sh --prompt-licenses  Ask about runtime DLL licences again (build.sh --deps-only --prompt-licenses), then launch
+  ./launch-linux.sh --reinstall        Re-install pinned FSR, DLSS, Streamline and XeSS DLLs (with --setup or launch)
   ./launch-linux.sh --options /path/to/options.ini --check-config
   ./start.sh probe [help|env|dxgi|wave|copy|copy-queue|fsr|fg|controller] [args...]
   ./launch-linux.sh --gamescope        Run in gamescope with black bars (also GAMESCOPE=1, or gamescope=1 in options.ini)
@@ -133,6 +136,9 @@ EOF
 }
 
 REBUILD=0
+SETUP_ONLY=0
+PROMPT_LICENSES=0
+REINSTALL_DEPS=0
 source "$HERE/launcher-options.sh"
 if [ -f "$HERE/radv-rdna2.sh" ]; then
   source "$HERE/radv-rdna2.sh"
@@ -167,6 +173,18 @@ while [ $# -gt 0 ]; do
       ;;
     --rebuild)
       REBUILD=1
+      shift
+      ;;
+    --setup)
+      SETUP_ONLY=1
+      shift
+      ;;
+    --prompt-licenses)
+      PROMPT_LICENSES=1
+      shift
+      ;;
+    --reinstall)
+      REINSTALL_DEPS=1
       shift
       ;;
     --fsr4-fg)
@@ -211,6 +229,29 @@ if [ "$CHECK_CONFIG" = 1 ]; then
     printf 'GAMESCOPE_COMMAND=%s\n' "${GAMESCOPE_CMD[*]}"
   fi
   exit 0
+fi
+
+run_runtime_deps_setup() {
+  local setup_script=""
+  if [ -x "$HERE/build.sh" ] || [ -f "$HERE/build.sh" ]; then
+    setup_script="$HERE/build.sh"
+  else
+    echo "error: build.sh not found beside launch-linux.sh; cannot run runtime library setup" >&2
+    return 1
+  fi
+  local setup_args=(--deps-only)
+  if [ "$PROMPT_LICENSES" = 1 ]; then setup_args+=(--prompt-licenses); fi
+  if [ "$REINSTALL_DEPS" = 1 ]; then setup_args+=(--reinstall); fi
+  if [ -x "$setup_script" ]; then
+    "$setup_script" "${setup_args[@]}"
+  else
+    bash "$setup_script" "${setup_args[@]}"
+  fi
+}
+
+if [ "$SETUP_ONLY" = 1 ]; then
+  run_runtime_deps_setup
+  exit $?
 fi
 larp_runtime_wrappers
 GAMESCOPE_CMD=()
@@ -270,11 +311,14 @@ if [ "$REBUILD" = 1 ]; then
     echo "error: --rebuild needs the larp source: run the launcher from a checkout, keep one in $HERE/src, or set LARP_SRC=/path/to/checkout" >&2
     exit 1
   fi
+  REBUILD_ARGS=()
+  if [ "$PROMPT_LICENSES" = 1 ]; then REBUILD_ARGS+=(--prompt-licenses); fi
+  if [ "$REINSTALL_DEPS" = 1 ]; then REBUILD_ARGS+=(--reinstall); fi
   if [ -f "$BIN/larp.exe" ]; then
     # The launcher runs bin/larp.exe when there is one, so the new build takes its place.
-    "$SRC_DIR/build.sh" --deploy "$BIN"
+    "$SRC_DIR/build.sh" "${REBUILD_ARGS[@]}" --deploy "$BIN"
   else
-    "$SRC_DIR/build.sh"
+    "$SRC_DIR/build.sh" "${REBUILD_ARGS[@]}"
     EXE_PATH="${SRC_EXE%/release/larp.exe}/${PROFILE:-release}/larp.exe"
   fi
 fi
@@ -323,6 +367,38 @@ is_pe64() {
   machine="$(od -An -tx2 -j$((off + 4)) -N2 -- "$f" 2>/dev/null | tr -d ' \n')" || return 1
   [ "$machine" = "8664" ]
 }
+
+has_native_d3dcompiler() {
+  local cand
+  if [ -n "${D3DCOMPILER_47:-}" ]; then
+    return 0
+  fi
+  for cand in \
+    "$BIN/d3dcompiler_47.dll" \
+    "$(dirname "$EXE_PATH")/d3dcompiler_47.dll" \
+    "$HERE/deps/d3dcompiler_47.dll"; do
+    if is_pe64 "$cand"; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Runtime library setup: explicit --prompt-licenses / --reinstall, or first-run
+# interactive auto-setup when deps/.licenses is absent and no native d3dcompiler_47.dll
+# is found yet. Never prompts on non-TTY stdin, --safe, --rebuild, probe/warm, or F10 restarts.
+if [ "$REBUILD" = 0 ]; then
+  if [ "$PROMPT_LICENSES" = 1 ] || [ "$REINSTALL_DEPS" = 1 ]; then
+    run_runtime_deps_setup
+  elif [ "$SAFE_MODE" = 0 ] && [ "$PROBE_MODE" = 0 ] && [ "$WARM_MODE" = 0 ] \
+      && [ "${LARP_F10_RESTARTED:-0}" != "1" ] \
+      && [ -t 0 ] \
+      && [ -x "$HERE/build.sh" ] \
+      && [ ! -f "${LICENSE_STATE:-$HERE/deps/.licenses}" ] \
+      && ! has_native_d3dcompiler; then
+    run_runtime_deps_setup
+  fi
+fi
 
 # Atomically install a file if missing, a symlink, or different in content.
 # Never writes through an existing destination symlink or hardlink.
@@ -1036,7 +1112,7 @@ else
     rm -f "$MANAGED_D3DCOMPILER_FILE"
   fi
   if ! is_pe64 "$PREFIX_D3DCOMPILER" || is_wine_builtin "$PREFIX_D3DCOMPILER"; then
-    echo "warning: no native d3dcompiler_47.dll found, so Wine's builtin HLSL compiler is used and host ray tracing may be disabled (degraded lighting). Put a 64-bit Microsoft d3dcompiler_47.dll in $BIN/ or set D3DCOMPILER_47=/path/to/d3dcompiler_47.dll." >&2
+    echo "warning: no native d3dcompiler_47.dll found, so Wine's builtin HLSL compiler is used and host ray tracing may be disabled (degraded lighting). Run ./start.sh --setup (or --prompt-licenses), put a 64-bit Microsoft d3dcompiler_47.dll in $BIN/, or set D3DCOMPILER_47=/path/to/d3dcompiler_47.dll." >&2
   fi
 fi
 
@@ -1704,7 +1780,7 @@ if [ "$PROBE_MODE" = 0 ] && [ "$WARM_MODE" = 0 ]; then
   if [ "$FSR_WANTED" = 1 ]; then
     FSR_CHECK_DIR="${USER_FSR_PATH:-$BIN/fsr}"
     if [[ ! "$FSR_CHECK_DIR" =~ ^[A-Za-z]:\\ ]] && [ ! -f "$FSR_CHECK_DIR/amd_fidelityfx_loader_dx12.dll" ]; then
-      echo "warning: FSR is off: $FSR_CHECK_DIR/amd_fidelityfx_loader_dx12.dll is missing, so the game has no FSR upscaling or frame generation. Run ./build.sh and accept AMD's FidelityFX SDK licence to download it (add --prompt-licenses if you declined it before), or set LARP_FSR_PATH to a folder with amd_fidelityfx_loader_dx12.dll." | tee -a "$LOG" >&2
+      echo "warning: FSR is off: $FSR_CHECK_DIR/amd_fidelityfx_loader_dx12.dll is missing, so the game has no FSR upscaling or frame generation. Run ./start.sh --setup (or ./start.sh --prompt-licenses if you declined it before) and accept AMD's FidelityFX SDK licence to download it, or set LARP_FSR_PATH to a folder with amd_fidelityfx_loader_dx12.dll." | tee -a "$LOG" >&2
     fi
   fi
 fi
@@ -1715,7 +1791,7 @@ if [ "$PROBE_MODE" = 0 ] && [ "$WARM_MODE" = 0 ]; then
     [Xx][Ee][Ss][Ss]|3)
       XESS_SR_CHECK_DIR="$(dirname "$EXE_PATH")/xess"
       if [ ! -f "$XESS_SR_CHECK_DIR/libxess.dll" ]; then
-        echo "warning: XeSS upscaling is asked for (LARP_UPSCALER=$USER_UPSCALER), but $XESS_SR_CHECK_DIR/libxess.dll is missing, so the fallback order is FSR, DLSS, then the native renderer. Run ./build.sh --prompt-licenses or get XeSS_SDK_3.0.2.zip from https://github.com/intel/xess/releases/tag/v3.0.2, and copy libxess.dll from its bin folder, unchanged, with LICENSE.txt and third-party-programs.txt, to $XESS_SR_CHECK_DIR." | tee -a "$LOG" >&2
+        echo "warning: XeSS upscaling is asked for (LARP_UPSCALER=$USER_UPSCALER), but $XESS_SR_CHECK_DIR/libxess.dll is missing, so the fallback order is FSR, DLSS, then the native renderer. Run ./start.sh --prompt-licenses (or ./build.sh --deps-only --prompt-licenses), or get XeSS_SDK_3.0.2.zip from https://github.com/intel/xess/releases/tag/v3.0.2, and copy libxess.dll from its bin folder, unchanged, with LICENSE.txt and third-party-programs.txt, to $XESS_SR_CHECK_DIR." | tee -a "$LOG" >&2
       fi
       ;;
   esac
@@ -1735,7 +1811,7 @@ if [ "$PROBE_MODE" = 0 ] && [ "$WARM_MODE" = 0 ]; then
       XESS_CHECK_DIR="$(dirname "$EXE_PATH")/xess"
       for XESS_DLL in libxess_fg.dll libxell.dll; do
         if [ ! -f "$XESS_CHECK_DIR/$XESS_DLL" ]; then
-          echo "warning: XeSS frame generation is asked for (LARP_FRAME_GENERATOR=$LARP_FRAME_GENERATOR), but $XESS_CHECK_DIR/$XESS_DLL is missing. Run ./build.sh --prompt-licenses or get XeSS_SDK_3.0.2.zip from https://github.com/intel/xess/releases/tag/v3.0.2, and copy libxess_fg.dll and libxell.dll from its bin folder, unchanged, with LICENSE.txt and third-party-programs.txt, to $XESS_CHECK_DIR." | tee -a "$LOG" >&2
+          echo "warning: XeSS frame generation is asked for (LARP_FRAME_GENERATOR=$LARP_FRAME_GENERATOR), but $XESS_CHECK_DIR/$XESS_DLL is missing. Run ./start.sh --prompt-licenses (or ./build.sh --deps-only --prompt-licenses), or get XeSS_SDK_3.0.2.zip from https://github.com/intel/xess/releases/tag/v3.0.2, and copy libxess_fg.dll and libxell.dll from its bin folder, unchanged, with LICENSE.txt and third-party-programs.txt, to $XESS_CHECK_DIR." | tee -a "$LOG" >&2
           break
         fi
       done

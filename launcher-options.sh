@@ -463,15 +463,15 @@ larp_custom_options_line() {
   REPLY=${out:0:8000}
 }
 # The launcher's arguments for a restart of mode $1 (restart or safe) from
-# its own ($2...): without --safe and --rebuild (the build is done), with
-# --safe first for safe mode. In LARP_RESTART_ARGS.
+# its own ($2...): without --safe, --rebuild, or one-shot setup flags (the build
+# or setup is already done), with --safe first for safe mode. In LARP_RESTART_ARGS.
 larp_restart_args() {
   local mode=$1; shift
   LARP_RESTART_ARGS=()
   if [[ $mode == safe ]]; then LARP_RESTART_ARGS+=(--safe); fi
   while (($#)); do
     case "$1" in
-      --safe|--rebuild) ;;
+      --safe|--rebuild|--setup|--prompt-licenses|--reinstall) ;;
       --options|--game-dir)
         LARP_RESTART_ARGS+=("$1")
         if (($# > 1)); then LARP_RESTART_ARGS+=("$2"); shift; fi ;;

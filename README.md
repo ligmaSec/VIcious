@@ -35,12 +35,26 @@ VIctory (Marvisak)  ──►  larp (cnf)  ──►  mythical - larp  ──►
 
 ### Linux (Proton / Wine)
 
+**Easiest way (prebuilt release):** download **`VIcious-v0.1.0-linux-x64.tar.gz`** from [Releases](https://github.com/ligmaSec/VIcious/releases), extract it (requires Steam/Proton with 64-bit DXVK, `curl`/`wget`, `sha256sum`, `unzip` or `python3`, and `unshare` — **no Rust or LLVM toolchain needed**), set your game path, and run `./start.sh`:
+
+```bash
+cp options.ini.example options.ini
+# Set game_dir=/path/to/your/game in options.ini (or pass GAME_DIR=...)
+./start.sh --setup          # optional: download/verify runtime DLLs ahead of time
+./start.sh --check-config
+./start.sh
+```
+
+On a first interactive `./start.sh` run (when `deps/.licenses` does not exist yet and no native `d3dcompiler_47.dll` is installed), the launcher automatically invokes `./build.sh --deps-only` once to prompt official SDK licenses, verify SHA-256 checksums, install native 64-bit `d3dcompiler_47.dll` plus optional AMD FSR / NVIDIA DLSS / NVIDIA Streamline / Intel XeSS DLLs, remember your choices in `deps/.licenses`, and launch immediately. Use `./start.sh --prompt-licenses` to revisit declined licenses later or `./start.sh --reinstall` to refresh optional upscaler/FG DLLs.
+
+**Building from source:**
+
 1. **Install prerequisites:** Steam/Proton with 64-bit DXVK (e.g. Proton-CachyOS, GE-Proton, or Steam Proton), [`rustup`](https://rustup.rs/) (reads [`rust-toolchain.toml`](rust-toolchain.toml)), and `clang-cl`, `lld-link`, `llvm-lib` (typically your distro's `clang`, `lld`, and `llvm` packages), plus `curl`/`wget`, `tar`, `sha256sum`, `git`, and `unshare`.
 2. **Build `larp.exe`:**
    ```bash
    ./build.sh
    ```
-   On a first interactive run, `build.sh` prompts before downloading license-gated components (MSVC/Windows SDK via `xwin`, native 64-bit `d3dcompiler_47.dll` for Wine host ray tracing, and optional AMD FSR / NVIDIA DLSS / Streamline / Intel XeSS DLLs) and saves your choices in `deps/.licenses`. Use `--prompt-licenses` to re-ask or pass `*_ACCEPT_LICENSE=1` non-interactively (see [docs/OPTIONS.md](docs/OPTIONS.md#2-buildsh-flags--variables)).
+   On a first interactive run, `build.sh` prompts before downloading license-gated components (MSVC/Windows SDK via `xwin`, native 64-bit `d3dcompiler_47.dll` for Wine host ray tracing, and optional AMD FSR / NVIDIA DLSS / Streamline / Intel XeSS DLLs) and saves your choices in `deps/.licenses`. Use `--deps-only` (alias `--setup`) to fetch only the runtime DLLs without a build toolchain, `--prompt-licenses` to re-ask, or pass `*_ACCEPT_LICENSE=1` non-interactively (see [docs/OPTIONS.md](docs/OPTIONS.md#2-buildsh-flags--variables)).
 3. **Configure & launch:**
    ```bash
    cp options.ini.example options.ini

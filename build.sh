@@ -7,10 +7,12 @@ usage() {
   cat <<'EOF' >&2
 Usage:
   ./build.sh [--diag] [--deploy /path/to/larp/bin] [--reinstall] [--prompt-licenses]
+  ./build.sh --deps-only [--reinstall] [--prompt-licenses] [--deploy /path/to/larp/bin]
 
 Cross-compiles larp.exe for x86_64-pc-windows-msvc from Linux using
 clang-cl, lld-link, llvm-lib, and a Windows/MSVC SDK sysroot.
 
+  --deps-only, --setup                 Download/verify runtime DLLs only (d3dcompiler_47, FSR, DLSS, Streamline, XeSS) without building
   --reinstall                          Install the FSR, DLSS, XeSS and Streamline files again
   --prompt-licenses                    Ask about the licences again, even if an earlier run declined
 
@@ -93,6 +95,7 @@ STREAMLINE_SHA256="${STREAMLINE_SHA256:-32041e51db0cab709a271b72a352281b690c2abb
 STREAMLINE_DIR="${STREAMLINE_DIR:-$HERE/bin/streamline}"
 LICENSE_STATE="${LICENSE_STATE:-$HERE/deps/.licenses}"
 DEPLOY_DIR=""
+DEPS_ONLY=0
 REINSTALL=0
 PROMPT_LICENSES=0
 
@@ -100,6 +103,10 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --diag)
       PROFILE="diag"
+      shift
+      ;;
+    --deps-only|--setup)
+      DEPS_ONLY=1
       shift
       ;;
     --deploy)
@@ -136,14 +143,16 @@ validate_target_cpu() {
   fi
 }
 
-validate_target_cpu "$TARGET_CPU" || exit 1
+if [ "$DEPS_ONLY" != 1 ]; then
+  validate_target_cpu "$TARGET_CPU" || exit 1
 
-for tool in cargo clang-cl lld-link llvm-lib; do
-  if ! command -v "$tool" >/dev/null 2>&1; then
-    echo "error: required build tool '$tool' not found in PATH" >&2
-    exit 1
-  fi
-done
+  for tool in cargo clang-cl lld-link llvm-lib; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+      echo "error: required build tool '$tool' not found in PATH" >&2
+      exit 1
+    fi
+  done
+fi
 
 find_sdk() {
   if [ -n "${MSVC_SDK:-}" ]; then
@@ -333,7 +342,10 @@ accept_license() {
       return 1
     fi
   fi
-  if [ ! -t 0 ] && [ "$PROMPT_LICENSES" != 1 ]; then
+  if [ ! -t 0 ]; then
+    if [ "$PROMPT_LICENSES" = 1 ]; then
+      echo "note: $what requires an interactive terminal (or $var=1) to accept $licence" >&2
+    fi
     return 1
   fi
   {
@@ -461,6 +473,7 @@ fetch_dxc() {
 # user put in $D3DCOMPILER_DIR or bin/ is used as it is. Otherwise, once the licence is
 # accepted, the DLL is taken from the official Microsoft.Windows.SDK.CPP NuGet package.
 D3DCOMPILER_DLL=""
+D3DCOMPILER_DOWNLOAD_FAILED=0
 fetch_d3dcompiler() {
   local dest="$D3DCOMPILER_DIR/d3dcompiler_47.dll"
   local stamp="$dest$STAMP" ours=0 cand
@@ -491,6 +504,7 @@ fetch_d3dcompiler() {
     [ -n "$D3DCOMPILER_DLL" ]
     return
   fi
+  D3DCOMPILER_DOWNLOAD_FAILED=1
   if [ -e "$dest" ] && [ "$ours" = 0 ]; then
     echo "error: $dest exists and is not a 64-bit d3dcompiler_47.dll; remove it or set D3DCOMPILER_DIR" >&2
     return 1
@@ -520,6 +534,7 @@ fetch_d3dcompiler() {
   printf '%s\n' "$D3DCOMPILER_SHA256" > "$stamp" || return 1
   mv -f "$tmp" "$dest" || return 1
   D3DCOMPILER_DLL="$dest"
+  D3DCOMPILER_DOWNLOAD_FAILED=0
 }
 
 # The FSR runtime AMD ships in its FidelityFX SDK: the loader, the upscaler and
@@ -673,7 +688,7 @@ fetch_fsr() {
       "AMD's FidelityFX SDK is not installed (FSR upscaling and frame generation)" \
       "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/v$FSR_VERSION/docs/license.md" \
       FSR_ACCEPT_LICENSE; then
-    echo "note: not downloading the FSR files; the F10 menu will not offer FSR (run ./build.sh --prompt-licenses to accept the licence)" >&2
+    echo "note: not downloading the FSR files; the F10 menu will not offer FSR (run ./start.sh --prompt-licenses or ./build.sh --deps-only --prompt-licenses to accept the licence)" >&2
     return 0
   fi
   CLEANUP+=("$tmp")
@@ -715,7 +730,7 @@ fetch_dlss() {
       "NVIDIA's DLSS model is not installed (DLSS upscaling)" \
       "https://github.com/NVIDIA/DLSS/blob/v$DLSS_VERSION/LICENSE.txt" \
       DLSS_ACCEPT_LICENSE; then
-    echo "note: not downloading the DLSS model; the F10 menu will not offer DLSS (run ./build.sh --prompt-licenses to accept the licence)" >&2
+    echo "note: not downloading the DLSS model; the F10 menu will not offer DLSS (run ./start.sh --prompt-licenses or ./build.sh --deps-only --prompt-licenses to accept the licence)" >&2
     return 0
   fi
   fetch_archive "$DLSS_URL" "$archive" "$DLSS_SHA256" || return 1
@@ -766,7 +781,7 @@ fetch_streamline() {
       "NVIDIA's Streamline is not installed (DLSS frame generation and Reflex through it)" \
       "https://github.com/NVIDIA-RTX/Streamline/blob/v$STREAMLINE_VERSION/license.txt" \
       STREAMLINE_ACCEPT_LICENSE; then
-    echo "note: not downloading Streamline; DLSS frame generation will not be offered and Reflex is the driver's own (run ./build.sh --prompt-licenses to accept the licence)" >&2
+    echo "note: not downloading Streamline; DLSS frame generation will not be offered and Reflex is the driver's own (run ./start.sh --prompt-licenses or ./build.sh --deps-only --prompt-licenses to accept the licence)" >&2
     return 0
   fi
   fetch_archive "$STREAMLINE_URL" "$archive" "$STREAMLINE_SHA256" || return 1
@@ -805,6 +820,20 @@ fetch_f10_files() {
     || echo "warning: Streamline files are not installed; DLSS frame generation will not be offered and Reflex is the driver's own" >&2
 }
 
+# Copies the .dll files of folder $1 into $2, unless they are already there.
+deploy_dlls() {
+  local src="$1" dest="$2" f found=0
+  [ -d "$src" ] || return 0
+  mkdir -p "$dest" || return 1
+  [ "$(cd "$src" && pwd -P)" = "$(cd "$dest" && pwd -P)" ] && return 0
+  for f in "$src"/*.dll; do
+    [ -f "$f" ] || continue
+    install -m 0644 "$f" "$dest/$(basename "$f")" || return 1
+    found=1
+  done
+  [ "$found" = 0 ] || echo "Deployed to: $dest"
+}
+
 # Settled before the SDK and DXC downloads, so a missing DLL stops the build early. A DLL the
 # launcher is told to use (D3DCOMPILER_47, which `launch-linux.sh --rebuild` passes on) settles
 # it here as it does there. Its path is made absolute: the deploy step runs from $HERE.
@@ -816,6 +845,45 @@ if [ -n "${D3DCOMPILER_47:-}" ]; then
   D3DCOMPILER_DLL="$(cd "$(dirname "$D3DCOMPILER_47")" && pwd)/$(basename "$D3DCOMPILER_47")"
 else
   fetch_d3dcompiler || true
+fi
+if [ "$DEPS_ONLY" = 1 ]; then
+  if [ "$D3DCOMPILER_DOWNLOAD_FAILED" = 1 ]; then
+    echo "error: could not fetch a native d3dcompiler_47.dll (see docs/LINUX-GUIDE.md). Check the download and run ./build.sh --deps-only again, or run with D3DCOMPILER_FETCH=0 to skip it." >&2
+    exit 1
+  elif [ -n "$D3DCOMPILER_DLL" ]; then
+    echo "Using native d3dcompiler_47: $D3DCOMPILER_DLL" >&2
+  elif [ "${D3DCOMPILER_FETCH:-1}" = "0" ]; then
+    echo "warning: skipping native d3dcompiler_47.dll (D3DCOMPILER_FETCH=0); under Wine, host ray tracing will be off. See docs/LINUX-GUIDE.md" >&2
+  else
+    echo "note: skipping native d3dcompiler_47.dll; under Wine, host ray tracing needs one (run ./start.sh --prompt-licenses or ./build.sh --deps-only --prompt-licenses to revisit the licence)" >&2
+  fi
+  fetch_f10_files
+  if [ -n "$DEPLOY_DIR" ]; then
+    mkdir -p "$DEPLOY_DIR"
+    if [ -n "${D3DCOMPILER_DLL:-}" ] && [ -f "$D3DCOMPILER_DLL" ]; then
+      if [ ! "$D3DCOMPILER_DLL" -ef "$DEPLOY_DIR/d3dcompiler_47.dll" ]; then
+        install -m 0644 "$D3DCOMPILER_DLL" "$DEPLOY_DIR/d3dcompiler_47.dll"
+      fi
+      echo "Deployed to: $DEPLOY_DIR/d3dcompiler_47.dll"
+    fi
+    deploy_dlls "$FSR_DIR" "$DEPLOY_DIR/fsr" || echo "warning: could not deploy the FSR files to $DEPLOY_DIR/fsr" >&2
+    deploy_dlls "$DLSS_DIR" "$DEPLOY_DIR/dlss" || echo "warning: could not deploy the DLSS files to $DEPLOY_DIR/dlss" >&2
+    deploy_dlls "$STREAMLINE_DIR" "$DEPLOY_DIR/streamline" \
+      || echo "warning: could not deploy the Streamline files to $DEPLOY_DIR/streamline" >&2
+    deploy_xess || echo "warning: XeSS files were not deployed beside the executable" >&2
+  elif [ -d "$XESS_DIR" ] && xess_complete "$XESS_DIR"; then
+    TARGET_DIR="${CARGO_TARGET_DIR:-$HERE/target}"
+    for cand in \
+      "$HERE/bin/larp.exe" \
+      "$TARGET_DIR/x86_64-pc-windows-msvc/release/larp.exe" \
+      "$TARGET_DIR/x86_64-pc-windows-msvc/diag/larp.exe"; do
+      if [ -f "$cand" ]; then
+        copy_xess "$XESS_DIR" "$(dirname "$cand")/xess" "$REINSTALL" \
+          || echo "warning: XeSS files were not deployed beside $cand" >&2
+      fi
+    done
+  fi
+  exit 0
 fi
 if [ -n "$D3DCOMPILER_DLL" ]; then
   echo "Using native d3dcompiler_47: $D3DCOMPILER_DLL" >&2
@@ -1320,20 +1388,6 @@ if [ -d "$SHADER_OUT" ] && [ "${CAN_CERTIFY_SHADERS:-0}" -eq 1 ] && [ -n "${EXPE
    { [ -n "${DXC:-}" ] || command -v dxc >/dev/null 2>&1; }; then
   write_shader_manifest "$SHADER_OUT" "$EXPECTED_SHADER_HASH" || true
 fi
-
-# Copies the .dll files of folder $1 into $2, unless they are already there.
-deploy_dlls() {
-  local src="$1" dest="$2" f found=0
-  [ -d "$src" ] || return 0
-  mkdir -p "$dest" || return 1
-  [ "$(cd "$src" && pwd -P)" = "$(cd "$dest" && pwd -P)" ] && return 0
-  for f in "$src"/*.dll; do
-    [ -f "$f" ] || continue
-    install -m 0644 "$f" "$dest/$(basename "$f")" || return 1
-    found=1
-  done
-  [ "$found" = 0 ] || echo "Deployed to: $dest"
-}
 
 # Makes folder $2 an exact copy of the compiled replacement shaders in $1.
 # larp.exe reads shader-replace beside itself before target/shader-replace, so

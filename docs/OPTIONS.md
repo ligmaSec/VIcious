@@ -42,6 +42,7 @@ Warming reads `reflection_stability` from the title's `settings.ini`. The filter
 
 | Flag | Purpose |
 |---|---|
+| `--deps-only`, `--setup` | Download/verify only the runtime DLLs (`d3dcompiler_47.dll`, FSR, DLSS, Streamline, XeSS) after license consent and exit `0` without checking for `cargo`, `clang-cl`, `lld-link`, `llvm-lib`, `xwin`, `dxc`, or MSVC SDK (for prebuilt Linux release users). Syncs XeSS beside existing `bin/larp.exe` or `target/.../larp.exe` (or deploys fetched DLLs into `--deploy <dir>` if specified). |
 | `--diag` | Build the `diag` profile (`--features diagnostics`, enables `F7`/`F8` capture/recording and extra debug checks) into `target/x86_64-pc-windows-msvc/diag/larp.exe`. |
 | `--deploy <dir>` | Install `larp.exe`, its replacement shaders (`shader-replace/`, replaced as a whole) and `d3dcompiler_47.dll` and installed `fsr/`, `dlss/`, `streamline/` and `xess/` folders if present into `<dir>`. |
 | `--reinstall` | Re-download/reinstall the optional FSR, DLSS, Streamline and XeSS DLLs. |
@@ -115,7 +116,10 @@ Warming reads `reflection_stability` from the title's `settings.ini`. The filter
 | `--game-dir <path>` | Game folder path (overrides `GAME_DIR`, `options.ini`, `game-dir.txt`). |
 | `--options <path>` | Use a custom `options.ini` file. |
 | `--check-config` | Parse, validate, and print effective config without starting Wine or the game. |
-| `--rebuild` | Run `build.sh` first (deploying into `bin/` if `bin/larp.exe` exists), then launch that build. Incompatible with `LARP_EXE`. |
+| `--rebuild` | Run `build.sh` first (deploying into `bin/` if `bin/larp.exe` exists; forwards `--prompt-licenses` / `--reinstall` if given), then launch that build. Incompatible with `LARP_EXE`. |
+| `--setup` | Run `build.sh --deps-only` (forwarding `--prompt-licenses` / `--reinstall` if given) to download/verify runtime DLLs (`d3dcompiler_47.dll`, FSR, DLSS, Streamline, XeSS) without requiring `GAME_DIR`, Proton, or a build toolchain, then exit `0`. |
+| `--prompt-licenses` | Run `build.sh --deps-only --prompt-licenses` before launching to revisit runtime DLL license choices remembered in `deps/.licenses`. |
+| `--reinstall` | Run `build.sh --deps-only --reinstall` before launching (or with `--setup`) to reinstall pinned FSR, DLSS, Streamline, and XeSS DLLs. |
 | `--fsr4-fg` | Enable FSR 4 frame generation (`FSR4_FG=1`, `FSR4_UPGRADE=1`, `DXIL_SPIRV_CONFIG=wmma_rdna3_workaround`, left out when the game surely plays on RDNA 4, see the Linux guide; `FSR4_FG_FP8_EMULATION=1` or `0` forces it on or off; requires 64-bit `amdxcffx64.dll` in `fsr4/` or `bin/fsr/`). |
 | `probe [cmd] [args...]` | Run `bin/larp-probe.exe` (built via `bash tools/probe/build.sh`) inside the same Proton/prefix/driver setup (`help`, `env`, `dxgi`, `wave`, `copy`, `copy-queue`, `fsr`, `fg [401\|402] [w h]`, `controller`). Logs to `logs/probe-*.log`. |
 | `-h`, `--help` | Print launcher usage and exit. |

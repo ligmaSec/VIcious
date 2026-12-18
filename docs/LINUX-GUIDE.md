@@ -4,9 +4,36 @@ Detailed Linux/Proton guide for **VIcious** covering controllers, HDR10, AMD RAD
 
 ---
 
+## Prebuilt Linux Release Quick Start
+
+If you downloaded **`VIcious-v0.1.0-linux-x64.tar.gz`** from Releases, you do **not** need Rust, LLVM, `xwin`, or `dxc` installed:
+
+```bash
+tar -xzf VIcious-v0.1.0-linux-x64.tar.gz
+cd VIcious-v0.1.0-linux-x64
+cp options.ini.example options.ini
+# Set game_dir=/path/to/your/game in options.ini (or write it into game-dir.txt)
+
+# Optional: download/verify runtime DLLs ahead of time without launching
+./start.sh --setup
+
+# Launch (on a first interactive run without deps/.licenses or d3dcompiler_47.dll,
+# start.sh runs ./build.sh --deps-only automatically once before launching)
+./start.sh
+```
+
+- **First-run auto-setup:** When running in an interactive terminal (`stdin` is a TTY) without `--check-config`, `--safe`, `--rebuild`, `--setup`, `probe`, or `warm`, if `deps/.licenses` does not exist yet and no native 64-bit `d3dcompiler_47.dll` is found in `D3DCOMPILER_47`, `bin/`, beside `larp.exe`, or `deps/`, `launch-linux.sh` automatically runs `./build.sh --deps-only` once before launching. Non-interactive launches (e.g. Steam Game Mode or piped stdin) never block on prompts.
+- **Revisiting licenses or refreshing DLLs:** Run `./start.sh --setup --prompt-licenses` (setup only), `./start.sh --prompt-licenses` (re-prompt then launch), or `./start.sh --setup --reinstall` (re-install pinned FSR, DLSS, Streamline, and XeSS DLLs).
+- **Extracted-release layout:** Keep `start.sh`, `launch-linux.sh`, `launcher-options.sh`, `gamemode-session.sh`, `gamescope-session.sh`, `radv-rdna2.sh`, `radv-build.sh`, `build.sh`, `patches/`, and `vkd3d-proton/` together beside `bin/` (`bin/larp.exe` and `bin/shader-replace/`). Downloaded runtime DLLs land in `deps/d3dcompiler_47.dll`, `bin/fsr/`, `bin/dlss/`, `bin/streamline/`, and `bin/xess/` and are discovered automatically on launch.
+
+---
+
 ## Building & Deploying
 
 ```bash
+# Download/verify runtime DLLs only (no Rust/LLVM/MSVC/DXC required)
+./build.sh --deps-only
+
 # Release build -> target/x86_64-pc-windows-msvc/release/larp.exe
 ./build.sh
 
@@ -25,7 +52,7 @@ Detailed Linux/Proton guide for **VIcious** covering controllers, HDR10, AMD RAD
   - If running `xwin` manually, use `xwin --accept-license splat --use-winsysroot-style --preserve-ms-arch-notation --output deps/msvc` (plain `xwin splat` layout is rejected).
 - **DXC:** Auto-downloads DXC `v1.10.2611` into `./deps/dxc` on `x86_64` Linux (or reuses a manual `deps/dxc/bin/dxc` + `lib/libdxcompiler.so`). Set `DXC=/path/to/dxc` or `DXC_FETCH=0`. Precompiled `SHADER_REPLACE_DIR` covers replacement shaders only — without an HLSL 2021-capable `dxc` (and `DXC` unset), the build falls back to SDR-only mode if all replacement shaders are current. Missing or stale replacements require DXC.
 - **Running `--diag` builds:** `launch-linux.sh` runs `bin/larp.exe` or `target/.../release/larp.exe` by default. To run a `--diag` build, use `./build.sh --diag --deploy bin`, `LARP_EXE=target/x86_64-pc-windows-msvc/diag/larp.exe ./start.sh`, or `PROFILE=diag ./start.sh --rebuild`.
-- **Extracted-release layout:** If copying the launcher into an extracted folder outside the git checkout, keep `start.sh`, `launch-linux.sh`, `launcher-options.sh`, `gamemode-session.sh`, `gamescope-session.sh`, `radv-rdna2.sh`, `radv-build.sh`, `patches/`, and `vkd3d-proton/` together beside `bin/`.
+- **Extracted-release layout:** When deploying a source build into an extracted folder outside the git checkout, keep `start.sh`, `launch-linux.sh`, `launcher-options.sh`, `gamemode-session.sh`, `gamescope-session.sh`, `radv-rdna2.sh`, `radv-build.sh`, `build.sh`, `patches/`, and `vkd3d-proton/` together beside `bin/`.
 
 ### Build Stamp & Stale-Build Detection
 
@@ -148,7 +175,7 @@ When NVIDIA's Linux kernel driver is loaded (`/proc/driver/nvidia/version`), `la
 `larp.exe` compiles five host ray-tracing compute shaders through `d3dcompiler_47.dll`. Wine's built-in `libvkd3d-shader-1.dll` is reported to fail on two of them (`E5005`), turning host ray tracing off.
 
 Provide a native **64-bit** Microsoft `d3dcompiler_47.dll` via any of:
-- `./build.sh` (interactive prompt, or `D3DCOMPILER_ACCEPT_LICENSE=1 ./build.sh`) — extracts it from `Microsoft.Windows.SDK.CPP` into `deps/d3dcompiler_47.dll`
+- `./start.sh --setup` or `./build.sh --deps-only` (or `./build.sh` when building from source; interactive prompt or `D3DCOMPILER_ACCEPT_LICENSE=1`) — extracts it from `Microsoft.Windows.SDK.CPP` into `deps/d3dcompiler_47.dll`
 - Copy a 64-bit copy (never `SysWOW64`) into `bin/d3dcompiler_47.dll` (`mkdir -p bin` first in a checkout)
 - Pass `D3DCOMPILER_47=/path/to/d3dcompiler_47.dll` (aborts if invalid)
 
