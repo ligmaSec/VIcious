@@ -627,6 +627,7 @@ pub(crate) fn restart(safe: bool, before: impl FnOnce() -> Result<(), String>) -
 }
 
 fn end() {
+    larp_gpu::shutdown_for_exit();
     larp_loader::sony_pad::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();

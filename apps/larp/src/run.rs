@@ -190,8 +190,11 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
-    // Native Sony PlayStation (DualSense & DualShock 4) effects and haptics hooks.
+    // Native Sony PlayStation (DualSense & DualShock 4) effects and haptics hooks,
+    // plus ordered pre-exit GPU/Streamline teardown on both normal return and CRT exit.
+    larp_loader::set_before_exit(larp_hle::modules::d3d12x::shutdown_for_exit);
     let _sony_pad_guard = SonyPadGuard;
+    let _gpu_shutdown_guard = GpuShutdownGuard;
     let sony_hooks_known = larp_game::hooks::hooks(&hash).is_some();
     // SAFETY: image is mapped and no title code has run yet.
     unsafe {
@@ -226,6 +229,16 @@ struct SonyPadGuard;
 impl Drop for SonyPadGuard {
     fn drop(&mut self) {
         larp_loader::sony_pad::shutdown();
+    }
+}
+
+/// Runs ordered pre-exit GPU drain and Streamline teardown when `run()` returns
+/// or unwinds (drops before [`SonyPadGuard`], idempotent with `set_before_exit`).
+struct GpuShutdownGuard;
+
+impl Drop for GpuShutdownGuard {
+    fn drop(&mut self) {
+        larp_hle::modules::d3d12x::shutdown_for_exit();
     }
 }
 

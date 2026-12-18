@@ -213,6 +213,13 @@ pub use watch::{
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
 
+/// Ordered pre-exit GPU queue drain and Streamline/swap-chain teardown.
+/// Safe to call multiple times from any clean exit path.
+pub fn shutdown_for_exit() {
+    #[cfg(windows)]
+    host::shutdown_for_exit();
+}
+
 /// Whether the GPU submitting thread is actively preparing a submission (not
 /// waiting for the card). Used by DirectStorage's dynamic worker budget
 /// (`LARP_DSTORAGE_BUDGET`).

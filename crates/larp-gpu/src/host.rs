@@ -16810,6 +16810,9 @@ impl Host {
         // `execute(&[])` if a concurrent submission is still mid-init or
         // mid-upload, or if an upload for `shown`/`over` was queued after an
         // earlier submission's `take_objects` snapshot.
+        if !present_allowed_given(EXITING_PRESENT.load(Ordering::Acquire)) {
+            return None;
+        }
         let needs_placed_drain = PENDING_PLACED_RT_INITS.has_unsubmitted()
             || (PENDING_PLACED_RT_INITS.any_queued() && {
                 let mut targets = Vec::with_capacity(1 + over.len());
@@ -16821,6 +16824,9 @@ impl Host {
             self.execute(&[]);
         }
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        if !present_allowed_given(EXITING_PRESENT.load(Ordering::Acquire)) {
+            return None;
+        }
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
                 Ok(p) => Some(p),
@@ -17583,6 +17589,317 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
 /// The result of a swap chain's Present: one other than plain success is
 /// said once for each result, since a swap chain that shows nothing says
 /// why only there.
+/// Set once process exit has started so no new `Host::present` can enter or
+/// recreate a swap chain while GPU/Streamline teardown runs.
+static EXITING_PRESENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Serializes and makes [`shutdown_for_exit`] idempotent across concurrent
+/// exit paths (`kernel::exit`, `lifecycle::end`, `detach_all`, `run` drop).
+static SHUTDOWN_DONE: Mutex<bool> = Mutex::new(false);
+
+const fn present_allowed_given(exiting: bool) -> bool {
+    !exiting
+}
+
+const fn should_teardown_after_drain(status: crate::streamline::DrainStatus) -> bool {
+    matches!(status, crate::streamline::DrainStatus::Idle)
+}
+
+impl Host {
+    /// Bounded version of [`Host::settle`] for pre-exit shutdown: waits up to
+    /// `timeout_ms` for every in-flight [`late`] submission to land while
+    /// holding `self.submitted`, checking [`device_removed`] on each slice so
+    /// shutdown never blocks indefinitely.
+    fn settle_for_exit_bounded_locked(&self, timeout_ms: u32) -> crate::streamline::DrainStatus {
+        use crate::streamline::DrainStatus;
+        if device_removed() {
+            return DrainStatus::Removed;
+        }
+        if !late() {
+            return DrainStatus::Idle;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(u64::from(timeout_ms));
+        let mut line = line();
+        while !(line.line.is_empty() && !line.settling) {
+            if device_removed() {
+                return DrainStatus::Removed;
+            }
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                tracing::warn!(
+                    pending = line.line.len(),
+                    settling = line.settling,
+                    "shutdown: bounded flight settle timed out"
+                );
+                return DrainStatus::TimedOut;
+            };
+            if rem.is_zero() {
+                tracing::warn!(
+                    pending = line.line.len(),
+                    settling = line.settling,
+                    "shutdown: bounded flight settle timed out"
+                );
+                return DrainStatus::TimedOut;
+            }
+            // Cap each wait slice so device removal set on another thread is
+            // observed promptly even if no further flights land.
+            let slice = rem.min(std::time::Duration::from_millis(50));
+            let (guard, _) = LINE_LANDED.wait_timeout(line, slice).unwrap_or_else(|e| e.into_inner());
+            line = guard;
+        }
+        if device_removed() { DrainStatus::Removed } else { DrainStatus::Idle }
+    }
+
+    /// Signals and waits (bounded by `timeout_ms` per queue) on `GRAPHICS`,
+    /// `COMPUTE`, and `copy_queue` using a temporary fence while holding
+    /// `self.submitted`, confirming live completion before teardown.
+    fn drain_all_queues_bounded_locked(&self, timeout_ms: u32) -> crate::streamline::DrainStatus {
+        use crate::streamline::DrainStatus;
+        use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        if device_removed() {
+            return DrainStatus::Removed;
+        }
+        // SAFETY: live D3D12 device; fence is forgotten if a signal remains in flight.
+        let fence: ID3D12Fence = match unsafe { self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) } {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!(error = %e, "shutdown: could not create queue drain fence");
+                return if device_removed() { DrainStatus::Removed } else { DrainStatus::TimedOut };
+            }
+        };
+        // SAFETY: Win32 auto-reset event closed before return.
+        let event = match unsafe { CreateEventW(None, false, false, None) } {
+            Ok(e) => e,
+            Err(e) => {
+                tracing::warn!(error = %e, "shutdown: could not create queue drain event");
+                return if device_removed() { DrainStatus::Removed } else { DrainStatus::TimedOut };
+            }
+        };
+        let queues = [
+            ("graphics", &self.queues[crate::queues::GRAPHICS]),
+            ("compute", &self.queues[crate::queues::COMPUTE]),
+            ("copy", &self.copy_queue),
+        ];
+        let mut status = DrainStatus::Idle;
+        for (idx, (name, queue)) in queues.into_iter().enumerate() {
+            let target = (idx as u64) + 1;
+            // SAFETY: live queue and fence, serialized under `self.submitted`.
+            if let Err(e) = unsafe { queue.Signal(&fence, target) } {
+                tracing::warn!(queue = name, error = %e, "shutdown: queue signal failed");
+                let after = unsafe { fence.GetCompletedValue() };
+                status = if after == u64::MAX || device_removed() { DrainStatus::Removed } else { DrainStatus::TimedOut };
+                break;
+            }
+            // SAFETY: live fence.
+            let completed = unsafe { fence.GetCompletedValue() };
+            if completed == u64::MAX || device_removed() {
+                tracing::warn!(queue = name, "shutdown: device removed during queue drain");
+                status = DrainStatus::Removed;
+                break;
+            }
+            if completed < target {
+                // SAFETY: live fence and event handle.
+                if let Err(e) = unsafe { fence.SetEventOnCompletion(target, event) } {
+                    tracing::warn!(queue = name, error = %e, "shutdown: SetEventOnCompletion failed");
+                    let after = unsafe { fence.GetCompletedValue() };
+                    status = if after == u64::MAX || device_removed() { DrainStatus::Removed } else { DrainStatus::TimedOut };
+                    break;
+                }
+                // SAFETY: live event handle.
+                let waited = unsafe { WaitForSingleObject(event, timeout_ms) };
+                // SAFETY: live fence; recheck after event wake for removal or incomplete signal.
+                let after = unsafe { fence.GetCompletedValue() };
+                if after == u64::MAX || device_removed() {
+                    tracing::warn!(queue = name, "shutdown: device removed while waiting for queue drain");
+                    status = DrainStatus::Removed;
+                    break;
+                }
+                if waited != WAIT_OBJECT_0 || after < target {
+                    tracing::warn!(queue = name, waited = waited.0, completed = after, target, "shutdown: queue drain did not complete");
+                    status = DrainStatus::TimedOut;
+                    break;
+                }
+            }
+        }
+        // SAFETY: closing our event handle.
+        let _ = unsafe { CloseHandle(event) };
+        if status == DrainStatus::Idle && device_removed() {
+            status = DrainStatus::Removed;
+        }
+        if status != DrainStatus::Idle {
+            // Keep the temporary fence alive until process exit if a signal
+            // may still be pending on a queue.
+            std::mem::forget(fence);
+        }
+        status
+    }
+}
+
+fn try_lock_bounded<T>(mutex: &Mutex<T>, timeout_ms: u32) -> Option<std::sync::MutexGuard<'_, T>> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(u64::from(timeout_ms));
+    loop {
+        match mutex.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    }
+}
+
+/// Ordered pre-exit GPU idle drain and Streamline/swap-chain teardown.
+///
+/// Runs while worker threads are still alive (before `larp_loader`'s
+/// `end_other_threads()` or `TerminateProcess`) so DLSS-G's optical-flow and
+/// frame-generation work finishes cleanly, the proxied `IDXGISwapChain3` is
+/// dropped before `slShutdown()`, and `DLL_PROCESS_DETACH` sees an idle,
+/// already-shut-down Streamline runtime instead of crashing in
+/// `nvngx_dlssg.dll` or triggering GPU `Xid 13` MMU faults.
+///
+/// If GPU idle cannot be confirmed (timeout, fence error, busy lock, or device
+/// removal), all GPU-owned presenter, pin, and Streamline resources are
+/// retained until process termination rather than freed while potentially in
+/// flight.
+pub fn shutdown_for_exit() {
+    EXITING_PRESENT.store(true, Ordering::Release);
+    let mut done = SHUTDOWN_DONE.lock().unwrap_or_else(|e| e.into_inner());
+    if *done {
+        return;
+    }
+    *done = true;
+    let Some(host) = host_if_initialized() else {
+        return;
+    };
+    // Canonical lock order: acquire `presenter` first (bounded so a stuck
+    // Present cannot hang exit) so any in-progress `Present()` completes and
+    // no new present can enter.
+    let Some(mut presenter) = try_lock_bounded(&host.presenter, 2000) else {
+        tracing::warn!(
+            "shutdown: presenter lock still held after timeout; retaining GPU/Streamline state until process exit"
+        );
+        crate::streamline::mark_shut_down();
+        return;
+    };
+    // Sample device removal AFTER acquiring `presenter` so a TDR during the
+    // final `Present()` is observed before issuing any vendor call.
+    if device_removed() {
+        tracing::warn!("shutdown: host device removed; skipping GPU drain and vendor teardown");
+        crate::streamline::mark_shut_down();
+        return;
+    }
+    // Close the external Streamline call gate (`reflex_sleep`, `marker`, etc.)
+    // and wait boundedly for any in-flight caller on another thread to return.
+    let Some(sl) = crate::streamline::begin_shutdown(2000) else {
+        tracing::warn!(
+            "shutdown: external Streamline call still in flight after timeout; retaining GPU/Streamline state until process exit"
+        );
+        return;
+    };
+    if device_removed() {
+        tracing::warn!("shutdown: host device removed while gating Streamline; skipping vendor teardown");
+        return;
+    }
+    // Quiesce the background FSR/ANR pacer BEFORE vendor calls or queue drains
+    // so it cannot submit graphics work or call a proxied `Present()` mid-drain.
+    let had_sl_dlssg = match crate::dlssfg::shutdown_for_exit(&sl, 2000) {
+        crate::dlssfg::QuiesceStatus::Quiesced { had_sl_dlssg } => had_sl_dlssg,
+        crate::dlssfg::QuiesceStatus::Busy => {
+            tracing::warn!(
+                "shutdown: background frame-generation pacer did not quiesce; retaining presenter and Streamline state until process exit"
+            );
+            return;
+        }
+    };
+    // 1. Wait boundedly for Streamline DLSS-G's async inputs-processing fence.
+    let mut status = if sl.is_loaded() {
+        sl.wait_dlssg_inputs_fence(2000, had_sl_dlssg)
+    } else {
+        crate::streamline::DrainStatus::Idle
+    };
+    if !should_teardown_after_drain(status) {
+        tracing::warn!(
+            ?status,
+            "shutdown: DLSS-G inputs fence did not confirm live idle; retaining presenter, pins, and Streamline state until process exit"
+        );
+        return;
+    }
+    // 2. Acquire `host.submitted` boundedly and hold it across bounded flight
+    //    settle, queue drain, resource release, swap-chain drop, and
+    //    `slShutdown()` so no title thread can queue new GPU work during
+    //    teardown (and an existing submitter stuck in `relay_wait` cannot hang
+    //    process exit).
+    let Some(_submitted) = try_lock_bounded(&host.submitted, 2000) else {
+        tracing::warn!(
+            "shutdown: submission lock still held after timeout; retaining presenter, pins, and Streamline state until process exit"
+        );
+        return;
+    };
+    status = host.settle_for_exit_bounded_locked(2000);
+    if status == crate::streamline::DrainStatus::Idle {
+        status = host.drain_all_queues_bounded_locked(2000);
+    }
+    if status == crate::streamline::DrainStatus::Idle && device_removed() {
+        status = crate::streamline::DrainStatus::Removed;
+    }
+    if !should_teardown_after_drain(status) {
+        tracing::warn!(
+            ?status,
+            "shutdown: GPU idle could not be confirmed; retaining presenter, pins, and Streamline state until process exit"
+        );
+        return;
+    }
+    if !crate::dlssfg::drain_after_idle() {
+        tracing::warn!(
+            "shutdown: frame-generation pacer did not confirm live idle; retaining presenter and Streamline state until process exit"
+        );
+        return;
+    }
+    if device_removed() {
+        tracing::warn!(
+            "shutdown: host device removed before vendor/presenter teardown; retaining presenter until process exit"
+        );
+        return;
+    }
+    if sl.is_loaded() {
+        sl.free_dlssg_resources();
+        if device_removed() {
+            tracing::warn!(
+                "shutdown: host device removed during slFreeResources; retaining presenter and skipping slShutdown"
+            );
+            return;
+        }
+    }
+    // Drop `Presenter` (holding Streamline's proxied `IDXGISwapChain3`, or
+    // XeSS FG's proxy swap chain) BEFORE `slShutdown()`.
+    if let Some(mut p) = presenter.take() {
+        if let Some(mut xefg) = p.xefg.take() {
+            let mut sc = Some(p.swap_chain);
+            if xefg
+                .shutdown(|| {
+                    drop(sc.take());
+                })
+                .is_none()
+            {
+                tracing::warn!(
+                    "shutdown: XeSS FG shutdown did not complete; retaining presenter resources until process exit"
+                );
+                std::mem::forget((xefg, sc, p.copy, p.ahead, p.ui));
+            } else {
+                drop(sc);
+            }
+        }
+    }
+    if sl.is_loaded() {
+        if device_removed() {
+            tracing::warn!("shutdown: host device removed before slShutdown; skipping slShutdown");
+        } else {
+            sl.finish_shutdown();
+        }
+    }
+}
+
 pub(crate) fn presented_with_vis(result: windows::core::HRESULT, vis: crate::overlay::Visible) {
     if result.0 == 0 {
         if vis.has_hud() {
@@ -18988,5 +19305,15 @@ mod mips_waves_tests {
         );
         // Empty input
         assert_eq!(mips_waves(&[]), Vec::<std::ops::Range<usize>>::new());
+    }
+
+    #[test]
+    fn shutdown_gates_present_and_requires_confirmed_idle_before_teardown() {
+        use crate::streamline::DrainStatus;
+        assert!(super::present_allowed_given(false));
+        assert!(!super::present_allowed_given(true));
+        assert!(super::should_teardown_after_drain(DrainStatus::Idle));
+        assert!(!super::should_teardown_after_drain(DrainStatus::TimedOut));
+        assert!(!super::should_teardown_after_drain(DrainStatus::Removed));
     }
 }

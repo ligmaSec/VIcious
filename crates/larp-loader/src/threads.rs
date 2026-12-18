@@ -73,6 +73,29 @@ unsafe extern "C" {
 
 /// Set once the process is ending: no more thread notices.
 static EXITING: AtomicBool = AtomicBool::new(false);
+/// Optional pre-exit callback invoked at the top of [`detach_all`] before
+/// [`end_other_threads`] terminates Streamline/`vkd3d-proton` workers.
+static BEFORE_EXIT: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+fn register_before_exit(slot: &std::sync::OnceLock<fn()>, f: fn()) {
+    let _ = slot.set(f);
+}
+
+fn invoke_before_exit(slot: &std::sync::OnceLock<fn()>) {
+    if let Some(before) = slot.get() {
+        before();
+    }
+}
+
+/// Registers a callback to run once at the start of CRT process exit, before
+/// other threads are terminated. The first registration wins.
+pub fn set_before_exit(f: fn()) {
+    register_before_exit(&BEFORE_EXIT, f);
+}
+
+fn run_before_exit() {
+    invoke_before_exit(&BEFORE_EXIT);
+}
 
 /// How long title images may take to detach before the process ends anyway
 /// (a thread ended while holding a lock their detach code wants).
@@ -84,6 +107,9 @@ const DETACH_DEADLINE: Duration = Duration::from_secs(5);
 /// `DLL_PROCESS_DETACH`, DLLs in reverse initialisation order, then the
 /// exe's TLS callbacks; then the CRT ends the process.
 extern "C" fn detach_all() {
+    // Run ordered GPU/Streamline teardown while worker threads are still alive
+    // (avoiding the CRT `atexit` LIFO ordering trap).
+    run_before_exit();
     let attached: Vec<_> = images()
         .iter_mut()
         .filter(|m| m.attached)
@@ -370,4 +396,29 @@ fn starts_in(thread: windows_sys::Win32::Foundation::HANDLE, module: &std::ffi::
         } != 0
         // SAFETY: a module handle by name (or our exe's); no reference taken.
         && found == unsafe { GetModuleHandleA(name) }
+}
+
+#[cfg(test)]
+mod before_exit_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    fn first_hook() {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn second_hook() {
+        CALLS.fetch_add(100, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn before_exit_keeps_first_registration_and_runs_before_thread_teardown() {
+        let slot = std::sync::OnceLock::new();
+        super::register_before_exit(&slot, first_hook);
+        super::register_before_exit(&slot, second_hook);
+        let before = CALLS.load(Ordering::SeqCst);
+        super::invoke_before_exit(&slot);
+        assert_eq!(CALLS.load(Ordering::SeqCst), before + 1);
+    }
 }

@@ -44,6 +44,7 @@ pub use larp_gpu::pipeline::{
     crash_note as pipeline_crash_note, save_pipeline_cache, stacks_at_stall, wait_until_all_made,
     warm_pipelines,
 };
+pub use larp_gpu::shutdown_for_exit;
 /// Our own compiled shaders in place of translations, for the run's start and the offline
 /// translator.
 pub use larp_gpu::shader_replace;

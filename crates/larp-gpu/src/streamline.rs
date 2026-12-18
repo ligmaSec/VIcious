@@ -318,6 +318,8 @@ struct Api {
     reflex_set_options: unsafe extern "C" fn(*const ReflexOptions) -> i32,
     reflex_sleep: unsafe extern "C" fn(Token) -> i32,
     pcl_set_marker: unsafe extern "C" fn(u32, Token) -> i32,
+    free_resources: Option<unsafe extern "C" fn(u32, *const Viewport) -> i32>,
+    shutdown: unsafe extern "C" fn() -> i32,
 }
 
 // SAFETY: function pointers into a library loaded for the whole run.
@@ -325,15 +327,119 @@ unsafe impl Send for Api {}
 unsafe impl Sync for Api {}
 
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
+static SHUT_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SL_SHUTDOWN_CALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DLSSG_EVER_SET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Whether Streamline is set up: the swap chain is its proxy, Reflex goes
-/// through it and DLSS frame generation is there.
-pub fn active() -> bool {
-    matches!(API.get(), Some(Ok(_)))
+/// Outcome of a bounded pre-exit GPU idle wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DrainStatus {
+    /// Target work completed on a live (non-removed) device.
+    Idle,
+    /// Timeout expired or synchronization call failed while device was not known removed.
+    TimedOut,
+    /// Host D3D12 device was removed (`DXGI_ERROR_DEVICE_REMOVED` / `u64::MAX` fence).
+    Removed,
 }
 
-fn api() -> Option<&'static Api> {
-    API.get()?.as_ref().ok()
+struct CallGateState {
+    shutting_down: bool,
+    in_flight: usize,
+}
+
+/// Synchronizes external Streamline callers (`reflex_sleep`, `marker`, etc.)
+/// with pre-exit teardown so `slFreeResources` / `slShutdown` never run while
+/// another thread is executing inside the Streamline interposer.
+struct CallGate {
+    state: std::sync::Mutex<CallGateState>,
+    idle: std::sync::Condvar,
+}
+
+struct CallGuard<'a> {
+    gate: &'a CallGate,
+}
+
+impl Drop for CallGuard<'_> {
+    fn drop(&mut self) {
+        let mut s = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.in_flight = s.in_flight.saturating_sub(1);
+        if s.in_flight == 0 && s.shutting_down {
+            self.gate.idle.notify_all();
+        }
+    }
+}
+
+impl CallGate {
+    const fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(CallGateState { shutting_down: false, in_flight: 0 }),
+            idle: std::sync::Condvar::new(),
+        }
+    }
+
+    fn enter(&self) -> Option<CallGuard<'_>> {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.shutting_down {
+            return None;
+        }
+        s.in_flight += 1;
+        Some(CallGuard { gate: self })
+    }
+
+    fn mark_shut_down(&self) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.shutting_down = true;
+    }
+
+    fn begin_shutdown(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.shutting_down = true;
+        while s.in_flight > 0 {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            if rem.is_zero() {
+                return false;
+            }
+            let (guard, _) = self.idle.wait_timeout(s, rem).unwrap_or_else(|e| e.into_inner());
+            s = guard;
+        }
+        true
+    }
+}
+
+static CALL_GATE: CallGate = CallGate::new();
+
+struct ApiGuard {
+    _call: CallGuard<'static>,
+    api: &'static Api,
+}
+
+impl ApiGuard {
+    fn api(&self) -> &'static Api {
+        self.api
+    }
+}
+
+fn is_active_given(initialized: bool, shut_down: bool) -> bool {
+    initialized && !shut_down
+}
+
+/// Whether Streamline is set up: the swap chain is its proxy, Reflex goes
+/// through it and DLSS frame generation is there. Returns `false` once
+/// pre-exit shutdown has run.
+pub fn active() -> bool {
+    is_active_given(matches!(API.get(), Some(Ok(_))), SHUT_DOWN.load(std::sync::atomic::Ordering::Acquire))
+}
+
+fn enter_api() -> Option<ApiGuard> {
+    if SHUT_DOWN.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    let call = CALL_GATE.enter()?;
+    let api = API.get()?.as_ref().ok()?;
+    Some(ApiGuard { _call: call, api })
 }
 
 /// For the settings menu and the log: why Streamline is not set up, if it
@@ -650,8 +756,12 @@ fn load(device: &ID3D12Device) -> Result<Api, String> {
     type FeatureFunction = unsafe extern "C" fn(u32, *const c_char, *mut *mut c_void) -> i32;
     type FeatureSupported = unsafe extern "C" fn(u32, *const AdapterInfo) -> i32;
     type Shutdown = unsafe extern "C" fn() -> i32;
+    type FreeResources = unsafe extern "C" fn(u32, *const Viewport) -> i32;
     // SAFETY: each export is Streamline's function of that name, with its
     // signature from the SDK's `sl_core_api.h`.
+    let free_resources = export(c"slFreeResources")
+        .ok()
+        .map(|f| unsafe { std::mem::transmute::<*mut c_void, FreeResources>(f) });
     let (sl_init, shutdown, supported, set_device, feature_function, upgrade_interface, new_frame_token, set_constants, set_tag_for_frame) = unsafe {
         (
             std::mem::transmute::<*mut c_void, Init>(export(c"slInit")?),
@@ -772,6 +882,8 @@ fn load(device: &ID3D12Device) -> Result<Api, String> {
                     FEATURE_PCL,
                     c"slPCLSetMarker",
                 )?),
+                free_resources,
+                shutdown,
             }
         };
         Ok(api)
@@ -849,7 +961,8 @@ fn verify_signature(path: &std::path::Path) -> Result<(), String> {
 /// `factory` as Streamline's proxy, through which the swap chain is made;
 /// `None` without Streamline or if it refused.
 pub(crate) fn upgrade_factory(factory: &IDXGIFactory2) -> Option<IDXGIFactory2> {
-    let api = api()?;
+    let guard = enter_api()?;
+    let api = guard.api();
     // The proxy takes over this reference.
     let mut raw = factory.clone().into_raw();
     // SAFETY: a DXGI factory's pointer with a reference of its own.
@@ -889,10 +1002,7 @@ fn said(call: &'static str, result: i32) {
     }
 }
 
-/// Reflex's mode through Streamline: 0 off, 1 low latency, 2 with boost.
-/// False if Streamline refused it.
-pub(crate) fn reflex_mode(mode: u32) -> bool {
-    let Some(api) = api() else { return false };
+fn reflex_mode_with(api: &Api, mode: u32) -> bool {
     let options = ReflexOptions {
         base: Base::new(Guid(0xf03af81a, 0x6d0b, 0x4902, [0xa6, 0x51, 0xc4, 0x96, 0x5e, 0x21, 0x54, 0x34]), 1),
         mode,
@@ -907,9 +1017,17 @@ pub(crate) fn reflex_mode(mode: u32) -> bool {
     result == 0
 }
 
+/// Reflex's mode through Streamline: 0 off, 1 low latency, 2 with boost.
+/// False if Streamline refused it.
+pub(crate) fn reflex_mode(mode: u32) -> bool {
+    let Some(guard) = enter_api() else { return false };
+    reflex_mode_with(guard.api(), mode)
+}
+
 /// Reflex's sleep before the simulation of frame `frame`.
 pub(crate) fn reflex_sleep(frame: u64) -> bool {
-    let Some(api) = api() else { return false };
+    let Some(guard) = enter_api() else { return false };
+    let api = guard.api();
     let Some(token) = token(api, frame) else { return false };
     // SAFETY: a token Streamline gave.
     let result = unsafe { (api.reflex_sleep)(token) };
@@ -920,7 +1038,8 @@ pub(crate) fn reflex_sleep(frame: u64) -> bool {
 /// A latency marker (`PCLMarker`: 0 simulation start .. 5 present end) for
 /// frame `frame`.
 pub(crate) fn marker(kind: u32, frame: u64) -> bool {
-    let Some(api) = api() else { return false };
+    let Some(guard) = enter_api() else { return false };
+    let api = guard.api();
     let Some(token) = token(api, frame) else { return false };
     // SAFETY: a marker of the enum and a token Streamline gave.
     let result = unsafe { (api.pcl_set_marker)(kind, token) };
@@ -930,7 +1049,8 @@ pub(crate) fn marker(kind: u32, frame: u64) -> bool {
 
 /// The camera of frame `frame`.
 pub(crate) fn set_constants(frame: u64, constants: &Constants) -> bool {
-    let Some(api) = api() else { return false };
+    let Some(guard) = enter_api() else { return false };
+    let api = guard.api();
     let Some(token) = token(api, frame) else { return false };
     let viewport = viewport();
     // SAFETY: constants of the SDK's layout and a token Streamline gave.
@@ -951,7 +1071,8 @@ pub(crate) struct Tag<'a> {
 /// HUD-less picture on `list`, which runs before its present: Streamline
 /// copies each there.
 pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vectors: Tag, hudless: Option<Tag>) -> bool {
-    let Some(api) = api() else { return false };
+    let Some(guard) = enter_api() else { return false };
+    let api = guard.api();
     let Some(token) = token(api, frame) else { return false };
     let resource = |t: &Tag| {
         // SAFETY: a live texture of ours.
@@ -1006,8 +1127,7 @@ const fn dlssg_flags(retain_when_off: bool) -> u32 {
     if retain_when_off { RETAIN_RESOURCES_WHEN_OFF } else { 0 }
 }
 
-fn dlssg_set(on: bool, count: u32, retain_when_off: bool) -> bool {
-    let Some(api) = api() else { return false };
+fn dlssg_set_with(api: &Api, on: bool, count: u32, retain_when_off: bool) -> bool {
     let key = 1 + u32::from(on) * 8 + count;
     if retain_when_off && GIVEN.load(Relaxed) == key {
         return true;
@@ -1041,10 +1161,18 @@ fn dlssg_set(on: bool, count: u32, retain_when_off: bool) -> bool {
     said("slDLSSGSetOptions", result);
     let ok = dlssg_result_ok(result);
     if ok {
+        if on {
+            DLSSG_EVER_SET.store(true, std::sync::atomic::Ordering::Release);
+        }
         GIVEN.store(if retain_when_off { key } else { 0 }, Relaxed);
         tracing::debug!(on, count, retain_when_off, result, "Streamline: DLSS-G options given");
     }
     ok
+}
+
+fn dlssg_set(on: bool, count: u32, retain_when_off: bool) -> bool {
+    let Some(guard) = enter_api() else { return false };
+    dlssg_set_with(guard.api(), on, count, retain_when_off)
 }
 
 /// DLSS-G on (`count` frames generated to each of the title's) or off,
@@ -1069,7 +1197,8 @@ pub(crate) fn dlssg_reset(count: u32) -> bool {
 /// presented to each of the title's since the last ask, and the most it
 /// can generate to one.
 pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
-    let api = api()?;
+    let guard = enter_api()?;
+    let api = guard.api();
     let mut state = DlssgState {
         base: Base::new(Guid(0xcc8ac8e1, 0xa179, 0x44f5, [0x97, 0xfa, 0xe7, 0x41, 0x12, 0xf9, 0xbc, 0x61]), 4),
         estimated_vram_usage_in_bytes: 0,
@@ -1090,9 +1219,226 @@ pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
     dlssg_result_ok(result).then_some((state.status, state.num_frames_actually_presented, state.num_frames_to_generate_max))
 }
 
+/// Marks Streamline as shut down without waiting on external callers or
+/// invoking `slShutdown()` (used when the host device is already removed so
+/// exit cannot hang inside the driver).
+pub(crate) fn mark_shut_down() {
+    SHUT_DOWN.store(true, std::sync::atomic::Ordering::Release);
+    CALL_GATE.mark_shut_down();
+}
+
+/// Exclusive handle proving all external Streamline callers have returned and
+/// no new external callers can enter while pre-exit teardown executes.
+pub(crate) struct ShutdownGuard {
+    api: Option<&'static Api>,
+}
+
+/// Closes the external Streamline call gate and waits up to `timeout_ms` for
+/// any in-flight `reflex_sleep` / `marker` / `tag` call on other threads to
+/// finish. Returns `None` if an external caller is still stuck inside the
+/// interposer after `timeout_ms` (caller must retain resources and skip
+/// `slFreeResources` / `slShutdown`).
+pub(crate) fn begin_shutdown(timeout_ms: u32) -> Option<ShutdownGuard> {
+    SHUT_DOWN.store(true, std::sync::atomic::Ordering::Release);
+    if !CALL_GATE.begin_shutdown(std::time::Duration::from_millis(u64::from(timeout_ms))) {
+        return None;
+    }
+    let api = API.get().and_then(|res| res.as_ref().ok());
+    Some(ShutdownGuard { api })
+}
+
+impl ShutdownGuard {
+    pub(crate) fn is_loaded(&self) -> bool {
+        self.api.is_some()
+    }
+
+    pub(crate) fn had_dlssg_options(&self) -> bool {
+        DLSSG_EVER_SET.load(std::sync::atomic::Ordering::Acquire) || GIVEN.load(Relaxed) != 0
+    }
+
+    pub(crate) fn dlssg_reset(&self, count: u32) -> bool {
+        let Some(api) = self.api else { return false };
+        GIVEN.store(0, Relaxed);
+        dlssg_set_with(api, false, count, false)
+    }
+
+    pub(crate) fn reflex_off(&self) -> bool {
+        let Some(api) = self.api else { return false };
+        reflex_mode_with(api, 0)
+    }
+
+    /// Waits up to `timeout_ms` for Streamline DLSS-G's async inputs-processing
+    /// completion fence (`DlssgState::inputs_processing_completion_fence`)
+    /// before releasing pinned input buffers or shutting down Streamline.
+    pub(crate) fn wait_dlssg_inputs_fence(&self, timeout_ms: u32, had_dlssg: bool) -> DrainStatus {
+        if crate::host::device_removed() {
+            return DrainStatus::Removed;
+        }
+        let Some(api) = self.api else {
+            return DrainStatus::Idle;
+        };
+        let mut state = DlssgState {
+            base: Base::new(Guid(0xcc8ac8e1, 0xa179, 0x44f5, [0x97, 0xfa, 0xe7, 0x41, 0x12, 0xf9, 0xbc, 0x61]), 4),
+            estimated_vram_usage_in_bytes: 0,
+            status: 0,
+            min_width_or_height: 0,
+            num_frames_actually_presented: 0,
+            num_frames_to_generate_max: 0,
+            reserved4: 0,
+            is_vsync_support_available: 0,
+            inputs_processing_completion_fence: std::ptr::null_mut(),
+            last_present_inputs_processing_completion_fence_value: 0,
+            is_dynamic_mfg_supported: 0,
+        };
+        let viewport = viewport();
+        // SAFETY: valid `DlssgState` layout; null options queries current state.
+        let result = unsafe { (api.dlssg_get_state)(&viewport, &mut state, std::ptr::null()) };
+        if crate::host::device_removed() {
+            return DrainStatus::Removed;
+        }
+        if !dlssg_result_ok(result) {
+            if had_dlssg {
+                tracing::warn!(result, "Streamline: slDLSSGGetState failed during shutdown; treating DLSS-G inputs as not idle");
+                return DrainStatus::TimedOut;
+            }
+            return DrainStatus::Idle;
+        }
+        let ptr = state.inputs_processing_completion_fence;
+        let value = state.last_present_inputs_processing_completion_fence_value;
+        if ptr.is_null() || value == 0 {
+            return DrainStatus::Idle;
+        }
+        // SAFETY: Streamline owns the `ID3D12Fence` COM reference; `ManuallyDrop`
+        // borrows it without releasing Streamline's reference.
+        let fence = std::mem::ManuallyDrop::new(unsafe { windows::Win32::Graphics::Direct3D12::ID3D12Fence::from_raw(ptr) });
+        let completed = unsafe { fence.GetCompletedValue() };
+        if completed == u64::MAX || crate::host::device_removed() {
+            return DrainStatus::Removed;
+        }
+        if completed >= value {
+            return DrainStatus::Idle;
+        }
+        use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+        let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+            tracing::warn!(value, "Streamline: CreateEventW for DLSS-G inputs fence failed");
+            return DrainStatus::TimedOut;
+        };
+        let status = if let Err(e) = unsafe { fence.SetEventOnCompletion(value, event) } {
+            tracing::warn!(error = %e, value, "Streamline: SetEventOnCompletion on DLSS-G fence failed");
+            let after = unsafe { fence.GetCompletedValue() };
+            if after == u64::MAX || crate::host::device_removed() {
+                DrainStatus::Removed
+            } else {
+                DrainStatus::TimedOut
+            }
+        } else {
+            let waited = unsafe { WaitForSingleObject(event, timeout_ms) };
+            let after = unsafe { fence.GetCompletedValue() };
+            if after == u64::MAX || crate::host::device_removed() {
+                DrainStatus::Removed
+            } else if waited != WAIT_OBJECT_0 || after < value {
+                tracing::warn!(waited = waited.0, completed = after, value, "Streamline: DLSS-G inputs fence wait did not complete");
+                DrainStatus::TimedOut
+            } else {
+                DrainStatus::Idle
+            }
+        };
+        let _ = unsafe { CloseHandle(event) };
+        status
+    }
+
+    /// Calls `slFreeResources(FEATURE_DLSS_G, &viewport)` when exported by the
+    /// loaded interposer, while the swap chain and D3D12 device are idle and valid.
+    pub(crate) fn free_dlssg_resources(&self) {
+        let Some(api) = self.api else { return };
+        let Some(free) = api.free_resources else { return };
+        let viewport = viewport();
+        // SAFETY: Streamline is initialized, external callers are gated, and GPU queues are idle.
+        let result = unsafe { free(FEATURE_DLSS_G, &viewport) };
+        if result != RESULT_OK {
+            tracing::debug!(result, "Streamline: slFreeResources(DLSS_G) returned non-zero");
+        }
+    }
+
+    /// Idempotently calls `slShutdown()` while all threads are still alive, the
+    /// GPU is idle, external callers are drained, and the proxied swap chain has
+    /// already been dropped. Keeps `sl.interposer.dll` mapped so OS
+    /// `DLL_PROCESS_DETACH` becomes a safe no-op.
+    pub(crate) fn finish_shutdown(&self) {
+        let Some(api) = self.api else { return };
+        if SL_SHUTDOWN_CALLED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        // SAFETY: called once at pre-exit after GPU drain, external caller drain, and swap-chain drop.
+        let result = unsafe { (api.shutdown)() };
+        tracing::info!(result, "Streamline: slShutdown complete");
+    }
+}
+
 #[cfg(test)]
 mod dlssg_result_tests {
-    use super::{RETAIN_RESOURCES_WHEN_OFF, RESULT_OK, RESULT_WARN_OUT_OF_VRAM, dlssg_flags, dlssg_result_ok};
+    use super::{CallGate, RETAIN_RESOURCES_WHEN_OFF, RESULT_OK, RESULT_WARN_OUT_OF_VRAM, dlssg_flags, dlssg_result_ok, is_active_given};
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+
+    #[test]
+    fn active_gate_disables_after_shutdown() {
+        assert!(!is_active_given(false, false));
+        assert!(is_active_given(true, false));
+        assert!(!is_active_given(true, true));
+        assert!(!is_active_given(false, true));
+    }
+
+    #[test]
+    fn call_gate_waits_for_in_flight_caller_then_blocks_new_entries() {
+        let gate = Arc::new(CallGate::new());
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+
+        let g = Arc::clone(&gate);
+        let e = Arc::clone(&entered);
+        let r = Arc::clone(&release);
+        let worker = std::thread::spawn(move || {
+            let guard = g.enter().expect("gate open before shutdown");
+            e.wait();
+            r.wait();
+            drop(guard);
+        });
+
+        entered.wait();
+        let g2 = Arc::clone(&gate);
+        let shutdown = std::thread::spawn(move || g2.begin_shutdown(Duration::from_secs(2)));
+
+        // Wait until shutdown has closed the gate to new callers.
+        let spin_until = std::time::Instant::now() + Duration::from_secs(1);
+        while gate.enter().is_some() {
+            assert!(std::time::Instant::now() < spin_until, "shutdown did not close call gate");
+            std::thread::yield_now();
+        }
+        release.wait();
+        worker.join().unwrap();
+        assert!(shutdown.join().unwrap());
+        assert!(gate.enter().is_none());
+    }
+
+    #[test]
+    fn call_gate_times_out_when_caller_is_stuck_and_stays_closed() {
+        let gate = CallGate::new();
+        let held = gate.enter().expect("gate open");
+        assert!(!gate.begin_shutdown(Duration::from_millis(15)));
+        assert!(gate.enter().is_none());
+        drop(held);
+        assert!(gate.enter().is_none());
+    }
+
+    #[test]
+    fn call_gate_mark_shut_down_does_not_wait_on_in_flight_caller() {
+        let gate = CallGate::new();
+        let _held = gate.enter().expect("gate open");
+        gate.mark_shut_down();
+        assert!(gate.enter().is_none());
+    }
 
     #[test]
     fn dlssg_accepts_ok_and_warn_out_of_vram_only() {

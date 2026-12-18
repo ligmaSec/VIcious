@@ -1783,6 +1783,16 @@ impl Presenting {
         completed == u64::MAX || (!self.unsure && completed >= self.sent)
     }
 
+    /// Whether every list of ours has completed on a live (non-removed) device.
+    fn done_live(&self) -> bool {
+        if crate::host::device_removed() {
+            return false;
+        }
+        // SAFETY: our fence.
+        let completed = unsafe { self.fence.GetCompletedValue() };
+        completed != u64::MAX && !self.unsure && completed >= self.sent
+    }
+
     /// Keeps `thing` until the list of ours run last has finished (or until
     /// device removal if an earlier submission's fence signal failed).
     fn retire(&mut self, thing: Box<dyn std::any::Any + Send>) {
@@ -3074,6 +3084,128 @@ fn streamline_off(host: &Host, drain_graphics: bool, vis: crate::overlay::Visibl
     tracing::info!("DLSS frame generation: off; the title's frames are presented as they are");
 }
 
+/// Set when pre-exit shutdown begins so the background [`pacer`] thread exits
+/// promptly and cannot call `Present()` or submit GPU work during teardown.
+static EXITING: AtomicBool = AtomicBool::new(false);
+
+fn try_lock_bounded<T>(mutex: &Mutex<T>, timeout_ms: u32) -> Option<std::sync::MutexGuard<'_, T>> {
+    let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+    loop {
+        match mutex.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+}
+
+/// Outcome of pre-exit frame-generation quiescing before vendor/queue drains.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QuiesceStatus {
+    /// Background pacer is stopped and cannot present/submit; `had_sl_dlssg`
+    /// indicates whether Streamline DLSS-G was ever armed or still held pins.
+    Quiesced { had_sl_dlssg: bool },
+    /// Background pacer did not release `PRESENTING` within the timeout; caller
+    /// must retain GPU/Streamline resources and skip teardown.
+    Busy,
+}
+
+/// Quiesces the background FSR/ANR [`pacer`] thread, disables Streamline DLSS-G
+/// (non-retained) and Reflex through the exclusive shutdown guard, and clears
+/// FG running flags at process exit — BEFORE the host waits on fences or drains
+/// GPU queues. Call under `Host::presenter`.
+pub(crate) fn shutdown_for_exit(sl: &crate::streamline::ShutdownGuard, timeout_ms: u32) -> QuiesceStatus {
+    EXITING.store(true, Release);
+    WAITING.notify_all();
+    // Wait boundedly for any in-progress background `pacer()` `p.show()` call
+    // to finish and release `PRESENTING`, then move any live `Presenting` into
+    // `REAP` without dropping it until GPU idle is confirmed.
+    let Some(mut presenting) = try_lock_bounded(&PRESENTING, timeout_ms) else {
+        tracing::warn!("shutdown: background frame-generation pacer still busy after timeout");
+        return QuiesceStatus::Busy;
+    };
+    if let Some(mut p) = presenting.take() {
+        p.waiting.clear();
+        p.earlier = None;
+        held(&REAP).push(p);
+    }
+    drop(presenting);
+    WAITING.notify_all();
+
+    let had_sl_dlssg =
+        SL_EACH.load(Relaxed) != 0 || SL_PINS_ACTIVE.load(Acquire) || sl.had_dlssg_options();
+    if sl.is_loaded() {
+        sl.dlssg_reset(1);
+        sl.reflex_off();
+    }
+    SL_EACH.store(0, Relaxed);
+    GENERATED_EACH.store(0, Relaxed);
+    RUNNING.store(0, Relaxed);
+    sl_reset_tracking();
+    QuiesceStatus::Quiesced { had_sl_dlssg }
+}
+
+/// Releases deferred presenting pacers (`REAP`, including any active pacer moved
+/// there during [`shutdown_for_exit`]), pinned Streamline input copies, and
+/// pending input rings once host GPU queues and Streamline's completion fence
+/// are confirmed idle on a live device.
+///
+/// Returns `true` only when every presenting/reap fence also confirmed
+/// completion on a live device; any timed-out or removed entry is retained in
+/// `REAP` until process exit and `false` is returned so the caller retains the
+/// swap chain and skips vendor teardown. Call under `Host::presenter`.
+pub(crate) fn drain_after_idle() -> bool {
+    let mut all_idle = !crate::host::device_removed();
+
+    let mut ready = Vec::new();
+    {
+        let mut reap = held(&REAP);
+        let mut i = 0;
+        while i < reap.len() {
+            if reap[i].wait() && reap[i].done_live() {
+                ready.push(reap.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        if !reap.is_empty() {
+            tracing::warn!(
+                remaining = reap.len(),
+                "shutdown: presenting/reap pacers did not confirm live completion; retaining until process exit"
+            );
+            all_idle = false;
+        }
+    }
+    for p in &mut ready {
+        for l in &mut p.lists {
+            if let Some(h) = l.ui_hold.take() {
+                crate::overlay::batch::retire_hold_global(h);
+            }
+        }
+        p.ui.detach_from_coordinator();
+    }
+    drop(ready);
+
+    if all_idle && !crate::host::device_removed() {
+        let gone = {
+            let mut pins = held(&SL_PINS);
+            let drained = pins.drain_all();
+            SL_PINS_ACTIVE.store(pins.has_any(), Release);
+            drained
+        };
+        drop(gone);
+        forget_inputs();
+        true
+    } else {
+        false
+    }
+}
+
 /// Updates watchdog/reset/geometry tracking on a `prev_each -> next_each`
 /// transition (`next_each > 0`). Starting from off (`prev_each == 0`) clears
 /// all stale state; a live multiplier change (`prev_each > 0`) resets only the
@@ -3472,6 +3604,9 @@ fn pacer() {
     let Some(host) = crate::host::host() else { return };
     let mut presenting = held(&PRESENTING);
     loop {
+        if EXITING.load(Acquire) {
+            return;
+        }
         let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
         presenting = match due {
             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
@@ -3480,6 +3615,9 @@ fn pacer() {
                 if at > now {
                     WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
                 } else {
+                    if EXITING.load(Acquire) {
+                        return;
+                    }
                     if let Some(p) = presenting.as_mut()
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
                     {
