@@ -2865,6 +2865,99 @@ pub fn rt_reflection_resolution(blake3_hex: &str, base: usize) {
     }
 }
 
+/// One byte-checked code edit for [`ultra_plus_structures`]: at `rva`, whole
+/// instructions `old` become same-length whole instructions `new`.
+struct TitleEdit {
+    rva: usize,
+    old: &'static [u8],
+    new: &'static [u8],
+}
+
+/// Build 1.0.2.1 RT structure pool setup (`title+0x325e740`, called by pool
+/// init at `title+0xbfb0b0` with `bvh_quality`). Stock code checks only
+/// `level == 0` and `cmp ecx, 3; je +0x3e` (`title+0x325e744`), so level 4
+/// (`bvh_quality = ultra+`) falls through into the Medium/High branch
+/// (384-entry tables, 500 MiB structure arena) instead of Ultra's 1,024-entry
+/// tables and 700 MiB arena. Changing `0x74` (`je`) to `0x7d` (`jge`) routes
+/// levels 3 and 4 into Ultra's pool while keeping 0..=2 unchanged.
+///
+/// Adapted from `808squigg/Fidelity` (`048cf7d7`, GPL-3.0-or-later).
+const ULTRA_PLUS_POOL: [TitleEdit; 1] = [TitleEdit {
+    rva: 0x0325_e744,
+    old: &[0x83, 0xF9, 0x03, 0x74, 0x3E],
+    new: &[0x83, 0xF9, 0x03, 0x7D, 0x3E],
+}];
+
+/// Byte-checked slice patch used by tests to validate `TitleEdit` matching and
+/// mismatch-abort behavior without touching executable memory.
+#[cfg(test)]
+fn apply_title_edit_slice(bytes: &mut [u8], edit: &TitleEdit) -> Result<(), &'static str> {
+    if edit.old.len() != edit.new.len() || bytes.len() < edit.old.len() {
+        return Err("length mismatch");
+    }
+    if &bytes[..edit.old.len()] != edit.old {
+        return Err("expected bytes mismatch");
+    }
+    bytes[..edit.new.len()].copy_from_slice(edit.new);
+    Ok(())
+}
+
+/// Patches Build 1.0.2.1's RT structure pool setup (`title+0x325e744`) so
+/// `bvh_quality = ultra+` (level 4) uses Ultra's 1,024-entry / 700 MiB
+/// structure pool instead of falling back to Medium/High's 384-entry / 500 MiB
+/// pool. Byte-checked; aborts cleanly on mismatch. Call before the title runs.
+pub fn ultra_plus_structures(blake3_hex: &str, base: usize) {
+    if blake3_hex != RETAIL_BUILD {
+        tracing::debug!("hook: none for this build (ultra+ RT structure pool)");
+        return;
+    }
+    for edit in ULTRA_PLUS_POOL {
+        // SAFETY: `RETAIL_BUILD` image mapped at `base`, before title threads
+        // run; `larp_loader::patch` validates `edit.old` before writing.
+        match unsafe { larp_loader::patch(base + edit.rva, edit.old, edit.new) } {
+            Ok(()) => tracing::info!(
+                "hook: ultra+ RT structure pool at title+{:#x} routes bvh_quality >= 3 to Ultra's pool (1024 entries / 700 MiB)",
+                edit.rva
+            ),
+            Err(e) => tracing::warn!(
+                "hook: ultra+ RT structure pool at title+{:#x} not patched: {e}",
+                edit.rva
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod ultra_plus_tests {
+    use super::{ULTRA_PLUS_POOL, apply_title_edit_slice};
+
+    #[test]
+    fn ultra_plus_pool_edit_routes_level_3_and_above_to_ultra_branch() {
+        let [edit] = ULTRA_PLUS_POOL;
+        assert_eq!(edit.rva, 0x0325_e740 + 4);
+        assert_eq!(edit.old, &[0x83, 0xF9, 0x03, 0x74, 0x3E]);
+        assert_eq!(edit.old.len(), edit.new.len());
+        let differing: Vec<usize> = (0..edit.old.len()).filter(|&i| edit.old[i] != edit.new[i]).collect();
+        assert_eq!(differing, vec![3]);
+        assert_eq!(edit.new[3], 0x7D);
+        // `title+0x325e744` + 5 bytes (`cmp ecx, 3; jge +0x3e`) + 0x3e = `0x325e787`.
+        assert_eq!(edit.rva + edit.new.len() + usize::from(edit.new[4]), 0x0325_e787);
+    }
+
+    #[test]
+    fn ultra_plus_pool_byte_check_patches_on_match_and_aborts_on_mismatch() {
+        let [edit] = ULTRA_PLUS_POOL;
+        let mut matched = [0x83, 0xF9, 0x03, 0x74, 0x3E, 0x85, 0xC9];
+        assert!(apply_title_edit_slice(&mut matched, &edit).is_ok());
+        assert_eq!(matched, [0x83, 0xF9, 0x03, 0x7D, 0x3E, 0x85, 0xC9]);
+
+        let mut mismatched = [0x83, 0xF9, 0x03, 0x75, 0x3E, 0x85, 0xC9];
+        let original = mismatched;
+        assert!(apply_title_edit_slice(&mut mismatched, &edit).is_err());
+        assert_eq!(mismatched, original);
+    }
+}
+
 /// Detours the title's settings apply and its settings manager's update
 /// in the image at `base`, if it is a build we have them for: the layer's
 /// settings (the settings file and the menu, `larp_hle::settings`,

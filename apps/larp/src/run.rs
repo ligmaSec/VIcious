@@ -168,7 +168,9 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    crate::hooks::ultra_plus_structures(&hash, image.base());
     crate::hooks::rt_reflection_resolution(&hash, image.base());
+    crate::ultra_reflections::install(&hash, image.base());
     crate::hooks::rr_bilateral_bypass(&hash, image.base());
     crate::hooks::heat_haze(&hash, image.base());
     crate::hooks::first_person::install(&hash, image.base());

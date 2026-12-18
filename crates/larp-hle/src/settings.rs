@@ -455,6 +455,33 @@ pub const fn rt_reflection_shift(mode: u8) -> Option<u32> {
     }
 }
 
+const fn rt_reflection_effective_mode(taken: u8, asked: u8) -> u8 {
+    if taken == RT_REFL_NOT_TAKEN { asked } else { taken }
+}
+
+/// Returns the requested `rt_reflection_resolution` shift (`Some(0)` full,
+/// `Some(1)` half, `None` title) when the call-site hook is active.
+pub fn rt_reflection_asked_shift() -> Option<u32> {
+    if !RT_REFL_HOOKED.load(Ordering::Acquire) {
+        return None;
+    }
+    rt_reflection_shift(RT_REFL_ASKED.load(Ordering::Acquire))
+}
+
+/// Returns the active `rt_reflection_resolution` shift latched by the last
+/// `larp_reflection_resources_setup` reset (falling back to the asked mode
+/// before the first reset) when the call-site hook is active.
+pub fn rt_reflection_active_shift() -> Option<u32> {
+    if !RT_REFL_HOOKED.load(Ordering::Acquire) {
+        return None;
+    }
+    let mode = rt_reflection_effective_mode(
+        RT_REFL_TAKEN.load(Ordering::Acquire),
+        RT_REFL_ASKED.load(Ordering::Acquire),
+    );
+    rt_reflection_shift(mode)
+}
+
 /// Called on the title's render thread at frame begin (`frame_post_frame_token`):
 /// raises `g_frame_reset_request` when `rt_reflection_resolution` was changed
 /// live in F10 so the title re-runs `larp_reflection_resources_setup`.
@@ -2070,5 +2097,8 @@ mod tests {
         assert_eq!(rt_reflection_shift(RT_REFL_TITLE), None);
         assert_eq!(rt_reflection_shift(RT_REFL_FULL), Some(0));
         assert_eq!(rt_reflection_shift(RT_REFL_HALF), Some(1));
+        assert_eq!(rt_reflection_effective_mode(RT_REFL_NOT_TAKEN, RT_REFL_FULL), RT_REFL_FULL);
+        assert_eq!(rt_reflection_effective_mode(RT_REFL_HALF, RT_REFL_FULL), RT_REFL_HALF);
+        assert_eq!(rt_reflection_effective_mode(RT_REFL_TITLE, RT_REFL_HALF), RT_REFL_TITLE);
     }
 }

@@ -18,6 +18,7 @@ mod shader;
 mod stamp;
 mod subrender;
 mod translate;
+mod ultra_reflections;
 mod widescreen;
 mod warm;
 mod weather;
