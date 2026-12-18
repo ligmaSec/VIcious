@@ -1,6 +1,6 @@
 # Native Windows Guide
 
-Step-by-step guide to building and running **VIcious** natively on **Windows 10 / 11 (x64)** across **Intel/AMD CPUs** and **NVIDIA / AMD Radeon / Intel Arc GPUs**. For the complete list of CLI flags, `F10` settings, and `LARP_*` environment variables, see [docs/OPTIONS.md](OPTIONS.md).
+Step-by-step guide to building and running **VIcious** natively on **Windows 10 / 11 (x64)** across **Intel/AMD CPUs** and **NVIDIA & AMD Radeon GPUs**. For the complete list of CLI flags, `F10` settings, and `LARP_*` environment variables, see [docs/OPTIONS.md](OPTIONS.md).
 
 > [!IMPORTANT]
 > **This repository contains no proprietary game files or closed-source vendor SDK DLLs.** You must supply your own copy of the title. For the easiest setup, run **`start-windows.bat`** — it prompts you to accept the official SDK licenses once, verifies SHA-256 checksums, installs the required Direct3D 12 Agility SDK and optional upscaler DLLs automatically, remembers your game executable, and launches `larp.exe`.
@@ -21,7 +21,7 @@ Step-by-step guide to building and running **VIcious** natively on **Windows 10 
 
 ## 1. Prerequisites (Building from Source)
 
-1. **Windows 10 (22H2+) or Windows 11 (x64)** with an up-to-date GPU driver supporting **Direct3D 12 Shader Model 6.6**, **Enhanced Barriers**, and **DXR 1.1** (NVIDIA RTX 20/30/40/50, AMD Radeon RX 6000/7000/9000, or Intel Arc).
+1. **Windows 10 (22H2+) or Windows 11 (x64)** with an up-to-date GPU driver supporting **Direct3D 12 Shader Model 6.6**, **Enhanced Barriers**, and **DXR 1.1** (NVIDIA RTX 20/30/40/50 or AMD Radeon RX 6000/7000/9000).
 2. **Visual Studio 2022 Build Tools** (or Visual Studio 2022) with:
    - **Desktop development with C++** (MSVC v143 x64/x86 build tools)
    - **Windows 11 SDK** (provides `dxc.exe` under `C:\Program Files (x86)\Windows Kits\10\bin\<version>\x64\dxc.exe`)
@@ -94,11 +94,11 @@ Drop the optional vendor DLLs into subfolders beside `larp.exe` — **no environ
 │   ├── sl.reflex.dll
 │   ├── sl.pcl.dll
 │   └── nvngx_dlssg.dll
-├── fsr\                     (optional — AMD Radeon FSR 3.1/4 & FSR FG; also works on NVIDIA/Intel)
+├── fsr\                     (optional — AMD Radeon FSR 3.1/4 & FSR FG; also works on NVIDIA)
 │   ├── amd_fidelityfx_loader_dx12.dll
 │   ├── amd_fidelityfx_upscaler_dx12.dll
 │   └── amd_fidelityfx_framegeneration_dx12.dll
-└── xess\                    (optional — Intel Arc / any SM 6.4+ GPU, XeSS SDK 3.0.2)
+└── xess\                    (optional — cross-vendor SM 6.4+ upscaler/FG for AMD/NVIDIA, XeSS SDK 3.0.2)
     ├── libxess.dll
     ├── libxess_fg.dll
     └── libxell.dll
@@ -109,8 +109,7 @@ Drop the optional vendor DLLs into subfolders beside `larp.exe` — **no environ
 At startup `larp.exe` probes whether the host D3D12 adapter accepts an uncapped 2M shader-visible view heap (`2,097,152` descriptors) or caps at the portable 1M limit (`1,000,000` descriptors), selects the matching `*.2m.dxil` or `*.dxil` replacement shaders, and validates each container's `PSV0`/`SFI0` Wave32 and native-16-bit requirements against the adapter automatically.
 
 - **NVIDIA (RTX 20/30/40/50):** Typically caps view heaps at 1M (`*.dxil`) with Wave32 replacements. Place `nvngx_dlss.dll` in `dlss\` for DLSS Super Resolution, `nvngx_dlssd.dll` in `dlss\` for DLSS Ray Reconstruction, and matching Streamline 2.x DLLs in `streamline\` for DLSS Frame Generation + Reflex.
-- **AMD Radeon (RX 6000 / 7000 / 9000):** Typically accepts the 2M view heap (`*.2m.dxil`); NVIDIA Streamline/NGX init is skipped automatically on non-NVIDIA adapters. Place AMD FidelityFX DX12 DLLs in `fsr\` for FSR 3.1/4 upscaling and FSR Frame Generation. RDNA 2 (RX 6000) hardware workarounds are auto-detected by PCI device ID / capability probe.
-- **Intel Arc (A-series / B-series):** Selects whichever 1M/2M heap layout the driver accepts, checks Wave32/FP16 container capabilities against `D3D12_OPTIONS1`/`OPTIONS4`, skips NVIDIA Streamline/NGX, and supports Intel XeSS (`xess\`) and AMD FSR (`fsr\`).
+- **AMD Radeon (RX 6000 / 7000 / 9000):** Typically accepts the 2M view heap (`*.2m.dxil`); NVIDIA Streamline/NGX init is skipped automatically on non-NVIDIA adapters. Place AMD FidelityFX DX12 DLLs in `fsr\` for FSR 3.1/4 upscaling and FSR Frame Generation (optional Intel XeSS DLLs in `xess\` also work cross-vendor). RDNA 2 (RX 6000) hardware workarounds are auto-detected by PCI device ID / capability probe.
 
 ### CPU Notes (Intel & AMD)
 

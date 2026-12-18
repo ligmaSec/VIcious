@@ -2,7 +2,7 @@
   <img src="docs/assets/banner.svg" alt="VIcious" width="100%">
 </p>
 
-**VIcious** (`https://github.com/ligmaSec/VIcious`) is a compatibility layer for running an Xbox Series title on **Linux (via Proton/Wine)** and **native Windows 10/11 (x64)** across **Intel & AMD CPUs** and **NVIDIA, AMD Radeon, & Intel Arc GPUs** from files the user supplies.
+**VIcious** (`https://github.com/ligmaSec/VIcious`) is a compatibility layer for running an Xbox Series title on **Linux (via Proton/Wine)** and **native Windows 10/11 (x64)** across **Intel & AMD CPUs** and **NVIDIA & AMD Radeon GPUs** from files the user supplies.
 
 It is forked from **mythical - larp** and **cnf's `larp`** (itself a modified fork of [VIctory](https://github.com/Marvisak/VIctory)), adding extensive performance, ray-tracing, HDR10/post-processing, map/UI, CPU/GPU portability, and native Linux/Windows usability improvements while keeping internal `larp-*` crate names, `larp.exe`, and `LARP_*` environment variables compatible with upstream `larp`.
 
@@ -20,7 +20,7 @@ VIctory (Marvisak)  ──►  larp (cnf)  ──►  mythical - larp  ──►
 | Area | Summary |
 |---|---|
 | **Linux & Windows Support** | Linux [`start.sh`](start.sh) / [`launch-linux.sh`](launch-linux.sh) (`options.ini`, Steam Game Mode, GameMode/MangoHud, `probe` runner) and native Windows 10/11 x64 ([docs/WINDOWS-GUIDE.md](docs/WINDOWS-GUIDE.md)) with relative `D3D12\`, `dlss\`, `streamline\`, `fsr\`, and `xess\` folder discovery. |
-| **NVIDIA, AMD Radeon & Intel Arc** | Dual 1M (`*.dxil`, NVIDIA) & 2M (`*.2m.dxil`, AMD Radeon) view-heap replacement shaders with automatic DXIL `PSV0`/`SFI0` Wave32 & FP16 capability gating; vendor-gated Streamline/NGX init; patched `vkd3d-proton` for Mesa RADV, RDNA 2 fixes, RDNA 3 `--fsr4-fg`, Strix Halo UMA, DLSS/RR/FG, FSR 3.1/4, and XeSS. |
+| **NVIDIA & AMD Radeon** | Dual 1M (`*.dxil`, NVIDIA) & 2M (`*.2m.dxil`, AMD Radeon) view-heap replacement shaders with automatic DXIL `PSV0`/`SFI0` Wave32 & FP16 capability gating; vendor-gated Streamline/NGX init; patched `vkd3d-proton` for Mesa RADV, RDNA 2 fixes, RDNA 3 `--fsr4-fg`, Strix Halo UMA, DLSS/RR/FG, FSR 3.1/4, and optional XeSS. |
 | **Intel & AMD CPU Scaling** | Topology-aware thread placement (`LARP_CORES=fast`) for AMD dual-CCD X3D/symmetric CPUs and Intel hybrid P+E CPUs with primary/offload starvation guards and physical-core recording-thread scaling (`LARP_SUBRENDER_WORKERS`). |
 | **Display, HDR10 & Post-FX** | Native HDR10 (`WAYLAND=1` / Windows DXGI) with live brightness controls and RenoDX PsychoV; ultrawide/arbitrary resolutions, live FOV scaling, live Heat Haze modes (`on`/`off`/`enhanced`), pause-map zoom-out & POI minimization, and 120 Hz pacing. |
 | **Input, Audio & Stability** | Raw 1:1 mouse, live-editable KBM bindings, menu/map mouse, live button prompts (`auto` across Xbox/PlayStation/KBM), direct-HID DualSense/DS4 support (adaptive triggers, PS5 R2 notch & rumble curve, light bar, USB haptics & speaker), telephone DSP fix, phone-camera readback fix, and shader/pipeline cache GC. |
@@ -87,7 +87,7 @@ Changes in `F10` save immediately to `settings.ini` (`data/<title-id>/settings.i
 | Document | Purpose |
 |---|---|
 | **[docs/OPTIONS.md](docs/OPTIONS.md)** | Complete reference of all CLI flags, `build.sh` switches, `options.ini` keys, `F10` settings, and `LARP_*` runtime/diagnostic variables |
-| **[docs/WINDOWS-GUIDE.md](docs/WINDOWS-GUIDE.md)** | Native Windows 10/11 setup guide: building, D3D12 Agility SDK 1.620.2, NVIDIA DLSS/Streamline, AMD Radeon FSR/2M heap, Intel Arc XeSS, CPU placement, and troubleshooting |
+| **[docs/WINDOWS-GUIDE.md](docs/WINDOWS-GUIDE.md)** | Native Windows 10/11 setup guide: building, D3D12 Agility SDK 1.620.2, NVIDIA DLSS/Streamline, AMD Radeon FSR/2M heap, optional XeSS, CPU placement, and troubleshooting |
 | **[docs/LINUX-GUIDE.md](docs/LINUX-GUIDE.md)** | Linux setup guide: PlayStation controllers, HDR10/Wayland, AMD RADV/RDNA2/RDNA3, NVIDIA/DLSS/Streamline, `d3dcompiler_47.dll`, and Steam Game Mode |
 | **[docs/LAUNCHER-OPTIONS.md](docs/LAUNCHER-OPTIONS.md)** | Detailed `options.ini` parser rules, section list, and path/wrapper semantics |
 | **[docs/LINUX-UMA-MLFG.md](docs/LINUX-UMA-MLFG.md)** | Opt-in AMD Strix Halo UMA `vkd3d-proton` build and ML frame-generation notes |

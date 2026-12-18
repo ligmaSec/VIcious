@@ -1,6 +1,6 @@
 # VIcious — Agent Guide
 
-**VIcious** (`https://github.com/ligmaSec/VIcious`) is a fork of `mythical - larp` and cnf's `larp` (based on VIctory) focused on Linux/Proton and native Windows 10/11 support, Intel & AMD CPUs, NVIDIA / AMD RADV & Radeon / Intel Arc GPUs, HDR10/widescreen display, and PlayStation/KBM input, while keeping clean sync compatibility with upstream `larp` where practical.
+**VIcious** (`https://github.com/ligmaSec/VIcious`) is a fork of `mythical - larp` and cnf's `larp` (based on VIctory) focused on Linux/Proton and native Windows 10/11 support, Intel & AMD CPUs, NVIDIA & AMD RADV/Radeon GPUs, HDR10/widescreen display, and PlayStation/KBM input, while keeping clean sync compatibility with upstream `larp` where practical.
 
 Follow this file as the single source of truth for agents working in this repository (`CLAUDE.md` and `GEMINI.md` import it). Contribution and PR policy for outside contributors lives in [CONTRIBUTING.md](CONTRIBUTING.md).
 

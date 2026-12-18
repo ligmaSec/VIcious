@@ -47,22 +47,3 @@ fn page_boundary_shader_cache_replays_dispatch() {
     assert_eq!(counts(), (before.0 + 1, before.1 + 1), "warm dispatch must load from disk");
     std::fs::remove_dir_all(dir).expect("remove test shader cache");
 }
-
-#[test]
-fn host_min_wave_key_only_changes_below_32() {
-    let key = |min_wave: u32| {
-        let mut h = blake3::Hasher::new();
-        h.update(b"base");
-        hash_host_min_wave(&mut h, min_wave);
-        *h.finalize().as_bytes()
-    };
-    let mut plain = blake3::Hasher::new();
-    plain.update(b"base");
-    let plain = *plain.finalize().as_bytes();
-
-    assert_eq!(key(32), plain);
-    assert_eq!(key(64), plain);
-    assert_ne!(key(16), plain);
-    assert_ne!(key(8), plain);
-    assert_ne!(key(8), key(16));
-}

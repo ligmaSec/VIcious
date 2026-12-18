@@ -484,7 +484,7 @@ struct Parts {
     /// The translator's build & settings (`crate::shader_cache::build_id`),
     /// which covers `larp_shader::SOURCES`, `SWITCHES`, wave mode, view heap
     /// limits, `heap_first_lane`, `rcp_rounded`, `heap_nonuniform_programs`,
-    /// `shader_opt`, and `host_min_wave`.
+    /// and `shader_opt`.
     translation: [u8; 32],
     diagnostics: bool,
     /// The shader replacements (`crate::shader_replace::fingerprint`).

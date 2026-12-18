@@ -115,16 +115,6 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
-/// Mixes the host's minimum wave width into the shader cache key only when
-/// `< 32` (sub-32-lane hosts such as Intel Arc Xe), leaving 32/64-lane hosts
-/// (AMD RDNA, NVIDIA) with an unchanged cache key.
-fn hash_host_min_wave(hash: &mut blake3::Hasher, min_wave: u32) {
-    if min_wave < 32 {
-        hash.update(b"min_wave=");
-        hash.update(&min_wave.to_le_bytes());
-    }
-}
-
 /// What identifies this translator: the BLAKE3 of its sources
 /// (`larp_shader::SOURCES`, their code without comments, doc comments and
 /// tests: the rules by hash are not among them, each program's key takes
@@ -196,7 +186,6 @@ fn build() -> &'static [u8; 32] {
         }
         // And which clean-up passes ran over the translated code.
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
-        hash_host_min_wave(&mut hash, larp_shader::emit::host_min_wave());
         *hash.finalize().as_bytes()
     })
 }

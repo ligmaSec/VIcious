@@ -2998,7 +2998,6 @@ fn create() -> windows::core::Result<Host> {
                 tracing::info!(lanes, "host device: shaders translated for waves of this many lanes (LARP_HOST_MAX_WAVE)");
             }
             larp_shader::emit::set_host_max_wave(lanes);
-            larp_shader::emit::set_host_min_wave(o1.WaveLaneCountMin);
         }
         // Native 16-bit shader operations: `LARP_NATIVE_F16` needs them (the translator
         // leaves it off without).
